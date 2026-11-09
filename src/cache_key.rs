@@ -5068,7 +5068,16 @@ fn compute_key_into(
             let memo_dir = crate::config::probe_memo_dir_for(invocation)?;
             let linker =
                 native_linker_for(args, rustc_version, driver, Some(&memo_dir), invocation)?;
-            file_hasher.hash(&linker)
+            // Name the linker by the release it belongs to, never by its file
+            // bytes: the same upstream `rust-lld` is an ELF binary under
+            // upstream rustup and a wrapper script under nixpkgs rustup, and a
+            // distro rebuild changes a system linker's bytes without changing
+            // what it does. When rustc links through its bundled lld, the
+            // rustc version (already folded into every key) pins it, so a
+            // driver that rewrites that selection (wild-cc -> Wild/mold) is
+            // keyed by the linker it really runs instead.
+            let bundled = bundled_gcc_ld_dir(args, rustc_version, invocation);
+            linker_release_identity_for(&linker, bundled.as_deref(), rustc_version, invocation)
         },
         |sdkroot| match crate::native_link_key::sdk_identity_for_invocation(sdkroot, invocation)? {
             Some(identity) => native_macos_link_identity_for(
@@ -13225,6 +13234,79 @@ fn bundled_gcc_ld_dir(
         .join("bin")
         .join("gcc-ld");
     dir.join("ld.lld").is_file().then_some(dir)
+}
+
+/// Release identity of the linker a native Linux link runs, for the cache key.
+///
+/// A key identifies a tool by the release it belongs to, never by the bytes of
+/// the file that happens to implement that release on this host. The bundled
+/// `rust-lld` is part of the rustc toolchain, so its identity is the rustc
+/// release already folded into every key: the same rustc ships it as an ELF
+/// binary under upstream rustup and as a wrapper script under nixpkgs rustup,
+/// and probing either file's bytes split the two hosts for no behavioral
+/// difference. It must not enter the key at all when the driver runs another
+/// linker: `linker = "wild-cc"` receives rustc's `-B <gcc-ld> -fuse-ld=lld`
+/// and rewrites it to Wild/mold, which the driver reports through
+/// `-print-prog-name`, so the placement (not rustc's default) decides.
+///
+/// Every other linker contributes its file name and the first line of its
+/// `--version`. That is the release signal the tool itself publishes, and it
+/// changes on an upgrade. A linker that cannot report it makes the link
+/// uncacheable, like a linker that cannot be placed.
+pub(crate) fn linker_release_identity_for(
+    linker: &Path,
+    bundled_gcc_ld: Option<&Path>,
+    rustc_version: &str,
+    env: &InvocationEnv,
+) -> Result<String> {
+    if bundled_gcc_ld.is_some_and(|dir| is_bundled_rust_lld(linker, dir)) {
+        let release = rustc_version
+            .lines()
+            .find_map(|line| line.strip_prefix("release: "))
+            .map(str::trim)
+            .filter(|release| !release.is_empty())
+            .unwrap_or("unknown");
+        let commit = rustc_version
+            .lines()
+            .find_map(|line| line.strip_prefix("commit-hash: "))
+            .map(str::trim)
+            .filter(|commit| !commit.is_empty());
+        return Ok(match commit {
+            Some(commit) => format!("rust-lld/rustc {release} ({commit})"),
+            None => format!("rust-lld/rustc {release}"),
+        });
+    }
+
+    let name = linker
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .with_context(|| format!("linker {} has no file name", linker.display()))?;
+    let banner = crate::native_link_key::linker_banner(linker, env).with_context(|| {
+        format!(
+            "linker {} did not report a --version banner",
+            linker.display()
+        )
+    })?;
+    Ok(format!("{name}: {banner}"))
+}
+
+/// Whether `linker` is the `ld.lld` in rustc's `gcc-ld` directory. The
+/// placement reports the path the driver searched, so the comparison is
+/// normally exact; canonicalization covers a sysroot reached through a
+/// symlink.
+fn is_bundled_rust_lld(linker: &Path, gcc_ld: &Path) -> bool {
+    let bundled = gcc_ld.join("ld.lld");
+    if linker == bundled {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(linker),
+        std::fs::canonicalize(&bundled),
+    ) {
+        (Ok(linker), Ok(bundled)) => linker == bundled,
+        _ => false,
+    }
 }
 
 /// Get linker identity string for cache key, with file-based caching.

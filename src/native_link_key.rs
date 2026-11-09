@@ -569,8 +569,8 @@ pub(crate) fn linker_banner(linker: &Path, env: &InvocationEnv) -> Option<String
 /// directory the search could look in (the driver's program directories,
 /// each `-B` directory, every PATH entry, the placed linker's directory)
 /// and the linker's name inside each of them must look as they did. See
-/// [`location_stamp`]. The caller hashes the placed file's content on every
-/// call. A linker given by path needs no driver and is not memoised.
+/// [`location_stamp`]. The caller probes the placed linker's release
+/// identity on every call. A linker given by path needs no driver and is not memoised.
 pub(crate) fn place_linker_memoized_for(
     memo_dir: &Path,
     driver: &Path,

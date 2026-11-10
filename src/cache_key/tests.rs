@@ -504,6 +504,109 @@ fn runtime_fold_key(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// The native-link fold of one linked output under `NIX_LDFLAGS` (unset with
+/// `None`), every probe fixed.
+fn nix_ldflags_fold_key(args: &RustcArgs, nix_ldflags: Option<&str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"base-key");
+    fold_native_link_runtime_identity(
+        &mut hasher,
+        args,
+        GNU_RUSTC_VERSION,
+        true,
+        false,
+        |_| Ok(BTreeMap::from([("crt1.o".to_string(), "aaa".to_string())])),
+        |_, _| Ok("ld: GNU ld 2.46".to_string()),
+        |_| Ok(String::new()),
+        &KeyEnv::from_parts(nix_ldflags.map(|flags| ("NIX_LDFLAGS", flags)), None),
+    )
+    .unwrap();
+    hasher.finalize().to_hex().to_string()
+}
+
+#[test]
+fn a_nix_shells_link_flags_key_the_native_link() {
+    // A Nix shell's cc wrapper writes NIX_LDFLAGS' -rpath entries into the
+    // RUNPATH of whatever it links; a link keyed without them served a binary
+    // with another shell's (or no) library path.
+    let bin = parsed_linked_bin(None);
+    let unset = nix_ldflags_fold_key(&bin, None);
+    let shell = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/a-libcxx/lib"),
+    );
+    let other_rpath = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/b-libcxx/lib -L/nix/store/a-libcxx/lib"),
+    );
+    let other_dir = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/b-libcxx/lib"),
+    );
+    assert_ne!(
+        unset, shell,
+        "a link inside a nix shell must not share the bare link's key"
+    );
+    assert_ne!(
+        shell, other_rpath,
+        "another -rpath entry is another RUNPATH"
+    );
+    assert_ne!(
+        shell, other_dir,
+        "another library directory links other libraries"
+    );
+}
+
+#[test]
+fn repeated_library_dirs_and_empty_nix_ldflags_keep_the_key() {
+    let bin = parsed_linked_bin(None);
+    // A shell merged from three shells repeats each -L three times.
+    assert_eq!(
+        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib  -L/a/lib -L/b/lib")),
+        nix_ldflags_fold_key(
+            &bin,
+            Some("-rpath /r/lib -L/a/lib -L/a/lib -L /b/lib -L/b/lib -L/a/lib")
+        ),
+    );
+    // An empty value is no flags at all: the key of a link outside a shell.
+    assert_eq!(
+        nix_ldflags_fold_key(&bin, Some(" \t")),
+        nix_ldflags_fold_key(&bin, None)
+    );
+    // A repeated -rpath entry is written twice, so it stays.
+    assert_ne!(
+        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib")),
+        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib -rpath /r/lib")),
+    );
+}
+
+#[test]
+fn nix_ldflags_do_not_key_rlibs_or_cross_links() {
+    let rlib = parsed_crate_type("rlib", None);
+    assert_eq!(
+        nix_ldflags_fold_key(&rlib, Some("-rpath /nix/store/a/lib")),
+        nix_ldflags_fold_key(&rlib, None),
+        "an rlib is linked by nobody here; its key must stay shared with every host"
+    );
+    let cross = parsed_linked_bin(Some("aarch64-unknown-linux-gnu"));
+    assert_eq!(
+        nix_ldflags_fold_key(&cross, Some("-rpath /nix/store/a/lib")),
+        nix_ldflags_fold_key(&cross, None),
+    );
+}
+
+#[test]
+fn normalized_nix_ldflags_drops_only_repeated_library_dirs() {
+    assert_eq!(
+        normalized_nix_ldflags(
+            "  -rpath /r/lib -L /a/lib -L/a/lib -L/b/lib -rpath /r/lib -lfoo -L/b/lib "
+        ),
+        "-rpath /r/lib -L/a/lib -L/b/lib -rpath /r/lib -lfoo"
+    );
+    assert_eq!(normalized_nix_ldflags(""), "");
+    assert_eq!(normalized_nix_ldflags("-rpath /r/lib -L"), "-rpath /r/lib");
+}
+
 #[test]
 fn native_linux_linked_outputs_key_crt_object_hashes() {
     let args = parsed_linked_bin(None);

@@ -12467,6 +12467,36 @@ where
     Ok(())
 }
 
+/// `NIX_LDFLAGS` as the link sees it: its words in order, each library search
+/// directory written `-L<dir>` and kept at its first occurrence only. A
+/// repeated `-L` changes nothing a linker does, and a shell merged from
+/// several shells (mkShell `inputsFrom`) repeats every input's `-L` once per
+/// merged shell, so the merged shell and each of its parts key a link alike.
+/// Every other word, a repeated `-rpath` entry included, stays: it reaches
+/// the output.
+fn normalized_nix_ldflags(raw: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
+    let mut words = raw.split_ascii_whitespace();
+    while let Some(word) = words.next() {
+        let dir = match word.strip_prefix("-L") {
+            Some("") => match words.next() {
+                Some(dir) => dir,
+                None => break,
+            },
+            Some(dir) => dir,
+            None => {
+                out.push(Cow::Borrowed(word));
+                continue;
+            }
+        };
+        if seen.insert(dir) {
+            out.push(Cow::Owned(format!("-L{dir}")));
+        }
+    }
+    out.join(" ")
+}
+
 /// Fold hashed CRT/startup/libc objects (Linux) and SDK identity (macOS)
 /// into linked-output keys. Injected probes keep the gating testable without
 /// running host tools.
@@ -12558,6 +12588,24 @@ where
             args.crate_name.as_deref().unwrap_or("unknown"),
             linker
         );
+        // A Nix cc-wrapper driver (a nix-shell, a CI shell) hands
+        // NIX_LDFLAGS to whichever linker runs (rust-lld, Wild, mold, ld.bfd):
+        // its -L directories choose the libraries and its -rpath entries are
+        // written into the output's RUNPATH, and no rustc argument names them.
+        // Folded only when set, so a link outside such an environment keeps
+        // its key.
+        if let Some(flags) = env
+            .var("NIX_LDFLAGS")
+            .map(|flags| normalized_nix_ldflags(&flags))
+            .filter(|flags| !flags.is_empty())
+        {
+            fold_field(hasher, b"nix_ldflags.v1:", flags.as_bytes());
+            tracing::trace!(
+                "[key:{}] nix_ldflags={}",
+                args.crate_name.as_deref().unwrap_or("unknown"),
+                flags
+            );
+        }
     }
 
     if running_on_macos && host.split('-').any(|component| component == "darwin") {

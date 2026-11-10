@@ -28,6 +28,7 @@ pub(crate) const KEY_ENV_VARS: &[&str] = &[
     "KACHE_VERIFY_INPUT_PREDICTIONS",
     "LIBRARY_PATH",
     "MACOSX_DEPLOYMENT_TARGET",
+    "NIX_LDFLAGS",
     "OUT_DIR",
     "RUSTC_BOOTSTRAP",
     "RUSTFLAGS",

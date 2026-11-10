@@ -22047,6 +22047,67 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
     assert_eq!(missing, None, "a linker that cannot run has no identity");
 }
 
+/// A driver that forwards `--version` to the `cc` its environment selects (a
+/// link driver that only swaps the linker) answers for that compiler, so the
+/// identity follows the environment. A memo keyed by the driver file served
+/// the first environment's banner to every later one: two C drivers, one key.
+#[cfg(unix)]
+#[test]
+fn a_forwarding_drivers_linker_identity_follows_the_environment_not_a_memo() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    // SAFETY: the key test lock serialises environment edits.
+    unsafe { std::env::set_var("KACHE_CACHE_DIR", &store) };
+    let driver = dir.path().join("link-driver");
+    kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexec cc \"$@\"\n");
+    for (host, banner) in [("host", "cc (GCC) 16.2.1"), ("shell", "gcc (GCC) 15.3.0")] {
+        let bin = dir.path().join(host);
+        std::fs::create_dir(&bin).unwrap();
+        kache_fs::testutil::write_executable(
+            &bin.join("cc"),
+            format!("#!/bin/sh\necho '{banner}'\n"),
+        );
+    }
+    let args = RustcArgs::parse(&[
+        "rustc".to_string(),
+        "src/main.rs".to_string(),
+        "-C".to_string(),
+        format!("linker={}", driver.display()),
+    ])
+    .unwrap();
+    let identity_in = |bin: &str| {
+        let mut env = InvocationEnv::capture();
+        env.set("PATH", dir.path().join(bin));
+        get_linker_identity_for(&args, &env)
+    };
+    let host = identity_in("host");
+    let shell = identity_in("shell");
+    let host_again = identity_in("host");
+    let memos = std::fs::read_dir(store.join("probes"))
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("linker-ver")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
+    assert_eq!(host.as_deref(), Some("cc (GCC) 16.2.1"));
+    assert_eq!(
+        shell.as_deref(),
+        Some("gcc (GCC) 15.3.0"),
+        "the second environment's cc, not the first banner probed"
+    );
+    assert_eq!(host_again, host);
+    assert_eq!(memos, 0, "the identity is never memoised");
+}
+
 #[test]
 fn a_key_that_read_an_undeclared_variable_is_refused() {
     let env = crate::key_env::KeyEnv::from_parts([("RUSTFLAGS", "-a")], None);

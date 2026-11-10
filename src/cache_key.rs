@@ -13309,20 +13309,31 @@ fn is_bundled_rust_lld(linker: &Path, gcc_ld: &Path) -> bool {
     }
 }
 
-/// Get linker identity string for cache key, with file-based caching.
+/// Get linker identity string for cache key (never memoised, see
+/// [`get_linker_identity_for`]).
 #[cfg(all(test, unix))]
 fn get_linker_identity(args: &RustcArgs) -> Option<String> {
     get_linker_identity_for(args, &InvocationEnv::capture())
 }
 
+/// The generic linker identity: the first line of `<-C linker or cc> --version`,
+/// asked anew for every linked output.
+///
+/// It is never memoised. The answer is the DRIVER's, and a driver may derive
+/// it from the invocation's environment: a wrapper that forwards `--version`
+/// to the `cc` it finds on `PATH` or names in `CC` (a link driver that only
+/// swaps the linker, a compiler-cache shim) answers for a different compiler
+/// in every environment while its own file stays the same. A memo keyed by the
+/// driver's path and mtime served the first banner it ever saw to every later
+/// environment: two environments with different C drivers shared one identity
+/// (a false hit through a shared store), and a store that first saw one of them
+/// keyed the other's linked units with the wrong banner. No memo key can name
+/// everything a program may read; the probe is one spawn per linked output,
+/// beside the link it keys.
 pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) -> Option<String> {
     let _trace = crate::phase_trace::phase("linker_identity");
     let linker = args.get_codegen_opt("linker").unwrap_or("cc");
     let resolved = env.resolve_program(Path::new(linker))?;
-
-    if let Some(cached) = read_tool_version_cache_for(&resolved, "linker-ver", env) {
-        return Some(cached);
-    }
 
     let output = env
         .command(&resolved)
@@ -13333,7 +13344,6 @@ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) -> 
 
     let version = String::from_utf8_lossy(&output.stdout);
     let first_line = version.lines().next()?.to_string();
-    write_tool_version_cache_for(&resolved, "linker-ver", &first_line, env);
     Some(first_line)
 }
 

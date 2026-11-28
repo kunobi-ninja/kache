@@ -3103,20 +3103,17 @@ fn predicted_key_inputs(
         None
     };
     let identity = rustc_prediction_identity(args).ok_or(Rejection::Disabled)?;
-    let shared = rustc_shared_prediction_identity(args);
-    // Filled when the record came from the remote, so a record that checks
-    // out is kept here and not asked for again.
+    // A checkout-local hit can skip normalizing the arguments and environment
+    // for the shared identity. Preserve lookup order for the fallback.
     let mut from_remote = None;
-    let Some(record) = file_hasher
-        .input_prediction(&identity)
-        .or_else(|| file_hasher.input_prediction(shared.as_deref()?))
-        .or_else(|| {
-            let shared = shared.as_deref()?;
-            let record = remote_plain_row(shared, &registry_src_of(&vars)?)?;
+    let Some(record) = file_hasher.input_prediction(&identity).or_else(|| {
+        let shared = rustc_shared_prediction_identity(args)?;
+        file_hasher.input_prediction(&shared).or_else(|| {
+            let record = remote_plain_row(&shared, &registry_src_of(&vars)?)?;
             from_remote = Some(shared);
             Some(record)
         })
-    else {
+    }) else {
         return match &workspace {
             Some(workspace) => workspace_key_inputs(args, file_hasher, workspace, vars, tree),
             None => relocated_key_inputs(args, file_hasher, tree, tree_guard),
@@ -3152,7 +3149,7 @@ fn predicted_key_inputs(
         },
         |var| file_hasher.invocation_env.var_os(var),
     );
-    if let Some(shared) = from_remote {
+    if let Some(shared) = from_remote.as_deref() {
         keep_remote_plain_row(file_hasher, shared, args, &record, &validated);
     }
     validated

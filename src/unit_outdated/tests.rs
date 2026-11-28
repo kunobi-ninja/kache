@@ -485,3 +485,36 @@ fn what_was_built_on_an_outdated_unit_goes_however_deep() {
     );
     assert!(!gone[1].exists() && !app.exists() && !cli.exists());
 }
+
+#[test]
+fn a_fingerprint_directory_with_no_target_is_never_outdated() {
+    let cache = tempfile::tempdir().unwrap();
+    let (dir, _, _) = bumped_workspace(Layout::Shared);
+    // A compile that never finished leaves only Cargo's timestamp.
+    let empty = dir
+        .path()
+        .join("target/debug/.fingerprint/demo-00000000000000e1");
+    write(&empty.join("invoked.timestamp"), "");
+    assert_eq!(
+        prune(cache.path(), &dir.path().join("target"), dir.path()).units,
+        2
+    );
+    assert!(empty.exists());
+}
+
+#[test]
+fn only_dep_info_files_name_a_unit_s_version() {
+    let cache = tempfile::tempdir().unwrap();
+    let (dir, gone, _) = bumped_workspace(Layout::Shared);
+    // A build script's stdout beside the old unit names another version.
+    write(
+        &dir.path()
+            .join("target/debug/build/itoa-b5ae4afc3f33b411/output"),
+        &format!("cargo:rerun-if-changed={REGISTRY}/itoa-1.0.11/build.rs\n"),
+    );
+    assert_eq!(
+        prune(cache.path(), &dir.path().join("target"), dir.path()).units,
+        2
+    );
+    assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+}

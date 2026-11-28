@@ -304,12 +304,19 @@ pub fn raise_open_file_limit() -> std::io::Result<Option<(libc::rlim_t, libc::rl
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub const DAEMON_MALLOC_ARENAS: libc::c_int = 8;
 
-/// Cap glibc's malloc arenas at [`DAEMON_MALLOC_ARENAS`], unless the
-/// environment sets `MALLOC_ARENA_MAX` (glibc then applies that itself).
+/// Cap glibc's malloc arenas at [`DAEMON_MALLOC_ARENAS`] when the
+/// environment leaves the arena limit to Kache.
 /// Returns the cap set. Arenas already made stay.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub fn limit_malloc_arenas() -> Option<libc::c_int> {
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+    if std::env::var_os("MALLOC_ARENA_MAX").is_some()
+        || std::env::var_os("GLIBC_TUNABLES").is_some_and(|tunables| {
+            tunables
+                .as_encoded_bytes()
+                .split(|&byte| byte == b':')
+                .any(|entry| entry.starts_with(b"glibc.malloc.arena_max="))
+        })
+    {
         return None;
     }
     cap_malloc_arenas(DAEMON_MALLOC_ARENAS).then_some(DAEMON_MALLOC_ARENAS)
@@ -678,9 +685,9 @@ mod tests {
     }
 
     /// Run the ignored test `name` of this binary in a process of its own,
-    /// with `MALLOC_ARENA_MAX` set to `arena_max` or unset.
+    /// with only the requested allocator setting.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn run_fixture(name: &str, arena_max: Option<&str>) {
+    fn run_fixture(name: &str, setting: Option<(&str, &str)>) {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args([
             "--exact",
@@ -689,10 +696,12 @@ mod tests {
             "--test-threads=1",
             "--nocapture",
         ]);
-        match arena_max {
-            Some(value) => command.env("MALLOC_ARENA_MAX", value),
-            None => command.env_remove("MALLOC_ARENA_MAX"),
-        };
+        command
+            .env_remove("MALLOC_ARENA_MAX")
+            .env_remove("GLIBC_TUNABLES");
+        if let Some((name, value)) = setting {
+            command.env(name, value);
+        }
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
@@ -716,7 +725,31 @@ mod tests {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_malloc_arena_max_from_the_environment_wins() {
-        run_fixture("platform::tests::capped_malloc_arenas_fixture", Some("2"));
+        run_fixture(
+            "platform::tests::capped_malloc_arenas_fixture",
+            Some(("MALLOC_ARENA_MAX", "2")),
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn an_arena_max_from_glibc_tunables_wins() {
+        run_fixture(
+            "platform::tests::capped_malloc_arenas_fixture",
+            Some((
+                "GLIBC_TUNABLES",
+                "glibc.malloc.tcache_count=7:glibc.malloc.arena_max=2",
+            )),
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn unrelated_glibc_tunables_leave_the_daemons_default_limit() {
+        run_fixture(
+            "platform::tests::capped_malloc_arenas_fixture",
+            Some(("GLIBC_TUNABLES", "glibc.malloc.tcache_count=7")),
+        );
     }
 
     /// `free` keeps the pages of a block in the middle of the heap; the trim
@@ -753,10 +786,13 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
-    #[ignore = "run in a process of its own by the two arena tests above"]
+    #[ignore = "run in a process of its own by the arena tests above"]
     fn capped_malloc_arenas_fixture() {
         use std::sync::{Arc, Barrier};
-        if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+        if std::env::var_os("MALLOC_ARENA_MAX").is_some()
+            || std::env::var("GLIBC_TUNABLES")
+                .is_ok_and(|value| value.contains("glibc.malloc.arena_max="))
+        {
             // glibc applies the environment's value itself.
             assert_eq!(super::limit_malloc_arenas(), None);
             return;

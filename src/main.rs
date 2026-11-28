@@ -109,6 +109,7 @@ use kache_ipc as transport;
 mod tree_stamp;
 mod tui;
 mod tui_sessions;
+mod unit_outdated;
 mod unit_prune;
 mod verify_compare;
 mod volume_gc;

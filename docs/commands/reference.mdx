@@ -130,7 +130,7 @@ kache clean --units target --yes
 
 `--units` (also `--artifacts`) removes known obsolete build units from intact tracked targets. A path selects the target directory or its workspace. Without a path it selects all live tracked targets. It cannot be combined with `--cache`, `--crate`, `--stale`, `--orphans` or `--stale-schema`.
 
-A successful supported Cargo `build` or `check` command supplies the receipt, including its Fresh artifacts. Cleanup preserves the recorded command's live units, other profiles and unknown units. Missing or changed evidence keeps everything. The preview explains why a target cannot be cleaned and how to capture a receipt. It asks before removal; `--yes` confirms, `--json` previews unless confirmed, and `--dry-run` always previews. See [Recorded-command cleanup](/docs/getting-started/configuration#recorded-command-cleanup) for the scope and safety checks.
+A successful supported Cargo `build` or `check` command supplies the receipt, including its Fresh artifacts. Cleanup preserves the recorded command's live units, other profiles and unknown units. Missing or changed evidence keeps everything the receipt covers. `--units` also removes the units of dependency versions the workspace's `Cargo.lock` no longer lists, and the units built on them, with or without a receipt; see [Outdated dependency units](/docs/getting-started/configuration#outdated-dependency-units). The preview explains why a target cannot be cleaned and how to capture a receipt. It asks before removal; `--yes` confirms, `--json` previews unless confirmed, and `--dry-run` always previews. See [Recorded-command cleanup](/docs/getting-started/configuration#recorded-command-cleanup) for the scope and safety checks.
 
 ### The cache
 

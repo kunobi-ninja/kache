@@ -1192,6 +1192,25 @@ fn superseded_executable_cleanup_is_off_by_default() {
 }
 
 #[test]
+fn outdated_unit_cleanup_is_on_by_default_and_env_wins() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let _config = set_kache_config_for_test(&config_path);
+    let name = "KACHE_AUTO_CLEAN_OUTDATED_UNITS";
+    let _missing = NamedEnvGuard::remove(name);
+    assert!(Config::load().unwrap().auto_clean_outdated_units);
+    std::fs::write(&config_path, "[cache]\nauto_clean_outdated_units = false\n").unwrap();
+    assert!(!Config::load().unwrap().auto_clean_outdated_units);
+    let _env = NamedEnvGuard::set(name, "true");
+    assert!(Config::load().unwrap().auto_clean_outdated_units);
+    drop(_env);
+    std::fs::write(&config_path, "").unwrap();
+    let _off = NamedEnvGuard::set(name, "0");
+    assert!(!Config::load().unwrap().auto_clean_outdated_units);
+}
+
+#[test]
 fn memory_pressure_admission_is_on_by_default_and_obeys_env_precedence() {
     let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
@@ -3430,6 +3449,7 @@ fn test_file_config_roundtrip() {
             scheduler_memory_pressure: None,
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
+            auto_clean_outdated_units: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,
@@ -4106,6 +4126,7 @@ fn test_config_store_dir() {
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4210,6 +4231,7 @@ fn test_config_index_db_path() {
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4310,6 +4332,7 @@ fn test_config_event_log_path() {
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4477,6 +4500,7 @@ fn test_config_socket_path() {
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -5319,6 +5343,7 @@ fn test_save_and_load_file_config() {
             scheduler_memory_pressure: None,
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
+            auto_clean_outdated_units: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,

@@ -5457,6 +5457,9 @@ struct UnitCleanRow {
     path: String,
     workspace: String,
     plan: crate::target_liveness::Plan,
+    /// Units of dependency versions the workspace's `Cargo.lock` no longer
+    /// lists, and units built on them ([`crate::unit_outdated`]).
+    outdated: crate::unit_prune::Pruned,
     removed: crate::unit_prune::Pruned,
 }
 
@@ -5515,7 +5518,19 @@ fn render_unit_plan(path: &str, plan: &crate::target_liveness::Plan) -> String {
     }
 }
 
-/// Remove only units excluded by an intact receipt for the recorded Cargo command.
+/// What the outdated-unit check found in one target, `None` when nothing.
+fn render_outdated_units(path: &str, outdated: &crate::unit_prune::Pruned) -> Option<String> {
+    (outdated.units > 0).then(|| {
+        format!(
+            "{path}: {} ({}) of dependency versions Cargo.lock no longer lists",
+            term::counted(outdated.units as u64, "outdated unit", "outdated units"),
+            ByteSize(outdated.bytes)
+        )
+    })
+}
+
+/// Remove units excluded by an intact receipt for the recorded Cargo command,
+/// and units of dependency versions the workspace's lockfile no longer lists.
 pub(crate) fn clean_units(
     config: &Config,
     path: Option<std::path::PathBuf>,
@@ -5550,10 +5565,14 @@ fn clean_units_with_output(
             path: root.path.display().to_string(),
             workspace: root.workspace_root.display().to_string(),
             plan: crate::target_liveness::preview(config, &root.path, &root.workspace_root),
+            outdated: crate::unit_outdated::preview(&root.path, &root.workspace_root),
             removed: Default::default(),
         })
         .collect();
-    let units: usize = rows.iter().map(|row| row.plan.units).sum();
+    let units: usize = rows
+        .iter()
+        .map(|row| row.plan.units + row.outdated.units)
+        .sum();
     let preview = unit_preview(dry_run, yes, json);
     if !json {
         if rows.is_empty() {
@@ -5561,6 +5580,9 @@ fn clean_units_with_output(
         }
         for row in &rows {
             human_output(render_unit_plan(&row.path, &row.plan));
+            if let Some(line) = render_outdated_units(&row.path, &row.outdated) {
+                human_output(line);
+            }
         }
     }
     let answer = if unit_cleanup_needs_confirmation(preview, units) {
@@ -5583,6 +5605,16 @@ fn clean_units_with_output(
                     None,
                     std::time::SystemTime::now(),
                 )?;
+            }
+            // After the receipt's cleanup, which checks the target is as it
+            // recorded it.
+            if row.outdated.units > 0 && unit_target_intact(root) {
+                row.removed = row.removed
+                    + crate::unit_outdated::prune(
+                        &config.cache_dir,
+                        &root.path,
+                        &root.workspace_root,
+                    );
             }
         }
     }

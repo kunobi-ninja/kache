@@ -154,6 +154,7 @@ pub(crate) fn due(
         || config.auto_clean_idle_targets_days > 0
         || config.auto_clean_unused_units_days > 0
         || config.auto_clean_superseded_executables > 0
+        || config.auto_clean_outdated_units
         || recovers_free_space(config);
     enabled
         && matches!(trigger, Trigger::Periodic(_))
@@ -295,11 +296,12 @@ pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
         let intact = intact(&tracked);
         let Some(reason) = reason(config, orphaned, idle) else {
             if intact && !tracked.discovered {
-                let mut pruned = crate::unit_prune::prune_superseded(
-                    &config.cache_dir,
-                    &tracked.path,
-                    superseded_keep(config),
-                );
+                let mut pruned = outdated_units(config, &tracked)
+                    + crate::unit_prune::prune_superseded(
+                        &config.cache_dir,
+                        &tracked.path,
+                        superseded_keep(config),
+                    );
                 if let Some(window) = window {
                     pruned = pruned + prune_units(config, &tracked, window, at);
                 }
@@ -436,12 +438,26 @@ pub(crate) fn plan(config: &Config, tracked: &TrackedTargetRoot, now: u64) -> Pl
             } else {
                 superseded_keep(config)
             };
-            crate::unit_prune::preview_superseded(&tracked.path, keep)
+            let outdated = if reason.is_some() || !config.auto_clean_outdated_units {
+                Default::default()
+            } else {
+                crate::unit_outdated::preview(&tracked.path, &tracked.workspace_root)
+            };
+            outdated
+                + crate::unit_prune::preview_superseded(&tracked.path, keep)
                 + window.map_or_else(Default::default, |window| {
                     preview_units(config, tracked, window, at)
                 })
         },
     }
+}
+
+/// Remove the outdated units of a target that stays, when that cleanup is on.
+fn outdated_units(config: &Config, tracked: &TrackedTargetRoot) -> crate::unit_prune::Pruned {
+    if !config.auto_clean_outdated_units {
+        return Default::default();
+    }
+    crate::unit_outdated::prune(&config.cache_dir, &tracked.path, &tracked.workspace_root)
 }
 
 fn prune_units(

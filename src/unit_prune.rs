@@ -860,7 +860,7 @@ pub(crate) fn hold(profile: &Path) -> Option<Held> {
 }
 
 /// Remove `parts` in order, stopping at the first failure.
-fn remove(parts: &[PathBuf]) -> std::io::Result<()> {
+pub(crate) fn remove(parts: &[PathBuf]) -> std::io::Result<()> {
     for part in parts {
         let removed = match std::fs::symlink_metadata(part) {
             Ok(metadata) if metadata.is_dir() => std::fs::remove_dir_all(part),
@@ -882,7 +882,7 @@ pub(crate) fn size(path: &Path) -> u64 {
     }
 }
 
-fn entries(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn entries(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
         .unwrap_or_default();

@@ -668,6 +668,12 @@ pub struct Config {
     /// default, disables it. Set via `KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES`
     /// or `[cache] auto_clean_superseded_executables`.
     pub auto_clean_superseded_executables: u64,
+    /// Let the daemon remove, from a workspace's own target directory, the
+    /// build units of package versions its `Cargo.lock` no longer lists and
+    /// every unit built on them, once a build has run against that lockfile.
+    /// On by default. Set via `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0`/`=false` or
+    /// `[cache] auto_clean_outdated_units = false` to disable.
+    pub auto_clean_outdated_units: bool,
     /// Copy another checkout's registry build units into a target directory
     /// Cargo has not built yet, before Cargo checks freshness. On by
     /// default. Set via `KACHE_SEED_NEW_TARGETS=0`/`=false` or `[cache]
@@ -1095,6 +1101,8 @@ pub struct CacheFileConfig {
     pub auto_clean_unused_units_days: Option<u64>,
     /// See [`Config::auto_clean_superseded_executables`].
     pub auto_clean_superseded_executables: Option<u64>,
+    /// See [`Config::auto_clean_outdated_units`].
+    pub auto_clean_outdated_units: Option<bool>,
     /// See [`Config::seed_new_targets`].
     pub seed_new_targets: Option<bool>,
     /// See [`Config::build_script_hermetic`].
@@ -1561,6 +1569,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_SCHEDULER_MEMORY_PRESSURE",
     "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
     "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
+    "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
     "KACHE_SEED_NEW_TARGETS",
     "KACHE_BUILD_SCRIPT_HERMETIC",
     "KACHE_BUILD_SCRIPT_IMAGE",
@@ -1728,6 +1737,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     (
         "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
         "cache.auto_clean_superseded_executables",
+    ),
+    (
+        "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
+        "cache.auto_clean_outdated_units",
     ),
     ("KACHE_SEED_NEW_TARGETS", "cache.seed_new_targets"),
     ("KACHE_BUILD_SCRIPT_HERMETIC", "cache.build_script_hermetic"),
@@ -2595,6 +2608,8 @@ impl Config {
             Self::auto_clean_unused_units_days_for(invocation, &file_config);
         let auto_clean_superseded_executables =
             Self::auto_clean_superseded_executables_for(invocation, &file_config);
+        let auto_clean_outdated_units =
+            Self::auto_clean_outdated_units_enabled_for(invocation, &file_config);
         let seed_new_targets = Self::seed_new_targets_enabled_for(invocation, &file_config);
         let build_script_image =
             env_or_ignored_for(invocation, "KACHE_BUILD_SCRIPT_IMAGE", ignore_env)
@@ -2771,6 +2786,7 @@ impl Config {
             scheduler_memory_pressure,
             auto_clean_unused_units_days,
             auto_clean_superseded_executables,
+            auto_clean_outdated_units,
             seed_new_targets,
             build_script_hermetic,
             build_script_image,
@@ -3854,6 +3870,26 @@ impl Config {
                 .and_then(|c| c.auto_clean_superseded_executables)
         })
         .unwrap_or(0)
+    }
+
+    /// Outdated-unit cleanup, on by default.
+    /// `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0`/`=false` (env wins), else `[cache]
+    /// auto_clean_outdated_units`, else on.
+    fn auto_clean_outdated_units_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(invocation, "KACHE_AUTO_CLEAN_OUTDATED_UNITS", ignore_env)
+        {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.auto_clean_outdated_units)
+            .unwrap_or(true)
     }
 
     /// Memory-pressure admission, on by default.

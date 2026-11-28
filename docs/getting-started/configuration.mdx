@@ -155,6 +155,7 @@ local_max_size = "200GiB"
 | `KACHE_TARGET_LIVENESS` | `cache.target_liveness` | `false` | Record successful Cargo build/check commands for exact-scope unit cleanup; see [Recorded-command cleanup](#recorded-command-cleanup). |
 | `KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS` | `cache.auto_clean_unused_units_days` | `30` | Let the daemon remove, from target directories still in use, build units no build has used for this many days; `0` disables it. See [Unused build units](#unused-build-units). |
 | `KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES` | `cache.auto_clean_superseded_executables` | `0` | Keep this many builds of each test binary, program, example and bench in target directories still in use, and let the daemon remove older ones; `0` disables it. See [Superseded executables](#superseded-executables). |
+| `KACHE_AUTO_CLEAN_OUTDATED_UNITS` | `cache.auto_clean_outdated_units` | `true` | Let the daemon remove, from a workspace's own target directory, the units of dependency versions its `Cargo.lock` no longer lists, and every unit built on them. See [Outdated dependency units](#outdated-dependency-units). |
 | `KACHE_SEED_NEW_TARGETS` | `cache.seed_new_targets` | `true` | Copy another checkout's registry build units into a target directory Cargo has not built yet. See [New checkouts](#new-checkouts). |
 | `KACHE_MIN_STORE_COMPILE_MS` | `cache.min_store_compile_ms` | `0` | Do not store results whose compile took less than this many milliseconds; `0` stores all eligible results. Ignored for a result that publishes to a writable remote, because the upload reads the local entry |
 | `KACHE_COMPRESSION_LEVEL` | `cache.compression_level` | `3` | Zstd level, clamped to 1 through 22 |
@@ -486,6 +487,22 @@ Cargo units are kept on a filesystem where reads never change an access time (`n
 The same pass reclaims idle graphs under `incremental.kache-auto`, including graphs left after Cargo removed their fingerprints. On local filesystems, managed graphs use their recorded use and directory modification time rather than access times. A running compiler's unit lock protects its graph. Cleanup retains the small lock files so future compilers keep using the same locks.
 
 Terminal width, color and diagnostic format share one incremental directory. Cached diagnostics still use separate cache keys.
+
+### Outdated dependency units
+
+A dependency update leaves the old version's units in the target directory, and the units of every crate built on it, your workspace crates included. Cargo uses them again only if the old `Cargo.lock` comes back. The same hourly check removes them from each tracked target directory that stays, without waiting for [unused-unit cleanup](#unused-build-units).
+
+A unit is outdated when it was compiled from a registry package version that `Cargo.lock` no longer lists, or when it was built on an outdated unit. Kache reads the version from the registry source path in the unit's compiler dep-info, and what a unit was built on from the dependency hashes in its Cargo fingerprint. Units of path and git packages are judged only by what they were built on.
+
+Nothing is removed:
+
+- unless the target directory is the `target/` folder beside the workspace's `Cargo.lock`. A directory several workspaces share, through `CARGO_TARGET_DIR` or `build.target-dir`, can hold units another lockfile still uses.
+- while the directory holds units of a package `Cargo.lock` does not name, such as a crate with its own lockfile built into it, or a workspace member you deleted. Unused-unit cleanup removes those in time.
+- until a build has succeeded since `Cargo.lock` last changed, so checking out another branch for a moment removes nothing, or while `Cargo.lock` changes during the check.
+- from a target directory that builds the standard library with `-Zbuild-std`, or one on a network filesystem.
+- while a command through Kache uses the target directory, or from any profile while a build holds one of them.
+
+Switching to a branch with an older lockfile, building, and switching back removes the units only the other lockfile uses. The next build on the first branch restores them from the cache, or compiles what the cache no longer holds. Give a long-lived branch its own worktree to keep both. `kache clean --units --dry-run` lists outdated units now, and `kache clean --units --yes` removes them. Set `cache.auto_clean_outdated_units = false` or `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0` to turn this off.
 
 ### Superseded executables
 

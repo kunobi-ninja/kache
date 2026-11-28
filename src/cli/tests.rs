@@ -3969,6 +3969,7 @@ fn save_manifest_config(
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -10433,6 +10434,47 @@ fn clean_units_without_a_receipt_keeps_files_in_preview_and_confirmed_modes() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn clean_units_removes_outdated_dependency_units_without_a_receipt() {
+    use crate::unit_outdated::tests::{Layout, bumped_workspace};
+    let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+    let target = dir.path().join("target");
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(cache.path().join("cache"));
+    Store::open(&config)
+        .unwrap()
+        .remember_target_root(&target, dir.path())
+        .unwrap();
+    let mut lines = Vec::new();
+    clean_units_with_output(&config, None, true, false, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("2 outdated units")),
+        "{lines:?}"
+    );
+    assert!(
+        gone.iter().all(|fingerprint| fingerprint.exists()),
+        "a preview removes nothing"
+    );
+    lines.clear();
+    clean_units_with_output(&config, None, false, true, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("Removed 2 obsolete units"),
+        "{lines:?}"
+    );
+    assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+    assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
 }
 
 #[test]

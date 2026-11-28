@@ -25,6 +25,10 @@ path = "source"
 RUSTC_WRAPPER = "$KACHE"
 CC  = "$KACHE cc"
 CXX = "$KACHE c++"
+# Cargo injects the parent workspace's SQLite build flags inside the
+# checkout. This fixture has no SQLite dependency. Give both copies the same
+# value so the C preprocessor memo can be reused after relocation.
+LIBSQLITE3_FLAGS = ""
 
 [commands]
 build = "cargo build --release"

@@ -38,6 +38,11 @@ existing installs and what state can start cold.
     Cargo builds Kache with your local Rust toolchain, which must be Rust 1.95
     or newer. `--locked` tells older Cargo versions to use Kache's published
     dependency lockfile. Cargo 1.100 and later use that lockfile by default.
+
+    Builds from the repository, including the published release binaries,
+    disable SQLite's allocation statistics to reduce contention on busy
+    local stores. `cargo install` from crates.io uses SQLite's defaults
+    because Cargo does not read configuration from the published crate.
   </Tab>
   <Tab value="cargo-binstall">
     ```bash

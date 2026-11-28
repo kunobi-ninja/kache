@@ -2323,13 +2323,18 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         .execute_batch("ALTER TABLE target_roots ADD COLUMN discovered INTEGER NOT NULL DEFAULT 0");
 
     crate::file_hash::ensure_file_hash_cache_schema(db)?;
-    db.pragma_update(
-        None,
-        "user_version",
-        generation.max(INDEX_SCHEMA_GENERATION),
-    )?;
+    stamp_index_schema_generation(db)
+}
 
-    Ok(())
+fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
+    // A newer writer may have upgraded the index while our DDL ran. Read
+    // the current generation with the write lock held through the stamp.
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    let generation: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if generation < INDEX_SCHEMA_GENERATION {
+        tx.pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION)?;
+    }
+    tx.commit()
 }
 
 /// The `user_version` an index carries once every statement of

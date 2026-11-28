@@ -747,7 +747,7 @@ fn a_concurrent_upgrade_keeps_its_newer_generation() {
     writer
         .pragma_update(None, "user_version", INDEX_SCHEMA_GENERATION - 1)
         .unwrap();
-    let reader = Connection::open(&path).unwrap();
+    let mut reader = Connection::open(&path).unwrap();
     let newer = INDEX_SCHEMA_GENERATION + 1;
     let upgrade =
         rusqlite::Transaction::new_unchecked(&writer, rusqlite::TransactionBehavior::Immediate)

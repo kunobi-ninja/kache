@@ -8279,7 +8279,7 @@ fn restore_from_cache_with_memo_store(
     if let Some(expected) = &expected_dep_info_name
         && !meta.files.iter().any(|file| {
             matches!(
-                crate::compiler::classify_by_filename(&file.name),
+                compiler.classify_output(args, &file.name),
                 crate::compiler::ArtifactKind::DepInfo
             ) && Path::new(&file.name).file_name() == Some(expected.as_os_str())
         })
@@ -8345,7 +8345,7 @@ fn restore_from_cache_with_memo_store(
     let mut validated_dep_info = Vec::new();
     for (index, cached_file) in meta.files.iter().enumerate() {
         if !matches!(
-            crate::compiler::classify_by_filename(&cached_file.name),
+            compiler.classify_output(args, &cached_file.name),
             crate::compiler::ArtifactKind::DepInfo
         ) {
             continue;
@@ -8426,7 +8426,8 @@ fn restore_from_cache_with_memo_store(
                 );
             }
         }
-        validated_dep_info.push((index, (expanded != raw).then(|| expanded.into_bytes())));
+        validated_dep_info.resize(index, None);
+        validated_dep_info.push(Some((expanded != raw).then(|| expanded.into_bytes())));
     }
 
     // One platform per restore, shared across every cached file. The
@@ -8447,7 +8448,6 @@ fn restore_from_cache_with_memo_store(
     // digest the entry already recorded for it (kunobi-ninja/kache#540).
     let mut exact_restores: Vec<(crate::cache_key::FileFingerprint, &str)> = Vec::new();
     let mut restored_paths: Vec<(String, PathBuf)> = Vec::with_capacity(meta.files.len());
-    let mut validated_dep_info = validated_dep_info.into_iter().peekable();
 
     for (index, cached_file) in meta.files.iter().enumerate() {
         // Defense-in-depth trust-boundary check (kunobi-ninja/kache#211):
@@ -8491,10 +8491,13 @@ fn restore_from_cache_with_memo_store(
             }
             _ => {}
         }
-        let dep_info = match validated_dep_info.next_if(|(file_index, _)| *file_index == index) {
-            Some((_, content)) if kind == ArtifactKind::DepInfo => RustDepInfo::Validated(content),
-            _ => RustDepInfo::Unvalidated(extra_inputs),
-        };
+        let dep_info = validated_dep_info
+            .get_mut(index)
+            .and_then(Option::take)
+            .map_or(
+                RustDepInfo::Unvalidated(extra_inputs),
+                RustDepInfo::Validated,
+            );
         let restored = materialize_cached_artifact(
             config.restore_max_size,
             store,

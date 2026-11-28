@@ -5361,6 +5361,61 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
 }
 
 #[test]
+fn materialize_non_utf8_dep_info_requires_extra_inputs_to_be_inactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let stored = b"foo: old\xff.rs\n";
+    let hash = blake3::hash(stored).to_hex().to_string();
+    create_blob(&store, &hash, stored);
+    let target = dir.path().join("foo.d");
+    let host = platform::current();
+    let restore = |extra_inputs| {
+        materialize_cached_artifact(
+            crate::config::DEFAULT_RESTORE_MAX_SIZE,
+            &store,
+            &cached_file("foo.d", &hash),
+            &target,
+            ArtifactKind::DepInfo,
+            None,
+            dir.path(),
+            dir.path(),
+            None,
+            &[],
+            &*host,
+            "test restore",
+            RustDepInfo::Unvalidated(extra_inputs),
+        )
+    };
+
+    let project = dir.path().join("project");
+    let source = project.join("src/lib.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='foo'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("kache.toml"), "extra_inputs = []\n").unwrap();
+    std::fs::write(&source, "pub fn f() {}\n").unwrap();
+    let snapshot = crate::extra_inputs::ExtraInputsSnapshot::resolve(
+        Some(&source),
+        "foo",
+        true,
+        &FileHasher::new(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let error = restore(Some(&snapshot)).expect_err("extra inputs need readable dep-info");
+    assert!(format!("{error:#}").contains("dep-info is not valid UTF-8"));
+    assert!(!target.exists());
+    let restored = restore(None).unwrap();
+    assert!(matches!(restored, RestoredBytes::ExactBlobCopy(_)));
+    assert_eq!(std::fs::read(&target).unwrap(), stored);
+}
+
+#[test]
 fn materialize_cached_artifact_writes_the_validated_dep_info_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path().join("cache"));

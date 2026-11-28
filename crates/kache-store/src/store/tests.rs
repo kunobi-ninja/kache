@@ -724,6 +724,20 @@ fn ddl_on_a_newer_index_never_stamps_its_generation_down() {
 }
 
 #[test]
+fn a_current_generation_leaves_the_wal_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_index_db(&dir.path().join("index.db")).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let wal = dir.path().join("index.db-wal");
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+
+    stamp_index_schema_generation(&db).unwrap();
+
+    // Rewriting even the same user_version appends a frame to the WAL.
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+}
+
+#[test]
 fn a_concurrent_upgrade_keeps_its_newer_generation() {
     use std::cell::RefCell;
     use std::sync::mpsc;

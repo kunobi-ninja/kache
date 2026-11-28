@@ -568,7 +568,7 @@ pub const INPUT_PREDICTION_TOUCH_INTERVAL_SECS: i64 = 86_400;
 /// short enough that identities no build produces any more stop piling up.
 pub const INPUT_PREDICTION_RETENTION_SECS: i64 = 30 * 86_400;
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)

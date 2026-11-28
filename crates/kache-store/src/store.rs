@@ -79,9 +79,9 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// Runs once, just before a lookup reads an entry's durable flag: the
-    /// window in which another build can evict the entry the lookup found.
-    static DURABLE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    /// Runs once after opening metadata, before the index lookup confirms
+    /// that the entry is still committed.
+    static HIT_STATE_READ_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -103,6 +103,18 @@ fn sync_durability_file(file: &fs::File) -> std::io::Result<()> {
         Ok(())
     })?;
     file.sync_all()
+}
+
+/// Open metadata before checking its index row, without waiting on a FIFO.
+fn open_lookup_metadata(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// Open a published file for verification and flushing through the same handle.
@@ -3148,37 +3160,47 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if self.read_only {
             return self.get_read_only(cache_key);
         }
-        if !self.contains(cache_key) {
-            // If we previously evicted this key, this miss is the demand
-            // signal an eviction policy needs and a live-store snapshot can
-            // never show (kunobi-ninja/kache#594). Read-only unless a
-            // not-yet-demanded tombstone actually matches.
+        let entry_dir = self.entry_dir(cache_key);
+        let metadata = open_lookup_metadata(&entry_dir.join("meta.json"));
+        let state = if matches!(&metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            None
+        } else {
+            self.lookup_hit_state(cache_key)?
+        };
+        let Some((durable, last_accessed)) = state else {
+            // If a sweep evicted this key, its first subsequent miss feeds the
+            // eviction policy's reuse estimate. See kunobi-ninja/kache#594.
             self.note_tombstone_demand(cache_key);
             return Ok(None);
-        }
-
-        let entry_dir = self.entry_dir(cache_key);
-        let meta_path = entry_dir.join("meta.json");
-        let content = fs::read_to_string(&meta_path).context("reading entry meta.json")?;
+        };
+        use std::io::Read as _;
+        let mut file = metadata.context("opening entry meta.json")?;
+        let metadata = file.metadata().context("stat of entry meta.json")?;
+        anyhow::ensure!(metadata.is_file(), "entry metadata is not a regular file");
+        let mut content = String::with_capacity(metadata.len().min(64 * 1024) as usize);
+        file.read_to_string(&mut content)
+            .context("reading entry meta.json")?;
         let meta: EntryMeta = serde_json::from_str(&content).context("parsing entry meta.json")?;
 
-        // Lazy migration: if legacy artifacts still live in the entry dir, migrate them
+        // Legacy migration can change the indexed artifact generation.
         let needs_migration = meta.files.iter().any(|f| entry_dir.join(&f.name).exists());
-        if needs_migration && let Err(e) = self.migrate_entry_to_blobs(&meta) {
-            tracing::warn!(
-                "lazy migration failed for {}: {e}",
-                &cache_key[..16.min(cache_key.len())]
-            );
-            return Ok(None);
-        }
+        let durable = if needs_migration {
+            if let Err(error) = self.migrate_entry_to_blobs(&meta) {
+                tracing::warn!(
+                    "lazy migration failed for {}: {error:#}",
+                    &cache_key[..16.min(cache_key.len())]
+                );
+                return Ok(None);
+            }
+            self.entry_is_durable(cache_key)
+        } else {
+            durable
+        };
 
-        // Decide once per hit whether to content-verify, so all of an entry's
-        // blobs are checked together (or none) and `Sampled` advances its
-        // counter once per hit, not once per blob (kunobi-ninja/kache#332).
-        // An entry stored without an fsync (deferred durability) is verified
-        // byte for byte until the flush lands: a crash between the two could
-        // have left a blob whose size is right and whose bytes are not.
-        let pending_durability = !self.entry_is_durable(cache_key);
+        // Verify the blobs from a pending publication until its fsync lands.
+        // Decide once per hit so sampled verification advances once per entry.
+        let pending_durability = !durable;
         let verify_content =
             pending_durability || should_verify_this_restore(self.options.verify_restores);
 
@@ -3235,24 +3257,41 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // needs no write, and in a contended cell every hit's write would
         // queue behind the misses' store transactions. Hit counts therefore
         // count at most one hit per entry per [`HIT_STAMP_INTERVAL`].
-        let age_seconds: Option<i64> = self
-            .db
-            .query_row(
-                "SELECT strftime('%s', 'now') - strftime('%s', last_accessed) FROM entries \
-                 WHERE cache_key = ?1",
-                params![cache_key],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if age_seconds.is_none_or(|age| age >= HIT_STAMP_INTERVAL.as_secs() as i64) {
-            self.db.execute(
-                "UPDATE entries SET last_accessed = datetime('now'), hit_count = hit_count + 1 \
-                 WHERE cache_key = ?1",
-                params![cache_key],
-            )?;
+        if crate::file_hash::unix_now().saturating_sub(last_accessed)
+            >= HIT_STAMP_INTERVAL.as_secs() as i64
+        {
+            self.stamp_hit_if_due(cache_key)?;
         }
 
         Ok(Some(meta))
+    }
+
+    /// Read committed state after opening metadata. An eviction between
+    /// those steps is a miss even when another entry still holds the blob.
+    fn lookup_hit_state(&self, cache_key: &str) -> rusqlite::Result<Option<(bool, i64)>> {
+        #[cfg(test)]
+        if let Some(hook) = HIT_STATE_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        self.db
+            .prepare_cached(
+                "SELECT durable, unixepoch(last_accessed) FROM entries
+                 WHERE cache_key = ?1 AND committed = 1",
+            )?
+            .query_row(params![cache_key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+    }
+
+    fn stamp_hit_if_due(&self, cache_key: &str) -> rusqlite::Result<()> {
+        // Another process can refresh the stamp while this process verifies blobs.
+        self.db
+            .prepare_cached(
+                "UPDATE entries SET last_accessed = datetime('now'), hit_count = hit_count + 1
+                 WHERE cache_key = ?1 AND committed = 1
+                   AND unixepoch('now') - unixepoch(last_accessed) >= ?2",
+            )?
+            .execute(params![cache_key, HIT_STAMP_INTERVAL.as_secs() as i64])?;
+        Ok(())
     }
 
     /// Acquire a build lock for a cache key. Returns None if another process holds it.
@@ -5069,10 +5108,6 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// Whether an entry's blobs and metadata have reached disk. A lookup reads
     /// this after [`Self::contains`] found the entry committed.
     fn entry_is_durable(&self, cache_key: &str) -> bool {
-        #[cfg(test)]
-        if let Some(hook) = DURABLE_READ_HOOK.with(|slot| slot.borrow_mut().take()) {
-            hook();
-        }
         match self
             .db
             .query_row(

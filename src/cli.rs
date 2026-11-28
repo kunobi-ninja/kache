@@ -5518,6 +5518,15 @@ fn render_unit_plan(path: &str, plan: &crate::target_liveness::Plan) -> String {
     }
 }
 
+/// Whether a confirmed clean removes `root`'s outdated units: some were
+/// found, and the target is still the one recorded.
+fn outdated_cleanup_ready(
+    root: &crate::store::TrackedTargetRoot,
+    outdated: &crate::unit_prune::Pruned,
+) -> bool {
+    outdated.units > 0 && unit_target_intact(root)
+}
+
 /// What the outdated-unit check found in one target, `None` when nothing.
 fn render_outdated_units(path: &str, outdated: &crate::unit_prune::Pruned) -> Option<String> {
     (outdated.units > 0).then(|| {
@@ -5608,7 +5617,7 @@ fn clean_units_with_output(
             }
             // After the receipt's cleanup, which checks the target is as it
             // recorded it.
-            if row.outdated.units > 0 && unit_target_intact(root) {
+            if outdated_cleanup_ready(root, &row.outdated) {
                 row.removed = row.removed
                     + crate::unit_outdated::prune(
                         &config.cache_dir,

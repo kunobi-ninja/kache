@@ -244,7 +244,9 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
     // Everything built on an outdated unit is outdated too: a unit goes when
     // each target it records was built on one. A hash several units hold is
     // outdated only when all of them are.
-    loop {
+    // Each round that changes anything marks at least one more unit, so
+    // there are at most as many rounds as units.
+    for _ in 0..judged.len() {
         let mut changed = false;
         for (at, (unit, _)) in judged.iter().enumerate() {
             if stale[at] || unit.targets.is_empty() {

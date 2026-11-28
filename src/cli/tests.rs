@@ -10582,6 +10582,45 @@ fn unit_cleanup_requires_both_ready_evidence_and_current_target_identity() {
 }
 
 #[test]
+fn outdated_units_go_only_when_found_in_the_target_that_was_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let config = crate::test_support::test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    let root = store.tracked_target_roots(0).unwrap().pop().unwrap();
+    let found = crate::unit_prune::Pruned {
+        units: 1,
+        ..Default::default()
+    };
+    assert!(outdated_cleanup_ready(&root, &found));
+    assert!(!outdated_cleanup_ready(&root, &Default::default()));
+    std::fs::rename(&target, workspace.join("retained-old-target")).unwrap();
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    assert!(!outdated_cleanup_ready(&root, &found));
+}
+
+#[test]
+fn the_outdated_unit_line_appears_only_when_some_were_found() {
+    assert_eq!(render_outdated_units("target", &Default::default()), None);
+    let one = crate::unit_prune::Pruned {
+        units: 1,
+        bytes: 2048,
+        ..Default::default()
+    };
+    assert!(
+        render_outdated_units("target", &one)
+            .unwrap()
+            .contains("1 outdated unit (")
+    );
+}
+
+#[test]
 fn unit_cleanup_confirmation_requires_candidates_and_nonpreview_mode() {
     for (preview, units, expected) in [
         (false, 0, false),

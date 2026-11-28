@@ -1297,6 +1297,38 @@ mod tests {
     }
 
     #[test]
+    fn a_target_that_stays_loses_outdated_dependency_units_when_that_is_on() {
+        use crate::unit_outdated::tests::{Layout, bumped_workspace};
+        let cache = tempfile::tempdir().unwrap();
+        let mut policy = config(cache.path(), false, 0);
+        let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+        let target = dir.path().join("target");
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let store = Store::open(&policy).unwrap();
+        store.remember_target_root(&target, dir.path()).unwrap();
+        let tracked = store.tracked_target_roots(0).unwrap().pop().unwrap();
+        let now = unix_now_secs();
+        assert!(!policy.auto_clean_outdated_units);
+        assert_eq!(plan(&policy, &tracked, now).units.units, 0);
+        assert!(sweep(&policy, now).unwrap().pruned.is_empty());
+        assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
+
+        policy.auto_clean_outdated_units = true;
+        let quiet = RequestClock::idle();
+        assert!(due(&policy, Trigger::Periodic(&quiet), Some(0), 0, 10_000));
+        assert_eq!(plan(&policy, &tracked, now).units.units, 2);
+        let swept = sweep(&policy, now).unwrap();
+        assert_eq!(swept.pruned.len(), 1);
+        assert_eq!(swept.pruned[0].1.units, 2);
+        assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+        assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
+    }
+
+    #[test]
     fn pruned_counts_add_up() {
         let one = crate::unit_prune::Pruned {
             units: 1,

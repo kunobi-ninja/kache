@@ -265,6 +265,17 @@ fn a_version_comes_only_from_a_registry_source_of_the_same_package() {
     );
     assert_eq!(version("/src/itoa-1.0.11/src/lib.rs", "itoa"), None);
     assert_eq!(
+        version(
+            "/h/.cargo/registry/cache/index/itoa-1.0.11/src/lib.rs",
+            "itoa"
+        ),
+        None
+    );
+    assert_eq!(
+        version("/h/.cargo/vendor/src/index/itoa-1.0.11/lib.rs", "itoa"),
+        None
+    );
+    assert_eq!(
         version("/home/u/.cargo/git/checkouts/itoa-1/abc/src/lib.rs", "itoa"),
         None
     );
@@ -405,4 +416,72 @@ fn a_fingerprint_directory_goes_only_when_every_target_in_it_is_outdated() {
     let target = dir.path().join("target");
     assert_eq!(prune(cache.path(), &target, dir.path()).units, 1);
     assert!(!gone[0].exists() && gone[1].exists());
+}
+
+#[test]
+fn a_build_at_the_lockfile_s_own_moment_does_not_count_as_after_it() {
+    let cache = tempfile::tempdir().unwrap();
+    let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+    let lock_time = std::fs::metadata(dir.path().join("Cargo.lock"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    for fingerprint in &stay {
+        for file in unit_prune::entries(fingerprint) {
+            set_mtime(&file, lock_time);
+        }
+    }
+    let target = dir.path().join("target");
+    assert_eq!(prune(cache.path(), &target, dir.path()), Pruned::default());
+    assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
+}
+
+#[test]
+fn a_malformed_hash_file_is_no_evidence_of_a_build() {
+    let cache = tempfile::tempdir().unwrap();
+    let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+    let past = SystemTime::now() - Duration::from_secs(1200);
+    for fingerprint in &stay {
+        for file in unit_prune::entries(fingerprint) {
+            set_mtime(&file, past);
+        }
+    }
+    // Sixteen characters, not hex; and hex, not sixteen characters.
+    write(&stay[0].join("lib-itoa"), "zzzzzzzzzzzzzzzz");
+    write(&stay[1].join("lib-demo"), "0123abcd");
+    let target = dir.path().join("target");
+    assert_eq!(prune(cache.path(), &target, dir.path()), Pruned::default());
+    assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
+}
+
+#[test]
+fn what_was_built_on_an_outdated_unit_goes_however_deep() {
+    let cache = tempfile::tempdir().unwrap();
+    let (dir, gone, _) = bumped_workspace(Layout::Shared);
+    let profile = dir.path().join("target/debug");
+    // demo's old unit is built on the old itoa; app on demo; cli on app.
+    let source = dir.path().join("src/main.rs").display().to_string();
+    let app = unit(
+        Layout::Shared,
+        &profile,
+        "demo",
+        "00000000000000a1",
+        41,
+        &[21],
+        std::slice::from_ref(&source),
+    );
+    let cli = unit(
+        Layout::Shared,
+        &profile,
+        "demo",
+        "00000000000000a2",
+        42,
+        &[41],
+        &[source],
+    );
+    assert_eq!(
+        prune(cache.path(), &dir.path().join("target"), dir.path()).units,
+        4
+    );
+    assert!(!gone[1].exists() && !app.exists() && !cli.exists());
 }

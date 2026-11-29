@@ -86,6 +86,9 @@ pub struct EntryFeatures {
     /// an automatic sweep; always false for a sweep the user asked for.
     /// Eviction keeps it (kunobi-ninja/kache#1008).
     pub recently_imported: bool,
+    /// Built from a registry package version that no tracked checkout's
+    /// `Cargo.lock` lists any more. Size-pressure eviction takes these first.
+    pub outdated: bool,
 }
 
 /// Ranks or filters eviction candidates. Pure: no I/O, no store mutation.
@@ -131,12 +134,16 @@ impl EvictionPolicy for SizePressurePolicy {
 
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
         let mut ranked: Vec<&EntryFeatures> = candidates.iter().collect();
-        // Total order: NaN cannot arise from the clamped score, but sort_by
-        // demands a total comparator, so fall back to Equal rather than panic.
+        // Outdated entries first: no checkout can ask for them until an old
+        // lockfile comes back. Then by score. NaN cannot arise from the
+        // clamped score, but sort_by demands a total comparator, so fall back
+        // to Equal rather than panic.
         ranked.sort_by(|a, b| {
-            size_pressure_score(a)
-                .partial_cmp(&size_pressure_score(b))
-                .unwrap_or(Ordering::Equal)
+            b.outdated.cmp(&a.outdated).then_with(|| {
+                size_pressure_score(a)
+                    .partial_cmp(&size_pressure_score(b))
+                    .unwrap_or(Ordering::Equal)
+            })
         });
         ranked.into_iter().map(|e| e.key.clone()).collect()
     }
@@ -352,6 +359,7 @@ mod tests {
             reclaimable_bytes: None,
             recently_accessed: false,
             recently_imported: false,
+            outdated: false,
         }
     }
 
@@ -369,6 +377,26 @@ mod tests {
 
     /// A just-accessed entry (idle ~0) and a zero-size entry must not produce a
     /// division blow-up — the reason the SQL carried MAX() clamps.
+    #[test]
+    fn size_pressure_takes_outdated_entries_first_then_by_score() {
+        let hot_outdated = EntryFeatures {
+            outdated: true,
+            ..feat("hot-outdated", 1 << 20, 50, 0.5)
+        };
+        let stale_current = feat("stale-current", 500 << 20, 0, 400.0);
+        let small_outdated = EntryFeatures {
+            outdated: true,
+            ..feat("small-outdated", 1 << 10, 0, 1.0)
+        };
+        let order = SizePressurePolicy.select(&[stale_current, hot_outdated, small_outdated]);
+        // Among outdated entries the usual score decides: a tiny entry frees
+        // too little to go before a larger one.
+        assert_eq!(
+            order,
+            vec!["hot-outdated", "small-outdated", "stale-current"]
+        );
+    }
+
     #[test]
     fn size_pressure_score_is_finite_at_the_clamps() {
         assert!(size_pressure_score(&feat("fresh", 1024, 0, 0.0)).is_finite());
@@ -609,6 +637,7 @@ mod tests {
                             reclaimable_bytes: [None, Some(0), Some(size)][reclaim as usize],
                             recently_accessed: false,
                             recently_imported: false,
+                            outdated: false,
                         },
                     )
                     .collect()

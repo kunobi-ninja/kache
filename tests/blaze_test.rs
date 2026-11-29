@@ -72,6 +72,7 @@ impl Fixture {
             .env("REAL_LOG", self.root.path().join("cargo.log"))
             .env("ENGINE_LOG", self.root.path().join("blaze.log"))
             .env("KACHE_LOG", "off")
+            .env("KACHE_SEPARATE_CHECK_TARGETS", "0")
             .env_remove("CI")
             .env_remove("GITHUB_ACTIONS")
             .env_remove("GITLAB_CI")
@@ -166,6 +167,54 @@ fn renamed_engine_is_used_without_a_legacy_alias_and_preferred_when_both_exist()
             "test --lib -- --nocapture\n"
         );
     }
+}
+
+#[test]
+fn standalone_blaze_routes_supported_commands_and_preserves_cargo_fallback() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let f = Fixture::new();
+    script(
+        &f.tools.join("blaze"),
+        "#!/bin/sh\n[ \"$KACHE_BLAZE_ROUTED\" = 1 ] || exit 85\nprintf '<%s>' \"$@\" >> \"$ENGINE_LOG\"\nprintf '\\n' >> \"$ENGINE_LOG\"\n",
+    );
+    for args in [
+        &["check"][..],
+        &["run"],
+        &["run", "--"],
+        &["r", "--", "two words", "", "--release"],
+    ] {
+        success(&f.run(args));
+    }
+    for args in [
+        &["build"][..],
+        &["test"],
+        &["check", "--all-targets"],
+        &["run", "--bin", "example"],
+    ] {
+        success(&f.run(args));
+    }
+    success(
+        &f.command()
+            .args(["run", "--"])
+            .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+            .output()
+            .unwrap(),
+    );
+    script(
+        &f.tools.join("blaze-engine"),
+        "#!/bin/sh\nprintf '<%s>' \"$@\" >> \"$ENGINE_LOG\"\nprintf '\\n' >> \"$ENGINE_LOG\"\n",
+    );
+    success(&f.run(&["c"]));
+    success(&f.run(&["build"]));
+    assert_eq!(
+        fs::read_to_string(f.root.path().join("blaze.log")).unwrap(),
+        "<check>\n<run>\n<run><-->\n<run><--><two words><><--release>\n<check>\n<cargo><build>\n"
+    );
+    assert_eq!(
+        fs::read(f.root.path().join("cargo.log")).unwrap(),
+        b"build\ntest\ncheck --all-targets\nrun --bin example\nrun -- \xff\n"
+    );
 }
 
 #[test]

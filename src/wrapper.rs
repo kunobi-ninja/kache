@@ -6276,6 +6276,12 @@ enum RestoredBytes {
     Rewritten,
 }
 
+enum RustDepInfo<'a> {
+    Unvalidated(Option<&'a crate::extra_inputs::ExtraInputsSnapshot>),
+    // None means validation left the bytes identical to the blob.
+    Validated(Option<Vec<u8>>),
+}
+
 /// Materialize one cached blob at its invocation-specific output path.
 ///
 /// The caller owns target-path resolution because that is compiler-specific
@@ -6311,7 +6317,7 @@ fn materialize_cached_artifact(
     depinfo_configured_roots: &[(PathBuf, String, u8)],
     platform: &dyn crate::compiler::Platform,
     context: &str,
-    extra_inputs: Option<&crate::extra_inputs::ExtraInputsSnapshot>,
+    dep_info: RustDepInfo<'_>,
 ) -> Result<RestoredBytes> {
     let store_path = store.blob_path(&cached_file.hash);
     if !store_path.exists() {
@@ -6328,48 +6334,44 @@ fn materialize_cached_artifact(
     }
 
     let plan = plan_post_restore(kind);
-    let transforms: Vec<_> = plan
-        .iter()
-        .copied()
-        .filter(|action| action.is_content_transform())
-        .collect();
-
-    let complete_extra_inputs = extra_inputs.filter(|_| kind == ArtifactKind::DepInfo);
-    let transformed = if transforms.is_empty() && complete_extra_inputs.is_none() {
-        None
-    } else {
-        let original = std::fs::read(&store_path)
-            .with_context(|| format!("{context}: reading blob {}", store_path.display()))?;
-        let mut content = original.clone();
-        for action in &transforms {
-            content = action.transform(content, depinfo_anchor);
-        }
-        if kind == ArtifactKind::DepInfo {
-            content = match String::from_utf8(content) {
-                Ok(text) => crate::link::rewrite_rustc_depinfo_content_with_configured_roots(
-                    &text,
-                    depinfo_anchor,
-                    depinfo_working_dir,
-                    depinfo_workspace_dir,
-                    depinfo_configured_roots,
-                    link::DepInfoMode::Expand,
-                )
-                .into_bytes(),
-                Err(error) => error.into_bytes(),
-            };
-        }
-        if let Some(snapshot) = complete_extra_inputs {
-            let text = String::from_utf8(content)
-                .with_context(|| format!("{context}: dep-info is not valid UTF-8"))?;
-            content = snapshot
-                .merge_dep_info_content_for(&text, depinfo_working_dir)
-                .with_context(|| format!("{context}: completing extra_inputs dep-info"))?
-                .into_bytes();
-        }
-        if content == original {
-            None
-        } else {
-            Some(content)
+    let transformed = match dep_info {
+        RustDepInfo::Validated(content) => content,
+        RustDepInfo::Unvalidated(extra_inputs) => {
+            let transforms: Vec<_> = plan
+                .iter()
+                .copied()
+                .filter(|action| action.is_content_transform())
+                .collect();
+            if transforms.is_empty() {
+                None
+            } else {
+                let original = std::fs::read(&store_path)
+                    .with_context(|| format!("{context}: reading blob {}", store_path.display()))?;
+                let mut content = original.clone();
+                for action in &transforms {
+                    content = action.transform(content, depinfo_anchor);
+                }
+                if kind == ArtifactKind::DepInfo {
+                    content = match String::from_utf8(content) {
+                        Ok(text) => expand_rust_dep_info(
+                            &text,
+                            depinfo_anchor,
+                            depinfo_working_dir,
+                            depinfo_workspace_dir,
+                            depinfo_configured_roots,
+                            extra_inputs,
+                        )?
+                        .into_bytes(),
+                        Err(error) if extra_inputs.is_some() => {
+                            return Err(error).with_context(|| {
+                                format!("{context}: dep-info is not valid UTF-8")
+                            });
+                        }
+                        Err(error) => error.into_bytes(),
+                    };
+                }
+                (content != original).then_some(content)
+            }
         }
     };
 
@@ -8277,7 +8279,7 @@ fn restore_from_cache_with_memo_store(
     if let Some(expected) = &expected_dep_info_name
         && !meta.files.iter().any(|file| {
             matches!(
-                crate::compiler::classify_by_filename(&file.name),
+                compiler.classify_output(args, &file.name),
                 crate::compiler::ArtifactKind::DepInfo
             ) && Path::new(&file.name).file_name() == Some(expected.as_os_str())
         })
@@ -8340,9 +8342,10 @@ fn restore_from_cache_with_memo_store(
     // Validate every referenced path BEFORE materializing anything; a
     // miss evicts the entry so the recompile stores a portable one —
     // self-healing, mirroring the emit-coverage gate above.
-    for cached_file in &meta.files {
+    let mut validated_dep_info = Vec::new();
+    for (index, cached_file) in meta.files.iter().enumerate() {
         if !matches!(
-            crate::compiler::classify_by_filename(&cached_file.name),
+            compiler.classify_output(args, &cached_file.name),
             crate::compiler::ArtifactKind::DepInfo
         ) {
             continue;
@@ -8366,29 +8369,28 @@ fn restore_from_cache_with_memo_store(
                 });
             }
         };
-        let expanded = crate::link::rewrite_rustc_depinfo_content_with_configured_roots(
-            &raw,
+        // Older blobs can also carry the generic target sentinel in
+        // dependency paths. Match the materializer's expansion order.
+        let legacy_expanded =
+            link::rewrite_depinfo_content(&raw, &depinfo_anchor, link::DepInfoMode::Expand);
+        let expanded = match expand_rust_dep_info(
+            &legacy_expanded,
             &depinfo_anchor,
             &depinfo_working_dir,
             depinfo_workspace_dir,
             &depinfo_configured_roots,
-            link::DepInfoMode::Expand,
-        );
-        let expanded = if let Some(snapshot) = extra_inputs {
-            match snapshot.merge_dep_info_content_for(&expanded, &depinfo_working_dir) {
-                Ok(completed) => completed,
-                Err(error) => {
-                    let _ = store.remove_entry(&meta.cache_key);
-                    return Err(error).with_context(|| {
-                        format!(
-                            "cached dep-info for {} cannot be completed safely; evicting the entry",
-                            meta.crate_name
-                        )
-                    });
-                }
+            extra_inputs,
+        ) {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                let _ = store.remove_entry(&meta.cache_key);
+                return Err(error).with_context(|| {
+                    format!(
+                        "cached dep-info for {} cannot be completed safely; evicting the entry",
+                        meta.crate_name
+                    )
+                });
             }
-        } else {
-            expanded
         };
         let dependencies = match crate::extra_inputs::parse_dep_info_dependencies(&expanded) {
             Ok(dependencies) if !dependencies.is_empty() => dependencies,
@@ -8424,6 +8426,8 @@ fn restore_from_cache_with_memo_store(
                 );
             }
         }
+        validated_dep_info.resize(index, None);
+        validated_dep_info.push(Some((expanded != raw).then(|| expanded.into_bytes())));
     }
 
     // One platform per restore, shared across every cached file. The
@@ -8445,7 +8449,7 @@ fn restore_from_cache_with_memo_store(
     let mut exact_restores: Vec<(crate::cache_key::FileFingerprint, &str)> = Vec::new();
     let mut restored_paths: Vec<(String, PathBuf)> = Vec::with_capacity(meta.files.len());
 
-    for cached_file in &meta.files {
+    for (index, cached_file) in meta.files.iter().enumerate() {
         // Defense-in-depth trust-boundary check (kunobi-ninja/kache#211):
         // `import_downloaded_entry` already rejects unsafe names, but a name that
         // is absolute or contains `..` would escape `--out-dir` on join
@@ -8487,6 +8491,13 @@ fn restore_from_cache_with_memo_store(
             }
             _ => {}
         }
+        let dep_info = validated_dep_info
+            .get_mut(index)
+            .and_then(Option::take)
+            .map_or(
+                RustDepInfo::Unvalidated(extra_inputs),
+                RustDepInfo::Validated,
+            );
         let restored = materialize_cached_artifact(
             config.restore_max_size,
             store,
@@ -8500,7 +8511,7 @@ fn restore_from_cache_with_memo_store(
             &depinfo_configured_roots,
             &*platform,
             "rustc restore",
-            extra_inputs,
+            dep_info,
         )?;
         if let RestoredBytes::ExactBlobCopy(fingerprint) = restored {
             exact_restores.push((fingerprint, &cached_file.hash));
@@ -8513,6 +8524,30 @@ fn restore_from_cache_with_memo_store(
     maybe_verify_restored_hit(compiler, args, &restored_paths);
 
     Ok(())
+}
+
+fn expand_rust_dep_info(
+    content: &str,
+    target_dir: &Path,
+    working_dir: &Path,
+    workspace_dir: Option<&Path>,
+    configured_roots: &[(PathBuf, String, u8)],
+    extra_inputs: Option<&crate::extra_inputs::ExtraInputsSnapshot>,
+) -> Result<String> {
+    let expanded = link::rewrite_rustc_depinfo_content_with_configured_roots(
+        content,
+        target_dir,
+        working_dir,
+        workspace_dir,
+        configured_roots,
+        link::DepInfoMode::Expand,
+    );
+    match extra_inputs {
+        Some(snapshot) => snapshot
+            .merge_dep_info_content_for(&expanded, working_dir)
+            .context("completing extra_inputs dep-info"),
+        None => Ok(expanded),
+    }
 }
 
 fn read_cached_dep_info_blob(

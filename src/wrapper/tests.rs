@@ -2362,7 +2362,7 @@ fn restore_failure_reasons_flatten_archive_text() {
         &[],
         &*platform::current(),
         "rustc restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap_err();
 
@@ -5293,7 +5293,7 @@ fn materialize_cached_artifact_reports_missing_blob_as_cache_miss() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap_err()
     .to_string();
@@ -5337,7 +5337,7 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5357,6 +5357,95 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         std::fs::read_to_string(store.blob_path(hash)).unwrap(),
         stored,
         "content transforms must not mutate the store blob"
+    );
+}
+
+#[test]
+fn materialize_non_utf8_dep_info_requires_extra_inputs_to_be_inactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let stored = b"foo: old\xff.rs\n";
+    let hash = blake3::hash(stored).to_hex().to_string();
+    create_blob(&store, &hash, stored);
+    let target = dir.path().join("foo.d");
+    let host = platform::current();
+    let restore = |extra_inputs| {
+        materialize_cached_artifact(
+            crate::config::DEFAULT_RESTORE_MAX_SIZE,
+            &store,
+            &cached_file("foo.d", &hash),
+            &target,
+            ArtifactKind::DepInfo,
+            None,
+            dir.path(),
+            dir.path(),
+            None,
+            &[],
+            &*host,
+            "test restore",
+            RustDepInfo::Unvalidated(extra_inputs),
+        )
+    };
+
+    let project = dir.path().join("project");
+    let source = project.join("src/lib.rs");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname='foo'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("kache.toml"), "extra_inputs = []\n").unwrap();
+    std::fs::write(&source, "pub fn f() {}\n").unwrap();
+    let snapshot = crate::extra_inputs::ExtraInputsSnapshot::resolve(
+        Some(&source),
+        "foo",
+        true,
+        &FileHasher::new(),
+    )
+    .unwrap()
+    .unwrap();
+
+    let error = restore(Some(&snapshot)).expect_err("extra inputs need readable dep-info");
+    assert!(format!("{error:#}").contains("dep-info is not valid UTF-8"));
+    assert!(!target.exists());
+    let restored = restore(None).unwrap();
+    assert!(matches!(restored, RestoredBytes::ExactBlobCopy(_)));
+    assert_eq!(std::fs::read(&target).unwrap(), stored);
+}
+
+#[test]
+fn materialize_cached_artifact_writes_the_validated_dep_info_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let hash = blake3::hash(b"foo: donor.rs\n").to_hex().to_string();
+    create_blob(&store, &hash, b"foo: donor.rs\n");
+    let target = dir.path().join("foo.d");
+
+    let restored = materialize_cached_artifact(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &cached_file("foo.d", &hash),
+        &target,
+        ArtifactKind::DepInfo,
+        None,
+        dir.path(),
+        dir.path(),
+        None,
+        &[],
+        &*platform::current(),
+        "test restore",
+        RustDepInfo::Validated(Some(b"foo: consumer.rs\n".to_vec())),
+    )
+    .unwrap();
+
+    assert_eq!(restored, RestoredBytes::Rewritten);
+    assert_eq!(std::fs::read(&target).unwrap(), b"foo: consumer.rs\n");
+    assert_eq!(
+        std::fs::read(store.blob_path(&hash)).unwrap(),
+        b"foo: donor.rs\n"
     );
 }
 
@@ -5402,7 +5491,7 @@ fn materialize_cached_artifact_restores_executable_bit_recorded_at_insert() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5444,7 +5533,7 @@ fn materialize_cached_artifact_leaves_non_executable_artifacts_unexecutable() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5584,7 +5673,7 @@ fn materialize_shared_loadable_restores_a_loadable_file_and_leaves_the_blob() {
         &[],
         &crate::compiler::platform::LinuxPlatform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5688,7 +5777,7 @@ fn materialize_reports_a_plain_library_restore_as_an_exact_blob_copy() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5726,7 +5815,7 @@ fn materialize_reports_a_rewritten_depinfo_restore_as_not_exact() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5762,7 +5851,7 @@ fn materialize_reports_an_untouched_external_action_as_an_exact_blob_copy() {
         &[],
         &platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5804,7 +5893,7 @@ fn seeding_does_not_attach_the_blobs_digest_to_a_file_overwritten_since_restore(
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap() else {
         panic!("a plain library restore should be exact");
@@ -5883,7 +5972,7 @@ fn materialize_reports_a_mutating_external_action_as_not_exact() {
         &[],
         &RewritingPlatform(dir.path().join("verified")),
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -5920,7 +6009,7 @@ fn restore_loadable(
         &[],
         platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap()
 }
@@ -6306,7 +6395,7 @@ fn materialize_cached_artifact_unpacks_debug_bundle_beside_binary() {
         &[],
         &*platform,
         "test restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
 
@@ -13059,7 +13148,7 @@ fn a_read_only_store_restores_by_copy() {
             &[],
             &*platform,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
         )
         .unwrap();
     };
@@ -13138,7 +13227,7 @@ fn readonly_metadata_restores_honor_private_creation_permissions() {
         &[],
         &*platform,
         "test private metadata restore",
-        None,
+        RustDepInfo::Unvalidated(None),
     )
     .unwrap();
     let metadata = std::fs::metadata(&target).unwrap();
@@ -13209,7 +13298,7 @@ fn readonly_restore_keeps_executable_and_transformed_file_modes() {
             &[],
             &*platform,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
         )
         .unwrap();
         let target_meta = std::fs::metadata(&target).unwrap();
@@ -14445,7 +14534,7 @@ fn restore_paths_honor_configured_debug_bundle_budget() {
             &[],
             &*host,
             "test restore",
-            None,
+            RustDepInfo::Unvalidated(None),
         );
         if cap == 63 {
             assert!(format!("{:#}", result.unwrap_err()).contains("63-byte extraction cap"));

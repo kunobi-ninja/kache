@@ -5261,6 +5261,51 @@ fn preprocess_hash_bails_on_empty_stdout() {
 
 #[cfg(unix)]
 #[test]
+fn empty_expansion_requires_gnu_flags_and_a_captured_read_set() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    fs::write(cwd.join("unit.c"), "/* empty */\n").unwrap();
+    let env = InvocationEnv::from_parts(
+        [("PATH", "/usr/bin:/bin")],
+        Some(cwd.clone()),
+        None,
+        cwd.clone(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+
+    for (program, capture) in [("cc", false), ("clang-cl", true)] {
+        let driver = cwd.join(program);
+        kache_fs::testutil::write_executable(
+            &driver,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -dependency-file)
+            shift
+            shift
+            printf '__kache_preprocess_memo: unit.c\n' > "$1"
+            ;;
+        -o)
+            shift
+            : > "$1"
+            ;;
+    esac
+    shift
+done
+"#,
+        );
+        let parsed =
+            CcArgs::parse_for(&s(&[driver.to_str().unwrap(), "-c", "unit.c"]), &env).unwrap();
+        let error = preprocess_hash(&parsed, &[], &hasher, capture).unwrap_err();
+        assert!(
+            error.to_string().contains("no output"),
+            "{program}: {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn empty_gnu_expansion_requires_a_successful_probe_and_empty_output_file() {
     use std::os::unix::process::ExitStatusExt;
 

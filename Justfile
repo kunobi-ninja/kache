@@ -337,6 +337,16 @@ bench-short PROJECT SAMPLES="6" *ARGS:
     --engine target/release/kache-scenario --kache target/release/kache \
     --output "tmp/bench/bench-{{PROJECT}}" {{ARGS}}
 
+# Replay a Cargo project's last COMMITS lockfile changes with plain Cargo and
+# with kache plus `kache clean --units --yes`, recording target size per step.
+# Fails when the kache side compiled a unit plain Cargo found fresh.
+# Example: `just bench-target-growth https://github.com/sharkdp/fd 20`.
+[group('bench')]
+bench-target-growth REPO COMMITS="20" *ARGS:
+  cargo build --release -p kache --bin kache --bin kache-engine
+  python3 scripts/bench-target-growth.py "{{REPO}}" --commits "{{COMMITS}}" \
+    --kache target/release/kache {{ARGS}}
+
 # One Kache side of the PR subjects; use a separate checkout for each version.
 [group('bench')]
 bench-pr:

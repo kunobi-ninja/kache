@@ -105,15 +105,14 @@ Install Blaze separately and opt in from the project:
 
 ```sh
 kache config set --project cache.blaze true
-cargo build
+cargo check
 ```
 
-It defaults to off and supports Linux and Apple silicon macOS. Installing Blaze
-after init works; the shim checks PATH for each eligible command. CI, release
-builds and explicit profiles stay on Cargo. Blaze has its own compiler/cache;
-compatible dependency work can still use Kache. See the
-[Blaze guide](https://ninja.kunobi.com/docs/kache/getting-started/blaze) for activation,
-fallback behavior, worktrees, and the project-config selection rules.
+Routing is off by default and supports Linux and Apple silicon macOS. The
+standalone `blaze` executable handles plain `cargo check` and `cargo run`.
+CI, release builds, and explicit profiles use Cargo. See the
+[Blaze guide](https://ninja.kunobi.com/docs/kache/getting-started/blaze) for
+supported arguments and older Blaze installations.
 
 ## Watch a build and explain a miss
 

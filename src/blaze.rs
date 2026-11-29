@@ -53,12 +53,37 @@ fn explicit_profile(arg: &OsStr) -> bool {
     false
 }
 
-pub(crate) fn installed(env: &InvocationEnv) -> Option<PathBuf> {
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub(crate) struct Installation {
+    standalone: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+}
+
+pub(crate) fn installed(env: &InvocationEnv) -> Option<Installation> {
     if !(cfg!(target_os = "linux") || cfg!(all(target_os = "macos", target_arch = "aarch64"))) {
         return None;
     }
-    env.resolve_program(Path::new("blaze-engine"))
-        .or_else(|| env.resolve_program(Path::new("ra-jit")))
+    let standalone = env.resolve_program(Path::new("blaze"));
+    let legacy = env
+        .resolve_program(Path::new("blaze-engine"))
+        .or_else(|| env.resolve_program(Path::new("ra-jit")));
+    (standalone.is_some() || legacy.is_some()).then_some(Installation { standalone, legacy })
+}
+
+fn standalone_args(args: &[OsString]) -> Option<(&'static str, &[OsString])> {
+    let (command, rest) = args.split_first()?;
+    match (command.to_str()?, rest) {
+        ("check" | "c", []) => Some(("check", rest)),
+        ("run" | "r", []) => Some(("run", rest)),
+        ("run" | "r", [separator, program_args @ ..])
+            if separator == "--" && program_args.iter().all(|arg| arg.to_str().is_some()) =>
+        {
+            Some(("run", rest))
+        }
+        // Standalone builds export a binary with their own layout. Cargo test
+        // and Cargo options also keep their original meaning on the Cargo path.
+        _ => None,
+    }
 }
 
 pub(crate) fn returning_cargo(env: &InvocationEnv) -> Option<OsString> {
@@ -71,7 +96,7 @@ pub(crate) fn returning_cargo(env: &InvocationEnv) -> Option<OsString> {
 }
 
 /// A started Blaze owns its exit status, including build errors and signals.
-/// Only a failure to start falls back to the ordinary Cargo path.
+/// Unsupported commands and failures to start take the ordinary Cargo path.
 pub(crate) fn try_run(
     config: &Config,
     env: &InvocationEnv,
@@ -82,19 +107,28 @@ pub(crate) fn try_run(
     if !config.blaze || config.disabled || !eligible(args, env) {
         return Ok(None);
     }
-    let Some(engine) = installed(env) else {
+    let Some(installation) = installed(env) else {
         eprintln!(
-            "kache: Blaze is enabled but blaze-engine (or legacy ra-jit) is unavailable on this platform or PATH; using Cargo"
+            "kache: Blaze is enabled but blaze, blaze-engine, or ra-jit is unavailable on this platform or PATH; using Cargo"
         );
         return Ok(None);
+    };
+    let (engine, subcommand, engine_args) = match (
+        installation.standalone,
+        standalone_args(args),
+        installation.legacy,
+    ) {
+        (Some(engine), Some((command, rest)), _) => (engine, command, rest),
+        (_, _, Some(engine)) => (engine, "cargo", args),
+        _ => return Ok(None),
     };
     let shim = env
         .resolve_program(Path::new(shim))
         .context("locating the Cargo shim for Blaze")?;
     let mut command = env.command(&engine)?;
     command
-        .arg("cargo")
-        .args(args)
+        .arg(subcommand)
+        .args(engine_args)
         .env("CARGO", &shim)
         .env(RETURN_CARGO, cargo)
         .env(RETURN_SHIM, &shim)
@@ -286,29 +320,37 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     #[test]
     fn installation_is_checked_again_and_nonexecutables_are_ignored() {
         use std::os::unix::fs::PermissionsExt;
-        if !(cfg!(target_os = "linux") || cfg!(target_arch = "aarch64")) {
-            return;
-        }
         let root = tempfile::tempdir().unwrap();
         let env = snapshot(root.path(), &[("PATH", root.path().to_str().unwrap())]);
+        assert_eq!(installed(&env), None);
+        let standalone = root.path().join("blaze");
+        std::fs::write(&standalone, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&standalone, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(installed(&env), None);
         let engine = root.path().join("ra-jit");
         std::fs::write(&engine, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(installed(&env), None);
         std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(installed(&env), Some(engine.clone()));
+        let found = installed(&env).unwrap();
+        assert_eq!(found.legacy, Some(engine.clone()));
+        assert_eq!(found.standalone, None);
         let renamed = root.path().join("blaze-engine");
         std::fs::write(&renamed, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&renamed, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(installed(&env), Some(engine.clone()));
+        assert_eq!(installed(&env).unwrap().legacy, Some(engine.clone()));
         std::fs::set_permissions(&renamed, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(installed(&env), Some(renamed.clone()));
+        assert_eq!(installed(&env).unwrap().legacy, Some(renamed.clone()));
         std::fs::remove_file(engine).unwrap();
-        assert_eq!(installed(&env), Some(renamed));
+        assert_eq!(installed(&env).unwrap().legacy.as_ref(), Some(&renamed));
+        std::fs::set_permissions(&standalone, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(renamed).unwrap();
+        let found = installed(&env).unwrap();
+        assert_eq!(found.standalone, Some(standalone));
+        assert_eq!(found.legacy, None);
     }
 }

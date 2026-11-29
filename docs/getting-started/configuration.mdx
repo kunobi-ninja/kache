@@ -186,21 +186,20 @@ to activate the Cargo shim, then opt in from the project:
 
 ```sh
 kache config set --project cache.blaze true
-cargo build
+cargo check
 ```
 
-The shim checks for `blaze-engine` (or legacy `ra-jit`) on each eligible command,
-so installing Blaze later needs no new `init`. Routing supports Linux and Apple
-silicon macOS. Local
-`build`, `run`, `test` and `check` commands can use Blaze. CI, release builds,
-explicit profiles, `+toolchain` invocations and leading global options use Cargo.
+Standalone `blaze` handles plain `cargo check` and `cargo run`. The older
+`blaze-engine` and `ra-jit` interfaces also handle default-profile builds and
+tests. CI, release builds, explicit profiles, `+toolchain` invocations, and
+leading global options use Cargo.
 
 Missing or unstartable Blaze falls back to Cargo. Once Blaze starts, its build
 errors are returned without retrying through Cargo. Blaze manages its own compiler
 and cache; eligible dependency compilations can still use Kache. Workspace results
 handled by Blaze appear as passthroughs, separately from Kache hits and misses.
 
-Use `KACHE_BLAZE=1 cargo build` to opt in for one command with the current config.
+Use `KACHE_BLAZE=1 cargo check` to opt in for one command with the current config.
 Creating a `.kache.toml` selects that file instead of the user config, following
 the [config file precedence](#config-file).
 

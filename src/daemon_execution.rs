@@ -470,27 +470,21 @@ pub(super) async fn handle(
                 let reply = unfinished_reply(
                     streams.output_written(),
                     stopped,
-                    false,
                     "daemon is shutting down".into(),
                 );
                 return write_reply(stream, &reply).await;
             }
         }
     };
-    // A pipeline error or panic before any output is a cache failure, not a
+    // A pipeline error before any output is a cache failure, not a
     // build failure: the client compiles locally. The worker has finished, so
     // its children are reaped.
     let reply = match result {
         Ok(Ok(exit_code)) => ExecutionReply::Complete { exit_code },
-        Ok(Err(error)) => {
-            unfinished_reply(streams.output_written(), true, false, format!("{error:#}"))
-        }
-        Err(error) => unfinished_reply(
-            streams.output_written(),
-            true,
-            false,
-            format!("compiler worker failed: {error}"),
-        ),
+        Ok(Err(error)) => unfinished_reply(streams.output_written(), true, format!("{error:#}")),
+        Err(error) => ExecutionReply::Failed {
+            message: format!("compiler worker failed: {error}"),
+        },
     };
     write_reply(stream, &reply).await
 }
@@ -1160,27 +1154,10 @@ mod tests {
                     .iter()
                     .map(|(original, received)| (*original, received.as_raw_fd()))
                     .collect::<std::collections::BTreeMap<_, _>>();
-                let (client_end, control) = UnixStream::pair().unwrap();
+                let (_client, control) = UnixStream::pair().unwrap();
                 let (_pipes_client, pipes) = UnixDatagram::pair().unwrap();
                 descriptors.extend([OwnedFd::from(control), OwnedFd::from(pipes)]);
                 descriptors.extend(jobs.into_iter().map(|(_, file)| file));
-                // The client side of the broker: the worker announces each
-                // output stream before its first byte and waits for the answer.
-                let announcements = std::thread::spawn(move || {
-                    use kache_protocol::execution::unix::{Command, Reply};
-                    use std::io::BufRead;
-                    let mut answers = client_end.try_clone().unwrap();
-                    let mut seen = 0;
-                    for line in std::io::BufReader::new(client_end).lines() {
-                        let command: Command = serde_json::from_str(&line.unwrap()).unwrap();
-                        assert_eq!(command, Command::OutputStarted);
-                        seen += 1;
-                        let mut reply = serde_json::to_vec(&Reply::Done).unwrap();
-                        reply.push(b'\n');
-                        answers.write_all(&reply).unwrap();
-                    }
-                    seen
-                });
                 let (_, _, _, received) = prepared
                     .receive(descriptors, Cancellation::default(), daemon.clone())
                     .unwrap();
@@ -1238,8 +1215,6 @@ mod tests {
                     }
                 }
                 assert!(received.io.output_written());
-                drop(received);
-                assert_eq!(announcements.join().unwrap(), count - 1);
                 assert_eq!(std::fs::read(&paths[0]).unwrap(), b"");
                 assert_eq!(std::fs::read(&paths[1]).unwrap(), b"stdout");
                 assert_eq!(std::fs::read(&paths[2]).unwrap(), b"stderr");

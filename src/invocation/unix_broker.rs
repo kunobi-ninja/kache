@@ -107,15 +107,6 @@ impl Broker {
         self.written.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Tell the client, before the first byte, that the worker writes to its
-    /// output streams (see [`Command::OutputStarted`]).
-    pub(crate) fn announce_output(&self) -> io::Result<()> {
-        match self.call(Command::OutputStarted, 0)?.0 {
-            Reply::Done => Ok(()),
-            _ => Err(io::Error::other("invalid output announcement response")),
-        }
-    }
-
     fn call(&self, command: Command, pipes: usize) -> io::Result<(Reply, Vec<OwnedFd>)> {
         self.call_with_contents(command, pipes, None)
     }

@@ -36,12 +36,6 @@ struct Output {
     serial: Mutex<()>,
     /// Set before the first write: Cargo may have read from this stream.
     written: AtomicBool,
-    /// The client broker of a delegated request, told before the first
-    /// write so the client knows Cargo may have read something.
-    #[cfg(unix)]
-    announce: std::sync::OnceLock<Weak<super::unix_broker::Broker>>,
-    #[cfg(unix)]
-    announced: std::sync::Once,
 }
 
 impl Output {
@@ -50,24 +44,11 @@ impl Output {
             file,
             serial: Mutex::new(()),
             written: AtomicBool::new(false),
-            #[cfg(unix)]
-            announce: std::sync::OnceLock::new(),
-            #[cfg(unix)]
-            announced: std::sync::Once::new(),
         })
     }
 
     fn note_written(&self) {
         self.written.store(true, Ordering::Release);
-        // Concurrent first writers wait here until the client has heard.
-        #[cfg(unix)]
-        self.announced.call_once(|| {
-            if let Some(broker) = self.announce.get().and_then(Weak::upgrade)
-                && let Err(error) = broker.announce_output()
-            {
-                tracing::debug!("output announcement failed: {error}");
-            }
-        });
     }
 
     fn was_written(&self) -> bool {
@@ -128,14 +109,6 @@ impl InvocationIo {
         let streams = self
             .streams()?
             .ok_or_else(|| io::Error::other("native broker requires captured streams"))?;
-        let outputs = [
-            Some(&streams.output),
-            Some(&streams.error),
-            streams.terminal.as_ref(),
-        ];
-        for output in outputs.into_iter().flatten() {
-            let _ = output.announce.set(Arc::downgrade(&broker));
-        }
         Ok(Self(Source::Unix { streams, broker }))
     }
 

@@ -272,9 +272,6 @@ pub(super) async fn handle(
         cancellation: Some(cancellation.clone()),
         priority: Some(priority),
     };
-    // Children and target-directory writes of an untrusted pipeline belong
-    // to the frontend, which stops them when it takes the invocation back.
-    let client_owns_effects = !trusted_pipeline;
     let streams = context.io.clone();
     let activity = daemon.request_clock.begin_activity();
     let mut worker = tokio::task::spawn_blocking(move || {
@@ -315,7 +312,6 @@ pub(super) async fn handle(
                 let reply = unfinished_reply(
                     streams.output_written(),
                     stopped,
-                    client_owns_effects,
                     "daemon is shutting down".into(),
                 );
                 return write_reply(stream, &reply).await;
@@ -336,22 +332,14 @@ pub(super) async fn handle(
             return Err(error);
         }
     };
-    // A pipeline error or panic before any output is a cache failure, not a
+    // A pipeline error before any output is a cache failure, not a
     // build failure: the frontend compiles locally.
     let reply = match result {
         Ok(Ok(exit_code)) => ExecutionReply::Complete { exit_code },
-        Ok(Err(error)) => unfinished_reply(
-            streams.output_written(),
-            true,
-            client_owns_effects,
-            format!("{error:#}"),
-        ),
-        Err(error) => unfinished_reply(
-            streams.output_written(),
-            true,
-            client_owns_effects,
-            format!("compiler worker failed: {error}"),
-        ),
+        Ok(Err(error)) => unfinished_reply(streams.output_written(), true, format!("{error:#}")),
+        Err(error) => ExecutionReply::Failed {
+            message: format!("compiler worker failed: {error}"),
+        },
     };
     write_reply(stream, &reply).await
 }

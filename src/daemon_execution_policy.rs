@@ -24,25 +24,21 @@ pub(super) async fn stop_worker<T>(
     grace: Duration,
 ) -> bool {
     cancellation.cancel();
-    tokio::time::timeout(grace, worker).await.is_ok()
+    matches!(tokio::time::timeout(grace, worker).await, Ok(Ok(_)))
 }
 
 /// The terminal reply for a committed invocation that did not complete: a
-/// pipeline error, a worker panic, or a drain.
+/// pipeline error or a drain.
 ///
 /// The client may compile locally ([`ExecutionReply::Fallback`]) when nothing
-/// reached its output streams and nothing the daemon started can still act:
-/// the worker finished, or `client_owns_effects` (a Windows client owns every
-/// child and every target-directory write of an untrusted pipeline, and stops
-/// them when it takes the invocation back). Otherwise the failure stands:
-/// rerunning could show Cargo the same output twice or race a late writer.
+/// reached its output streams and the worker has finished. Otherwise a
+/// retry could repeat diagnostics or race the first compile's writes.
 pub(super) fn unfinished_reply(
     output_written: bool,
     worker_finished: bool,
-    client_owns_effects: bool,
     reason: String,
 ) -> ExecutionReply {
-    if !output_written && (worker_finished || client_owns_effects) {
+    if !output_written && worker_finished {
         ExecutionReply::Fallback { reason }
     } else {
         ExecutionReply::Failed { message: reason }
@@ -55,26 +51,21 @@ mod tests {
 
     #[test]
     fn an_unfinished_invocation_returns_to_the_client_only_when_a_rerun_is_safe() {
-        let fallback = |output, finished, client_owns| {
+        let fallback = |output, finished| {
             matches!(
-                unfinished_reply(output, finished, client_owns, "drain".into()),
+                unfinished_reply(output, finished, "drain".into()),
                 ExecutionReply::Fallback { .. }
             )
         };
-        // Nothing visible and nothing left running: compile locally.
-        assert!(fallback(false, true, false));
-        assert!(fallback(false, true, true));
-        // A stranded worker is harmless only where the client owns its effects.
-        assert!(fallback(false, false, true));
-        assert!(!fallback(false, false, false));
-        // Cargo may already have read output: never rerun.
-        assert!(!fallback(true, true, true));
-        assert!(!fallback(true, false, false));
-        match unfinished_reply(true, true, false, "worker panicked".into()) {
-            ExecutionReply::Failed { message } => assert_eq!(message, "worker panicked"),
+        assert!(fallback(false, true));
+        assert!(!fallback(false, false));
+        assert!(!fallback(true, true));
+        assert!(!fallback(true, false));
+        match unfinished_reply(true, true, "pipeline failed".into()) {
+            ExecutionReply::Failed { message } => assert_eq!(message, "pipeline failed"),
             reply => panic!("{reply:?}"),
         }
-        match unfinished_reply(false, true, false, "daemon is shutting down".into()) {
+        match unfinished_reply(false, true, "daemon is shutting down".into()) {
             ExecutionReply::Fallback { reason } => assert_eq!(reason, "daemon is shutting down"),
             reply => panic!("{reply:?}"),
         }
@@ -91,6 +82,9 @@ mod tests {
             }
         });
         assert!(stop_worker(&cancellation, &mut cooperative, Duration::from_secs(10)).await);
+
+        let mut panicked = tokio::task::spawn_blocking(|| panic!("compiler worker panicked"));
+        assert!(!stop_worker(&cancellation, &mut panicked, Duration::from_secs(10)).await);
 
         let (release, stranded_until) = std::sync::mpsc::channel::<()>();
         let mut stranded = tokio::task::spawn_blocking(move || {

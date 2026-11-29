@@ -2635,14 +2635,10 @@ fn deferred_durability_verifies_pending_hits_until_the_flush() {
     assert!(strict.try_durability_flush_lock().unwrap().is_some());
 }
 
-/// A lookup reads an entry's row twice: [`Store::contains`] finds it
-/// committed, then its durable flag decides whether the blobs are hashed.
-/// Another build can evict the entry in between, and the blob outlives the
-/// row while another entry still holds it (or until the eviction's unlink,
-/// which follows its commit). A pending entry evicted in that window is still
-/// verified: a blob whose size is right and whose bytes are not is a miss.
+/// A cache entry can be evicted after the lookup opens its metadata. Another
+/// entry may still hold the blob. The old metadata cannot make it a hit.
 #[test]
-fn a_pending_entry_evicted_between_a_lookups_two_reads_is_verified() {
+fn an_entry_evicted_after_opening_metadata_is_a_miss() {
     let _env_lock = crate::test_support::process_state_test_lock();
     let _verify = EnvVarGuard::remove("KACHE_VERIFY_RESTORES");
     let dir = tempfile::tempdir().unwrap();
@@ -2660,18 +2656,18 @@ fn a_pending_entry_evicted_between_a_lookups_two_reads_is_verified() {
     fs::write(&blob, vec![b'x'; 64]).unwrap();
 
     let evictor = Store::open(&config).unwrap();
-    DURABLE_READ_HOOK.with(|slot| {
+    HIT_STATE_READ_HOOK.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || evictor.remove_entry("evicted").unwrap()));
     });
     let hit = store.get("evicted").unwrap();
     assert!(
-        DURABLE_READ_HOOK.with(|slot| slot.borrow().is_none()),
-        "the lookup reached its durable read"
+        HIT_STATE_READ_HOOK.with(|slot| slot.borrow().is_none()),
+        "the lookup reached its index read"
     );
     assert!(blob.exists(), "the shared blob outlived the evicted row");
     assert!(
         hit.is_none(),
-        "a pending entry evicted between the reads is verified, not served"
+        "metadata opened before eviction must not become a hit"
     );
 }
 
@@ -3705,6 +3701,67 @@ fn get_counts_hits_and_evicts_damaged_blobs() {
         assert!(store.get("probe_key").unwrap().is_none(), "{damage}");
         assert!(!store.contains("probe_key"), "get must evict: {damage}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lookup_never_waits_for_fifo_metadata() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let entry = store.entry_dir("uncommitted");
+    fs::create_dir_all(&entry).unwrap();
+    let metadata = entry.join("meta.json");
+    let path = std::ffi::CString::new(metadata.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is NUL-terminated and lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert!(store.get("uncommitted").unwrap().is_none());
+    store.db.execute(
+        "INSERT INTO entries (cache_key, crate_name, committed) VALUES ('uncommitted', 'test', 1)",
+        [],
+    ).unwrap();
+    let error = store.get("uncommitted").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("entry metadata is not a regular file")
+    );
+}
+
+#[test]
+fn a_hit_stamp_from_another_connection_only_counts_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let peer = Store::open(&config).unwrap();
+    put_test_entry(&store, dir.path(), "shared", 64);
+    store.set_last_accessed_for_test("shared", "-1 minute");
+
+    assert!(peer.get("shared").unwrap().is_some());
+    // The first lookup may have read the same stale stamp before its peer.
+    store.stamp_hit_if_due("shared").unwrap();
+    let hits = || {
+        store
+            .db
+            .query_row(
+                "SELECT hit_count FROM entries WHERE cache_key = 'shared'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(hits(), 1);
+
+    store.set_last_accessed_for_test("shared", "-1 minute");
+    peer.db
+        .execute(
+            "UPDATE entries SET committed = 0 WHERE cache_key = 'shared'",
+            [],
+        )
+        .unwrap();
+    store.stamp_hit_if_due("shared").unwrap();
+    assert_eq!(hits(), 1, "a pending publication is never stamped");
 }
 
 #[test]

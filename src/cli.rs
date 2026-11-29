@@ -1024,7 +1024,31 @@ pub fn stats(
     }
     println!();
     println!("Details: `kache stats --full`");
+    suggest_github_star(snap.event_stats.hit_compile_time_ms);
     Ok(())
+}
+
+/// Offer the link once per user configuration directory, after a cache win.
+fn suggest_github_star(time_saved_ms: u64) {
+    if time_saved_ms == 0
+        || !std::io::stdin().is_terminal()
+        || !std::io::stdout().is_terminal()
+        || crate::policy::running_in_ci_with(|name| std::env::var(name).ok())
+    {
+        return;
+    }
+
+    let marker = crate::config::config_file_path().with_file_name("github-star-prompt-shown");
+    let Some(dir) = marker.parent() else {
+        return;
+    };
+    // Exclusive creation prevents concurrent reports from both showing it.
+    if std::fs::create_dir_all(dir).is_ok() && std::fs::File::create_new(marker).is_ok() {
+        println!(
+            "\nDid Kache help? Star it on GitHub.\n{}",
+            env!("CARGO_PKG_REPOSITORY")
+        );
+    }
 }
 
 /// Lines for the recent prefetch sessions, including the heading.
@@ -1876,6 +1900,7 @@ pub fn stats_last_build(
         crate::machine::emit("stats", Body { report }, Vec::new())
     } else {
         println!("{}", crate::report::format_text(&report));
+        suggest_github_star(report.summary.time_saved_ms);
         Ok(())
     };
     if let Err(error) = recorded {
@@ -1991,6 +2016,9 @@ pub fn report(
         crate::machine::emit(crate::machine::command(), body, Vec::new())?;
     } else {
         println!("{text}");
+        if crate::machine::command() == "stats" && matches!(format, ReportFormat::Text) && !redact {
+            suggest_github_star(report.summary.time_saved_ms);
+        }
     }
 
     if let Err(e) = recorded {

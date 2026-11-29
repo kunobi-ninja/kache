@@ -232,3 +232,49 @@ fn native_clang_cl_restores_objects_and_runs_through_a_warm_daemon() {
     assert_eq!(events[0]["cache_key"], *key);
     assert_ne!(events[3]["cache_key"], *key);
 }
+
+#[cfg(unix)]
+#[test]
+fn clang_cl_alias_compiles_through_the_clang_shim_and_daemon() {
+    let Some(compiler) = real_clang() else {
+        assert!(std::env::var_os("CI").is_none(), "CI must provide Clang");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = scratch.path().join("project");
+    let shims = root.join("shims");
+    let toolchain = root.join("toolchain");
+    for directory in [&shims, &toolchain] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        root.join("config.toml"),
+        "[cache]\ntrust_daemon_execution=true\nlocal_only=true\nmin_store_compile_ms=0\ndaemon_publish=false\n",
+    )
+    .unwrap();
+    let admin = Path::new(env!("CARGO_BIN_EXE_kache"));
+    let runtime = scratch.path().join("run");
+    let alias = root.join("clang-cl");
+    std::os::unix::fs::symlink("shims/clang", &alias).unwrap();
+    std::os::unix::fs::symlink(admin, shims.join("clang")).unwrap();
+    std::os::unix::fs::symlink(compiler, toolchain.join("clang")).unwrap();
+    let path = std::env::join_paths([&shims, &toolchain]).unwrap();
+    let daemon = FixtureDaemon {
+        admin,
+        root: &root,
+        path: &path,
+        runtime: &runtime,
+    };
+    std::fs::write(root.join("unit.c"), "int answer(void) { return 42; }\n").unwrap();
+    common::settle_writes(&[&root]);
+    success(command(admin, &root, &path).args(["daemon", "start"]));
+    success(command(&alias, &root, &path).args(["/c", "unit.c", "/Founit.obj"]));
+    // Clang's Windows x86-64 and ARM64 COFF IDs. GNU-mode Clang on the
+    // same host would produce an ELF or Mach-O file instead.
+    let object = std::fs::read(root.join("unit.obj")).unwrap();
+    assert!(
+        matches!(&object[..2], [0x64, 0x86] | [0x64, 0xaa]),
+        "expected an x86-64 or ARM64 COFF object"
+    );
+    drop(daemon);
+}

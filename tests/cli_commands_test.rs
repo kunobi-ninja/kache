@@ -1401,6 +1401,68 @@ fn terminal_session(
     )
 }
 
+#[cfg(unix)]
+#[test]
+fn stats_suggests_a_github_star_once_after_showing_cache_savings() {
+    const PROMPT: &str = "Did Kache help? Star it on GitHub.";
+    const LINK: &str = "https://github.com/kunobi-ninja/kache";
+    let run = |fixture: &Env, args: &[&str], stdin_terminal: bool, ci: bool| {
+        let mut command = kache_process_as(Path::new(KACHE_BIN), &fixture.home, &fixture.cache);
+        command
+            .args(args)
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .env("CI", if ci { "true" } else { "false" });
+        let (text, stderr, status) = terminal_session(command, 40, stdin_terminal);
+        assert!(status.success(), "{args:?}: {text}{stderr}");
+        text
+    };
+    let fixture = env();
+    let text = run(&fixture, &["stats"], true, false);
+    assert!(!text.contains(PROMPT), "{text}");
+
+    for args in [
+        &["stats"][..],
+        &["stats", "--last-build"],
+        &["stats", "--full"],
+    ] {
+        let fixture = env();
+        let event = serde_json::json!({
+            "ts": jiff::Timestamp::now().to_string(),
+            "root": fixture.home,
+            "session_id": "cached-build",
+            "crate_name": "fixture",
+            "result": "local_hit",
+            "elapsed_ms": 10,
+            "compile_time_ms": 2000,
+            "size": 128,
+            "schema": 18,
+        });
+        std::fs::write(fixture.cache.join("events.jsonl"), format!("{event}\n")).unwrap();
+
+        for args in [
+            &["stats", "--json"][..],
+            &["stats", "--format", "markdown"],
+            &["report", "--format", "text"],
+        ] {
+            let text = run(&fixture, args, true, false);
+            assert!(!text.contains(PROMPT), "{args:?}: {text}");
+        }
+        let text = run(&fixture, &["stats"], false, false);
+        assert!(!text.contains(PROMPT), "{text}");
+        let text = run(&fixture, &["stats"], true, true);
+        assert!(!text.contains(PROMPT), "{text}");
+
+        let text = run(&fixture, args, true, false);
+        assert!(
+            text.trim_end().ends_with(&format!("\n\n{PROMPT}\n{LINK}")),
+            "{args:?}: {text}"
+        );
+        let text = run(&fixture, &["stats"], true, false);
+        assert!(!text.contains(PROMPT), "{text}");
+    }
+}
+
 /// A preview reports the free-space question an interactive run would ask;
 /// `--yes` and a run without a terminal keep the default.
 #[cfg(unix)]

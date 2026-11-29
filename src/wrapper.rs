@@ -7606,9 +7606,8 @@ fn discovery_flight_dir(config: &Config, discovery: &KeyDiscovery) -> Option<Pat
 /// GitLab CI caches only paths inside the project, so a job keeps Kache's
 /// cache and Cargo's home there, and Cargo records in its home when builds
 /// use downloaded crates. The rest of Cargo's home still counts: with the
-/// home in the project's `.cargo`, its `config.toml` is the project's. Under
-/// a trust domain the probe directory, which holds the tree memos, stays in
-/// the base cache directory, outside the domain's own cache.
+/// home in the project's `.cargo`, its `config.toml` is the project's. Probe
+/// memos follow the configured writable store and its trust domain.
 fn written_while_building(
     config: &Config,
     store: Option<&Store>,

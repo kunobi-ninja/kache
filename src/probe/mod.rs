@@ -409,28 +409,12 @@ pub enum ProbedFamily {
 /// `"cc-family"`. No changes to `ResolvedConfig` — the family string
 /// is stored in the `version_line` field of the existing record format.
 ///
-/// Cache directory for the family probe, straight from the environment.
-///
-/// Avoids parsing the full TOML config just to get the cache directory on
-/// the fast path — but expands a tilde exactly like `Config::load` would.
-/// Taking the env value verbatim wrote probe records under a literal
-/// `./~/probes/` for values the shell never expanded (systemd Environment=
-/// files, and the tilde-expansion tests' env windows in CI) (#673).
-#[cfg(test)]
-fn family_probe_cache_dir() -> std::path::PathBuf {
-    family_probe_cache_dir_for(&InvocationEnv::capture()).expect("client cache directory resolves")
-}
-
+/// Store root for compiler family memos.
 fn family_probe_cache_dir_for(env: &InvocationEnv) -> Option<std::path::PathBuf> {
-    let path = env
-        .var_os("KACHE_CACHE_DIR")
-        .map(|path| crate::config::shellexpand_for(env, &path.to_string_lossy()))
-        .unwrap_or_else(|| {
-            env.cache_dir()
-                .unwrap_or_else(|| Path::new("/tmp"))
-                .join("kache")
-        });
-    env.resolve(&path)
+    crate::config::probe_memo_dir_for(env)
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
 }
 
 /// Returns `None` if the binary isn't a recognized C compiler.
@@ -1411,35 +1395,27 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
     /// literal `./~/probes/` directory relative to the build's cwd.
     #[test]
     fn family_probe_cache_dir_expands_tilde() {
-        // Read HOME under the lock: other tests point it at a tempdir while
-        // holding it, and a read taken before it can see their value.
-        let lock = crate::config::config_path_lock();
-        let Some(home) = dirs::home_dir() else {
-            eprintln!("skipping: no home dir");
-            return;
-        };
-        let previous = std::env::var_os("KACHE_CACHE_DIR");
-
-        unsafe { std::env::set_var("KACHE_CACHE_DIR", "~") };
-        let bare = family_probe_cache_dir();
-        unsafe { std::env::set_var("KACHE_CACHE_DIR", "~/kache-cache") };
-        let nested = family_probe_cache_dir();
         let dir = tempfile::tempdir().unwrap();
-        let expected_absolute = dir.path().join("kache-cache");
-        unsafe { std::env::set_var("KACHE_CACHE_DIR", &expected_absolute) };
-        let absolute = family_probe_cache_dir();
-
-        unsafe {
-            match previous.as_ref() {
-                Some(prev) => std::env::set_var("KACHE_CACHE_DIR", prev),
-                None => std::env::remove_var("KACHE_CACHE_DIR"),
-            }
-        }
-        drop(lock);
-
-        assert_eq!(bare, home, "bare tilde must expand to the home dir");
-        assert_eq!(nested, home.join("kache-cache"));
-        assert_eq!(absolute, expected_absolute);
+        let home = dir.path().join("home");
+        let mut env = InvocationEnv::from_parts(
+            [
+                ("KACHE_CACHE_DIR", "~"),
+                ("KACHE_HOST_CONFIG", ""),
+                ("KACHE_CONFIG", "missing-kache.toml"),
+            ],
+            Some(dir.path().to_path_buf()),
+            Some(home.clone()),
+            dir.path().to_path_buf(),
+        );
+        assert_eq!(family_probe_cache_dir_for(&env), Some(home.clone()));
+        env.set("KACHE_CACHE_DIR", "~/kache-cache");
+        assert_eq!(
+            family_probe_cache_dir_for(&env),
+            Some(home.join("kache-cache"))
+        );
+        let absolute = dir.path().join("absolute-cache");
+        env.set("KACHE_CACHE_DIR", absolute.as_os_str());
+        assert_eq!(family_probe_cache_dir_for(&env), Some(absolute));
     }
 
     struct TestCacheDirGuard {

@@ -3501,16 +3501,26 @@ fn shared_hardlink_restores_are_off_unless_switched_on() {
 
 #[test]
 fn probe_memos_live_under_the_configured_cache_dir() {
-    let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: the process-state lock serialises environment edits.
-    unsafe { std::env::set_var("KACHE_CACHE_DIR", dir.path()) };
-    let probes = probe_memo_dir();
-    unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
-    assert_eq!(probes, dir.path().join("probes"));
-    let default = probe_memo_dir();
-    assert_eq!(default, default_cache_dir().join("probes"));
-    assert!(default.is_absolute());
+    let invocation = InvocationEnv::from_parts(
+        [
+            ("KACHE_HOST_CONFIG", ""),
+            ("KACHE_CONFIG", "missing-kache.toml"),
+        ],
+        Some(dir.path().to_path_buf()),
+        Some(dir.path().to_path_buf()),
+        dir.path().to_path_buf(),
+    );
+    let mut overridden = invocation.clone();
+    overridden.set("KACHE_CACHE_DIR", "compiler-cache");
+    assert_eq!(
+        probe_memo_dir_for(&overridden).unwrap(),
+        dir.path().join("compiler-cache/probes")
+    );
+    assert_eq!(
+        probe_memo_dir_for(&invocation).unwrap(),
+        default_cache_dir_for(&invocation).join("probes")
+    );
 }
 
 #[test]

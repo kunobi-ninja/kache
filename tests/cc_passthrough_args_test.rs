@@ -326,6 +326,74 @@ fn exchanged_header_contents_compile_current_output_and_keep_checkout_hits() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn empty_cpp_translation_unit_produces_portable_debug_objects_and_archives() {
+    let dir = FixtureDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    let left = root.join("left");
+    let right = root.join("right");
+    fs::create_dir(root.join("home")).unwrap();
+    fs::write(root.join("kache.toml"), "").unwrap();
+
+    for checkout in [&left, &right] {
+        fs::create_dir(checkout).unwrap();
+        fs::write(checkout.join("kache.toml"), "").unwrap();
+        fs::write(
+            checkout.join("hbm.cpp"),
+            "#ifdef FEATURE_HBM\nint hbm() { return 1; }\n#endif\n",
+        )
+        .unwrap();
+        let compiled = cacheable_cc_command(checkout)
+            .args(["g++", "-O2", "-g", "-c"])
+            .arg(checkout.join("hbm.cpp"))
+            .args(["-o", "hbm.o"])
+            .env("HOME", root.join("home"))
+            .env("KACHE_DEFERRED_DISCOVERY", "0")
+            .env("KACHE_DAEMON_PUBLISH", "0")
+            .env("KACHE_MIN_STORE_COMPILE_MS", "0")
+            .output()
+            .unwrap();
+        assert!(compiled.status.success(), "{compiled:?}");
+        let event = last_cc_event(checkout);
+        assert_eq!(event["result"], "miss", "{event}");
+        assert_eq!(event["preprocessor_runs"], 2, "{event}");
+        let archived = common::hermetic_command("ar", &checkout.join("cache"), None)
+            .current_dir(checkout)
+            .args(["rcsD", "libhbm.a", "hbm.o"])
+            .output()
+            .unwrap();
+        assert!(archived.status.success(), "{archived:?}");
+    }
+    for output in ["hbm.o", "libhbm.a"] {
+        let a = fs::read(left.join(output)).unwrap();
+        let b = fs::read(right.join(output)).unwrap();
+        assert!(
+            a == b,
+            "{output} must have the same bytes in both checkouts"
+        );
+    }
+
+    // Separate stores above force two compiles. Share the first store now
+    // so the second checkout must find the first checkout's object.
+    fs::remove_file(right.join("hbm.o")).unwrap();
+    let hit = cacheable_cc_command(&right)
+        .args(["g++", "-O2", "-g", "-c"])
+        .arg(right.join("hbm.cpp"))
+        .args(["-o", "hbm.o"])
+        .env("HOME", root.join("home"))
+        .env("KACHE_CACHE_DIR", left.join("cache"))
+        .env("KACHE_RUNTIME_DIR", left.join("cache"))
+        .env("KACHE_DEFERRED_DISCOVERY", "0")
+        .env("KACHE_DAEMON_PUBLISH", "0")
+        .env("KACHE_MIN_STORE_COMPILE_MS", "0")
+        .output()
+        .unwrap();
+    assert!(hit.status.success(), "{hit:?}");
+    let event = last_cc_event(&left);
+    assert_eq!(event["result"], "local_hit", "{event}");
+}
+
 #[test]
 fn changed_link_archives_use_current_code_and_explicit_files_keep_cache_hits() {
     for style in [

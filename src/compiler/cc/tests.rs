@@ -5251,14 +5251,86 @@ fn compose_cc_args_handles_double_dash_as_first_token() {
 #[cfg(unix)]
 #[test]
 fn preprocess_hash_bails_on_empty_stdout() {
-    // `true` ignores args and prints nothing → empty preprocessor
-    // output, which the tripwire refuses. (A legitimately empty TU —
-    // all comments / all `#if 0` — also lands here; refusing to cache
-    // it is a safe non-cache, the conservative trade-off.)
+    // An empty stdout from a driver that ignores its arguments is
+    // insufficient to prove that the translation unit is empty.
     let parsed = CcArgs::parse(&s(&["true", "-c", "a.c"])).unwrap();
     let err =
         preprocess_hash(&parsed, &[], &crate::cache_key::FileHasher::new(), false).unwrap_err();
     assert!(err.to_string().contains("no output"), "got: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_expansion_requires_gnu_flags_and_a_captured_read_set() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    fs::write(cwd.join("unit.c"), "/* empty */\n").unwrap();
+    let env = InvocationEnv::from_parts(
+        [("PATH", "/usr/bin:/bin")],
+        Some(cwd.clone()),
+        None,
+        cwd.clone(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+
+    for (program, capture) in [("cc", false), ("clang-cl", true)] {
+        let driver = cwd.join(program);
+        kache_fs::testutil::write_executable(
+            &driver,
+            r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -dependency-file)
+            shift
+            shift
+            printf '__kache_preprocess_memo: unit.c\n' > "$1"
+            ;;
+        -o)
+            shift
+            : > "$1"
+            ;;
+    esac
+    shift
+done
+"#,
+        );
+        let parsed =
+            CcArgs::parse_for(&s(&[driver.to_str().unwrap(), "-c", "unit.c"]), &env).unwrap();
+        let error = preprocess_hash(&parsed, &[], &hasher, capture).unwrap_err();
+        assert!(
+            error.to_string().contains("no output"),
+            "{program}: {error}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_gnu_expansion_requires_a_successful_probe_and_empty_output_file() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "a.c"])).unwrap();
+    for (status, content, confirmed) in [
+        (0, Some(&b""[..]), true),
+        (0, Some(&b"int x;"[..]), false),
+        (0, None, false),
+        (1 << 8, Some(&b""[..]), false),
+    ] {
+        let result = confirms_empty_gnu_expansion(&parsed, &[], |args| {
+            assert_eq!(&args[..3], &["-E", "-P", "a.c"]);
+            assert_eq!(args[3], "-o");
+            if let Some(content) = content {
+                std::fs::write(&args[4], content)?;
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(result, confirmed);
+    }
 }
 
 #[test]

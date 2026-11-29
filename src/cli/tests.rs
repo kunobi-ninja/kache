@@ -3969,6 +3969,7 @@ fn save_manifest_config(
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -10436,6 +10437,47 @@ fn clean_units_without_a_receipt_keeps_files_in_preview_and_confirmed_modes() {
 }
 
 #[test]
+fn clean_units_removes_outdated_dependency_units_without_a_receipt() {
+    use crate::unit_outdated::tests::{Layout, bumped_workspace};
+    let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+    let target = dir.path().join("target");
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(cache.path().join("cache"));
+    Store::open(&config)
+        .unwrap()
+        .remember_target_root(&target, dir.path())
+        .unwrap();
+    let mut lines = Vec::new();
+    clean_units_with_output(&config, None, true, false, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines.iter().any(|line| line.contains("2 outdated units")),
+        "{lines:?}"
+    );
+    assert!(
+        gone.iter().all(|fingerprint| fingerprint.exists()),
+        "a preview removes nothing"
+    );
+    lines.clear();
+    clean_units_with_output(&config, None, false, true, false, &mut |line| {
+        lines.push(line)
+    })
+    .unwrap();
+    assert!(
+        lines
+            .last()
+            .unwrap()
+            .starts_with("Removed 2 obsolete units"),
+        "{lines:?}"
+    );
+    assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+    assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
+}
+
+#[test]
 fn unit_cleanup_excludes_other_workspaces_and_replaced_selected_targets() {
     let dir = tempfile::tempdir().unwrap();
     let config = crate::test_support::test_config(dir.path().join("cache"));
@@ -10537,6 +10579,45 @@ fn unit_cleanup_requires_both_ready_evidence_and_current_target_identity() {
     std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
     assert!(!unit_cleanup_ready(&root, &ready));
     assert!(!unit_cleanup_ready(&root, &unavailable));
+}
+
+#[test]
+fn outdated_units_go_only_when_found_in_the_target_that_was_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let target = workspace.join("target");
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    std::fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let config = crate::test_support::test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    let root = store.tracked_target_roots(0).unwrap().pop().unwrap();
+    let found = crate::unit_prune::Pruned {
+        units: 1,
+        ..Default::default()
+    };
+    assert!(outdated_cleanup_ready(&root, &found));
+    assert!(!outdated_cleanup_ready(&root, &Default::default()));
+    std::fs::rename(&target, workspace.join("retained-old-target")).unwrap();
+    std::fs::create_dir_all(target.join("debug")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), CARGO_CACHEDIR_TAG).unwrap();
+    assert!(!outdated_cleanup_ready(&root, &found));
+}
+
+#[test]
+fn the_outdated_unit_line_appears_only_when_some_were_found() {
+    assert_eq!(render_outdated_units("target", &Default::default()), None);
+    let one = crate::unit_prune::Pruned {
+        units: 1,
+        bytes: 2048,
+        ..Default::default()
+    };
+    assert!(
+        render_outdated_units("target", &one)
+            .unwrap()
+            .contains("1 outdated unit (")
+    );
 }
 
 #[test]

@@ -154,6 +154,7 @@ pub(crate) fn due(
         || config.auto_clean_idle_targets_days > 0
         || config.auto_clean_unused_units_days > 0
         || config.auto_clean_superseded_executables > 0
+        || config.auto_clean_outdated_units
         || recovers_free_space(config);
     enabled
         && matches!(trigger, Trigger::Periodic(_))
@@ -295,11 +296,12 @@ pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
         let intact = intact(&tracked);
         let Some(reason) = reason(config, orphaned, idle) else {
             if intact && !tracked.discovered {
-                let mut pruned = crate::unit_prune::prune_superseded(
-                    &config.cache_dir,
-                    &tracked.path,
-                    superseded_keep(config),
-                );
+                let mut pruned = outdated_units(config, &tracked)
+                    + crate::unit_prune::prune_superseded(
+                        &config.cache_dir,
+                        &tracked.path,
+                        superseded_keep(config),
+                    );
                 if let Some(window) = window {
                     pruned = pruned + prune_units(config, &tracked, window, at);
                 }
@@ -436,12 +438,26 @@ pub(crate) fn plan(config: &Config, tracked: &TrackedTargetRoot, now: u64) -> Pl
             } else {
                 superseded_keep(config)
             };
-            crate::unit_prune::preview_superseded(&tracked.path, keep)
+            let outdated = if reason.is_some() || !config.auto_clean_outdated_units {
+                Default::default()
+            } else {
+                crate::unit_outdated::preview(&tracked.path, &tracked.workspace_root)
+            };
+            outdated
+                + crate::unit_prune::preview_superseded(&tracked.path, keep)
                 + window.map_or_else(Default::default, |window| {
                     preview_units(config, tracked, window, at)
                 })
         },
     }
+}
+
+/// Remove the outdated units of a target that stays, when that cleanup is on.
+fn outdated_units(config: &Config, tracked: &TrackedTargetRoot) -> crate::unit_prune::Pruned {
+    if !config.auto_clean_outdated_units {
+        return Default::default();
+    }
+    crate::unit_outdated::prune(&config.cache_dir, &tracked.path, &tracked.workspace_root)
 }
 
 fn prune_units(
@@ -1278,6 +1294,38 @@ mod tests {
         assert!(!oldest.exists());
         assert!(kept.iter().all(|path| path.exists()));
         assert_eq!(plan(&policy, &tracked, now).units.units, 0);
+    }
+
+    #[test]
+    fn a_target_that_stays_loses_outdated_dependency_units_when_that_is_on() {
+        use crate::unit_outdated::tests::{Layout, bumped_workspace};
+        let cache = tempfile::tempdir().unwrap();
+        let mut policy = config(cache.path(), false, 0);
+        let (dir, gone, stay) = bumped_workspace(Layout::Shared);
+        let target = dir.path().join("target");
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let store = Store::open(&policy).unwrap();
+        store.remember_target_root(&target, dir.path()).unwrap();
+        let tracked = store.tracked_target_roots(0).unwrap().pop().unwrap();
+        let now = unix_now_secs();
+        assert!(!policy.auto_clean_outdated_units);
+        assert_eq!(plan(&policy, &tracked, now).units.units, 0);
+        assert!(sweep(&policy, now).unwrap().pruned.is_empty());
+        assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
+
+        policy.auto_clean_outdated_units = true;
+        let quiet = RequestClock::idle();
+        assert!(due(&policy, Trigger::Periodic(&quiet), Some(0), 0, 10_000));
+        assert_eq!(plan(&policy, &tracked, now).units.units, 2);
+        let swept = sweep(&policy, now).unwrap();
+        assert_eq!(swept.pruned.len(), 1);
+        assert_eq!(swept.pruned[0].1.units, 2);
+        assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+        assert!(stay.iter().all(|fingerprint| fingerprint.exists()));
     }
 
     #[test]

@@ -1837,6 +1837,7 @@ pub(super) fn test_config(dir: &Path) -> Config {
         scheduler_memory_pressure: true,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
+        auto_clean_outdated_units: false,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,

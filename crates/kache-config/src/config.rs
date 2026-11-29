@@ -79,6 +79,10 @@ pub const DISK_SHARE_FLOOR: u64 = 5 * 1024 * 1024 * 1024;
 pub const DISK_SHARE_CAP: u64 = 100 * 1024 * 1024 * 1024;
 pub const DISK_SHARE_FALLBACK: u64 = 50 * 1024 * 1024 * 1024;
 
+/// Largest share of a volume `KACHE_MAX_SHARE` / `[cache] local_max_share`
+/// accepts, in percent. The rest stays for the builds the cache serves.
+pub const DISK_SHARE_MAX_PERCENT: u64 = 90;
+
 /// Remote resilience (kunobi-ninja/kache#327, #564). The daemon-side operation
 /// deadline matches `DEFAULT_PREFETCH_DEADLINE_SECS`: generous enough that no
 /// legitimate background transfer changes behavior while still bounding a
@@ -199,6 +203,12 @@ pub struct Config {
     /// so ingest and restore stay on that volume.
     pub volume_stores: Vec<VolumeStore>,
     pub max_size: u64,
+    /// Explicit `KACHE_MAX_SHARE` / `[cache] local_max_share`: the percent of
+    /// its volume a store may use when no explicit size is set. `None` is
+    /// the default [`DISK_SHARE_PERCENT`], clamped to
+    /// [`DISK_SHARE_FLOOR`]..=[`DISK_SHARE_CAP`]; an explicit share keeps
+    /// the floor but not the cap.
+    pub max_share: Option<u64>,
     /// Per-entry remote download/extraction and debug-bundle unpack budget.
     /// `cache.restore_max_size` / `KACHE_RESTORE_MAX_SIZE`, default 8 GiB.
     pub restore_max_size: u64,
@@ -1040,6 +1050,9 @@ pub struct CacheFileConfig {
     pub readonly_store: Option<String>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub local_max_size: Option<String>,
+    /// See [`Config::max_share`]: `10`, or `"10%"`.
+    #[serde(default, deserialize_with = "crate::size::optional_text")]
+    pub local_max_share: Option<String>,
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub restore_max_size: Option<String>,
     pub remote: Option<RemoteFileConfig>,
@@ -1503,6 +1516,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_RUNTIME_DIR",
     "KACHE_READONLY_STORE",
     "KACHE_MAX_SIZE",
+    "KACHE_MAX_SHARE",
     "KACHE_RESTORE_MAX_SIZE",
     "KACHE_CACHE_EXECUTABLES",
     "KACHE_CACHE_CC_LINKS",
@@ -1600,6 +1614,7 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     ("KACHE_RUNTIME_DIR", "cache.runtime_dir"),
     ("KACHE_READONLY_STORE", "cache.readonly_store"),
     ("KACHE_MAX_SIZE", "cache.local_max_size"),
+    ("KACHE_MAX_SHARE", "cache.local_max_share"),
     ("KACHE_RESTORE_MAX_SIZE", "cache.restore_max_size"),
     ("KACHE_CACHE_EXECUTABLES", "cache.cache_executables"),
     ("KACHE_CACHE_CC_LINKS", "cache.cache_cc_links"),
@@ -1956,8 +1971,20 @@ impl Config {
                     .and_then(|c| c.local_max_size.as_ref())
                     .and_then(|s| parse_local_max_size(s, "[cache] local_max_size"))
             });
-        let max_size = explicit_max_size
-            .unwrap_or_else(|| disk_share_budget(kache_fs::volume::probe(&cache_dir).total_bytes));
+        let max_share = env_or_ignored_for(invocation, "KACHE_MAX_SHARE", ignore_env)
+            .ok()
+            .and_then(|s| parse_max_share(&s, "KACHE_MAX_SHARE"))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.local_max_share.as_ref())
+                    .and_then(|s| parse_max_share(s, "[cache] local_max_share"))
+            });
+        let max_size = explicit_max_size.unwrap_or_else(|| {
+            disk_share_budget_with(kache_fs::volume::probe(&cache_dir).total_bytes, max_share)
+        });
 
         let restore_max_size = env_or_ignored_for(invocation, "KACHE_RESTORE_MAX_SIZE", ignore_env)
             .ok()
@@ -2787,6 +2814,7 @@ impl Config {
             auto_clean_unused_units_days,
             auto_clean_superseded_executables,
             auto_clean_outdated_units,
+            max_share,
             seed_new_targets,
             build_script_hermetic,
             build_script_image,
@@ -4186,9 +4214,9 @@ impl Config {
     ) -> Config {
         let mut swept = self.clone();
         swept.cache_dir = shard.store.clone();
-        swept.max_size = shard
-            .max_size
-            .unwrap_or_else(|| disk_share_budget(filesystem_bytes(&shard.store)));
+        swept.max_size = shard.max_size.unwrap_or_else(|| {
+            disk_share_budget_with(filesystem_bytes(&shard.store), self.max_share)
+        });
         swept
     }
 
@@ -5696,13 +5724,44 @@ pub fn parse_size(s: &str) -> Option<u64> {
 /// Pure so tests pin floor / cap / rounding without touching a real disk.
 /// `None` or `0` (probe failed) uses [`DISK_SHARE_FALLBACK`].
 pub fn disk_share_budget(filesystem_bytes: Option<u64>) -> u64 {
+    disk_share_budget_with(filesystem_bytes, None)
+}
+
+/// [`disk_share_budget`] for an explicit `share` in percent: the share of
+/// the volume, rounded to the nearest GiB and floored at
+/// [`DISK_SHARE_FLOOR`], with no cap. `None` is the default share and cap.
+pub fn disk_share_budget_with(filesystem_bytes: Option<u64>, share: Option<u64>) -> u64 {
     let Some(total) = filesystem_bytes.filter(|&n| n > 0) else {
         return DISK_SHARE_FALLBACK;
     };
-    let raw = total.saturating_mul(DISK_SHARE_PERCENT) / 100;
+    let percent = share.unwrap_or(DISK_SHARE_PERCENT);
+    let raw = u64::try_from(u128::from(total) * u128::from(percent) / 100).unwrap_or(u64::MAX);
     const GIB: u64 = 1024 * 1024 * 1024;
     let rounded = raw.saturating_add(GIB / 2) / GIB * GIB;
-    rounded.clamp(DISK_SHARE_FLOOR, DISK_SHARE_CAP)
+    let cap = if share.is_some() {
+        u64::MAX
+    } else {
+        DISK_SHARE_CAP
+    };
+    rounded.clamp(DISK_SHARE_FLOOR, cap)
+}
+
+/// Parse a store share: a whole percent from 1 to [`DISK_SHARE_MAX_PERCENT`],
+/// with or without `%`. Anything else is ignored with a warning, and the
+/// next source or the default applies.
+fn parse_max_share(value: &str, source: &str) -> Option<u64> {
+    let digits = value.trim();
+    let digits = digits.strip_suffix('%').unwrap_or(digits).trim();
+    match digits.parse::<u64>() {
+        Ok(percent) if (1..=DISK_SHARE_MAX_PERCENT).contains(&percent) => Some(percent),
+        _ => {
+            tracing::warn!(
+                "ignoring {source}={value:?}: expected a whole percent from 1 to \
+                 {DISK_SHARE_MAX_PERCENT}, such as `10` or `\"10%\"`"
+            );
+            None
+        }
+    }
 }
 
 /// Phrase the effective store limit for stats / gc / doctor.
@@ -5711,12 +5770,26 @@ pub fn disk_share_budget(filesystem_bytes: Option<u64>) -> u64 {
 /// so. An explicit env/TOML value that happens to equal that number is labelled
 /// the same way; that collision is rare and still names a real bound.
 pub fn describe_max_size(max_size: u64, filesystem_bytes: Option<u64>) -> String {
-    let derived = disk_share_budget(filesystem_bytes);
+    describe_max_size_with(max_size, filesystem_bytes, None)
+}
+
+/// [`describe_max_size`] for a store whose share is `share`; see
+/// [`disk_share_budget_with`].
+pub fn describe_max_size_with(
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> String {
+    let derived = disk_share_budget_with(filesystem_bytes, share);
     if max_size != derived {
         return ByteSize(max_size).to_string();
     }
     match filesystem_bytes.filter(|&n| n > 0) {
-        Some(total) => format!("{} ({})", ByteSize(max_size), disk_share_note(total)),
+        Some(total) => format!(
+            "{} ({})",
+            ByteSize(max_size),
+            disk_share_note_with(total, share)
+        ),
         None => format!("{} (default; disk size unknown)", ByteSize(max_size)),
     }
 }
@@ -5730,6 +5803,20 @@ pub fn disk_share_note(total: u64) -> String {
         ByteSize(DISK_SHARE_FLOOR),
         ByteSize(DISK_SHARE_CAP)
     )
+}
+
+/// How the disk-share budget was derived for a volume of `total` bytes:
+/// `5% of 1.8 TiB, floor 5.0 GiB, cap 100.0 GiB` for the default share,
+/// `10% of 3.6 TiB, floor 5.0 GiB` for an explicit one, which has no cap.
+pub fn disk_share_note_with(total: u64, share: Option<u64>) -> String {
+    match share {
+        None => disk_share_note(total),
+        Some(percent) => format!(
+            "{percent}% of {}, floor {}",
+            ByteSize(total),
+            ByteSize(DISK_SHARE_FLOOR)
+        ),
+    }
 }
 
 /// Parse an index policy, warning when it is set but unknown.

@@ -1253,11 +1253,11 @@ fn gc_summary_compares_deduplicated_blob_bytes_with_the_limit() {
     assert_eq!(store.total_size().unwrap(), 120);
     assert_eq!(store.physical_size().unwrap(), 60);
     assert_eq!(
-        gc_store_usage(&store, 90, None).unwrap(),
+        gc_store_usage(&store, 90, None, None).unwrap(),
         "60 B / 90 B · 2 entries"
     );
     assert_eq!(
-        gc_store_usage(&store, 0, None).unwrap(),
+        gc_store_usage(&store, 0, None, None).unwrap(),
         "60 B / 0 B · 2 entries"
     );
 }
@@ -3970,6 +3970,7 @@ fn save_manifest_config(
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
+        max_share: None,
         target_liveness: false,
         seed_new_targets: false,
         build_script_hermetic: false,
@@ -5756,29 +5757,38 @@ fn cache_limit_note_names_the_disk_share_budget() {
         ByteSize(200 * GIB)
     );
     // 5% of 200 GiB is 10 GiB, inside the floor and the cap.
-    assert_eq!(cache_limit_note(0, 10 * GIB, Some(200 * GIB)), share);
-    assert_eq!(cache_limit_note(1, 10 * GIB, Some(200 * GIB)), share);
-    assert_eq!(cache_limit_note(2, 10 * GIB, Some(200 * GIB)), "");
-    assert_eq!(cache_limit_note(0, 7 * GIB, Some(200 * GIB)), "");
+    assert_eq!(cache_limit_note(0, 10 * GIB, Some(200 * GIB), None), share);
+    assert_eq!(cache_limit_note(1, 10 * GIB, Some(200 * GIB), None), share);
+    assert_eq!(cache_limit_note(2, 10 * GIB, Some(200 * GIB), None), "");
+    assert_eq!(cache_limit_note(0, 7 * GIB, Some(200 * GIB), None), "");
     // 5% of 1 GiB rounds to 0, then the floor raises the budget to 5 GiB.
-    let floor = cache_limit_note(0, 5 * GIB, Some(GIB));
+    let floor = cache_limit_note(0, 5 * GIB, Some(GIB), None);
     assert!(floor.contains("floor"), "{floor}");
     assert!(floor.contains("floor 5.0 GiB"), "{floor}");
     assert!(floor.contains(&ByteSize(GIB).to_string()), "{floor}");
     // 5% of 4000 GiB is 200 GiB, then the cap lowers the budget to 100 GiB.
-    let cap = cache_limit_note(0, 100 * GIB, Some(4000 * GIB));
+    let cap = cache_limit_note(0, 100 * GIB, Some(4000 * GIB), None);
     assert!(cap.contains("cap"), "{cap}");
     assert!(cap.contains("cap 100.0 GiB"), "{cap}");
     assert_eq!(
-        cache_limit_note(0, 50 * GIB, None),
+        cache_limit_note(0, 50 * GIB, None, None),
         " (default; disk size unknown)"
     );
     assert_eq!(
-        cache_limit_note(1, 50 * GIB, Some(0)),
+        cache_limit_note(1, 50 * GIB, Some(0), None),
         " (default; disk size unknown)"
     );
-    assert_eq!(cache_limit_note(0, 0, Some(0)), "");
-    assert_eq!(cache_limit_note(0, 49 * GIB, None), "");
+    assert_eq!(cache_limit_note(0, 0, Some(0), None), "");
+    assert_eq!(cache_limit_note(0, 49 * GIB, None, None), "");
+    // An explicit 10% of 4000 GiB is 400 GiB, with no cap.
+    assert_eq!(
+        cache_limit_note(0, 400 * GIB, Some(4000 * GIB), Some(10)),
+        format!(" (10% of {}, floor 5.0 GiB)", ByteSize(4000 * GIB))
+    );
+    assert_eq!(
+        cache_limit_note(0, 100 * GIB, Some(4000 * GIB), Some(10)),
+        ""
+    );
 }
 
 #[test]

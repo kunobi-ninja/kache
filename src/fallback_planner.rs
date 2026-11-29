@@ -547,6 +547,7 @@ mod tests {
             auto_clean_unused_units_days: 0,
             auto_clean_superseded_executables: 0,
             auto_clean_outdated_units: false,
+            max_share: None,
             target_liveness: false,
             seed_new_targets: false,
             build_script_hermetic: false,

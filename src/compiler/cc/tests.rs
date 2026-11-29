@@ -5251,14 +5251,41 @@ fn compose_cc_args_handles_double_dash_as_first_token() {
 #[cfg(unix)]
 #[test]
 fn preprocess_hash_bails_on_empty_stdout() {
-    // `true` ignores args and prints nothing → empty preprocessor
-    // output, which the tripwire refuses. (A legitimately empty TU —
-    // all comments / all `#if 0` — also lands here; refusing to cache
-    // it is a safe non-cache, the conservative trade-off.)
+    // An empty stdout from a driver that ignores its arguments is
+    // insufficient to prove that the translation unit is empty.
     let parsed = CcArgs::parse(&s(&["true", "-c", "a.c"])).unwrap();
     let err =
         preprocess_hash(&parsed, &[], &crate::cache_key::FileHasher::new(), false).unwrap_err();
     assert!(err.to_string().contains("no output"), "got: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_gnu_expansion_requires_a_successful_probe_and_empty_output_file() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "a.c"])).unwrap();
+    for (status, content, confirmed) in [
+        (0, Some(&b""[..]), true),
+        (0, Some(&b"int x;"[..]), false),
+        (0, None, false),
+        (1 << 8, Some(&b""[..]), false),
+    ] {
+        let result = confirms_empty_gnu_expansion(&parsed, &[], |args| {
+            assert_eq!(&args[..3], &["-E", "-P", "a.c"]);
+            assert_eq!(args[3], "-o");
+            if let Some(content) = content {
+                std::fs::write(&args[4], content)?;
+            }
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        })
+        .unwrap();
+        assert_eq!(result, confirmed);
+    }
 }
 
 #[test]

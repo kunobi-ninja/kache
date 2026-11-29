@@ -1324,16 +1324,21 @@ fn build_rows(snap: &StatsSnapshot) -> Vec<StatsRow> {
 /// One store whose cap equals that budget says `5% of <disk>, floor 5.0 GiB,
 /// cap 100.0 GiB`, or `default; disk size unknown` when the probe failed. Any
 /// other cap, and a summary that covers more than one store, stays unlabeled.
-fn cache_limit_note(store_count: usize, max_size: u64, filesystem_bytes: Option<u64>) -> String {
+fn cache_limit_note(
+    store_count: usize,
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> String {
     if store_count > 1 {
         return String::new();
     }
-    let derived = crate::config::disk_share_budget(filesystem_bytes);
+    let derived = crate::config::disk_share_budget_with(filesystem_bytes, share);
     if max_size != derived {
         return String::new();
     }
     match filesystem_bytes.filter(|&bytes| bytes > 0) {
-        Some(total) => format!(" ({})", crate::config::disk_share_note(total)),
+        Some(total) => format!(" ({})", crate::config::disk_share_note_with(total, share)),
         None => " (default; disk size unknown)".to_string(),
     }
 }
@@ -1344,6 +1349,7 @@ fn cache_rows(snap: &StatsSnapshot, config: &Config) -> Vec<StatsRow> {
         snap.stores.len(),
         snap.max_size,
         crate::cache_fs::probe(&config.cache_dir).total_bytes,
+        config.max_share,
     );
     let mut rows = vec![
         (
@@ -4442,6 +4448,7 @@ fn shard_store_lines(config: &Config) -> Vec<String> {
                 &store,
                 shard.max_size,
                 crate::volume_gc::filesystem_bytes(&shard.cache_dir),
+                shard.max_share,
             )?
         ))
     })
@@ -4573,11 +4580,16 @@ fn human_gc_output(json: bool) -> bool {
     !json
 }
 
-fn gc_store_usage(store: &Store, max_size: u64, filesystem_bytes: Option<u64>) -> Result<String> {
+fn gc_store_usage(
+    store: &Store,
+    max_size: u64,
+    filesystem_bytes: Option<u64>,
+    share: Option<u64>,
+) -> Result<String> {
     Ok(format!(
         "{} / {} · {}",
         ByteSize(store.physical_size()?),
-        crate::config::describe_max_size(max_size, filesystem_bytes),
+        crate::config::describe_max_size_with(max_size, filesystem_bytes, share),
         term::counted(store.entry_count()? as u64, "entry", "entries")
     ))
 }
@@ -4806,6 +4818,7 @@ pub fn gc(
             &store,
             config.max_size,
             crate::cache_fs::probe(&config.cache_dir).total_bytes,
+            config.max_share,
         )?
     );
     for line in shard_store_lines(config) {

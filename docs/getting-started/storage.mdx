@@ -43,6 +43,18 @@ Without an explicit limit, Kache uses 5% of the cache volume, rounded to the
 nearest GiB and bounded between 5 GiB and 100 GiB. When it cannot read the
 volume size it uses 50 GiB.
 
+To scale the budget with the volume instead, set a share:
+
+```toml title="~/.config/kache/config.toml"
+[cache]
+local_max_share = 10   # or "10%"
+```
+
+A share from 1% to 90% replaces the default 5% and drops the 100 GiB cap, so
+10% of a 4 TiB build volume is 410 GiB. The 5 GiB floor stays. `local_max_size`
+still wins when both are set, and `KACHE_MAX_SHARE` overrides the file.
+`kache stats` and `kache gc` show how the budget was derived.
+
 GC compares the limit with eligible registered blob bytes. Blobs retained by
 targets can keep the reported cache above its budget because evicting their
 entries would not release the disk space. `kache stats` reports that split in

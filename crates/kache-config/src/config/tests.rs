@@ -1721,6 +1721,104 @@ fn disk_share_budget_floors_caps_and_rounds() {
 }
 
 #[test]
+fn an_explicit_disk_share_keeps_the_floor_but_not_the_cap() {
+    const GIB: u64 = 1 << 30;
+    // 4TiB disk: 10% is 409.6GiB, nearest GiB 410GiB, past the default cap.
+    assert_eq!(
+        disk_share_budget_with(Some(4 * 1024 * GIB), Some(10)),
+        410 * GIB
+    );
+    // 200GiB disk: 2% is 4GiB, raised to the 5GiB floor.
+    assert_eq!(disk_share_budget_with(Some(200 * GIB), Some(2)), 5 * GIB);
+    // 200GiB disk: 20% is exactly 40GiB.
+    assert_eq!(disk_share_budget_with(Some(200 * GIB), Some(20)), 40 * GIB);
+    assert_eq!(disk_share_budget_with(None, Some(10)), 50 * GIB);
+    assert_eq!(disk_share_budget_with(Some(0), Some(10)), 50 * GIB);
+    assert_eq!(
+        disk_share_budget_with(Some(4 * 1024 * GIB), None),
+        disk_share_budget(Some(4 * 1024 * GIB))
+    );
+    // No overflow on an absurd volume.
+    assert!(disk_share_budget_with(Some(u64::MAX), Some(90)) > 100 * GIB);
+}
+
+#[test]
+fn a_disk_share_is_a_whole_percent_from_one_to_ninety() {
+    assert_eq!(parse_max_share("10", "KACHE_MAX_SHARE"), Some(10));
+    assert_eq!(parse_max_share(" 10% ", "KACHE_MAX_SHARE"), Some(10));
+    assert_eq!(parse_max_share("1", "KACHE_MAX_SHARE"), Some(1));
+    assert_eq!(parse_max_share("90%", "KACHE_MAX_SHARE"), Some(90));
+    for bad in ["0", "91", "100%", "12.5", "-3", "ten", ""] {
+        assert_eq!(parse_max_share(bad, "KACHE_MAX_SHARE"), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn describe_max_size_names_an_explicit_share_without_a_cap() {
+    const GIB: u64 = 1 << 30;
+    let disk = Some(4 * 1024 * GIB);
+    let derived = disk_share_budget_with(disk, Some(10));
+    assert_eq!(
+        describe_max_size_with(derived, disk, Some(10)),
+        "410.0 GiB (10% of 4.0 TiB, floor 5.0 GiB)"
+    );
+    assert_eq!(
+        describe_max_size_with(100 * GIB, disk, Some(10)),
+        ByteSize(100 * GIB).to_string()
+    );
+}
+
+#[test]
+fn load_reads_the_disk_share_and_an_explicit_size_still_wins() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "[cache]\nlocal_max_share = \"20%\"\n[cache.volumes]\n\"/mnt/biglake\" = \"/mnt/biglake/kache-store\"\n",
+    )
+    .unwrap();
+    let cache_dir = dir.path().join("store");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let _cfg = set_kache_config_for_test(&cfg_path);
+    let _cache = set_env_for_test("KACHE_CACHE_DIR", Some(cache_dir.as_os_str()));
+    let _max = set_env_for_test("KACHE_MAX_SIZE", None);
+    let _share = set_env_for_test("KACHE_MAX_SHARE", None);
+    let disk = kache_fs::volume::probe(&cache_dir).total_bytes;
+    let loaded = Config::load().unwrap();
+    assert_eq!(loaded.max_share, Some(20));
+    assert_eq!(loaded.max_size, disk_share_budget_with(disk, Some(20)));
+    let shard = loaded.for_volume_store(&loaded.volume_stores[0], |_| Some(200 << 30));
+    assert_eq!(
+        shard.max_size,
+        40 << 30,
+        "a shard takes the same share of its volume"
+    );
+
+    std::fs::write(&cfg_path, "[cache]\nlocal_max_share = 15\n").unwrap();
+    assert_eq!(
+        Config::load().unwrap().max_share,
+        Some(15),
+        "a bare number is a percent"
+    );
+    let _env = set_env_for_test("KACHE_MAX_SHARE", Some(std::ffi::OsStr::new("30")));
+    assert_eq!(
+        Config::load().unwrap().max_share,
+        Some(30),
+        "the environment wins"
+    );
+    let _explicit = set_env_for_test("KACHE_MAX_SIZE", Some(std::ffi::OsStr::new("2GiB")));
+    assert_eq!(Config::load().unwrap().max_size, 2 << 30);
+    drop(_explicit);
+    let _bad = set_env_for_test("KACHE_MAX_SHARE", Some(std::ffi::OsStr::new("150")));
+    assert_eq!(
+        Config::load().unwrap().max_share,
+        Some(15),
+        "an invalid share falls back to the file"
+    );
+}
+
+#[test]
 fn parse_local_max_size_rejects_none_without_unbounding() {
     assert_eq!(parse_local_max_size("none", "KACHE_MAX_SIZE"), None);
     assert_eq!(parse_local_max_size("None", "[cache] local_max_size"), None);
@@ -3450,6 +3548,7 @@ fn test_file_config_roundtrip() {
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,
+            local_max_share: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,
@@ -4127,6 +4226,7 @@ fn test_config_store_dir() {
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4232,6 +4332,7 @@ fn test_config_index_db_path() {
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4333,6 +4434,7 @@ fn test_config_event_log_path() {
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -4501,6 +4603,7 @@ fn test_config_socket_path() {
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
+        max_share: None,
         seed_new_targets: false,
         build_script_hermetic: false,
         build_script_image: None,
@@ -5344,6 +5447,7 @@ fn test_save_and_load_file_config() {
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,
+            local_max_share: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,

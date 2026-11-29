@@ -2453,6 +2453,26 @@ pub(crate) mod shim {
         )
     }
 
+    #[cfg(unix)]
+    fn clang_cl_aliases_clang_shim(
+        arg0: &str,
+        env: &super::InvocationEnv,
+        executable: Option<&Path>,
+    ) -> bool {
+        let target = env.resolve_program(Path::new(arg0)).and_then(|alias| {
+            let link = std::fs::read_link(&alias).ok()?;
+            Some(alias.parent()?.join(link))
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        let self_real = executable.and_then(|path| path.canonicalize().ok());
+        target.file_name() == Some("clang".as_ref())
+            && farm::resolves_to_kache(&target, self_real.as_deref(), &|path| {
+                path.canonicalize().ok()
+            })
+    }
+
     pub(crate) fn wrapper_args_for(
         argv: &[String],
         env: &super::InvocationEnv,
@@ -2464,6 +2484,15 @@ pub(crate) mod shim {
         }
         let launcher_driver = kache_shims::compiler_launcher_driver(arg0);
         let name = launcher_driver.or_else(|| super::command_basename(arg0))?;
+        // An alias to the clang shim selects the clang toolchain even when a
+        // separate clang-cl is on PATH. Resolve clang and keep the alias mode.
+        #[cfg(unix)]
+        let clang_cl_alias = name == "clang-cl"
+            && launcher_driver.is_none()
+            && clang_cl_aliases_clang_shim(arg0, env, executable);
+        #[cfg(not(unix))]
+        let clang_cl_alias = false;
+        let compiler_name = if clang_cl_alias { "clang" } else { name };
         let paths = env.var_os("PATH").unwrap_or_default();
         let paths = std::env::split_paths(&paths)
             .filter_map(|path| env.resolve(&path))
@@ -2474,7 +2503,7 @@ pub(crate) mod shim {
                 Err(error) => return Some(Err(error)),
             }
         } else {
-            resolve_real_compiler_on(name, &paths, executable)
+            resolve_real_compiler_on(compiler_name, &paths, executable)
         };
         let Some(real) = real else {
             let message = match launcher_driver {
@@ -2489,8 +2518,8 @@ pub(crate) mod shim {
                         .to_owned()
                 }
                 None => format!(
-                    "kache was invoked through a compiler shim named `{name}`, but no real `{name}` \
-                     was found on PATH behind it. Every `{name}` on PATH resolves to kache itself, \
+                    "kache was invoked through a compiler shim named `{name}`, but no real `{compiler_name}` \
+                     was found on PATH behind it. Every `{compiler_name}` on PATH resolves to kache itself, \
                      so there is nothing to run. Check that the real toolchain is still on PATH \
                      after the shim directory."
                 ),
@@ -2505,6 +2534,14 @@ pub(crate) mod shim {
         };
         let mut rewritten = Vec::with_capacity(argv.len());
         rewritten.push(real.to_string());
+        if clang_cl_alias
+            && !argv[1..]
+                .iter()
+                .take_while(|arg| arg.as_str() != "--")
+                .any(|arg| arg.starts_with("--driver-mode="))
+        {
+            rewritten.push("--driver-mode=cl".to_string());
+        }
         rewritten.extend_from_slice(&argv[1..]);
         Some(Ok(rewritten))
     }
@@ -2688,6 +2725,105 @@ mod shim_tests {
         }
         assert_eq!(real_tool_override("cc"), None);
         assert_eq!(real_tool_override("CARGO.EXE"), Some("KACHE_REAL_CARGO"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clang_cl_alias_to_clang_shim_keeps_cl_mode() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let farm = cwd.join("farm");
+        let tools = cwd.join("tools");
+        for dir in [&farm, &tools] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        kache_shims::farm::write_marker(&farm).unwrap();
+        let kache = cwd.join("kache");
+        kache_fs::testutil::write_executable(&kache, "#!/bin/sh\nexit 1\n");
+        let clang = tools.join("clang");
+        kache_fs::testutil::write_executable(&clang, "#!/bin/sh\nexit 0\n");
+        symlink(&kache, farm.join("clang")).unwrap();
+
+        let alias = cwd.join("clang-cl");
+        symlink("farm/clang", &alias).unwrap();
+        let env = super::InvocationEnv::from_parts(
+            [("PATH", ".:farm:tools")],
+            Some(cwd.clone()),
+            None,
+            cwd,
+        );
+        for name in [alias.to_str().unwrap(), "./clang-cl", "clang-cl"] {
+            let argv = [name.to_string(), "/c".to_string(), "unit.c".to_string()];
+            let got = wrapper_args_for(&argv, &env, Some(&kache))
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                got,
+                [clang.to_str().unwrap(), "--driver-mode=cl", "/c", "unit.c"]
+            );
+        }
+
+        for (args, expected) in [
+            (
+                vec!["--driver-mode=gcc", "-c", "unit.c"],
+                vec!["--driver-mode=gcc", "-c", "unit.c"],
+            ),
+            (
+                vec!["/c", "--", "--driver-mode=gcc"],
+                vec!["--driver-mode=cl", "/c", "--", "--driver-mode=gcc"],
+            ),
+        ] {
+            let argv = std::iter::once("clang-cl")
+                .chain(args)
+                .map(str::to_string)
+                .collect::<Vec<_>>();
+            let got = wrapper_args_for(&argv, &env, Some(&kache))
+                .unwrap()
+                .unwrap();
+            assert_eq!(got[0], clang.to_str().unwrap());
+            assert_eq!(&got[1..], expected);
+        }
+
+        let clang_cl = tools.join("clang-cl");
+        kache_fs::testutil::write_executable(&clang_cl, "#!/bin/sh\nexit 0\n");
+        let argv = [
+            "clang-cl".to_string(),
+            "/c".to_string(),
+            "unit.c".to_string(),
+        ];
+        let got = wrapper_args_for(&argv, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            got[0],
+            clang.to_str().unwrap(),
+            "follow the alias's toolchain"
+        );
+
+        let launcher = alias.with_file_name("kache-clang-cl");
+        symlink("farm/clang", &launcher).unwrap();
+        let launcher_args = [launcher.to_str().unwrap().to_string(), "/c".to_string()];
+        let got = wrapper_args_for(&launcher_args, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, [clang_cl.to_str().unwrap(), "/c"]);
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&clang, &alias).unwrap();
+        let got = wrapper_args_for(&argv, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(Path::new(&got[0]), alias);
+        assert_eq!(&got[1..], ["/c", "unit.c"]);
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&kache, &alias).unwrap();
+        let got = wrapper_args_for(&argv, &env, Some(&kache))
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, [clang_cl.to_str().unwrap(), "/c", "unit.c"]);
     }
 
     #[test]

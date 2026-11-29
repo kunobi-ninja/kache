@@ -1754,6 +1754,14 @@ fn a_disk_share_is_a_whole_percent_from_one_to_ninety() {
 }
 
 #[test]
+fn default_disk_share_note_names_the_cap_and_floor() {
+    assert_eq!(
+        disk_share_note(4 << 40),
+        "5% of 4.0 TiB, floor 5.0 GiB, cap 100.0 GiB"
+    );
+}
+
+#[test]
 fn describe_max_size_names_an_explicit_share_without_a_cap() {
     const GIB: u64 = 1 << 30;
     let disk = Some(4 * 1024 * GIB);

@@ -5794,17 +5794,23 @@ pub fn describe_max_size_with(
     }
 }
 
+/// `5% of 1.8 TiB, floor 5.0 GiB, cap 100.0 GiB`: how the disk-share default
+/// was derived for a volume of `total` bytes.
+pub fn disk_share_note(total: u64) -> String {
+    format!(
+        "{DISK_SHARE_PERCENT}% of {}, floor {}, cap {}",
+        ByteSize(total),
+        ByteSize(DISK_SHARE_FLOOR),
+        ByteSize(DISK_SHARE_CAP)
+    )
+}
+
 /// How the disk-share budget was derived for a volume of `total` bytes:
 /// `5% of 1.8 TiB, floor 5.0 GiB, cap 100.0 GiB` for the default share,
 /// `10% of 3.6 TiB, floor 5.0 GiB` for an explicit one, which has no cap.
 pub fn disk_share_note_with(total: u64, share: Option<u64>) -> String {
     match share {
-        None => format!(
-            "{DISK_SHARE_PERCENT}% of {}, floor {}, cap {}",
-            ByteSize(total),
-            ByteSize(DISK_SHARE_FLOOR),
-            ByteSize(DISK_SHARE_CAP)
-        ),
+        None => disk_share_note(total),
         Some(percent) => format!(
             "{percent}% of {}, floor {}",
             ByteSize(total),

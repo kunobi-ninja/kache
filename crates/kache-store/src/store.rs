@@ -2239,6 +2239,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // hash, recorded after the put by the rustc wrapper; a row without one
     // stands for every unit of its crate name.
     let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN unit_id TEXT NOT NULL DEFAULT ''");
+    // `<name>@<version>` of the registry package a Rust entry was compiled
+    // from, recorded with `unit_id`; NULL for anything else. Size-pressure
+    // eviction takes entries no tracked checkout's lockfile lists first.
+    let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN registry_package TEXT");
     // When the remote delivered this entry, in unix seconds; NULL for an
     // entry this machine built. Automatic eviction keeps recent imports
     // (kunobi-ninja/kache#1008, see [`IMPORT_PIN`]).
@@ -2368,11 +2372,12 @@ fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
 /// 15: `cc_preprocess_memos.shadowing`. An older release stamps 14 back, so
 ///    the open also checks for the column.
 /// 16: `cc_header_macros`, checked for the same reason.
+/// 17: `entries.registry_package`, for lockfile-aware eviction order.
 ///
 /// A release that finds a higher number leaves it (and skips the DDL): the
 /// stamp only ever goes up. Releases before this rule stamp their own number
 /// back, so a newer one runs its DDL once more after such an open.
-const INDEX_SCHEMA_GENERATION: i64 = 16;
+const INDEX_SCHEMA_GENERATION: i64 = 17;
 
 /// Raise the refcount of every blob `cache_key` maps to at least the
 /// references all mappings hold on it. Run before giving this key's
@@ -5415,16 +5420,51 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// `-C metadata` hash. Every cache key folds that hash in, so a store
     /// with no row for (crate name, unit) holds no key the unit can produce;
     /// the crate-presence probe behind deferred discovery reads it.
-    pub fn record_entry_unit(&self, cache_key: &str, unit: &str) -> Result<()> {
+    ///
+    /// `registry_package` is `<name>@<version>` when the unit was compiled
+    /// from a registry package, for [`Self::eviction_candidates_for`].
+    pub fn record_entry_unit(
+        &self,
+        cache_key: &str,
+        unit: &str,
+        registry_package: Option<&str>,
+    ) -> Result<()> {
         self.refuse_write("record a unit")?;
-        if unit.is_empty() {
+        if unit.is_empty() && registry_package.is_none() {
             return Ok(());
         }
         self.db.execute(
-            "UPDATE entries SET unit_id = ?2 WHERE cache_key = ?1",
-            params![cache_key, unit],
+            "UPDATE entries
+                SET unit_id = CASE WHEN ?2 = '' THEN unit_id ELSE ?2 END,
+                    registry_package = COALESCE(?3, registry_package)
+              WHERE cache_key = ?1",
+            params![cache_key, unit, registry_package],
         )?;
         Ok(())
+    }
+
+    /// Every `<name>@<version>` the `Cargo.lock` of a tracked checkout lists:
+    /// the registry packages a build here can still ask for. `None` when it
+    /// cannot be told, because no checkout is tracked or one whose workspace
+    /// still exists has no lockfile that reads; nothing is then outdated.
+    pub fn live_registry_packages(&self) -> Option<std::collections::HashSet<String>> {
+        let roots = self.tracked_target_roots(0).ok()?;
+        let mut live = std::collections::HashSet::new();
+        let mut lockfiles = std::collections::HashSet::new();
+        for root in &roots {
+            if !root.workspace_root.is_dir() {
+                continue;
+            }
+            let lockfile = root
+                .workspace_root
+                .ancestors()
+                .map(|dir| dir.join("Cargo.lock"))
+                .find(|path| path.is_file())?;
+            if lockfiles.insert(lockfile.clone()) {
+                live.extend(locked_packages(&std::fs::read_to_string(&lockfile).ok()?)?);
+            }
+        }
+        (!lockfiles.is_empty()).then_some(live)
     }
 
     /// Remember an incremental compilation directory seen by the wrapper.
@@ -5870,9 +5910,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     EXISTS(SELECT 1 FROM entry_blobs eb2
                             WHERE eb2.cache_key = entries.cache_key),
                     last_accessed >= datetime('now', ?1),
-                    COALESCE(imported_at >= unixepoch() - ?2, 0)
+                    COALESCE(imported_at >= unixepoch() - ?2, 0),
+                    registry_package
              FROM entries",
         )?;
+        let live = self.live_registry_packages();
         let rows = stmt
             .query_map(
                 params![
@@ -5904,6 +5946,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         reclaimable_bytes,
                         recently_accessed: row.get(9)?,
                         recently_imported: row.get(10)?,
+                        outdated: match (&live, row.get::<_, Option<String>>(11)?) {
+                            (Some(live), Some(package)) => !live.contains(&package),
+                            _ => false,
+                        },
                     })
                 },
             )?
@@ -7972,3 +8018,20 @@ mod tests;
 #[path = "store/compiler_gc.rs"]
 mod compiler_gc;
 pub use compiler_gc::CompilerEntries;
+
+/// Each `<name>@<version>` a `Cargo.lock` lists; `None` when it does not
+/// parse or lists nothing.
+fn locked_packages(lockfile: &str) -> Option<Vec<String>> {
+    let lock = lockfile.parse::<toml::Table>().ok()?;
+    let packages: Vec<String> = lock
+        .get("package")?
+        .as_array()?
+        .iter()
+        .filter_map(|package| {
+            let name = package.get("name")?.as_str()?;
+            let version = package.get("version")?.as_str()?;
+            Some(format!("{name}@{version}"))
+        })
+        .collect();
+    (!packages.is_empty()).then_some(packages)
+}

@@ -887,6 +887,92 @@ fn opening_a_current_index_does_not_need_the_write_lock() {
     open_index_db(&path).unwrap();
 }
 
+/// A workspace with a target kache tracks and a lockfile listing `packages`.
+fn tracked_checkout(store: &Store, root: &Path, name: &str, packages: &[(&str, &str)]) -> PathBuf {
+    let workspace = root.join(name);
+    let target = workspace.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55",
+    )
+    .unwrap();
+    std::fs::write(target.join(".rustc_info.json"), "{}").unwrap();
+    let lock: String = packages
+        .iter()
+        .map(|(name, version)| {
+            format!("[[package]]\nname = \"{name}\"\nversion = \"{version}\"\n\n")
+        })
+        .collect();
+    std::fs::write(workspace.join("Cargo.lock"), lock).unwrap();
+    store.remember_target_root(&target, &workspace).unwrap();
+    workspace
+}
+
+#[test]
+fn the_live_set_is_every_tracked_checkout_s_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    assert_eq!(store.live_registry_packages(), None, "nothing tracked");
+    tracked_checkout(&store, dir.path(), "main", &[("itoa", "1.0.11")]);
+    let branch = tracked_checkout(&store, dir.path(), "branch", &[("itoa", "1.0.10")]);
+    let live = store.live_registry_packages().unwrap();
+    assert!(live.contains("itoa@1.0.11") && live.contains("itoa@1.0.10"));
+    // A deleted worktree no longer counts.
+    std::fs::remove_dir_all(&branch).unwrap();
+    let live = store.live_registry_packages().unwrap();
+    assert!(live.contains("itoa@1.0.11") && !live.contains("itoa@1.0.10"));
+    // A checkout whose lockfile cannot be read makes the set unknown.
+    let broken = tracked_checkout(&store, dir.path(), "broken", &[("serde", "1.0.0")]);
+    std::fs::write(broken.join("Cargo.lock"), "not [ toml").unwrap();
+    assert_eq!(store.live_registry_packages(), None);
+}
+
+#[test]
+fn an_entry_no_lockfile_lists_is_an_outdated_eviction_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(&dir.path().join("cache"))).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, committed) VALUES
+                ('old', 'itoa', 1), ('new', 'itoa', 1), ('local', 'app', 1);",
+        )
+        .unwrap();
+    store
+        .record_entry_unit("old", "u1", Some("itoa@1.0.10"))
+        .unwrap();
+    store
+        .record_entry_unit("new", "u2", Some("itoa@1.0.11"))
+        .unwrap();
+    store.record_entry_unit("local", "u3", None).unwrap();
+    let outdated = |store: &Store| -> Vec<String> {
+        let mut keys: Vec<String> = store
+            .eviction_candidates()
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.outdated)
+            .map(|entry| entry.key)
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert!(
+        outdated(&store).is_empty(),
+        "unknown live set judges nothing"
+    );
+    tracked_checkout(
+        &store,
+        dir.path(),
+        "main",
+        &[("itoa", "1.0.11"), ("app", "0.1.0")],
+    );
+    assert_eq!(outdated(&store), vec!["old"]);
+    // Recording the unit again without a package keeps the package.
+    store.record_entry_unit("old", "u1", None).unwrap();
+    assert_eq!(outdated(&store), vec!["old"]);
+}
+
 /// A put never learns its unit; the wrapper records it afterwards, and
 /// an empty unit leaves the row alone.
 #[test]
@@ -897,8 +983,8 @@ fn record_entry_unit_updates_only_that_entry() {
         .db
         .execute_batch("INSERT INTO entries (cache_key, crate_name) VALUES ('a', 'x'), ('b', 'x');")
         .unwrap();
-    store.record_entry_unit("a", "unit-a").unwrap();
-    store.record_entry_unit("b", "").unwrap();
+    store.record_entry_unit("a", "unit-a", None).unwrap();
+    store.record_entry_unit("b", "", None).unwrap();
     let units: Vec<(String, String)> = store
         .db
         .prepare("SELECT cache_key, unit_id FROM entries ORDER BY cache_key")
@@ -6253,6 +6339,7 @@ fn tombstones_are_pruned_by_age_and_re_eviction_resets_the_record() {
         reclaimable_bytes: None,
         recently_accessed: false,
         recently_imported: false,
+        outdated: false,
     };
     store.record_tombstone(&features, "size-pressure", Some(("value-density", false)));
     assert_eq!(
@@ -12085,6 +12172,7 @@ fn shadow_only_victims_skip_what_the_sweep_protects() {
         reclaimable_bytes: Some(1),
         recently_accessed: key == "recent",
         recently_imported: key == "imported",
+        outdated: false,
     };
     let all: Vec<_> = ["evicted", "durable", "held", "recent", "imported", "plain"]
         .into_iter()
@@ -16237,7 +16325,7 @@ fn read_only_store_serves_hits_and_writes_nothing() {
         "rebuild_index_from_store must be refused on a read-only store"
     );
     assert!(
-        ro.record_entry_unit("rokey1", "unit").is_err(),
+        ro.record_entry_unit("rokey1", "unit", None).is_err(),
         "record_entry_unit must be refused on a read-only store"
     );
     assert!(

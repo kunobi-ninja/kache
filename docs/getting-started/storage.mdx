@@ -55,6 +55,16 @@ A share from 1% to 90% replaces the default 5% and drops the 100 GiB cap, so
 still wins when both are set, and `KACHE_MAX_SHARE` overrides the file.
 `kache stats` and `kache gc` show how the budget was derived.
 
+When the store is over its budget, GC first evicts entries built from a
+registry package version that no tracked checkout's `Cargo.lock` lists, such
+as the old version of a dependency you updated. Every checkout Kache has seen
+a build in, or found through Git, counts, so a branch kept in its own worktree
+keeps its versions. Then it evicts stale, rarely hit entries that free the
+most space. Below the budget nothing is evicted, and entries stored by an
+earlier release, imported from a remote, or built from path and git packages
+are ranked as before. If a tracked checkout's lockfile cannot be read, no
+version counts as outdated.
+
 GC compares the limit with eligible registered blob bytes. Blobs retained by
 targets can keep the reported cache above its budget because evicting their
 entries would not release the disk space. `kache stats` reports that split in

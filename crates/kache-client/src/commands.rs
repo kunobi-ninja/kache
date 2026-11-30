@@ -170,6 +170,12 @@ enum Commands {
         /// With --shims, replace existing entries instead of refusing
         #[arg(long, requires = "shims")]
         force: bool,
+
+        /// EXPERIMENTAL: also link a `go` shim that schedules Go builds and
+        /// tests through kache's machine-wide pool (scheduling only; it may
+        /// change)
+        #[arg(long, conflicts_with = "no_shell")]
+        go_shim: bool,
     },
 
     /// Diagnose setup issues and verify cache integrity

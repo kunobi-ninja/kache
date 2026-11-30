@@ -10903,18 +10903,153 @@ fn doctor_lists_volume_stores_under_storage_and_only_live_daemon_labels() {
 #[test]
 fn init_preview_ends_with_the_flags_given_or_nothing_to_change() {
     assert_eq!(
-        preview_end(true, false, false, false),
+        preview_end(true, false, false, false, false),
         "Preview only. Run kache init to apply."
     );
     assert_eq!(
-        preview_end(true, true, true, true),
+        preview_end(true, true, true, true, false),
         "Preview only. Run kache init --no-service --no-shell --yes to apply."
     );
     assert_eq!(
-        preview_end(true, false, true, false),
+        preview_end(true, false, true, false, false),
         "Preview only. Run kache init --no-shell to apply."
     );
-    assert_eq!(preview_end(false, true, false, false), "Nothing to change.");
+    assert_eq!(
+        preview_end(true, false, false, false, true),
+        "Preview only. Run kache init --go-shim to apply."
+    );
+    assert_eq!(
+        preview_end(false, true, false, false, false),
+        "Nothing to change."
+    );
+}
+
+#[test]
+fn init_command_keeps_the_go_shim_flag() {
+    assert_eq!(
+        init_command(false, false, true, true),
+        "kache init --yes --go-shim"
+    );
+    assert_eq!(init_command(false, false, false, false), "kache init");
+}
+
+#[cfg(unix)]
+#[test]
+fn go_shim_choice_defaults_to_no() {
+    use GoShimChoice::*;
+    assert_eq!(go_shim_choice(true, true, false, true, true), Linked);
+    assert_eq!(go_shim_choice(true, false, false, false, false), NoGo);
+    assert_eq!(go_shim_choice(false, false, false, false, false), Unoffered);
+    assert_eq!(go_shim_choice(false, true, true, false, false), Unoffered);
+    assert_eq!(go_shim_choice(true, true, true, true, false), Link);
+    assert_eq!(go_shim_choice(false, true, false, true, false), Default);
+    assert_eq!(go_shim_choice(false, false, true, true, false), Default);
+    assert_eq!(go_shim_choice(false, false, false, true, false), Ask);
+}
+
+#[cfg(unix)]
+#[test]
+fn go_shim_summaries_say_experimental() {
+    use GoShimChoice::*;
+    assert_eq!(
+        go_shim_summary(Link, true),
+        Some("  ✓ go shim (EXPERIMENTAL): linked")
+    );
+    assert_eq!(
+        go_shim_summary(Linked, false),
+        Some("  ✓ go shim (EXPERIMENTAL): linked")
+    );
+    assert_eq!(
+        go_shim_summary(NoGo, false),
+        Some("  • go shim (EXPERIMENTAL): skipped (no go on PATH)")
+    );
+    assert_eq!(
+        go_shim_summary(Ask, false),
+        Some("  • go shim (EXPERIMENTAL): not linked (pass --go-shim to link it)")
+    );
+    assert_eq!(go_shim_summary(Unoffered, false), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_shims_name_go_as_go() {
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        stale_shims_detail(&names(&["gcc-13", "g++-13"]), "~/s"),
+        "no real compiler on PATH behind gcc-13, g++-13 in ~/s"
+    );
+    assert_eq!(
+        stale_shims_detail(&names(&["go"]), "~/s"),
+        "no real go on PATH behind go in ~/s"
+    );
+    assert_eq!(
+        stale_shims_detail(&names(&["gcc-13", "go"]), "~/s"),
+        "no real compiler on PATH behind gcc-13; no real go on PATH behind go in ~/s"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_flag_or_a_yes_to_the_offer_links_go() {
+    use GoShimChoice::*;
+    let never = || -> Result<bool> { panic!("asked") };
+    assert!(go_shim_links(Link, false, never).unwrap());
+    for choice in [Linked, NoGo, Default, Unoffered] {
+        assert!(!go_shim_links(choice, true, never).unwrap(), "{choice:?}");
+    }
+    assert!(!go_shim_links(Ask, false, never).unwrap());
+    assert!(go_shim_links(Ask, true, || Ok(true)).unwrap());
+    assert!(!go_shim_links(Ask, true, || Ok(false)).unwrap());
+    assert!(go_shim_links(Ask, true, || anyhow::bail!("no answer")).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_ready_plan_gains_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let farm = dir.path().join("farm");
+    install_shims_named(&farm, false, &[]).unwrap();
+    assert!(shim_dir_is_ready(&farm, &[]));
+    let ready = |extra: Vec<String>| CompilerPlan::Ready {
+        shell: crate::init_shell::Shell::Zsh,
+        shim_dir: farm.clone(),
+        edits: Vec::new(),
+        extra,
+        shims_ready: true,
+    };
+    let fields = |plan: CompilerPlan| match plan {
+        CompilerPlan::Ready {
+            extra, shims_ready, ..
+        } => (extra, shims_ready),
+        _ => panic!("not a ready plan"),
+    };
+    assert_eq!(
+        fields(plan_with_go(ready(Vec::new()), true)),
+        (vec!["go".to_string()], false)
+    );
+    assert_eq!(
+        fields(plan_with_go(ready(Vec::new()), false)),
+        (Vec::new(), true)
+    );
+    assert_eq!(
+        fields(plan_with_go(ready(vec!["go".to_string()]), true)).0,
+        vec!["go".to_string()]
+    );
+    assert!(matches!(
+        plan_with_go(CompilerPlan::NoHome, true),
+        CompilerPlan::NoHome
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn shim_names_accept_go() {
+    assert!(
+        shim_names(&["go".into()])
+            .unwrap()
+            .contains(&"go".to_string())
+    );
+    assert!(shim_names(&["not-a-compiler".into()]).is_err());
 }
 
 #[test]

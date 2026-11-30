@@ -8244,18 +8244,17 @@ pub fn doctor(
         detail: doc_class.to_string(),
         fix: rustdoc_doctor_fix(doc_pass),
     });
+    let shim_env = crate::invocation::InvocationEnv::capture();
     checks.extend(
-        crate::shim_diagnostics::inspect(
-            &crate::invocation::InvocationEnv::capture(),
-            rustdoc_path_ok,
-        )
-        .into_iter()
-        .map(|check| Check {
-            label: check.label,
-            pass: check.pass,
-            detail: check.detail,
-            fix: check.fix,
-        }),
+        crate::shim_diagnostics::inspect(&shim_env, rustdoc_path_ok)
+            .into_iter()
+            .chain(crate::shim_diagnostics::go_shim_absent_row(&shim_env))
+            .map(|check| Check {
+                label: check.label,
+                pass: check.pass,
+                detail: check.detail,
+                fix: check.fix,
+            }),
     );
 
     // 3a. The kache config file. One that does not parse is ignored
@@ -11156,12 +11155,13 @@ fn edit_action(changes_a_file: bool, extra_change: bool) -> &'static str {
 
 /// `kache init` with the flags that change what it sets up, for the line
 /// that ends a preview.
-fn init_command(no_service: bool, no_shell: bool, yes: bool) -> String {
+fn init_command(no_service: bool, no_shell: bool, yes: bool, go_shim: bool) -> String {
     let mut argv = vec!["kache", "init"];
     for (set, flag) in [
         (no_service, "--no-service"),
         (no_shell, "--no-shell"),
         (yes, "--yes"),
+        (go_shim, "--go-shim"),
     ] {
         if set {
             argv.push(flag);
@@ -11399,7 +11399,7 @@ fn enable_target_recovery(text: &str) -> Option<String> {
     (parsed.get("cache")?.get("auto_recover_targets")?.as_bool() == Some(true)).then_some(updated)
 }
 
-pub fn init(yes: bool, no_service: bool, no_shell: bool, check: bool) -> Result<()> {
+pub fn init(yes: bool, no_service: bool, no_shell: bool, check: bool, go_shim: bool) -> Result<()> {
     println!("{}\n", term::heading("kache · setup"));
 
     let cargo_path = cargo_config_target_path();
@@ -11425,7 +11425,18 @@ pub fn init(yes: bool, no_service: bool, no_shell: bool, check: bool) -> Result<
             .collect::<Vec<_>>()
     };
     #[cfg(unix)]
-    let compiler = plan_compiler_setup(no_shell)?;
+    let (compiler, go_choice, link_go) = {
+        let plan = plan_compiler_setup(no_shell)?;
+        let choice = go_shim_choice_for(&plan, go_shim, yes, check);
+        let ready = matches!(plan, CompilerPlan::Ready { .. });
+        let link_go = go_shim_links(choice, ready, || {
+            println!("{GO_SHIM_OFFER}");
+            println!("{GO_SHIM_NOTE}");
+            prompt_yes_no("Link the go shim (EXPERIMENTAL)?", false, false)
+        })?;
+        let keep_go = link_go || choice == GoShimChoice::Linked;
+        (plan_with_go(plan, keep_go), choice, link_go)
+    };
     #[cfg(unix)]
     let tests = plan_test_runner(no_shell)?;
     #[cfg(unix)]
@@ -11443,7 +11454,7 @@ pub fn init(yes: bool, no_service: bool, no_shell: bool, check: bool) -> Result<
     );
     #[cfg(not(unix))]
     let shell_facts = {
-        let _ = (no_shell, wrapper_coming, existing_paths);
+        let _ = (no_shell, wrapper_coming, existing_paths, go_shim);
         (None, Vec::new(), None, None, Vec::new())
     };
     let (shell, shell_changes, rustdoc, test_runner, test_changes) = shell_facts;
@@ -11611,7 +11622,8 @@ pub fn init(yes: bool, no_service: bool, no_shell: bool, check: bool) -> Result<
     let (shell_pending, rustdoc_done) = {
         let (shims_coming, wrapper_coming) =
             rustdoc_assumes(check, compiler.installs_shims(), wrapper_coming);
-        let pending = init_compiler_setup(compiler, check, &mut created)?;
+        let pending =
+            init_compiler_setup(compiler, check, go_choice, link_go && !check, &mut created)?;
         let rustdoc = if no_shell {
             None
         } else {
@@ -11687,7 +11699,10 @@ pub fn init(yes: bool, no_service: bool, no_shell: bool, check: bool) -> Result<
     // manual start if we just installed it.
     if check {
         println!("  Background cache: would check and start if needed.");
-        println!("\n  {}\n", preview_end(changes, no_service, no_shell, yes));
+        println!(
+            "\n  {}\n",
+            preview_end(changes, no_service, no_shell, yes, go_shim)
+        );
         if crate::machine::is_json() {
             crate::machine::emit(
                 "init",
@@ -11822,11 +11837,17 @@ fn login_service_configured(already_installed: bool, installed_now: bool) -> boo
 
 /// The line that ends `init --check`: the command that applies the preview,
 /// with the flags given, or that there is nothing to apply.
-fn preview_end(changes: bool, no_service: bool, no_shell: bool, yes: bool) -> String {
+fn preview_end(
+    changes: bool,
+    no_service: bool,
+    no_shell: bool,
+    yes: bool,
+    go_shim: bool,
+) -> String {
     if changes {
         format!(
             "Preview only. Run {} to apply.",
-            init_command(no_service, no_shell, yes)
+            init_command(no_service, no_shell, yes, go_shim)
         )
     } else {
         "Nothing to change.".to_string()
@@ -11925,6 +11946,149 @@ impl CompilerPlan {
     }
 }
 
+/// The opt-in go shim, as init decides it.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoShimChoice {
+    /// A kache go link is already in the shim directory, and a real go is on PATH.
+    Linked,
+    /// `--go-shim`, but no real go on PATH.
+    NoGo,
+    /// `--go-shim`.
+    Link,
+    /// Interactive run without the flag: offer it, default no.
+    Ask,
+    /// `--yes`, `--check` or a stdin that is not a terminal, without the
+    /// flag: leave it out.
+    Default,
+    /// No real go on PATH and no `--go-shim`: init says nothing about go.
+    Unoffered,
+}
+
+/// Pure. `--yes` never links go: it only accepts defaults, and the default is no.
+#[cfg(unix)]
+fn go_shim_choice(flag: bool, yes: bool, check: bool, real_go: bool, linked: bool) -> GoShimChoice {
+    if linked {
+        GoShimChoice::Linked
+    } else if !real_go && flag {
+        GoShimChoice::NoGo
+    } else if !real_go {
+        GoShimChoice::Unoffered
+    } else if flag {
+        GoShimChoice::Link
+    } else if yes || check {
+        GoShimChoice::Default
+    } else {
+        GoShimChoice::Ask
+    }
+}
+
+/// Whether this run links go: `--go-shim` does, and an interactive run with a
+/// ready plan asks through `ask`. Pure but for `ask`.
+#[cfg(unix)]
+fn go_shim_links(
+    choice: GoShimChoice,
+    ready: bool,
+    ask: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    match choice {
+        GoShimChoice::Link => Ok(true),
+        GoShimChoice::Ask if ready => ask(),
+        _ => Ok(false),
+    }
+}
+
+/// The summary line for the go shim; none when go was neither asked for nor
+/// on PATH.
+#[cfg(unix)]
+fn go_shim_summary(choice: GoShimChoice, linked_now: bool) -> Option<&'static str> {
+    match choice {
+        _ if linked_now => Some("  ✓ go shim (EXPERIMENTAL): linked"),
+        GoShimChoice::Linked => Some("  ✓ go shim (EXPERIMENTAL): linked"),
+        GoShimChoice::NoGo => Some(GO_SHIM_SKIPPED),
+        GoShimChoice::Unoffered => None,
+        _ => Some("  • go shim (EXPERIMENTAL): not linked (pass --go-shim to link it)"),
+    }
+}
+
+#[cfg(unix)]
+const GO_SHIM_SKIPPED: &str = "  • go shim (EXPERIMENTAL): skipped (no go on PATH)";
+
+/// Printed instead of the go shim summary when `--go-shim` was passed but
+/// init sets up no shell, so it links no shims.
+#[cfg(unix)]
+fn print_go_shim_manual_hint(go: GoShimChoice) {
+    if matches!(go, GoShimChoice::Link | GoShimChoice::NoGo) {
+        println!("    To link the go shim (EXPERIMENTAL), use kache init --shims --go-shim.");
+    }
+}
+
+#[cfg(unix)]
+const GO_SHIM_OFFER: &str =
+    "  go shim (EXPERIMENTAL): go build and go test wait for the slots other builds use";
+#[cfg(unix)]
+const GO_SHIM_NOTE: &str = "    Go support is scheduling only and may change.";
+
+/// What `kache init --shims --go-shim` adds to the link names: `go` when a
+/// real go is on `path`, else the summary line that says it was skipped.
+#[cfg(unix)]
+pub(crate) fn go_shim_names(path: &std::ffi::OsStr) -> Result<Vec<String>, &'static str> {
+    if crate::compiler::shim::real_compiler_on(path, "go") {
+        Ok(vec!["go".to_string()])
+    } else {
+        Err(GO_SHIM_SKIPPED)
+    }
+}
+
+/// The choice for this run, from the flag and what is on disk.
+#[cfg(unix)]
+fn go_shim_choice_for(plan: &CompilerPlan, flag: bool, yes: bool, check: bool) -> GoShimChoice {
+    // A piped run has no one to ask, and an extra prompt would shift the
+    // answers a script feeds to the prompts that follow.
+    let yes = yes || !std::io::stdin().is_terminal();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let real_go = crate::compiler::shim::real_compiler_on(&path, "go");
+    let linked = match plan {
+        CompilerPlan::Ready { shim_dir, .. } => {
+            let target = shim_target().ok().map(|target| target.path);
+            kache_shims::farm::resolves_to_kache(&shim_dir.join("go"), target.as_deref(), &|p| {
+                p.canonicalize().ok()
+            })
+        }
+        _ => false,
+    };
+    // A link with no go behind it is pruned by the install, so it is not "linked".
+    go_shim_choice(flag, yes, check, real_go, linked && real_go)
+}
+
+/// The plan with `go` among the extra shim names when `link_go`. Only a
+/// `Ready` plan links anything.
+#[cfg(unix)]
+fn plan_with_go(plan: CompilerPlan, link_go: bool) -> CompilerPlan {
+    match plan {
+        CompilerPlan::Ready {
+            shell,
+            shim_dir,
+            edits,
+            mut extra,
+            shims_ready: _,
+        } if link_go => {
+            if !extra.iter().any(|name| name == "go") {
+                extra.push("go".to_string());
+            }
+            let shims_ready = shim_dir_is_ready(&shim_dir, &extra);
+            CompilerPlan::Ready {
+                shell,
+                shim_dir,
+                edits,
+                extra,
+                shims_ready,
+            }
+        }
+        other => other,
+    }
+}
+
 #[cfg(unix)]
 fn plan_compiler_setup(no_shell: bool) -> Result<CompilerPlan> {
     use crate::init_shell::Edit;
@@ -11964,6 +12128,8 @@ fn plan_compiler_setup(no_shell: bool) -> Result<CompilerPlan> {
 fn init_compiler_setup(
     plan: CompilerPlan,
     check: bool,
+    go: GoShimChoice,
+    linked_now: bool,
     created: &mut Vec<std::path::PathBuf>,
 ) -> Result<bool> {
     let (shell, shim_dir, edits, extra, shims_ready) = match plan {
@@ -11973,6 +12139,7 @@ fn init_compiler_setup(
         }
         CompilerPlan::NoHome => {
             println!("  • Cargo target protection and C/C++ caching: skipped (no home directory)");
+            print_go_shim_manual_hint(go);
             return Ok(false);
         }
         CompilerPlan::Unsupported(shim_dir) => {
@@ -11983,6 +12150,7 @@ fn init_compiler_setup(
                 "    Use kache init --shims, then add {} to your shell's PATH.",
                 shim_dir.display()
             );
+            print_go_shim_manual_hint(go);
             return Ok(false);
         }
         CompilerPlan::Manual(error) => {
@@ -11991,6 +12159,7 @@ fn init_compiler_setup(
             );
             println!("    {error}");
             println!("    No shell files were changed.");
+            print_go_shim_manual_hint(go);
             return Ok(false);
         }
         CompilerPlan::Ready {
@@ -12012,6 +12181,11 @@ fn init_compiler_setup(
         }
         if check {
             println!("    Would install Cargo and compiler links and save the shell setup.");
+            if go == GoShimChoice::Link {
+                println!("{GO_SHIM_OFFER}");
+                println!("{GO_SHIM_NOTE}");
+                println!("    Would link the go shim (EXPERIMENTAL).");
+            }
             return Ok(false);
         }
         if !shims_ready {
@@ -12025,11 +12199,18 @@ fn init_compiler_setup(
         apply_shell_edits(&edits, created)?;
     }
     crate::shim_diagnostics::validate_init(&shim_dir)?;
-    if crate::compiler::shim::live_shim_status().is_active() {
+    let active = crate::compiler::shim::live_shim_status().is_active();
+    if active {
         println!("  ✓ Cargo target protection and C/C++ caching: active");
-        Ok(false)
     } else {
         println!("  ✓ Cargo target protection and C/C++ caching: configured for new terminals");
+    }
+    if let Some(line) = go_shim_summary(go, linked_now) {
+        println!("{line}");
+    }
+    if active {
+        Ok(false)
+    } else {
         println!("    For this terminal, run:");
         println!("    {}", shell.command(&shim_dir)?);
         Ok(true)
@@ -12412,13 +12593,26 @@ fn stale_shims_check(dir: &std::path::Path, path: &std::ffi::OsStr) -> Option<Ch
     (!stale.is_empty()).then(|| Check {
         label: "Stale shims",
         pass: false,
-        detail: format!(
-            "no real compiler on PATH behind {} in {}",
-            stale.join(", "),
-            term::home_path(dir)
-        ),
+        detail: stale_shims_detail(&stale, &term::home_path(dir)),
         fix: Some("kache init --shims".into()),
     })
+}
+
+/// What the stale-shims row says: the compilers together, and each optional
+/// tool shim, such as `go`, by its own name.
+#[cfg(unix)]
+fn stale_shims_detail(stale: &[String], dir: &str) -> String {
+    let (tools, compilers): (Vec<&str>, Vec<&str>) = stale
+        .iter()
+        .map(String::as_str)
+        .partition(|name| kache_shims::is_optional_tool_shim(name));
+    let compilers = (!compilers.is_empty())
+        .then(|| format!("no real compiler on PATH behind {}", compilers.join(", ")));
+    let tools = tools
+        .into_iter()
+        .map(|tool| format!("no real {tool} on PATH behind {tool}"));
+    let parts = compilers.into_iter().chain(tools).collect::<Vec<_>>();
+    format!("{} in {dir}", parts.join("; "))
 }
 
 /// A shim stays while kache links its name or a real compiler of that name
@@ -12435,7 +12629,9 @@ fn shim_names(extra_names: &[String]) -> Result<Vec<String>> {
         .map(|s| (*s).to_string())
         .collect();
     for extra in extra_names {
-        if !crate::compiler::shim::invoked_as_compiler(extra) {
+        if kache_shims::tool_shim(extra).is_none()
+            && !crate::compiler::shim::invoked_as_compiler(extra)
+        {
             anyhow::bail!("`{extra}` is not a compiler name kache can wrap");
         }
         if !names.iter().any(|n| n == extra) {

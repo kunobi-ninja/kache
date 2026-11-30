@@ -96,15 +96,97 @@ fn inspect_for(
             }),
         });
     }
+    diagnostics.extend(go_shim_check(env, executable));
     diagnostics
+}
+
+/// The doctor label for the opt-in go shim.
+pub(crate) const GO_SHIM_DOCTOR_LABEL: &str = "Go shim (experimental)";
+
+/// `None` unless a kache `go` shim is on PATH; else whether the real go
+/// behind it answers `go version`.
+fn go_shim_check(env: &InvocationEnv, executable: Option<&Path>) -> Option<Diagnostic> {
+    if !shim_on_path("go", env, executable) {
+        return None;
+    }
+    let result = match shim::real_tool_for("go", env, executable) {
+        Ok(None) => Err("no real go found behind the shim".to_string()),
+        Ok(Some(program)) => env
+            .command(&program)
+            .map_err(|error| error.to_string())
+            .and_then(|mut command| {
+                // Like the Rust probes, this runs in the user's directory, so a
+                // per-directory version manager picks the same go. With
+                // GOTOOLCHAIN=local, `go version` answers even under a go.mod
+                // that asks for a newer go, and never fetches a toolchain.
+                command.arg("version").env("GOTOOLCHAIN", "local");
+                run_probe(&mut command, "go", env.temp_dir(), PROBE_TIMEOUT)
+            })
+            .map(|()| program.clone())
+            .map_err(|reason| format!("{}: {reason}", program.display())),
+        Err(error) => Err(error),
+    };
+    let (pass, detail) = match result {
+        Ok(program) => (true, format!("{} version succeeded", program.display())),
+        Err(error) => (false, error),
+    };
+    Some(Diagnostic {
+        label: GO_SHIM_DOCTOR_LABEL,
+        pass,
+        detail,
+        fix: (!pass).then(|| {
+            "Install Go or set KACHE_REAL_GO to the real go executable. Then rerun kache doctor."
+                .to_string()
+        }),
+    })
+}
+
+/// The passing row `kache doctor` shows when no go shim is on PATH. Not part
+/// of `inspect`, so init's validation never sees it.
+pub(crate) fn go_shim_absent_row(env: &InvocationEnv) -> Option<Diagnostic> {
+    let executable = crate::platform::frontend_executable().ok();
+    go_shim_absent_row_for(env, executable.as_deref())
+}
+
+fn go_shim_absent_row_for(env: &InvocationEnv, executable: Option<&Path>) -> Option<Diagnostic> {
+    (!shim_on_path("go", env, executable)).then(|| Diagnostic {
+        label: GO_SHIM_DOCTOR_LABEL,
+        pass: true,
+        detail: "not installed".to_string(),
+        fix: None,
+    })
 }
 
 #[cfg(unix)]
 pub(crate) fn validate_init(shims: &Path) -> anyhow::Result<()> {
     let env = projected_env(&InvocationEnv::capture(), shims)?;
-    let failures = inspect(&env, false)
+    match init_failure(inspect(&env, false)) {
+        Some(message) => Err(anyhow::anyhow!(message)),
+        None => Ok(()),
+    }
+}
+
+/// What init reports for the failed rows of `checks`, if any. The header
+/// names Rust while only Rust rows fail, as it did before the go shim.
+#[cfg(any(test, unix))]
+fn init_failure(checks: Vec<Diagnostic>) -> Option<String> {
+    let failures = checks
         .into_iter()
         .filter(|check| !check.pass)
+        .collect::<Vec<_>>();
+    if failures.is_empty() {
+        return None;
+    }
+    let header = if failures
+        .iter()
+        .any(|check| check.label == GO_SHIM_DOCTOR_LABEL)
+    {
+        "Shim setup needs attention:"
+    } else {
+        "Rust shim setup needs attention:"
+    };
+    let lines = failures
+        .into_iter()
         .map(|check| {
             format!(
                 "{}: {}. {}",
@@ -114,12 +196,7 @@ pub(crate) fn validate_init(shims: &Path) -> anyhow::Result<()> {
             )
         })
         .collect::<Vec<_>>();
-    anyhow::ensure!(
-        failures.is_empty(),
-        "Rust shim setup needs attention:\n{}",
-        failures.join("\n")
-    );
-    Ok(())
+    Some(format!("{header}\n{}", lines.join("\n")))
 }
 
 fn run_probe(
@@ -517,6 +594,128 @@ mod tests {
         assert_eq!(checks[0].label, "rustdoc shim chain");
         assert!(!checks[0].pass);
         assert!(checks[0].detail.contains("absent-rustdoc"));
+    }
+
+    #[test]
+    fn doctor_reports_a_missing_go_shim_without_a_warning() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let env = InvocationEnv::from_parts(
+            [("PATH", std::ffi::OsString::new())],
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        assert!(
+            inspect_for(&env, false, None)
+                .iter()
+                .all(|check| check.label != GO_SHIM_DOCTOR_LABEL)
+        );
+        let row = go_shim_absent_row_for(&env, None).unwrap();
+        assert_eq!(row.label, "Go shim (experimental)");
+        assert!(row.pass && row.fix.is_none());
+        assert_eq!(row.detail, "not installed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_go_shim_has_no_absent_row_and_a_broken_one_names_kache_real_go() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let shims = root.join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        kache_shims::farm::write_marker(&shims).unwrap();
+        std::fs::write(shims.join("go"), "shim").unwrap();
+        let broken = root.join("broken-go");
+        kache_fs::testutil::write_executable(&broken, "#!/bin/sh\nexit 1\n");
+        let env = InvocationEnv::from_parts(
+            [
+                ("PATH", std::env::join_paths([&shims]).unwrap()),
+                ("KACHE_REAL_GO", broken.into_os_string()),
+            ],
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        assert!(go_shim_absent_row_for(&env, None).is_none());
+        let checks = inspect_for(&env, false, None);
+        let go = checks
+            .iter()
+            .find(|check| check.label == GO_SHIM_DOCTOR_LABEL)
+            .unwrap();
+        assert!(!go.pass, "{}", go.detail);
+        assert!(go.fix.as_deref().unwrap().contains("KACHE_REAL_GO"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_go_probe_runs_in_the_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let (shims, work, temp) = (root.join("shims"), root.join("work"), root.join("temp"));
+        for dir in [&shims, &work, &temp] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        kache_shims::farm::write_marker(&shims).unwrap();
+        std::fs::write(shims.join("go"), "shim").unwrap();
+        // A per-directory version manager answers only in the project.
+        let go = root.join("managed-go");
+        kache_fs::testutil::write_executable(
+            &go,
+            format!(
+                "#!/bin/sh\n[ \"$(pwd -P)\" = '{}' ] || exit 1\necho 'go version go1.99.0 fake/arch'\n",
+                work.display()
+            ),
+        );
+        let env = InvocationEnv::from_parts(
+            [
+                ("PATH", std::env::join_paths([&shims]).unwrap()),
+                ("KACHE_REAL_GO", go.clone().into_os_string()),
+            ],
+            Some(work),
+            None,
+            temp,
+        );
+        let checks = inspect_for(&env, false, None);
+        let row = checks
+            .iter()
+            .find(|check| check.label == GO_SHIM_DOCTOR_LABEL)
+            .unwrap();
+        assert!(row.pass, "{}", row.detail);
+        assert_eq!(row.detail, format!("{} version succeeded", go.display()));
+    }
+
+    #[test]
+    fn init_names_rust_unless_a_go_row_fails() {
+        let row = |label: &'static str, pass: bool| Diagnostic {
+            label,
+            pass,
+            detail: "d".to_string(),
+            fix: Some("f".to_string()),
+        };
+        assert_eq!(
+            init_failure(vec![
+                row("Cargo shim chain", true),
+                row(GO_SHIM_DOCTOR_LABEL, true)
+            ]),
+            None
+        );
+        assert_eq!(
+            init_failure(vec![
+                row("Cargo shim chain", false),
+                row(GO_SHIM_DOCTOR_LABEL, true)
+            ])
+            .unwrap(),
+            "Rust shim setup needs attention:\nCargo shim chain: d. f"
+        );
+        assert_eq!(
+            init_failure(vec![
+                row("Cargo shim chain", false),
+                row(GO_SHIM_DOCTOR_LABEL, false)
+            ])
+            .unwrap(),
+            "Shim setup needs attention:\nCargo shim chain: d. f\nGo shim (experimental): d. f"
+        );
     }
 
     #[test]

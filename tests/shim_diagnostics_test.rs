@@ -108,6 +108,16 @@ fn init_detects_projected_fallback_loops_and_real_overrides_repair_both_tools() 
             "{check}"
         );
     }
+    // No go shim is linked: one passing row says so.
+    let go = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|check| check["label"] == "Go shim (experimental)")
+        .collect::<Vec<_>>();
+    assert_eq!(go.len(), 1, "{report}");
+    assert_eq!(go[0]["pass"], true, "{}", go[0]);
+    assert_eq!(go[0]["detail"], "not installed", "{}", go[0]);
     // An activated version manager is also a valid route, without overrides.
     command()
         .env("KACHE_TEST_REAL_TOOLS", &real)

@@ -985,15 +985,19 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             from_path,
             canonical_only,
             force,
+            go_shim,
             ..
-        }) => install_shims(dir, force, from_path, canonical_only),
+        }) => install_shims(dir, force, from_path, canonical_only, go_shim),
         #[cfg(not(unix))]
         Some(Commands::Init { shims: Some(_), .. }) => Err(anyhow::anyhow!(UNIX_ONLY_SHIMS)),
+        #[cfg(not(unix))]
+        Some(Commands::Init { go_shim: true, .. }) => Err(anyhow::anyhow!(UNIX_ONLY_GO_SHIM)),
         Some(Commands::Init {
             yes,
             no_service,
             no_shell,
             check,
+            go_shim,
             ..
         }) => {
             if json && !yes && !check {
@@ -1001,7 +1005,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
                     "`kache init --json` needs `--check` to preview or `--yes` to apply setup.",
                 ));
             }
-            cli::init(yes, no_service, no_shell, check)
+            cli::init(yes, no_service, no_shell, check, go_shim)
         }
         Some(Commands::Doctor {
             fix,
@@ -1291,7 +1295,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             force,
             from_path,
             canonical_only,
-        }) => install_shims(dir, force, from_path, canonical_only),
+        }) => install_shims(dir, force, from_path, canonical_only, false),
         #[cfg(not(unix))]
         Some(Commands::InstallShims { .. }) => Err(anyhow::anyhow!(UNIX_ONLY_SHIMS)),
         Some(Commands::Cargo { .. }) => unreachable!(),
@@ -1983,16 +1987,24 @@ fn install_shims(
     force: bool,
     from_path: bool,
     canonical_only: bool,
+    go_shim: bool,
 ) -> Result<()> {
     let dir = dir
         .or_else(compiler::shim::default_shim_dir)
         .context("no home directory; pass the shim directory to use")?;
-    let extra = if canonical_only {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut extra = if canonical_only {
         Vec::new()
     } else {
-        let path = std::env::var_os("PATH").unwrap_or_default();
         compiler::shim::names_on_path(&path, from_path)
     };
+    if go_shim {
+        // `--canonical-only` limits the compiler names, not this opt-in.
+        match cli::go_shim_names(&path) {
+            Ok(names) => extra.extend(names),
+            Err(summary) => println!("{summary}"),
+        }
+    }
     cli::install_shims_named(&dir, force, &extra)?;
     shim_diagnostics::validate_init(&dir)
 }
@@ -2002,6 +2014,10 @@ fn install_shims(
 #[cfg(not(unix))]
 const UNIX_ONLY_SHIMS: &str = "shim installation is Unix-only for now: it relies on symlinks, and \
      the Windows `.exe` shim story differs (kunobi-ninja/kache#310). Use `CC`/`CXX` there.";
+
+/// `--go-shim` needs symlinks, like the compiler shims.
+#[cfg(not(unix))]
+const UNIX_ONLY_GO_SHIM: &str = "--go-shim is Unix-only for now: the go shim relies on symlinks.";
 
 /// Entries in each top list of the full report by default.
 const DEFAULT_REPORT_TOP: usize = 10;
@@ -3516,6 +3532,24 @@ mod tests {
     }
 
     #[test]
+    fn the_go_shim_flag_is_marked_experimental_and_toolexec_is_hidden() {
+        use clap::CommandFactory;
+        let init = Cli::command().find_subcommand("init").unwrap().clone();
+        let help = init
+            .get_arguments()
+            .find(|arg| arg.get_id() == "go_shim")
+            .and_then(|arg| arg.get_help())
+            .unwrap()
+            .to_string();
+        assert!(help.starts_with("EXPERIMENTAL:"), "{help}");
+        assert!(
+            Cli::command()
+                .get_subcommands()
+                .any(|command| command.get_name() == "toolexec" && command.is_hide_set())
+        );
+    }
+
+    #[test]
     fn doctor_fix_help_names_only_what_fix_does() {
         use clap::CommandFactory;
         let mut command = Cli::command();
@@ -3568,7 +3602,7 @@ mod tests {
     fn init_shims_creates_the_links_in_the_named_directory() {
         let dir = tempfile::tempdir().unwrap();
         let farm = dir.path().join("farm");
-        install_shims(Some(farm.clone()), false, false, true).unwrap();
+        install_shims(Some(farm.clone()), false, false, true, false).unwrap();
         for name in ["cc", "c++", "cargo"] {
             assert!(
                 farm.join(name)

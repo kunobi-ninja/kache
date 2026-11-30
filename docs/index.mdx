@@ -40,6 +40,7 @@ with separate target directories.
 | Configure Windows Rust, PDB, MSVC, clang-cl, or CUDA caching | [Windows builds](/docs/getting-started/windows) |
 | Cache Make, CMake, or build-script C/C++ | [C and C++](/docs/getting-started/c-cpp) |
 | Cache CUDA object compilations | [CUDA](/docs/getting-started/cuda) |
+| Schedule Go builds and tests (experimental) | [Go builds and tests](/docs/getting-started/go) |
 | Cache Rust documentation | [Rustdoc](/docs/getting-started/rustdoc) |
 | Use Kache with cargo-mutants | [Mutation testing](/docs/getting-started/mutation-testing) |
 | Share work between machines | [Remote cache](/docs/remote-cache/overview) |
@@ -67,6 +68,7 @@ For the details, read [cache keys](/docs/how-it-works/cache-key),
 | Rust executables, test binaries and build scripts | Cached by default on Linux and macOS, off by default on Windows (`cache_executables`). Build-script runs are cached on Linux and macOS |
 | C and C++ object compilation | GCC, Clang, Apple Clang, clang-cl, and supported MSVC `cl.exe` invocations |
 | CUDA object compilation | Single-source `nvcc -c` and `-dc` |
+| Go builds and tests | Experimental, scheduling only: waits for the shared slots, nothing is cached. The `go` shim is Unix only; `-toolexec='kache toolexec'` set by hand also works on Windows, with the response-file limit on the [Go page](/docs/getting-started/go) |
 | Rust documentation | Unix with a [compatible Cargo version and unstable rustdoc merge flags](/docs/getting-started/rustdoc) |
 | Local cache | Content-addressed storage with automatic garbage collection |
 | Remote cache | S3-compatible storage, GCS, filesystems, and OCI registries |

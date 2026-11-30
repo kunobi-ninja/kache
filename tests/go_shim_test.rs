@@ -370,3 +370,162 @@ fn prerm_removes_only_a_kache_owned_go_link_and_distro_farms_do_not_ship_one() {
         }
     }
 }
+
+/// `kache init` in a home of its own, with `path` as its PATH.
+fn init_command(root: &Path, path: &std::ffi::OsStr) -> Command {
+    let cache = root.join("cache");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut command = hermetic_command(
+        env!("CARGO_BIN_EXE_kache"),
+        &cache,
+        Some(&cache.join("missing-kache.toml")),
+    );
+    strip_ambient_kache_env(&mut command);
+    command
+        .current_dir(root)
+        .env("PATH", path)
+        .env("HOME", &home)
+        .env("CARGO_HOME", home.join(".cargo"))
+        .env("SHELL", "/bin/bash")
+        .env_remove("ZDOTDIR")
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("KACHE_LOG", "off")
+        .env_remove("KACHE_REAL_GO");
+    command
+}
+
+fn is_kache_link(path: &Path) -> bool {
+    fs::canonicalize(path)
+        .is_ok_and(|real| real == fs::canonicalize(env!("CARGO_BIN_EXE_kache")).unwrap())
+}
+
+fn path_of(dirs: &[&Path]) -> std::ffi::OsString {
+    std::env::join_paths(dirs).unwrap()
+}
+
+#[test]
+fn init_shims_links_go_only_when_asked_and_go_is_on_path() {
+    let fixture = Fixture::new();
+    let fake = fixture.root.join("fake");
+    let path = path_of(&[&fake]);
+
+    let with = fixture.root.join("with-go");
+    let output = init_command(&fixture.root, &path)
+        .args(["init", "--shims"])
+        .arg(&with)
+        .arg("--go-shim")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(is_kache_link(&with.join("go")));
+
+    let without = fixture.root.join("without-flag");
+    let output = init_command(&fixture.root, &path)
+        .args(["init", "--shims"])
+        .arg(&without)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(without.join("cc").exists());
+    assert!(fs::symlink_metadata(without.join("go")).is_err());
+
+    let empty = fixture.root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let no_go = fixture.root.join("no-go");
+    let output = init_command(&fixture.root, &path_of(&[&empty]))
+        .args(["init", "--shims"])
+        .arg(&no_go)
+        .arg("--go-shim")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(fs::symlink_metadata(no_go.join("go")).is_err());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("go shim (EXPERIMENTAL): skipped (no go on PATH)"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn canonical_only_still_links_go_when_asked() {
+    let fixture = Fixture::new();
+    let farm = fixture.root.join("farm");
+    let output = init_command(&fixture.root, &path_of(&[&fixture.root.join("fake")]))
+        .args(["init", "--shims"])
+        .arg(&farm)
+        .args(["--canonical-only", "--go-shim"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(is_kache_link(&farm.join("go")));
+}
+
+#[test]
+fn a_rerun_keeps_go_and_prune_removes_it_once_go_is_gone() {
+    let fixture = Fixture::new();
+    let farm = fixture.root.join("farm");
+    let with_go = path_of(&[&fixture.root.join("fake")]);
+    let empty = fixture.root.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let run = |path: &std::ffi::OsStr, flag: bool| {
+        let mut command = init_command(&fixture.root, path);
+        command.args(["init", "--shims"]).arg(&farm);
+        if flag {
+            command.arg("--go-shim");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+    };
+    run(&with_go, true);
+    assert!(is_kache_link(&farm.join("go")));
+    run(&with_go, false);
+    assert!(is_kache_link(&farm.join("go")), "a rerun keeps go");
+    run(&path_of(&[&empty]), false);
+    assert!(
+        fs::symlink_metadata(farm.join("go")).is_err(),
+        "no go left on PATH"
+    );
+}
+
+#[test]
+fn a_check_preview_offers_the_go_shim_only_when_asked() {
+    let fixture = Fixture::new();
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(fixture.root.join("fake")).chain(std::env::split_paths(&inherited)),
+    )
+    .unwrap();
+    let check = |flag: bool| {
+        let mut command = init_command(&fixture.root, &path);
+        command.args(["init", "--check", "--no-service"]);
+        if flag {
+            command.arg("--go-shim");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let asked = check(true);
+    let install = asked
+        .find("Would install Cargo and compiler links")
+        .unwrap();
+    let link = asked
+        .find("    Would link the go shim (EXPERIMENTAL).")
+        .unwrap_or_else(|| panic!("{asked}"));
+    assert!(install < link, "{asked}");
+    assert!(
+        asked.contains("Go support is scheduling only and may change."),
+        "{asked}"
+    );
+    assert!(!asked.contains("not linked"), "{asked}");
+    assert!(asked.contains("--go-shim to apply"), "{asked}");
+    let plain = check(false);
+    assert!(!plain.contains("Would link the go shim"), "{plain}");
+    assert!(
+        !plain.contains("go shim (EXPERIMENTAL): go build"),
+        "{plain}"
+    );
+}

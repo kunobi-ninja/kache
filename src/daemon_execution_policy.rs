@@ -76,12 +76,20 @@ mod tests {
         use crate::invocation::process::Cancellation;
         let cancellation = Cancellation::default();
         let observed = cancellation.clone();
+        let (release_cooperative, cooperative_until) = std::sync::mpsc::channel::<()>();
         let mut cooperative = tokio::task::spawn_blocking(move || {
-            while observed.check().is_ok() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            while observed.check().is_ok()
+                && cooperative_until.recv_timeout(Duration::from_millis(5))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            {}
         });
-        assert!(stop_worker(&cancellation, &mut cooperative, Duration::from_secs(10)).await);
+        let stopped = stop_worker(&cancellation, &mut cooperative, Duration::from_secs(10)).await;
+        drop(release_cooperative);
+        assert!(
+            cancellation.check().is_err(),
+            "the stop must cancel the worker"
+        );
+        assert!(stopped);
 
         let mut panicked = tokio::task::spawn_blocking(|| panic!("compiler worker panicked"));
         assert!(!stop_worker(&cancellation, &mut panicked, Duration::from_secs(10)).await);

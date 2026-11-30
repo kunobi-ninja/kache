@@ -3524,6 +3524,40 @@ fn probe_memos_live_under_the_configured_cache_dir() {
 }
 
 #[test]
+fn process_probe_memo_dir_respects_config_and_trust_domain() {
+    const EXPECTED: &str = "KACHE_TEST_EXPECTED_PROBE_MEMO_DIR";
+    if let Some(expected) = std::env::var_os(EXPECTED) {
+        assert_eq!(probe_memo_dir(), PathBuf::from(expected));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("kache.toml");
+    std::fs::write(
+        &config,
+        "[cache]\nlocal_store = 'store'\nignore_env = true\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "config::tests::process_probe_memo_dir_respects_config_and_trust_domain",
+        ])
+        .current_dir(dir.path())
+        .env("KACHE_CONFIG", config)
+        .env("KACHE_HOST_CONFIG", "")
+        .env("KACHE_TRUST_DOMAIN", "build")
+        .env(EXPECTED, dir.path().join("store/build/probes"))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+#[test]
 fn test_file_config_roundtrip() {
     let config = FileConfig {
         cc: None,

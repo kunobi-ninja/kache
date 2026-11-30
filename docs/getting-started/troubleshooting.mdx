@@ -274,6 +274,16 @@ Read [Deduplication](/docs/deduplication) before comparing logical sizes with
 allocated disk space, and [Bounding storage](/docs/remote-cache/bounding)
 for remote retention.
 
+## Builds or tests seem to hang
+
+A stopped or hung process keeps the scheduler slots it holds, so other builds
+and tests wait for it. They wait up to `scheduler_wait_timeout_secs`, which is
+30 minutes by default. With `scheduler_wait_timeout_secs = 0` they wait until
+the process resumes or exits. After 10 seconds the test runner names the test
+holders in its wait notice. See
+[Finding holders](/docs/how-it-works/limits#finding-holders) to locate the
+process.
+
 ## Share a useful report
 
 ```bash

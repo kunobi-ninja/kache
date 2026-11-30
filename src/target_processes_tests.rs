@@ -45,7 +45,7 @@ fn the_scan_deadline_includes_its_boundary() {
     assert_eq!(SCAN_LIMIT, Duration::from_millis(2000));
 }
 
-/// A native system program started directly, without a Cargo or Kache lease.
+/// A program started directly, without a Cargo or Kache lease.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) struct RunningProgram(std::process::Child);
 
@@ -53,40 +53,73 @@ pub(crate) struct RunningProgram(std::process::Child);
 impl RunningProgram {
     pub(crate) fn start(target: &Path) -> Self {
         std::fs::create_dir_all(target).unwrap();
-        // Coreutils can dispatch by executable name in multicall builds.
-        let executable = target.join("sleep");
-        let sleep = option_env!("KACHE_TEST_SLEEP").unwrap_or("/bin/sleep");
+        // Copy an executable this build produced: a copied platform binary is
+        // killed at exec on current macOS.
+        let executable = target.join("fixture");
+        let source = std::env::current_exe().unwrap();
         // A child writes the executable so another test thread cannot fork
         // with its writable descriptor and make the next exec fail (ETXTBSY).
-        let copied = std::process::Command::new(Path::new(sleep).with_file_name("cp"))
-            .arg(sleep)
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
             .arg(&executable)
             .status()
-            .expect("start the packaged executable copier");
+            .expect("start the executable copier");
         assert!(
             copied.success(),
             "copying the process fixture failed: {copied}"
         );
-        let program = Self(
-            std::process::Command::new(&executable)
-                .arg("60")
-                .spawn()
-                .unwrap(),
-        );
+        let child = std::process::Command::new(&executable)
+            .args([
+                "--exact",
+                "target_processes::tests::process_fixture_sleeps",
+                "--ignored",
+                "--nocapture",
+            ])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut program = Self(child);
         let executable = executable.canonicalize().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let paths = scan(deadline).expect("process table must be readable for this test");
-            if paths.contains(&executable) {
-                return program;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "child did not exec its target binary"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        wait_until_running(&mut program.0, &executable);
+        program
     }
+}
+
+/// Waits until the process scan lists `executable`, and fails at once with the
+/// exit status when `child` dies first instead of reporting a scan timeout.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_until_running(child: &mut std::process::Child, executable: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("process fixture exited before it was seen running: {status}");
+        }
+        let paths = scan(deadline).expect("process table must be readable for this test");
+        if paths.contains(executable) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child did not exec its target binary"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The program `RunningProgram` runs from a copy of this test executable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "subprocess fixture for RunningProgram"]
+fn process_fixture_sleeps() {
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[should_panic(expected = "exited before it was seen running: exit status: 1")]
+fn an_early_exit_is_reported_with_its_status_not_as_a_scan_timeout() {
+    let mut child = std::process::Command::new("false").spawn().unwrap();
+    wait_until_running(&mut child, Path::new("/never/running"));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -21,8 +21,9 @@
 //! Under memory pressure (see [`pressure`]) ordinary admission keeps the
 //! slots compiles hold within a shared ceiling that falls while pressure
 //! lasts and grows back once it has cleared. After a capacity wait reaches
-//! its limit, recovery admits at most one extra compile and two extra
-//! weighted slots. Linux cgroup-v2 limits are logged for diagnostics.
+//! its limit, and while `[cache] scheduler_recovery` is on (the default),
+//! recovery admits at most one extra compile and two extra weighted slots.
+//! Linux cgroup-v2 limits are logged for diagnostics.
 //!
 //! Waiters take free slots in [`queue`] order: by arrival, foreground builds
 //! ahead of background ones (see [`priority`]), and a large request is passed
@@ -30,7 +31,8 @@
 //! authority for capacity; the queue only orders who may lock them next.
 //!
 //! If the scheduler directory cannot be used or the shared coordination
-//! allowance is spent, compilation continues without a permit.
+//! allowance (`[cache] scheduler_wait_timeout_secs`, where `0` waits without
+//! a limit) is spent, compilation continues without a permit.
 //! [`Config::scheduler`] / `KACHE_SCHEDULER=0` turns the module off.
 //!
 //! Test binaries run through `kache test-runner` take slots too, but only
@@ -94,7 +96,10 @@ pub const RSS_BYTES_PER_SLOT: u64 = 512 * 1024 * 1024;
 /// children. Its value is the marker's absolute path.
 pub use kache_config::TEST_LEASE_ENV;
 
-pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(1800);
+/// The coordination allowance outside a scope, and the default of
+/// `[cache] scheduler_wait_timeout_secs`.
+pub(crate) const WAIT_TIMEOUT: Duration =
+    Duration::from_secs(crate::config::DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS);
 /// How long a test waits for slots before it names who holds them.
 const TEST_WAIT_NOTICE: Duration = Duration::from_secs(10);
 /// How long a test lease waits for its marker, never longer than its wait
@@ -166,7 +171,7 @@ pub(crate) fn join_discovery_flight_of_tree(
         .join("scheduler/discovery")
         .join(blake3::hash(identity.as_bytes()).to_hex().as_str());
     let started = Instant::now();
-    let wait = BudgetWait::start(WAIT_TIMEOUT);
+    let wait = BudgetWait::coordination();
     let (result, outcome) =
         match acquire_discovery(&path, tree, wait.timeout, OTHER_TREE_GRACE, POLL_INTERVAL) {
             Ok(Discovery::Held(mut lock, waited)) => {
@@ -553,7 +558,12 @@ enum FlightJoin {
 
 impl Scheduler {
     fn open(cache_dir: &Path) -> Result<Self> {
-        Self::open_with(cache_dir, default_pool_size(), WAIT_TIMEOUT, POLL_INTERVAL)
+        Self::open_with(
+            cache_dir,
+            default_pool_size(),
+            budget::limit(),
+            POLL_INTERVAL,
+        )
     }
 
     fn open_with(
@@ -699,7 +709,7 @@ impl Scheduler {
             |waited, saved_for_tests| self.observed_need(&request, weight, waited, saved_for_tests),
             &mut ticket,
         );
-        let recover = wait.scoped();
+        let recover = wait.may_overcommit();
         drop(wait);
         let permit = match slots {
             Some(slots) => Some(self.keep(slots, weight)),
@@ -726,7 +736,7 @@ impl Scheduler {
         request: &Request,
         ticket: &mut Option<queue::Ticket>,
     ) -> Option<Permit> {
-        let wait = BudgetWait::start(WAIT_TIMEOUT);
+        let wait = BudgetWait::coordination();
         let started = std::time::Instant::now();
         loop {
             if crate::invocation::process::check().is_err() {
@@ -2833,7 +2843,7 @@ mod tests {
         }
         fs::create_dir(&lock).unwrap();
         assert!(store.contains(&key));
-        let _scope = InvocationWaitScope::enter();
+        let _scope = InvocationWaitScope::enter(Some(Duration::from_secs(1800)), true);
         assert!(crate::invocation::wait_for_committed(&store, &key, None).unwrap());
         assert!(crate::invocation::wait_for_committed(&store, &key, Some(Duration::ZERO)).is_err());
         let missing = blake3::hash(b"still-missing").to_hex().to_string();
@@ -2903,6 +2913,97 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
         let scheduler = test_scheduler(&root, 1);
         let _scope = InvocationWaitScope::with_budget(Duration::ZERO);
+        let _permit = scheduler.acquire_permit(1).unwrap();
+        fs::write(root.join("lock-ready"), b"ready").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn opened_schedulers_take_the_invocation_limit() {
+        let dir = temp_cache();
+        assert_eq!(
+            Scheduler::open(dir.path()).unwrap().wait_timeout,
+            Duration::from_secs(1800)
+        );
+        {
+            let _scope = InvocationWaitScope::enter(Some(Duration::from_secs(45)), true);
+            assert_eq!(
+                Scheduler::open(dir.path()).unwrap().wait_timeout,
+                Duration::from_secs(45)
+            );
+        }
+        let _scope = InvocationWaitScope::enter(None, false);
+        assert_eq!(
+            Scheduler::open(dir.path()).unwrap().wait_timeout,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn an_unlimited_compile_waits_for_the_holder_without_recovery() {
+        let dir = temp_cache();
+        let mut child = spawn_fixture(
+            dir.path(),
+            "scheduler::tests::unlimited_permit_owner_child_fixture",
+        );
+        wait_ready(dir.path(), &mut child);
+        {
+            pressure::force(Some(Level::Calm));
+            let _scope = InvocationWaitScope::enter(Some(Duration::from_millis(300)), false);
+            let scheduler =
+                Scheduler::open_with(dir.path(), 1, budget::limit(), Duration::from_millis(10))
+                    .unwrap();
+            assert!(bounded_test_wait(|| scheduler.acquire_permit(1)).is_none());
+            assert_eq!(
+                permits_in_use(dir.path()),
+                Some(1),
+                "recovery off takes no recovery slot"
+            );
+        }
+
+        let token = crate::invocation::process::Cancellation::default();
+        let (send_timeout, receive_timeout) = std::sync::mpsc::channel();
+        let (send, receive) = std::sync::mpsc::channel();
+        let waiter_token = token.clone();
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let _cancel = crate::invocation::process::CancellationScope::enter(Some(waiter_token));
+            pressure::force(Some(Level::Calm));
+            let _scope = InvocationWaitScope::enter(None, false);
+            let scheduler =
+                Scheduler::open_with(&root, 1, budget::limit(), Duration::from_millis(10)).unwrap();
+            send_timeout.send(scheduler.wait_timeout).unwrap();
+            send.send(
+                scheduler
+                    .acquire_permit(1)
+                    .map(|permit| permit._recovery.len()),
+            )
+            .unwrap();
+        });
+        // Collect first and assert last, so a failure cannot park the waiter.
+        let timeout = receive_timeout.recv_timeout(Duration::from_secs(2));
+        let still_waiting = receive.recv_timeout(Duration::from_millis(600));
+        let in_use = permits_in_use(dir.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let granted = receive.recv_timeout(Duration::from_secs(5));
+        token.cancel();
+        waiter.join().unwrap();
+        assert_eq!(timeout.unwrap(), Duration::MAX);
+        assert!(still_waiting.is_err(), "an unlimited compile keeps waiting");
+        assert_eq!(in_use, Some(1), "and takes no recovery slot");
+        assert_eq!(
+            granted.unwrap(),
+            Some(0),
+            "it gets the slot the holder released"
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for an_unlimited_compile_waits_for_the_holder_without_recovery"]
+    fn unlimited_permit_owner_child_fixture() {
+        let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        let scheduler = test_scheduler(&root, 1);
         let _permit = scheduler.acquire_permit(1).unwrap();
         fs::write(root.join("lock-ready"), b"ready").unwrap();
         std::thread::sleep(Duration::from_secs(30));

@@ -44,9 +44,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::priority::Priority;
 
 /// How far ahead of a background request a foreground one arriving at the
-/// same time is placed. Well inside the 30 s an ordinary capacity wait may
-/// last (see [`super::budget`]), so a background request still in the queue
-/// comes to outrank foreground requests that arrive after it.
+/// same time is placed. Well inside the 30 s an ordinary capacity wait lasts
+/// while recovery is on (see [`super::budget`]); with recovery off a request
+/// waits in the queue for its whole allowance. Either way a background request
+/// still in the queue comes to outrank foreground requests that arrive after
+/// it.
 pub(super) const FOREGROUND_HEAD_START: Duration = Duration::from_secs(10);
 /// How long a ticket counts after its owner last looked. A waiter looks at
 /// least every [`super::permit_wait::SATURATED_SLICE`].

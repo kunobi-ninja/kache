@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::BufRead;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -14,7 +15,9 @@ use std::time::{Duration, Instant};
 // `common` stay unused here.
 #[allow(dead_code)]
 mod common;
-use common::go::{pool, strip_ambient_kache_env};
+use common::go::{
+    go_command, go_on_path, lock_slots, pool, strip_ambient_kache_env, write_probe_module,
+};
 use common::hermetic_command;
 
 /// A fake go: `version` prints a version line, anything else is logged one
@@ -375,17 +378,7 @@ fn go_test_exit_codes_and_termination_pass_through() {
     wait_for_file(&fixture.root.join("release.ready"), &mut child);
     // SAFETY: signals the shim process only.
     unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the shim did not end after SIGTERM"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let status = finish_within(child, Duration::from_secs(30));
     assert!(
         fixture.root.join("release.term").exists(),
         "go never saw the TERM"
@@ -645,14 +638,15 @@ fn prerm_removes_only_a_kache_owned_go_link_and_distro_farms_do_not_ship_one() {
 
 /// `kache init` in a home of its own, with `path` as its PATH.
 fn init_command(root: &Path, path: &std::ffi::OsStr) -> Command {
+    init_command_as(Path::new(env!("CARGO_BIN_EXE_kache")), root, path)
+}
+
+/// [`init_command`], run through `program`.
+fn init_command_as(program: &Path, root: &Path, path: &std::ffi::OsStr) -> Command {
     let cache = root.join("cache");
     let home = root.join("home");
     fs::create_dir_all(&home).unwrap();
-    let mut command = hermetic_command(
-        env!("CARGO_BIN_EXE_kache"),
-        &cache,
-        Some(&cache.join("missing-kache.toml")),
-    );
+    let mut command = hermetic_command(program, &cache, Some(&cache.join("missing-kache.toml")));
     strip_ambient_kache_env(&mut command);
     command
         .current_dir(root)
@@ -799,5 +793,549 @@ fn a_check_preview_offers_the_go_shim_only_when_asked() {
     assert!(
         !plain.contains("go shim (EXPERIMENTAL): go build"),
         "{plain}"
+    );
+}
+
+/// The inherited PATH with `first` in front, so cargo and rustdoc answer
+/// init's checks; `go_free` also drops every directory that holds a go.
+fn init_path(first: Option<&Path>, go_free: bool) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let rest =
+        std::env::split_paths(&inherited).filter(|dir| !(go_free && dir.join("go").exists()));
+    std::env::join_paths(first.map(Path::to_path_buf).into_iter().chain(rest)).unwrap()
+}
+
+/// The shim directory `kache init` sets up in the fixture's home.
+fn init_shims(fixture: &Fixture) -> PathBuf {
+    fixture.root.join("home/.local/lib/kache/shims")
+}
+
+/// Runs `kache init --yes --no-service` plus `flags` through `program`;
+/// stdout, after asserting success. Stdin is not a terminal.
+fn init_yes(fixture: &Fixture, program: &Path, path: &std::ffi::OsStr, flags: &[&str]) -> String {
+    init_yes_with(&mut init_command_as(program, &fixture.root, path), flags)
+}
+
+/// [`init_yes`] through a prepared init `command`.
+fn init_yes_with(command: &mut Command, flags: &[&str]) -> String {
+    let output = command
+        .args(["init", "--yes", "--no-service"])
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+const LINKED: &str = "  ✓ go shim (EXPERIMENTAL): linked";
+const NOT_LINKED: &str = "  • go shim (EXPERIMENTAL): not linked (pass --go-shim to link it)";
+const SKIPPED: &str = "  • go shim (EXPERIMENTAL): skipped (no go on PATH)";
+const MANUAL_HINT: &str =
+    "    To link the go shim (EXPERIMENTAL), use kache init --shims --go-shim.";
+
+#[test]
+fn init_go_shim_links_go_and_a_rerun_keeps_it() {
+    let fixture = Fixture::new();
+    let kache = Path::new(env!("CARGO_BIN_EXE_kache"));
+    let path = init_path(Some(&fixture.root.join("fake")), false);
+    let linked = init_yes(&fixture, kache, &path, &["--go-shim"]);
+    assert!(linked.contains(LINKED), "{linked}");
+    assert!(is_kache_link(&init_shims(&fixture).join("go")));
+    let rerun = init_yes(&fixture, kache, &path, &[]);
+    assert!(rerun.contains(LINKED), "{rerun}");
+    assert!(!rerun.contains("not linked"), "{rerun}");
+    assert!(is_kache_link(&init_shims(&fixture).join("go")));
+}
+
+#[test]
+fn init_without_the_flag_offers_go_but_never_links_it() {
+    let fixture = Fixture::new();
+    let kache = Path::new(env!("CARGO_BIN_EXE_kache"));
+    let path = init_path(Some(&fixture.root.join("fake")), false);
+    let fresh = init_yes(&fixture, kache, &path, &[]);
+    assert!(fresh.contains(NOT_LINKED), "{fresh}");
+    assert!(fs::symlink_metadata(init_shims(&fixture).join("go")).is_err());
+    // Without --yes and with no terminal on stdin, init asks nothing.
+    // A go prompt would take the one answer, `y`, and link go.
+    let mut child = init_command(&fixture.root, &path)
+        .args(["init", "--no-service"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let piped = String::from_utf8_lossy(&output.stdout);
+    assert!(!piped.contains("Link the go shim"), "{piped}");
+    assert!(!piped.contains("go build and go test wait"), "{piped}");
+    assert!(piped.contains(NOT_LINKED), "{piped}");
+    assert!(fs::symlink_metadata(init_shims(&fixture).join("go")).is_err());
+}
+
+#[test]
+fn init_mentions_a_missing_go_only_when_asked() {
+    let fixture = Fixture::new();
+    let kache = Path::new(env!("CARGO_BIN_EXE_kache"));
+    let path = init_path(None, true);
+    let plain = init_yes(&fixture, kache, &path, &[]);
+    assert!(!plain.contains("go shim"), "{plain}");
+    let asked = init_yes(&fixture, kache, &path, &["--go-shim"]);
+    assert!(asked.contains(SKIPPED), "{asked}");
+    assert!(fs::symlink_metadata(init_shims(&fixture).join("go")).is_err());
+}
+
+#[test]
+fn a_rerun_relinks_a_linked_go_to_a_new_kache() {
+    let fixture = Fixture::new();
+    // An older kache in a version directory, with the engine it runs beside
+    // it; init refreshes links into a version directory.
+    let installs = fixture.root.join("mise/installs");
+    let old = installs.join("kache/1.0.0/bin/kache");
+    fs::create_dir_all(old.parent().unwrap()).unwrap();
+    let kache = Path::new(env!("CARGO_BIN_EXE_kache"));
+    for (from, to) in [
+        (kache, old.clone()),
+        (
+            Path::new(env!("CARGO_BIN_EXE_kache-engine")),
+            old.with_file_name("kache-engine"),
+        ),
+    ] {
+        if fs::hard_link(from, &to).is_err() {
+            fs::copy(from, &to).unwrap();
+        }
+    }
+    let path = init_path(Some(&fixture.root.join("fake")), false);
+    let init = |program: &Path, flags: &[&str]| {
+        init_yes_with(
+            init_command_as(program, &fixture.root, &path).env("MISE_INSTALLS_DIR", &installs),
+            flags,
+        )
+    };
+    init(&old, &["--go-shim"]);
+    let go = init_shims(&fixture).join("go");
+    assert_eq!(fs::read_link(&go).unwrap(), old);
+    let rerun = init(kache, &[]);
+    assert!(rerun.contains(LINKED), "{rerun}");
+    assert_eq!(fs::read_link(&go).unwrap(), kache);
+}
+
+#[test]
+fn go_shim_without_a_shell_setup_points_to_init_shims() {
+    let fixture = Fixture::new();
+    let path = init_path(Some(&fixture.root.join("fake")), false);
+    let run = |flags: &[&str]| {
+        init_yes_with(
+            init_command(&fixture.root, &path).env("SHELL", "/bin/tcsh"),
+            flags,
+        )
+    };
+    let asked = run(&["--go-shim"]);
+    assert!(asked.contains("shell not supported"), "{asked}");
+    assert!(asked.contains(MANUAL_HINT), "{asked}");
+    assert!(!run(&[]).contains(MANUAL_HINT));
+}
+
+// Real go, through the shim. Each test skips on a machine without go.
+
+/// How long a lease-holding scenario may run before it counts as deadlocked.
+const NESTED_BOUND: Duration = Duration::from_secs(120);
+
+/// A generated module and a real go, with the shim directory and the one
+/// external command the scripts use (`sleep`) on a `PATH` of their own.
+struct GoProject {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    go: PathBuf,
+    shims: PathBuf,
+    tools: PathBuf,
+    module: PathBuf,
+}
+
+impl GoProject {
+    /// None, after saying so, when there is no go to run.
+    fn new(test: &str, packages: usize, cgo: bool) -> Option<Self> {
+        let Some(go) = go_on_path() else {
+            eprintln!("skipping {test}: no go on PATH");
+            return None;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let module = root.join("module");
+        write_probe_module(&module, packages, cgo);
+        Some(Self {
+            shims: shim_dir(&root),
+            tools: tool_dir(&root.join("tools")),
+            _dir: dir,
+            root,
+            go,
+            module,
+        })
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.root.join("cache")
+    }
+
+    /// `program` with go's hermetic environment, the shim directory on
+    /// `PATH` and the real go named, in the module.
+    fn command(&self, program: &Path) -> Command {
+        let mut command = go_command(program, &self.cache(), &self.root);
+        command
+            .current_dir(&self.module)
+            .env("PATH", path_of(&[&self.shims, &self.tools]))
+            .env("KACHE_REAL_GO", &self.go)
+            .env("CGO_ENABLED", "0")
+            .env("GOBIN", self.root.join("bin"));
+        command
+    }
+
+    /// go through the shim.
+    fn shim_go(&self, args: &[&str]) -> Command {
+        let mut command = self.command(&self.shims.join("go"));
+        command.args(args);
+        command
+    }
+
+    /// go itself: no shim, no `-toolexec`.
+    fn plain_go(&self, args: &[&str]) -> Command {
+        let mut command = self.command(&self.go);
+        command.env("PATH", &self.tools).args(args);
+        command
+    }
+
+    fn tool_dir(&self) -> String {
+        let output = self.plain_go(&["env", "GOTOOLDIR"]).output().unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    }
+
+    /// Edit package 1 so that go has to compile it (and what imports it)
+    /// again, whatever an earlier test left in the shared build cache.
+    fn edit_first_package(&self) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = self.module.join("pkg1/pkg1.go");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("// {}-{nanos}\n", self.root.display()));
+        fs::write(path, text).unwrap();
+    }
+}
+
+fn assert_ok(output: &Output) {
+    assert!(
+        output.status.success(),
+        "{:?}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        stderr(output)
+    );
+}
+
+/// The status of `child` once it ends, killing it after `bound`.
+fn finish_within(mut child: std::process::Child, bound: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + bound;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("still running after {bound:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_shim_build_is_a_no_op_the_second_time() {
+    let Some(project) = GoProject::new("a_shim_build_is_a_no_op_the_second_time", 2, false) else {
+        return;
+    };
+    let out = project.module.join("out");
+    let out = out.to_str().unwrap();
+    // The first build is plain go's: if the injected -toolexec value reached go's
+    // cache keys, the build through the shim would not be a no-op.
+    assert_ok(
+        &project
+            .plain_go(&["build", "-o", out, "."])
+            .output()
+            .unwrap(),
+    );
+    let second = project
+        .shim_go(&["build", "-x", "-o", out, "."])
+        .output()
+        .unwrap();
+    assert_ok(&second);
+    let tool_dir = project.tool_dir();
+    let text = stderr(&second);
+    assert!(
+        !text.lines().any(|line| line.contains(&tool_dir)),
+        "the second build ran a tool:\n{text}"
+    );
+}
+
+#[test]
+fn a_repeated_shim_go_test_prints_cached() {
+    let Some(project) = GoProject::new("a_repeated_shim_go_test_prints_cached", 2, false) else {
+        return;
+    };
+    assert_ok(&project.shim_go(&["test", "./..."]).output().unwrap());
+    let again = project.shim_go(&["test", "./..."]).output().unwrap();
+    assert_ok(&again);
+    let stdout = String::from_utf8_lossy(&again.stdout);
+    assert!(stdout.contains("(cached)"), "{stdout}");
+}
+
+/// `go test ./...` run, by `go_program`, by the script of a `kache test-runner`
+/// that holds a test lease. Once the script has started, the test holds every
+/// compile permit slot the lease does not: a compile that asked for a permit
+/// of its own could not finish.
+fn go_test_inside_a_runner_lease(project: &GoProject, go_program: &str) {
+    project.edit_first_package();
+    let script = write_script(
+        &project.root.join("probe-0123456789abcdef"),
+        r#"#!/bin/sh
+: > "$PROBE_DIR/ready"
+i=0
+while [ ! -e "$PROBE_DIR/go" ] && [ "$i" -lt 3000 ]; do sleep 0.02; i=$((i + 1)); done
+[ -e "$PROBE_DIR/go" ] || exit 3
+cd "$MODULE" || exit 4
+"$GO_PROGRAM" test -count=1 ./...
+"#,
+    );
+    let log = fs::File::create(project.root.join("runner.log")).unwrap();
+    let mut command = project.command(Path::new(env!("CARGO_BIN_EXE_kache")));
+    command
+        .current_dir(&project.root)
+        .arg("test-runner")
+        .arg(&script)
+        .env("PROBE_DIR", &project.root)
+        .env("MODULE", &project.module)
+        .env("GO_PROGRAM", go_program)
+        .stdout(Stdio::from(log.try_clone().unwrap()))
+        .stderr(Stdio::from(log));
+    let mut child = command.spawn().unwrap();
+    wait_for_file(&project.root.join("ready"), &mut child);
+    // The lease is held; take every other compile slot.
+    let _held = lock_slots(&project.cache(), 0..pool());
+    fs::write(project.root.join("go"), "").unwrap();
+    let status = finish_within(child, NESTED_BOUND);
+    let text = fs::read_to_string(project.root.join("runner.log")).unwrap();
+    assert!(status.success(), "{status:?}\n{text}");
+    assert!(text.contains("ok  \t"), "{text}");
+}
+
+#[test]
+fn go_test_inside_a_cargo_test_runner_lease() {
+    let Some(project) = GoProject::new("go_test_inside_a_cargo_test_runner_lease", 3, false) else {
+        return;
+    };
+    go_test_inside_a_runner_lease(&project, "go");
+}
+
+#[test]
+fn kache_go_shim_by_absolute_path_inside_a_lease() {
+    let Some(project) = GoProject::new("kache_go_shim_by_absolute_path_inside_a_lease", 3, false)
+    else {
+        return;
+    };
+    let shim = project.shims.join("go");
+    go_test_inside_a_runner_lease(&project, shim.to_str().unwrap());
+}
+
+#[test]
+fn a_kache_test_runner_inside_go_test() {
+    let Some(project) = GoProject::new("a_kache_test_runner_inside_go_test", 1, false) else {
+        return;
+    };
+    let probe = write_script(
+        &project.root.join("probe-0123456789abcdef"),
+        "#!/bin/sh\n[ -n \"${KACHE_TEST_LEASE-}\" ] || exit 13\nexit 0\n",
+    );
+    fs::write(
+        project.module.join("runner_test.go"),
+        r#"package main
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestRunnerInsideGoTest(t *testing.T) {
+	out, err := exec.Command(os.Getenv("KACHE_BIN"), "test-runner", os.Getenv("PROBE")).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+}
+"#,
+    )
+    .unwrap();
+    let output = project
+        .shim_go(&["test", "-count=1", "."])
+        .env("KACHE_BIN", env!("CARGO_BIN_EXE_kache"))
+        .env("PROBE", &probe)
+        .output()
+        .unwrap();
+    assert_ok(&output);
+}
+
+#[test]
+fn cgo_with_a_kache_cc_shim_builds() {
+    let Some(project) = GoProject::new("cgo_with_a_kache_cc_shim_builds", 1, true) else {
+        return;
+    };
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let Some(cc_dir) = std::env::split_paths(&path).find(|dir| dir.join("cc").is_file()) else {
+        eprintln!("skipping cgo_with_a_kache_cc_shim_builds: no cc on PATH");
+        return;
+    };
+    let farm = project.root.join("farm");
+    fs::create_dir_all(&farm).unwrap();
+    symlink(env!("CARGO_BIN_EXE_kache"), farm.join("cc")).unwrap();
+    let out = project.module.join("out");
+    let out = out.to_str().unwrap();
+    for _ in 0..2 {
+        let output = project
+            .shim_go(&["build", "-o", out, "."])
+            .env("CGO_ENABLED", "1")
+            .env("CC", farm.join("cc"))
+            .env("PATH", path_of(&[&project.shims, &project.tools, &cc_dir]))
+            .output()
+            .unwrap();
+        assert_ok(&output);
+    }
+}
+
+#[test]
+fn a_project_goflags_in_env_is_kept() {
+    let Some(project) = GoProject::new("a_project_goflags_in_env_is_kept", 1, false) else {
+        return;
+    };
+    fs::write(
+        project.module.join("tagged.go"),
+        "//go:build kacheprobe_tag\n\npackage main\n\nfunc tagged() {}\n",
+    )
+    .unwrap();
+    let main = project.module.join("main.go");
+    let text = fs::read_to_string(&main).unwrap();
+    fs::write(
+        &main,
+        text.replace("func main() {", "func main() {\n\ttagged()"),
+    )
+    .unwrap();
+    project.edit_first_package();
+    let out = project.module.join("out");
+    let output = project
+        .shim_go(&["build", "-x", "-o", out.to_str().unwrap(), "."])
+        .env("GOFLAGS", "-tags=kacheprobe_tag")
+        .output()
+        .unwrap();
+    assert_ok(&output);
+    assert!(
+        stderr(&output).contains(" toolexec --root="),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn queued_builds_are_silent_and_a_queued_go_test_notices_once() {
+    const NOTICE: &str = "kache go: waited 10s for ";
+    let Some(project) = GoProject::new(
+        "queued_builds_are_silent_and_a_queued_go_test_notices_once",
+        2,
+        false,
+    ) else {
+        return;
+    };
+    project.edit_first_package();
+    let held = lock_slots(&project.cache(), 0..pool());
+    let spawn = |args: &[&str]| {
+        project
+            .shim_go(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let out = project.module.join("out");
+    let mut commands = [
+        ("build", spawn(&["build", "-o", out.to_str().unwrap(), "."])),
+        ("install", spawn(&["install", "."])),
+        ("vet", spawn(&["vet", "./..."])),
+        ("run", spawn(&["run", "."])),
+        ("test", spawn(&["test", "./..."])),
+    ];
+    // Release the slots only once the queued go test has said it is waiting.
+    let test_stderr = commands[4].1.stderr.take().unwrap();
+    let (lines_tx, lines_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(test_stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            let _ = lines_tx.send(line);
+        }
+    });
+    let mut test_lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let line = lines_rx
+            .recv_timeout(remaining)
+            .unwrap_or_else(|_| panic!("no notice within 60 s; go test printed {test_lines:?}"));
+        let is_notice = line.starts_with(NOTICE);
+        test_lines.push(line);
+        if is_notice {
+            break;
+        }
+    }
+    // And only once every command queues: the test lease and a step of each build.
+    let queue = project.cache().join("scheduler/queue");
+    let queued = || fs::read_dir(&queue).map_or(0, Iterator::count);
+    while queued() < commands.len() {
+        assert!(
+            Instant::now() < deadline,
+            "only {} requests queued within 60 s",
+            queued()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(held);
+    for (name, child) in commands {
+        let output = child.wait_with_output().unwrap();
+        assert_ok(&output);
+        if name != "test" {
+            let text = stderr(&output);
+            assert!(
+                !text.lines().any(|line| line.contains("kache")),
+                "go {name} printed:\n{text}"
+            );
+        }
+    }
+    reader.join().unwrap();
+    test_lines.extend(lines_rx.try_iter());
+    let notices = test_lines
+        .iter()
+        .filter(|line| line.starts_with(NOTICE))
+        .count();
+    assert_eq!(notices, 1, "{test_lines:?}");
+    // The builds queued: steps that waited logged their events.
+    let events = fs::read_to_string(project.cache().join("events.jsonl")).unwrap_or_default();
+    assert!(
+        events
+            .lines()
+            .any(|line| line.contains("Go toolchain step: scheduled only")),
+        "no Go step event in {:?}:\n{events}",
+        project.cache()
     );
 }

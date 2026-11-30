@@ -2252,6 +2252,8 @@ mod tests {
                 min_store_compile_ms: Some(750),
                 gc_max_age_hours: Some(72),
                 scheduler: Some(false),
+                scheduler_wait_timeout_secs: None,
+                scheduler_recovery: None,
                 daemon_idle_timeout_secs: Some(600),
                 s3_pool_idle_secs: None,
                 remote_restore_timeout_secs: Some(180),

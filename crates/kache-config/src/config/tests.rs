@@ -3627,6 +3627,8 @@ fn test_file_config_roundtrip() {
                 insecure: None,
             }),
             scheduler: None,
+            scheduler_wait_timeout_secs: None,
+            scheduler_recovery: None,
         }),
     };
     let serialized = toml::to_string_pretty(&config).unwrap();
@@ -4246,6 +4248,8 @@ fn test_config_store_dir() {
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -4352,6 +4356,8 @@ fn test_config_index_db_path() {
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -4454,6 +4460,8 @@ fn test_config_event_log_path() {
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -4623,6 +4631,8 @@ fn test_config_socket_path() {
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),
@@ -5512,6 +5522,8 @@ fn test_save_and_load_file_config() {
             remote_negative_ttl_secs: None,
             remote: None,
             scheduler: None,
+            scheduler_wait_timeout_secs: None,
+            scheduler_recovery: None,
         }),
     };
 
@@ -6134,6 +6146,145 @@ fn scheduler_defaults_on_and_file_false_disables() {
         "[cache] scheduler = false must disable the miss-path scheduler"
     );
     assert!(IGNORE_ENV_GATED_VARS.contains(&"KACHE_SCHEDULER"));
+}
+
+#[test]
+fn scheduler_wait_timeout_values_allow_zero_and_a_finite_seconds_range() {
+    for (input, expected) in [
+        (0, Some(0)),
+        (1, Some(1)),
+        (1800, Some(1800)),
+        (4_294_967_295, Some(4_294_967_295)),
+        (4_294_967_296, None),
+        (u64::MAX, None),
+    ] {
+        assert_eq!(
+            checked_scheduler_wait_timeout_secs(input),
+            expected,
+            "{input}"
+        );
+    }
+}
+
+#[test]
+fn scheduler_wait_timeout_resolution_uses_invocation_precedence_and_ignores_invalid_values() {
+    let root = tempfile::tempdir().unwrap();
+    let invocation = |value: Option<&str>| {
+        let vars = value
+            .map(|value| vec![("KACHE_SCHEDULER_WAIT_TIMEOUT_SECS", value)])
+            .unwrap_or_default();
+        InvocationEnv::from_parts(
+            vars,
+            Some(root.path().to_owned()),
+            None,
+            root.path().to_owned(),
+        )
+    };
+    let file = |value: Option<u64>, ignore_env| {
+        Ok(FileConfig {
+            cache: Some(CacheFileConfig {
+                scheduler_wait_timeout_secs: value,
+                ignore_env: Some(ignore_env),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let resolved = |env: Option<&str>, value: Option<u64>, ignore_env| {
+        Config::load_resolved_for(&invocation(env), file(value, ignore_env))
+            .unwrap()
+            .scheduler_wait_timeout_secs
+    };
+    assert_eq!(resolved(None, None, false), 1800);
+    assert_eq!(resolved(None, Some(600), false), 600);
+    assert_eq!(resolved(None, Some(0), false), 0);
+    assert_eq!(resolved(Some("0"), Some(600), false), 0);
+    assert_eq!(resolved(Some("45"), Some(600), false), 45);
+    assert_eq!(resolved(Some("4294967295"), None, false), 4_294_967_295);
+    assert_eq!(resolved(Some("0"), Some(600), true), 600);
+    assert_eq!(resolved(Some("0"), None, true), 1800);
+    for invalid in ["", " 0", "-1", "4294967296", "18446744073709551616", "none"] {
+        assert_eq!(resolved(Some(invalid), Some(600), false), 600, "{invalid}");
+        assert_eq!(resolved(Some(invalid), None, false), 1800, "{invalid}");
+    }
+    for oversized in [4_294_967_296, u64::MAX] {
+        assert_eq!(resolved(None, Some(oversized), false), 1800, "{oversized}");
+    }
+    assert!(IGNORE_ENV_GATED_VARS.contains(&"KACHE_SCHEDULER_WAIT_TIMEOUT_SECS"));
+    assert!(ENV_FILE_KEYS.contains(&(
+        "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS",
+        "cache.scheduler_wait_timeout_secs"
+    )));
+}
+
+#[test]
+fn scheduler_recovery_defaults_on_and_obeys_env_precedence() {
+    let root = tempfile::tempdir().unwrap();
+    let invocation = |value: Option<&str>| {
+        let vars = value
+            .map(|value| vec![("KACHE_SCHEDULER_RECOVERY", value)])
+            .unwrap_or_default();
+        InvocationEnv::from_parts(
+            vars,
+            Some(root.path().to_owned()),
+            None,
+            root.path().to_owned(),
+        )
+    };
+    let file = |value: Option<bool>, ignore_env| {
+        Ok(FileConfig {
+            cache: Some(CacheFileConfig {
+                scheduler_recovery: value,
+                ignore_env: Some(ignore_env),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    let resolved = |env: Option<&str>, value: Option<bool>, ignore_env| {
+        Config::load_resolved_for(&invocation(env), file(value, ignore_env))
+            .unwrap()
+            .scheduler_recovery
+    };
+    assert!(resolved(None, None, false));
+    assert!(!resolved(None, Some(false), false));
+    assert!(resolved(Some("1"), Some(false), false));
+    assert!(resolved(Some("true"), Some(false), false));
+    for off in ["0", "false", "FALSE"] {
+        assert!(!resolved(Some(off), Some(true), false), "{off}");
+        assert!(!resolved(Some(off), None, false), "{off}");
+    }
+    assert!(resolved(Some("0"), Some(true), true));
+    assert!(IGNORE_ENV_GATED_VARS.contains(&"KACHE_SCHEDULER_RECOVERY"));
+    assert!(ENV_FILE_KEYS.contains(&("KACHE_SCHEDULER_RECOVERY", "cache.scheduler_recovery")));
+}
+
+#[test]
+fn scheduler_wait_limit_maps_zero_to_no_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let invocation = InvocationEnv::from_parts(
+        Vec::<(&str, &str)>::new(),
+        Some(root.path().to_owned()),
+        None,
+        root.path().to_owned(),
+    );
+    let limit = |secs: u64| {
+        Config::load_resolved_for(
+            &invocation,
+            Ok(FileConfig {
+                cache: Some(CacheFileConfig {
+                    scheduler_wait_timeout_secs: Some(secs),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+        .scheduler_wait_limit()
+    };
+    assert_eq!(limit(0), None);
+    assert_eq!(limit(1), Some(std::time::Duration::from_secs(1)));
+    assert_eq!(limit(1800), Some(std::time::Duration::from_secs(1800)));
 }
 
 #[test]

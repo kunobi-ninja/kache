@@ -273,6 +273,19 @@ fn change(document: &mut toml_edit::DocumentMut, keys: &[&str], raw: Option<&str
             bail!("cache.demand_timeout_secs must be positive integer seconds, at most 4294967295");
         }
     }
+    if keys == ["cache", "scheduler_wait_timeout_secs"]
+        && let Some(value) = replacement.as_ref()
+    {
+        let seconds = value
+            .as_integer()
+            .and_then(|seconds| u64::try_from(seconds).ok())
+            .and_then(crate::config::checked_scheduler_wait_timeout_secs);
+        if seconds.is_none() {
+            bail!(
+                "cache.scheduler_wait_timeout_secs must be integer seconds, 0 for no limit, at most 4294967295"
+            );
+        }
+    }
     if matches!(
         keys,
         [
@@ -494,6 +507,49 @@ mod tests {
         assert!(text.contains("# Keep this comment"));
         let values: toml::Value = toml::from_str(&text).unwrap();
         assert!(values["cache"].get("demand_timeout_secs").is_none());
+        assert_eq!(values["cache"]["local_only"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn scheduler_wait_timeout_edits_take_zero_and_reject_other_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# Keep this comment\n[cache]\nlocal_only = true\n").unwrap();
+        for (raw, expected) in [
+            ("0", 0),
+            ("1", 1),
+            ("1800", 1800),
+            ("4294967295", 4_294_967_295),
+        ] {
+            edit(&path, "cache.scheduler_wait_timeout_secs", Some(raw)).unwrap();
+            let values: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                values["cache"]["scheduler_wait_timeout_secs"].as_integer(),
+                Some(expected)
+            );
+        }
+        let original = fs::read_to_string(&path).unwrap();
+        for raw in [
+            "4294967296",
+            "-1",
+            "18446744073709551616",
+            "1.5",
+            "true",
+            "\"60\"",
+            "60s",
+            "[]",
+        ] {
+            assert!(
+                edit(&path, "cache.scheduler_wait_timeout_secs", Some(raw)).is_err(),
+                "{raw}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        }
+        edit(&path, "cache.scheduler_wait_timeout_secs", None).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# Keep this comment"));
+        let values: toml::Value = toml::from_str(&text).unwrap();
+        assert!(values["cache"].get("scheduler_wait_timeout_secs").is_none());
         assert_eq!(values["cache"]["local_only"].as_bool(), Some(true));
     }
 

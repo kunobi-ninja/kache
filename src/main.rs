@@ -1810,10 +1810,7 @@ fn run_compiler_invocation_inner(
     if daemon.is_some() {
         config.daemon_publish = false;
     }
-    let _pressure =
-        scheduler::pressure::InvocationPressureScope::enter(config.scheduler_memory_pressure);
-    let _scheduler_wait = config.scheduler.then(scheduler::InvocationWaitScope::enter);
-    let _priority = scheduler::InvocationPriorityScope::enter(priority);
+    let _scopes = enter_scheduler_scopes(&config, priority);
 
     if config.disabled {
         // Caching off — pass straight through to the real compiler. The
@@ -1887,6 +1884,31 @@ fn run_compiler_invocation_inner(
         ),
     };
     Ok(exit_code)
+}
+
+/// The scheduler state one wrapped compiler invocation holds while it runs.
+/// Fields drop in declaration order (priority, wait, then pressure), the
+/// reverse of the order [`enter_scheduler_scopes`] enters them in, which
+/// follows its struct literal.
+pub(crate) struct SchedulerScopes {
+    _priority: scheduler::InvocationPriorityScope,
+    _wait: Option<scheduler::InvocationWaitScope>,
+    _pressure: scheduler::pressure::InvocationPressureScope,
+}
+
+/// Enter the pressure, wait and priority scopes of a compiler invocation. The
+/// wait scope applies only while the scheduler is on.
+pub(crate) fn enter_scheduler_scopes(
+    config: &config::Config,
+    priority: Option<scheduler::Priority>,
+) -> SchedulerScopes {
+    SchedulerScopes {
+        _pressure: scheduler::pressure::InvocationPressureScope::enter(
+            config.scheduler_memory_pressure,
+        ),
+        _wait: config.scheduler.then(scheduler::InvocationWaitScope::enter),
+        _priority: scheduler::InvocationPriorityScope::enter(priority),
+    }
 }
 
 /// What `kache clean --cache` removes, from its hidden flags.
@@ -2023,6 +2045,21 @@ fn daemon_restart_message(was_running: bool, ready: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduler_scopes_scope_the_wait_only_when_the_scheduler_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_config(dir.path().to_path_buf());
+        config.scheduler = true;
+        {
+            let _scopes = enter_scheduler_scopes(&config, None);
+            assert!(scheduler::BudgetWait::start(std::time::Duration::from_secs(5)).scoped());
+        }
+        assert!(!scheduler::BudgetWait::start(std::time::Duration::from_secs(5)).scoped());
+        config.scheduler = false;
+        let _scopes = enter_scheduler_scopes(&config, None);
+        assert!(!scheduler::BudgetWait::start(std::time::Duration::from_secs(5)).scoped());
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn frontend_provenance_keeps_each_platforms_startup_policy() {

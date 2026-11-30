@@ -1368,8 +1368,9 @@ pub struct EventStats {
     /// Sampled verifications that disagreed with the pre-pass. See
     /// [`BuildEvent::prediction_mismatches`].
     pub total_prediction_mismatches: u64,
-    /// Scheduler waits, kept apart so a saturated pool and a shared flight
-    /// stay distinguishable.
+    /// Scheduler waits of every event, pass-through, skipped and failed ones
+    /// included, kept apart so a saturated pool and a shared flight stay
+    /// distinguishable.
     pub total_flight_wait_ms: u64,
     pub total_permit_wait_ms: u64,
     pub longest_scheduler_wait: Option<kache_core::scheduler::SchedulerWait>,
@@ -1474,7 +1475,10 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
                 stats.miss_compile_time_ms += miss_compile_ms(event);
             }
             EventResult::Error => stats.errors += 1,
-            EventResult::Passthrough | EventResult::Skipped => continue,
+            EventResult::Passthrough | EventResult::Skipped => {
+                add_scheduler_waits(&mut stats, event);
+                continue;
+            }
         }
         // Counted on top of the outcome above, not instead of it: the compile
         // is a real miss, and this says it will be one again next build (#629).
@@ -1495,21 +1499,7 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
         stats.total_dep_info_ms += event.dep_info_ms;
         stats.total_dep_info_runs += u64::from(event.dep_info_runs);
         stats.total_prediction_mismatches += u64::from(event.prediction_mismatches);
-        stats.total_flight_wait_ms += event.flight_wait_ms;
-        stats.total_permit_wait_ms += event.permit_wait_ms;
-        if event.wait_ms()
-            > stats
-                .longest_scheduler_wait
-                .as_ref()
-                .map_or(0, |wait| wait.elapsed_ms())
-        {
-            stats.longest_scheduler_wait = Some(kache_core::scheduler::SchedulerWait {
-                crate_name: event.crate_name.clone(),
-                flight_wait_ms: event.flight_wait_ms,
-                permit_wait_ms: event.permit_wait_ms,
-                decisions: event.scheduler_decisions.clone(),
-            });
-        }
+        add_scheduler_waits(&mut stats, event);
         stats.total_unattributed_ms += event.unattributed_ms();
         stats.store_output_blobs += event.store_output_blobs;
         stats.store_duplicate_blobs += event.store_duplicate_blobs;
@@ -1531,6 +1521,26 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
     }
 
     stats
+}
+
+/// Add a run's flight and permit waits to the totals and keep the longest as
+/// the example.
+fn add_scheduler_waits(stats: &mut EventStats, event: &BuildEvent) {
+    stats.total_flight_wait_ms += event.flight_wait_ms;
+    stats.total_permit_wait_ms += event.permit_wait_ms;
+    if event.wait_ms()
+        > stats
+            .longest_scheduler_wait
+            .as_ref()
+            .map_or(0, |wait| wait.elapsed_ms())
+    {
+        stats.longest_scheduler_wait = Some(kache_core::scheduler::SchedulerWait {
+            crate_name: event.crate_name.clone(),
+            flight_wait_ms: event.flight_wait_ms,
+            permit_wait_ms: event.permit_wait_ms,
+            decisions: event.scheduler_decisions.clone(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1870,10 +1880,11 @@ mod tests {
         assert_eq!(stats.total_dep_info_runs, 2);
         // Deliberately different from the run counts above, so a total that
         // sums the wrong field fails. Cacheable outcomes only: the
-        // passthrough's 100 must stay out.
+        // passthrough's 100s stay out of every phase total except the
+        // scheduler waits.
         assert_eq!(stats.total_prediction_mismatches, 5);
-        assert_eq!(stats.total_flight_wait_ms, 7);
-        assert_eq!(stats.total_permit_wait_ms, 11);
+        assert_eq!(stats.total_flight_wait_ms, 107);
+        assert_eq!(stats.total_permit_wait_ms, 111);
         assert_eq!(stats.total_unattributed_ms, 47);
     }
 
@@ -3596,6 +3607,50 @@ mod tests {
             actual_polled.last()
         );
     }
+
+    #[test]
+    fn compute_stats_counts_the_scheduler_waits_of_passthrough_skipped_and_failed_runs() {
+        // Distinct powers of two per field: a dropped or doubled event changes each sum it enters.
+        let mut passthrough = BuildEvent::new_for_test("seed", EventResult::Passthrough);
+        passthrough.passthrough_reason = "adaptive seed".into();
+        passthrough.elapsed_ms = 64;
+        passthrough.flight_wait_ms = 1;
+        passthrough.permit_wait_ms = 128;
+        let mut keyless = BuildEvent::new_for_test("keyless", EventResult::Skipped);
+        keyless.elapsed_ms = 128;
+        keyless.flight_wait_ms = 2;
+        keyless.permit_wait_ms = 16;
+        // A keyed skip is already a miss: counted once, as a miss.
+        let mut keyed = test_event("keyed", EventResult::Skipped, 256, 0, 0, "k");
+        keyed.skip_reason = "admission-threshold".into();
+        keyed.flight_wait_ms = 4;
+        keyed.permit_wait_ms = 32;
+        // A compile that waited, then failed.
+        let mut failed = BuildEvent::new_for_test("failed", EventResult::Error);
+        failed.elapsed_ms = 512;
+        failed.permit_wait_ms = 64;
+        // A pass-through that took no permit.
+        let mut idle = BuildEvent::new_for_test("idle", EventResult::Passthrough);
+        idle.elapsed_ms = 1024;
+
+        let idle_clone = idle.clone();
+        let stats = compute_stats(&[passthrough, keyless, keyed, failed, idle]);
+        assert_eq!(stats.total_flight_wait_ms, 7);
+        assert_eq!(stats.total_permit_wait_ms, 240);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.errors, 1);
+        assert_eq!(stats.miss_elapsed_ms, 256);
+        assert_eq!(stats.total_elapsed_ms, 768);
+        assert_eq!(stats.longest_scheduler_wait.unwrap().crate_name, "seed");
+
+        // A pass-through that took no permit has no longest wait.
+        assert!(
+            compute_stats(&[idle_clone])
+                .longest_scheduler_wait
+                .is_none()
+        );
+    }
+
     #[test]
     fn stats_keep_the_longest_wait_and_its_original_decisions_across_segments() {
         use kache_protocol::{SchedulerDecision, SchedulerOutcome, SchedulerPhase};

@@ -437,12 +437,17 @@ impl Drop for Permit {
     }
 }
 
+/// The cargo test runner's prefix of a test-wait notice, and the default.
+pub(crate) const TEST_RUNNER_LABEL: &str = "kache test-runner: ";
+
 #[derive(Clone)]
 struct Scheduler {
     root: PathBuf,
     pool_size: u32,
     wait_timeout: Duration,
     poll_interval: Duration,
+    /// The prefix of a test-wait notice: which runner is waiting for slots.
+    label: &'static str,
 }
 
 impl MissGuard {
@@ -571,6 +576,7 @@ impl Scheduler {
             pool_size: pool_size.max(1),
             wait_timeout,
             poll_interval,
+            label: TEST_RUNNER_LABEL,
         })
     }
 
@@ -943,7 +949,7 @@ impl Scheduler {
             if let Some(notice) =
                 self.test_wait_notice(request.kind, start.elapsed(), asking, &mut noticed)
             {
-                eprintln!("kache test-runner: {notice}");
+                eprintln!("{}{notice}", self.label);
             }
             match self.collect_permits(request, asking, ticket, start) {
                 WaitStep::Ready(slots) => return Some(slots),
@@ -1147,7 +1153,6 @@ impl TestLease {
     /// Release every slot but the lowest `keep` (at least one: the slot
     /// whose marker the binary's children were given), and wake the
     /// requests waiting for them. The number released.
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub fn shrink_to(&mut self, keep: u32) -> u32 {
         let keep = keep.max(1) as usize;
         if self._slots.len() <= keep {
@@ -1307,18 +1312,41 @@ pub(crate) fn test_wait_notice(
 /// `None` means run without a lease: the scheduler directory is unusable,
 /// the pool has no slots above the reserve, the wait timed out, or a
 /// marker could not be locked.
+///
+/// `spare_cap` limits an elastic want's spare slots: once the lease is
+/// taken it keeps at most its floor plus the cap and releases the rest.
+/// `label` prefixes the wait notice.
 pub fn acquire_test_lease(
     cache_dir: &Path,
     pool: u32,
     want: TestWant,
     wait: Duration,
+    spare_cap: Option<u32>,
+    label: &'static str,
 ) -> Option<TestLease> {
     match Scheduler::open_with(cache_dir, pool, wait, POLL_INTERVAL) {
-        Ok(scheduler) => scheduler.acquire_test_lease(want),
+        Ok(scheduler) => {
+            let scheduler = Scheduler { label, ..scheduler };
+            let mut lease = scheduler.acquire_test_lease(want)?;
+            if let Some(keep) = spare_keep(want, pool, spare_cap) {
+                lease.shrink_to(keep);
+            }
+            Some(lease)
+        }
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); running without a lease");
             None
         }
+    }
+}
+
+/// The slots a capped elastic lease keeps: its floor, clamped as the lease
+/// clamps it, plus `spare_cap`. `None` when nothing is capped. A lease
+/// exists only when the pool has test slots, so the floor is never zero.
+fn spare_keep(want: TestWant, pool: u32, spare_cap: Option<u32>) -> Option<u32> {
+    match (want, spare_cap) {
+        (TestWant::Elastic(floor), Some(cap)) => Some(test_need(floor, pool).saturating_add(cap)),
+        _ => None,
     }
 }
 
@@ -5390,18 +5418,70 @@ mod tests {
     fn acquire_test_lease_fails_open_and_uses_the_given_pool() {
         let dir = temp_cache();
         fs::write(dir.path().join("scheduler"), b"not a directory").unwrap();
-        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), BUDGET).is_none());
+        assert!(
+            acquire_test_lease(
+                dir.path(),
+                4,
+                TestWant::Fixed(1),
+                BUDGET,
+                None,
+                TEST_RUNNER_LABEL
+            )
+            .is_none()
+        );
 
         // A fixed pool, so this holds on a one-CPU host too.
         let dir = temp_cache();
-        let lease = acquire_test_lease(dir.path(), 4, TestWant::Elastic(1), BUDGET)
-            .expect("a pool of 4 has three test slots");
+        let lease = acquire_test_lease(
+            dir.path(),
+            4,
+            TestWant::Elastic(1),
+            BUDGET,
+            None,
+            TEST_RUNNER_LABEL,
+        )
+        .expect("a pool of 4 has three test slots");
         assert_eq!(lease.held(), 3);
         assert!(lease.marker_path().is_absolute());
         assert!(lease_covers(
             Some(lease.marker_path()),
             &scheduler_root(dir.path())
         ));
+    }
+
+    #[test]
+    fn spare_keep_caps_only_elastic_wants() {
+        assert_eq!(spare_keep(TestWant::Elastic(1), 8, Some(3)), Some(4));
+        // test_need clamps 9 to 6, plus 3.
+        assert_eq!(spare_keep(TestWant::Elastic(9), 8, Some(3)), Some(9));
+        assert_eq!(spare_keep(TestWant::Elastic(1), 8, None), None);
+        assert_eq!(spare_keep(TestWant::Fixed(2), 8, Some(3)), None);
+    }
+
+    #[test]
+    fn a_capped_elastic_lease_releases_the_rest() {
+        let dir = temp_cache();
+        let lease = acquire_test_lease(
+            dir.path(),
+            8,
+            TestWant::Elastic(1),
+            Duration::from_secs(5),
+            Some(2),
+            TEST_RUNNER_LABEL,
+        )
+        .unwrap();
+        assert_eq!(lease.held(), 3);
+        drop(lease);
+        let full = acquire_test_lease(
+            dir.path(),
+            8,
+            TestWant::Elastic(1),
+            Duration::from_secs(5),
+            None,
+            TEST_RUNNER_LABEL,
+        )
+        .unwrap();
+        assert_eq!(full.held(), 6);
     }
 
     #[test]

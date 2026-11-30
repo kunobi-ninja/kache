@@ -234,12 +234,22 @@ pub(crate) fn plan(args: &[OsString], env: &TestEnv, cache_dir: Option<&Path>) -
     let floor = scheduler::test_floor(cache_dir, &key);
     let want = if per_test {
         TestWant::Fixed(floor)
-    } else if let Some(threads) = declared_threads(rest, env.rust_test_threads.as_deref()) {
-        TestWant::Fixed(threads.max(floor))
     } else {
-        TestWant::Elastic(floor)
+        want_for(
+            declared_threads(rest, env.rust_test_threads.as_deref()),
+            floor,
+        )
     };
     Plan::Schedule { key, want }
+}
+
+/// What a test run asks for: the threads it declared, never below its
+/// `floor`, or an elastic want that starts at the floor.
+pub(crate) fn want_for(declared: Option<u32>, floor: u32) -> TestWant {
+    match declared {
+        Some(threads) => TestWant::Fixed(threads.max(floor)),
+        None => TestWant::Elastic(floor),
+    }
 }
 
 /// The name of a Cargo test binary without its `-<16 hex>` metadata suffix
@@ -380,48 +390,120 @@ fn run_scheduled(
     key: &str,
     want: TestWant,
 ) -> i32 {
+    run_leased(
+        LeasedRun {
+            cache_dir,
+            key,
+            want,
+            wait: wait_budget(env),
+            label: scheduler::TEST_RUNNER_LABEL,
+            shrink: true,
+            spare_cap: None,
+        },
+        |lease| {
+            let mut command = test_command(args, marker);
+            if let Some(lease) = lease {
+                command.envs(lease_env(want, lease.marker_path(), lease.held()));
+            }
+            command
+        },
+    )
+}
+
+/// One command run under a test lease.
+pub(crate) struct LeasedRun<'a> {
+    pub(crate) cache_dir: &'a Path,
+    /// The weight key its peak RSS is recorded under.
+    pub(crate) key: &'a str,
+    pub(crate) want: TestWant,
+    /// How long to wait for the lease before running without one.
+    pub(crate) wait: Duration,
+    /// The prefix of the wait notice and of a failure to run.
+    pub(crate) label: &'static str,
+    /// Whether the lease shrinks to the slots the command uses while it runs.
+    pub(crate) shrink: bool,
+    /// See [`scheduler::acquire_test_lease`].
+    pub(crate) spare_cap: Option<u32>,
+}
+
+/// Take the lease `run` asks for, run the command `build` makes from it,
+/// record its peak RSS and return the exit code to report.
+pub(crate) fn run_leased(
+    run: LeasedRun<'_>,
+    build: impl FnOnce(Option<&scheduler::TestLease>) -> Command,
+) -> i32 {
     let lease = scheduler::acquire_test_lease(
-        cache_dir,
+        run.cache_dir,
         scheduler::default_pool_size(),
-        want,
-        wait_budget(env),
+        run.want,
+        run.wait,
+        run.spare_cap,
+        run.label,
     );
-    let mut command = test_command(args, marker);
-    if let Some(lease) = &lease {
-        command.envs(lease_env(want, lease.marker_path(), lease.held()));
-    }
+    let mut command = build(lease.as_ref());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(error) => return run_failed(&args[0], &error),
+        Err(error) => return run_failed_as(run.label, command.get_program(), &error),
     };
     signals::forward_to(child.id());
     let status = match lease {
         Some(mut lease) => {
-            lease.name_holder(&Path::new(&args[0]).to_string_lossy());
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                usage::wait(&mut child, lease, want)
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                child.wait()
+            lease.name_holder(&command.get_program().to_string_lossy());
+            match run.shrink.then_some(run.want) {
+                Some(want) => wait_sampled(&mut child, lease, want),
+                None => child.wait(),
             }
         }
         None => child.wait(),
     };
-    scheduler::record_test_rss(cache_dir, key);
+    scheduler::record_test_rss(run.cache_dir, run.key);
     match status {
         Ok(status) => finish(exit_disposition(status.code(), signals::of(&status))),
-        Err(error) => run_failed(&args[0], &error),
+        Err(error) => run_failed_as(run.label, command.get_program(), &error),
     }
 }
 
+/// Wait for `child` while its lease shrinks to the slots it uses.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_sampled(
+    child: &mut std::process::Child,
+    lease: scheduler::TestLease,
+    want: TestWant,
+) -> std::io::Result<std::process::ExitStatus> {
+    usage::wait(child, lease, want)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn wait_sampled(
+    child: &mut std::process::Child,
+    lease: scheduler::TestLease,
+    want: TestWant,
+) -> std::io::Result<std::process::ExitStatus> {
+    let _ = want;
+    let status = child.wait();
+    drop(lease);
+    status
+}
+
 fn run_failed(program: &OsStr, error: &std::io::Error) -> i32 {
-    eprintln!(
-        "kache test-runner: cannot run {}: {error}",
-        Path::new(program).display()
-    );
+    run_failed_as(scheduler::TEST_RUNNER_LABEL, program, error)
+}
+
+fn run_failed_as(label: &str, program: &OsStr, error: &std::io::Error) -> i32 {
+    eprintln!("{}", cannot_run_line(label, program, error));
     RUN_FAILED
+}
+
+/// The line that reports a command that could not run.
+pub(crate) fn cannot_run_line(
+    label: &str,
+    program: &OsStr,
+    error: &dyn std::fmt::Display,
+) -> String {
+    format!(
+        "{label}cannot run {}: {error}",
+        Path::new(program).display()
+    )
 }
 
 /// The runner's exit code. A signal death re-raises the signal first.
@@ -816,6 +898,36 @@ mod tests {
             ..env()
         };
         assert_eq!(want(&other_mode), TestWant::Elastic(1));
+    }
+
+    #[test]
+    fn want_for_fixes_declared_counts_above_the_floor() {
+        assert_eq!(want_for(None, 2), TestWant::Elastic(2));
+        assert_eq!(want_for(Some(1), 2), TestWant::Fixed(2));
+        assert_eq!(want_for(Some(6), 2), TestWant::Fixed(6));
+    }
+
+    #[test]
+    fn a_failed_run_keeps_the_test_runner_code() {
+        let error = std::io::Error::other("e");
+        assert_eq!(
+            run_failed_as("kache go: ", OsStr::new("/x/go"), &error),
+            101
+        );
+        assert_eq!(run_failed(OsStr::new("/x/t"), &error), 101);
+    }
+
+    #[test]
+    fn cannot_run_lines_carry_the_label_program_and_error() {
+        let error = std::io::Error::other("boom");
+        assert_eq!(
+            cannot_run_line("kache test-runner: ", OsStr::new("/x/t"), &error),
+            "kache test-runner: cannot run /x/t: boom"
+        );
+        assert_eq!(
+            cannot_run_line("kache go: ", OsStr::new("/x/go"), &error),
+            "kache go: cannot run /x/go: boom"
+        );
     }
 
     #[test]

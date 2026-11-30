@@ -7,7 +7,6 @@
 //! so Go's own cache keys and results stay Go's.
 
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
 use std::process::Command;
 
 use kache_protocol::{SchedulerDecision, SchedulerPhase};
@@ -15,7 +14,7 @@ use kache_shims::toolexec::{Invocation, Step, classify, parse, wants_help};
 
 use crate::config::Config;
 use crate::events::EventResult;
-use crate::test_runner::{Disposition, exit_disposition, finish, signals};
+use crate::test_runner::{Disposition, cannot_run_line, exit_disposition, finish, signals};
 use crate::wrapper::{EventInputs, scheduled_passthrough};
 
 /// The pass-through reason of a paced Go step. Free text without a `kind|`
@@ -68,10 +67,7 @@ pub(crate) fn exec_unchanged(mut command: Command, program: &OsStr, label: &str)
 }
 
 fn run_failed(label: &str, program: &OsStr, error: &dyn std::fmt::Display) -> i32 {
-    eprintln!(
-        "{label}cannot run {}: {error}",
-        Path::new(program).display()
-    );
+    eprintln!("{}", cannot_run_line(label, program, error));
     RUN_FAILED
 }
 

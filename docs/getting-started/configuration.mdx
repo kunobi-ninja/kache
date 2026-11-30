@@ -252,6 +252,7 @@ What a scheduled test binary does:
 - After 10 seconds waiting for slots, the runner reports which test binaries hold them and how many slots compiles hold. It waits up to 30 minutes for slots, then runs without them. Under nextest the wait is 2 minutes, because nextest counts it toward the test's timeouts.
 - Builds and test binaries started inside a test count against that test's slots and do not wait for slots of their own. A nested `cargo build` can therefore run more compiles at once than its test holds slots.
 - While tests hold slots, a compile that has waited asks for no more slots than the tests leave free, and never fewer than the reserve. A test that waits on a build therefore cannot block that build.
+- Experimental, off by default: with `cache.scheduler_test_memory_pressure = true` it takes slots only within the memory-pressure ceiling compiles use (see [Limits](/docs/how-it-works/limits)), so it can wait longer, and with no thread count set it can start with a lower `RUST_TEST_THREADS`, which it keeps for its whole run.
 - Exit codes, signals, stdin and Ctrl-C behave as if the binary ran directly. The runner writes nothing to stdout.
 
 The runner starts these directly, without waiting for slots: binaries Cargo does not name with a hash (`cargo run`, doctests), test listing (`--list`, which nextest uses), benchmarks (`--bench`), and every run when `KACHE_SCHEDULER=0` or `[cache] scheduler = false`.

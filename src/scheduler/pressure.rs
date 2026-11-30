@@ -11,7 +11,10 @@
 //! [`ask`]); compiles already running keep their slots when it falls below
 //! what they hold. Bounded recovery admission uses the compile's own weight
 //! instead. Slots running tests hold still count against that need as
-//! before, so a test waiting on a compile cannot stall it.
+//! before, so a test waiting on a compile cannot stall it. With
+//! [`TestPressureScope`] on, test leases ask the same way among the test
+//! slots, counting idle compile reserve slots as free, and hand back the
+//! slots above the ceiling once admitted.
 //!
 //! - macOS: the kernel's own verdict, `kern.memorystatus_vm_pressure_level`,
 //!   at warning or critical.
@@ -44,7 +47,9 @@ pub(crate) const SETTLE: Duration = Duration::from_secs(10);
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const PSI_AVG10: f64 = 10.0;
 
-/// `[cache] scheduler_memory_pressure`, set once at wrapper startup.
+/// Whether the check is on when no [`InvocationPressureScope`] is active:
+/// always, outside tests. The wrapper and the test runner apply
+/// `[cache] scheduler_memory_pressure` through that scope.
 static ENABLED: AtomicBool = AtomicBool::new(true);
 
 #[cfg(test)]
@@ -76,6 +81,37 @@ impl Drop for InvocationPressureScope {
     fn drop(&mut self) {
         INVOCATION_ENABLED.with(|slot| slot.set(self.previous));
     }
+}
+
+thread_local! {
+    static TESTS_FOLLOW_PRESSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The experimental `[cache] scheduler_test_memory_pressure` for the test
+/// leases this thread takes. Off unless entered.
+pub(crate) struct TestPressureScope {
+    previous: bool,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl TestPressureScope {
+    pub(crate) fn enter(enabled: bool) -> Self {
+        Self {
+            previous: TESTS_FOLLOW_PRESSURE.with(|slot| slot.replace(enabled)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for TestPressureScope {
+    fn drop(&mut self) {
+        TESTS_FOLLOW_PRESSURE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Whether test leases taken on this thread keep within the ceiling.
+pub(crate) fn tests_follow_pressure() -> bool {
+    TESTS_FOLLOW_PRESSURE.with(std::cell::Cell::get)
 }
 
 /// What one reading says about memory. Systems without a reading only ever
@@ -236,10 +272,8 @@ impl Ceiling {
     }
 }
 
-/// The ceiling for this wrapper's pool of `pool` slots under the cache's
-/// scheduler `root`, after taking a reading. The pool itself when the check
-/// is off.
-#[cfg(test)]
+/// The ceiling for a pool of `pool` slots under the cache's scheduler
+/// `root`, after taking a reading. The pool itself when the check is off.
 pub(crate) fn ceiling(root: &Path, pool: u32) -> u32 {
     ceiling_observed(root, pool).0
 }

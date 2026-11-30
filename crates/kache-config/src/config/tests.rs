@@ -3525,13 +3525,22 @@ fn probe_memos_live_under_the_configured_cache_dir() {
 
 #[test]
 fn process_probe_memo_dir_respects_config_and_trust_domain() {
-    const EXPECTED: &str = "KACHE_TEST_EXPECTED_PROBE_MEMO_DIR";
-    if let Some(expected) = std::env::var_os(EXPECTED) {
-        assert_eq!(probe_memo_dir(), PathBuf::from(expected));
+    const CHILD: &str = "KACHE_TEST_PROCESS_PROBE_MEMO_DIR";
+    if std::env::var_os(CHILD).is_some() {
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(probe_memo_dir(), current.join("store/build/probes"));
         return;
     }
 
     let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    #[cfg(unix)]
+    let work = {
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        alias
+    };
     let config = dir.path().join("kache.toml");
     std::fs::write(
         &config,
@@ -3543,11 +3552,11 @@ fn process_probe_memo_dir_respects_config_and_trust_domain() {
             "--exact",
             "config::tests::process_probe_memo_dir_respects_config_and_trust_domain",
         ])
-        .current_dir(dir.path())
+        .current_dir(work)
         .env("KACHE_CONFIG", config)
         .env("KACHE_HOST_CONFIG", "")
         .env("KACHE_TRUST_DOMAIN", "build")
-        .env(EXPECTED, dir.path().join("store/build/probes"))
+        .env(CHILD, "1")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);

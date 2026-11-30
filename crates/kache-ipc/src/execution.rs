@@ -225,16 +225,17 @@ fn exchange(
     #[cfg(unix)]
     drop(broker_files);
 
+    #[cfg(windows)]
     stream.prepare_commit()?;
     if let Err(error) = send_commit(&mut &stream, committed) {
         // A draining daemon hands the invocation back and closes without
-        // reading Commit. Its reply is still readable after the write failed.
+        // reading Commit. Keep the preparation deadline while reading back
+        // that reply, since the failed write establishes no execution state.
         if let Ok(ExecutionReply::Fallback { reason }) = read_reply(&mut reader) {
             return Ok(Outcome::Fallback(reason));
         }
         return Err(error.context("sending compiler Commit"));
     }
-    #[cfg(windows)]
     stream.commit_written()?;
     match read_reply(&mut reader).context("waiting for compiler acceptance")? {
         ExecutionReply::Accepted => {}

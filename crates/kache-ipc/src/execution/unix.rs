@@ -28,7 +28,7 @@ impl Connection {
         Ok(Self { inner })
     }
 
-    pub(super) fn prepare_commit(&self) -> Result<()> {
+    pub(super) fn commit_written(&self) -> Result<()> {
         self.inner.set_recv_timeout(None)?;
         Ok(())
     }
@@ -86,7 +86,7 @@ mod tests {
             timeout(&connection, libc::SO_RCVTIMEO),
             std::time::Duration::from_secs(5)
         );
-        connection.prepare_commit().unwrap();
+        connection.commit_written().unwrap();
         assert_eq!(
             timeout(&connection, libc::SO_RCVTIMEO),
             std::time::Duration::ZERO

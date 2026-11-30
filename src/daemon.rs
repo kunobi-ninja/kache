@@ -259,6 +259,10 @@ const DAEMON_COORD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 /// effect — no manual `kache daemon stop`. Cheap (one small-file read); rare to
 /// fire, so a coarse interval is fine.
 const DAEMON_CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the daemon checks that its socket path still names the socket it
+/// bound and that its cache directory is still there. Two `stat` calls;
+/// short, so an unreachable daemon does not linger.
+const DAEMON_REMOVAL_WATCH_INTERVAL: Duration = Duration::from_secs(2);
 const DAEMON_COORD_STALE_AFTER: Duration = Duration::from_secs(15);
 const VERSION: &str = crate::VERSION;
 const FILE_HASH_MEMORY_CACHE_CAP: usize = 4096;
@@ -356,6 +360,51 @@ impl SocketCleanupGuard {
     }
 }
 
+/// The socket this daemon bound, by identity. Clients reach the daemon only
+/// through this path, so once the file is removed (its runtime directory
+/// deleted, a temp dir cleaned up under it) or replaced, the daemon can never
+/// be reached again and the next client starts another one beside it.
+///
+/// kunobi-daemon's `SocketGuard` captures the same identity but exposes no
+/// way to compare it, only its removal on drop, so it is kept here as well.
+#[cfg(unix)]
+struct BoundSocket {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(unix)]
+impl BoundSocket {
+    fn capture(path: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
+    /// Whether the path still names the socket this daemon bound.
+    fn is_current(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(metadata) => metadata.dev() == self.device && metadata.ino() == self.inode,
+            Err(error) => !is_missing(&error),
+        }
+    }
+}
+
+/// Whether a failure to read a path shows that it no longer exists. Another
+/// failure, such as a permission or I/O error, does not.
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
 impl DaemonCoordGuard {
     fn new(path: PathBuf) -> Self {
         Self { path }
@@ -432,10 +481,10 @@ fn daemon_state_path(socket_path: &Path) -> PathBuf {
     socket_path.with_extension("state.json")
 }
 
+/// The parent directory must exist: `prepare_daemon_socket_dir` creates it
+/// at start. The daemon's heartbeat must not create it again, or a runtime
+/// directory deleted under the daemon comes back.
 fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     kunobi_daemon::RecordSlot::new(path).replace(&serde_json::to_vec(value)?)?;
     Ok(())
 }
@@ -7163,6 +7212,12 @@ pub fn run_server(
         tracing::info!("another daemon holds the run lock, exiting");
         return Ok(());
     };
+    // Created once, here: a cache directory deleted under the running daemon
+    // then stays deleted instead of coming back through the store opens of
+    // its background work. Here and not in `server_main`, which tests run
+    // inside a shared process.
+    std::fs::create_dir_all(&config.cache_dir).context("creating the cache directory")?;
+    kache_store::stop_recreating_cache_dir(&config.cache_dir);
     // Before the runtime starts its threads, each of which would otherwise
     // take an arena of its own.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -7386,14 +7441,24 @@ pub(crate) async fn drain_publications_then_close_uploads(
     daemon.close_upload_queue();
 }
 
-/// Close admission once the config file has changed and no request is running,
-/// so the daemon exits and its next start loads the new config. Returns as soon
-/// as admission closes for another reason. `changed` is called once per
-/// `interval`, starting one interval in, until it first returns true. Kept out
-/// of `server_main` so tests can drive it.
-async fn reload_when_config_changes(
+/// Why the config watcher closes admission, for the log.
+const CONFIG_CHANGED: &str = "config file changed on disk, restarting to reload it";
+/// Why the removal watcher closes admission, for the log. Nothing restarts
+/// this daemon: the next client starts another one.
+const REMOVED: &str =
+    "daemon socket was removed or replaced, or its cache directory was removed, exiting";
+
+/// Close admission once `changed` has returned true and no request is running,
+/// so the daemon exits and its next start begins afresh: it loads a changed
+/// config file, or binds a socket that was removed. Returns as soon as
+/// admission closes for another reason. `changed` is called once per
+/// `interval`, starting one interval in, until it first returns true; `reason`
+/// names that change and what follows in the log. Kept out of `server_main`
+/// so tests can drive it.
+async fn exit_when(
     lifecycle: Arc<Lifecycle>,
     interval: Duration,
+    reason: &'static str,
     mut changed: impl FnMut() -> bool,
 ) {
     let mut ticks = tokio::time::interval(interval);
@@ -7413,7 +7478,7 @@ async fn reload_when_config_changes(
             change_seen = true;
             tracing::info!(
                 active = lifecycle.snapshot().active,
-                "config file changed on disk, restarting to reload it once running requests finish"
+                "{reason} once running requests finish"
             );
         }
         // A drain aborts handlers that outlive the drain timeout, and that
@@ -7427,7 +7492,7 @@ async fn reload_when_config_changes(
         // looks at the drain, so that compile can fail.
         if lifecycle.snapshot().active == 0 {
             if lifecycle.start_drain() {
-                tracing::info!("no request running, restarting to reload the changed config");
+                tracing::info!("no request running: {reason}");
             }
             return;
         }
@@ -7448,6 +7513,8 @@ async fn server_main(
         return Ok(());
     };
     let _socket_guard = SocketCleanupGuard::new(&socket_path)?;
+    #[cfg(unix)]
+    let bound_socket = BoundSocket::capture(&socket_path)?;
 
     let lifecycle = Arc::new(Lifecycle::default());
     let mut control = lifecycle_control::serve(config, Arc::clone(&lifecycle)).await?;
@@ -7748,10 +7815,30 @@ async fn server_main(
     // finishes first. This watches only the file the daemon itself resolved and
     // sends no per-client signal, so it can't thrash across projects.
     let config_provenance = provenance.clone();
-    let config_watch_handle = tokio::spawn(reload_when_config_changes(
+    let config_watch_handle = tokio::spawn(exit_when(
         Arc::clone(&lifecycle),
         DAEMON_CONFIG_WATCH_INTERVAL,
+        CONFIG_CHANGED,
         move || crate::config::config_file_has_changed(&config_provenance),
+    ));
+
+    // Removal watchdog: a daemon whose socket was removed or replaced cannot
+    // be reached, and its run lock went with it, so the next build starts
+    // another daemon on the same store. One whose cache directory was removed
+    // cannot open its store, which it does not create again (see
+    // `run_server`). Exit in either case instead of running on uselessly.
+    let cache_dir = config.cache_dir.clone();
+    let removal_watch_handle = tokio::spawn(exit_when(
+        Arc::clone(&lifecycle),
+        DAEMON_REMOVAL_WATCH_INTERVAL,
+        REMOVED,
+        move || {
+            #[cfg(unix)]
+            if !bound_socket.is_current() {
+                return true;
+            }
+            std::fs::metadata(&cache_dir).is_err_and(|error| is_missing(&error))
+        },
     ));
 
     // Idle watchdog: exit if no connections received for this duration.
@@ -7792,6 +7879,7 @@ async fn server_main(
     }
     heartbeat_handle.abort();
     config_watch_handle.abort();
+    removal_watch_handle.abort();
 
     drain_publications_then_close_uploads(&daemon, publish_done).await;
     drop(daemon);

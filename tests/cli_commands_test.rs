@@ -5922,6 +5922,114 @@ fn same_release_copy_keeps_the_running_daemon() {
     assert_eq!(before, after, "same release must retain the daemon PID");
 }
 
+/// Clients reach the daemon only through its socket path, so a daemon whose
+/// socket file is gone can never be reached again, and the next build starts
+/// another daemon beside it. Deleting the runtime directory (a test's temp dir,
+/// a cleaned cache) removes the socket under a live daemon; it must then exit
+/// instead of running unreachable for good.
+#[cfg(unix)]
+#[test]
+fn a_daemon_exits_once_its_socket_is_removed() {
+    let e = env();
+    e.cmd().args(["daemon", "start"]).assert().success();
+    let pid = daemon_pid(&e.socket());
+
+    std::fs::remove_file(e.socket()).unwrap();
+
+    wait_for_daemon_exit(pid, "its socket was removed");
+}
+
+/// Deleting a daemon's whole runtime directory under it must not only stop the
+/// daemon: until it exits, nothing it writes may bring the directory back, or
+/// a half-recreated tree is left behind for good.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_runtime_dir_is_removed_exits_and_leaves_it_removed() {
+    let e = env();
+    e.cmd().args(["daemon", "start"]).assert().success();
+    let pid = daemon_pid(&e.socket());
+
+    remove_under_daemon(&e.cache);
+
+    wait_for_daemon_exit(pid, "its runtime dir was removed");
+    assert!(
+        !e.cache.exists(),
+        "the daemon recreated its removed runtime dir: {:?}",
+        tree(&e.cache)
+    );
+}
+
+/// With a runtime directory of its own, a daemon whose cache directory is
+/// removed can still be reached, but it cannot open its store, which it does
+/// not create again. It must exit, so that the next build starts one that does.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_cache_dir_is_removed_exits_and_leaves_it_removed() {
+    let e = env();
+    let runtime = TempDir::new().unwrap();
+    e.cmd()
+        .env("KACHE_RUNTIME_DIR", runtime.path())
+        .args(["daemon", "start"])
+        .assert()
+        .success();
+    let socket = kache_config::config::default_daemon_socket(&e.cache, runtime.path(), None);
+    let pid = daemon_pid(&socket);
+
+    remove_under_daemon(&e.cache);
+
+    wait_for_daemon_exit(pid, "its cache dir was removed");
+    assert!(
+        !e.cache.exists(),
+        "the daemon recreated its removed cache dir: {:?}",
+        tree(&e.cache)
+    );
+}
+
+/// The PID in the state record of the daemon listening on `socket`.
+#[cfg(unix)]
+fn daemon_pid(socket: &Path) -> libc::pid_t {
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(socket.with_extension("state.json")).unwrap())
+            .unwrap();
+    libc::pid_t::try_from(state["pid"].as_u64().unwrap()).unwrap()
+}
+
+/// Removes `dir` while a daemon may still write into it.
+#[cfg(unix)]
+fn remove_under_daemon(dir: &Path) {
+    // The daemon can add a file between the walk and the last rmdir.
+    let removed = (0..3).any(|_| std::fs::remove_dir_all(dir).is_ok());
+    assert!(removed, "could not remove {}", dir.display());
+}
+
+/// Every path under `dir`, for a failure message.
+#[cfg(unix)]
+fn tree(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            let below = tree(&path);
+            std::iter::once(path).chain(below)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn wait_for_daemon_exit(pid: libc::pid_t, after: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // SAFETY: signal 0 only checks that the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon {pid} kept running after {after}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() {
     let e = env();

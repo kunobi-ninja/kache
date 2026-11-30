@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 const FIXTURE: &str = "frontend::boundary_tests::frontend_process_fixture";
 const IMAGES: &str = "frontend::boundary_tests::frontend_images_fixture";
+const HANDOFF_FIXTURE: &str = "KACHE_FRONTEND_TEST_HANDOFF";
 
 struct ChildGuard {
     child: Child,
@@ -53,7 +54,17 @@ fn unfinished_frontends_are_killed_and_reaped_by_the_fixture_guard() {
 #[test]
 #[ignore = "subprocess fixture for the public frontend boundary"]
 fn frontend_process_fixture() {
-    std::process::exit(run("fixture-version").unwrap());
+    let result = if std::env::var_os(HANDOFF_FIXTURE).is_some() {
+        forward_engine_handed_back(
+            &std::env::current_exe().unwrap(),
+            "fixture-version",
+            &std::env::args_os().collect::<Vec<_>>(),
+            Instant::now(),
+        )
+    } else {
+        run("fixture-version")
+    };
+    std::process::exit(result.unwrap());
 }
 
 #[test]
@@ -65,7 +76,7 @@ fn frontend_images_fixture() {
     let engine = directory.join("kache-engine");
     std::fs::write(
         &engine,
-        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$FORWARDED_FILE\"\nprintf 'engine-stdout-\\377'\nprintf 'engine-stderr-\\376' >&2\nexit 29\n",
+        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$FORWARDED_FILE\"\nprintf \'%s\' \"${KACHE_EXECUTION_HANDED_BACK-}\" > \"$FORWARDED_FILE.handoff\"\nprintf 'engine-stdout-\\377'\nprintf 'engine-stderr-\\376' >&2\nexit 29\n",
     )
     .unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -161,6 +172,15 @@ fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> 
     let output = std::fs::read(stdout).unwrap();
     let error = std::fs::read(stderr).unwrap();
     assert_eq!(connections, expected_connections);
+    let handoff = std::fs::read(directory.join("forwarded.handoff")).unwrap();
+    assert_eq!(
+        handoff,
+        if flag == Some(HANDOFF_FIXTURE) {
+            b"1".as_slice()
+        } else {
+            b"".as_slice()
+        }
+    );
     assert!(output.ends_with(b"engine-stdout-\xff"), "{output:?}");
     assert_eq!(error, b"engine-stderr-\xfe");
     let bytes = std::fs::read(forwarded).unwrap();
@@ -203,6 +223,11 @@ fn native_launcher_requests_try_the_daemon_and_preserve_argv_on_fallback() {
     for launcher in ["kache-clang-cl", "kache-cl"] {
         assert_eq!(run_case(launcher.into(), None, 1), 29);
     }
+}
+
+#[test]
+fn a_handed_back_frontend_forwards_the_no_recovery_marker_and_exit_code() {
+    assert_eq!(run_case("cc".into(), Some(HANDOFF_FIXTURE), 0), 29);
 }
 
 #[test]

@@ -6077,6 +6077,91 @@ fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() 
     );
 }
 
+/// `doctor --probe` compiles through a daemon in a temporary cache of its own.
+/// It must stop that daemon before it removes the cache, so the daemon is gone
+/// when `doctor` returns rather than lingering until it notices its socket is
+/// gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn doctor_probe_leaves_no_daemon_or_temporary_cache_behind() {
+    let e = env();
+    // Not below the default temp dir: on macOS the probe's socket path would
+    // pass the Unix limit there, and the probe would run without a daemon.
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap().join(".rustup"));
+    let output = e
+        .cmd()
+        .env("RUSTUP_HOME", rustup_home)
+        .env("TMPDIR", &tmp_path)
+        .args(["--json", "doctor", "--probe"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let left: Vec<_> = std::fs::read_dir(&tmp_path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("kache-doctor-"))
+        .collect();
+    assert!(left.is_empty(), "the probe left its cache behind: {left:?}");
+    // A stopped daemon has released its run lock, so it exits within moments.
+    // An unstopped one runs on until it next checks its socket.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let running = daemons_mentioning(&tmp_path);
+        if running.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the probe's daemon is still running: PIDs {running:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// PIDs of this user's kache daemons whose environment mentions `path`.
+#[cfg(target_os = "linux")]
+fn daemons_mentioning(path: &Path) -> Vec<String> {
+    let needles = [
+        path.as_os_str().as_encoded_bytes(),
+        b"KACHE_SELF_SPAWN=daemon".as_slice(),
+    ];
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            std::fs::read(entry.path().join("environ")).is_ok_and(|environ| {
+                needles
+                    .iter()
+                    .all(|needle| environ.windows(needle.len()).any(|bytes| bytes == *needle))
+            })
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// PIDs of this user's kache daemons whose environment mentions `path`.
+#[cfg(target_os = "macos")]
+fn daemons_mentioning(path: &Path) -> Vec<String> {
+    // `-E` appends each process's environment to its command.
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-E", "-x", "-o", "pid=,command="])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "ps failed: {}", output.status);
+    let path = path.to_str().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(path) && line.contains("KACHE_SELF_SPAWN=daemon"))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[test]
 fn doctor_probe_reports_a_missing_compiler_without_polluting_json() {
     let e = env();

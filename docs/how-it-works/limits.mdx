@@ -41,9 +41,12 @@ it once per pool slot. It then reserves free slots until enough are available.
 Tests reserve only test slots. Heavy compiles count slots reserved for waiting
 tests alongside slots running tests hold, so they fit in the compile reserve. Cancelled
 waiters remove their tickets; the next planner removes tickets left by killed
-processes. A waiter that has not run for two seconds is skipped until it runs
-again. If the queue is unusable or its lock remains held for one second, requests
-try free slots without queue ordering.
+processes. On Unix, a test runner or a compile that runs without the daemon
+also stops waiting when its parent process exits, for example after `kill -9`
+on the build. It removes its ticket and starts nothing. A compile the daemon
+serves keeps waiting while its client stays connected. A waiter that has not run
+for two seconds is skipped until it runs again. If the queue is unusable or its
+lock remains held for one second, requests try free slots without queue ordering.
 
 Kache releases before this queue take free slots without queuing. Their running compiles still count against the pool, but while releases are mixed on one machine an older wrapper can take slots a queued request was saving up.
 

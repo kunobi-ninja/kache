@@ -4,6 +4,8 @@ use kache_protocol::execution::process::{Stdio as ChildIo, Stream as ChildStream
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -101,9 +103,70 @@ pub(crate) fn current() -> Option<Cancellation> {
     CURRENT.with(|slot| slot.borrow().clone())
 }
 
+/// The parent PID recorded by [`watch_parent`]; 0 means none is watched (a
+/// PID-1 process has parent 0, so it never records one).
+#[cfg(unix)]
+static WATCHED_PARENT: AtomicU32 = AtomicU32::new(0);
+
+#[cfg(unix)]
+fn parent_pid() -> u32 {
+    // SAFETY: getppid has no preconditions and cannot fail.
+    unsafe { libc::getppid() as u32 }
+}
+
+#[cfg(unix)]
+fn orphaned_from(watched: u32, parent: u32) -> bool {
+    watched != 0 && parent != watched
+}
+
+/// Whether the parent recorded by [`watch_parent`] has exited (Unix only).
+fn orphaned() -> bool {
+    #[cfg(unix)]
+    {
+        let watched = WATCHED_PARENT.load(Ordering::Relaxed);
+        if watched == 0 {
+            // Skips getppid in unwatched processes, which queue::lock polls every 200 µs.
+            return false;
+        }
+        orphaned_from(watched, parent_pid())
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Whether [`watch_parent`] is in effect (Unix only; always false elsewhere).
+pub(crate) fn watching() -> bool {
+    #[cfg(unix)]
+    {
+        WATCHED_PARENT.load(Ordering::Relaxed) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Records the current parent. Once the process is reparented (its parent
+/// exited) it counts as cancelled in every wait that has no request scope.
+/// Unix only; empty elsewhere.
+pub(crate) fn watch_parent() {
+    #[cfg(unix)]
+    WATCHED_PARENT.store(parent_pid(), Ordering::Relaxed);
+}
+
+/// Stops watching the parent. CLI commands call it because the daemon and
+/// background subcommands outlive the process that started them.
+pub(crate) fn forget_parent() {
+    #[cfg(unix)]
+    WATCHED_PARENT.store(0, Ordering::Relaxed);
+}
+
 pub(crate) fn check() -> io::Result<()> {
     match current() {
         Some(cancellation) => cancellation.check(),
+        None if orphaned() => Err(cancelled()),
         None => Ok(()),
     }
 }
@@ -471,6 +534,9 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
     #[cfg(unix)]
     kache_ipc::jobserver::configure(command);
     let cancellation = CURRENT.with(|slot| slot.borrow().clone());
+    if cancellation.is_none() && orphaned() {
+        return Err(cancelled());
+    }
     let mut children = cancellation.as_ref().map(|token| {
         token
             .0
@@ -561,6 +627,43 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_parent_counts_as_gone_only_when_a_watched_pid_changed() {
+        for (watched, parent, orphaned) in [
+            // Nothing recorded: CLI mode, or getppid() was 0.
+            (0, 1, false),
+            (0, 4242, false),
+            // Parent unchanged, including a process that recorded PID 1.
+            (4242, 4242, false),
+            (1, 1, false),
+            // The recorded parent exited.
+            (4242, 1, true),
+            (4242, 77, true),
+        ] {
+            assert_eq!(
+                orphaned_from(watched, parent),
+                orphaned,
+                "watched {watched}, parent {parent}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watching_records_the_real_parent_and_forgetting_clears_it() {
+        watch_parent();
+        // SAFETY: getppid has no preconditions and cannot fail.
+        let parent = unsafe { libc::getppid() } as u32;
+        assert_eq!(WATCHED_PARENT.load(Ordering::Relaxed), parent);
+        assert!(watching());
+        check().unwrap();
+        forget_parent();
+        assert_eq!(WATCHED_PARENT.load(Ordering::Relaxed), 0);
+        assert!(!watching());
+        check().unwrap();
+    }
 
     #[test]
     fn checking_cancellation_does_not_wait_for_child_shutdown() {

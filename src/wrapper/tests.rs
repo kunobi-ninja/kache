@@ -3514,6 +3514,44 @@ fn replay_cached_diagnostics_writes_nonempty_and_skips_empty() {
 }
 
 #[test]
+fn signaled_compiler_without_output_gets_a_diagnostic() {
+    for (signaled, stdout, stderr, expected_out, expected_err) in [
+        (
+            true,
+            "",
+            "",
+            "",
+            "[kache] compiler process was terminated by a signal before producing diagnostics\n",
+        ),
+        (false, "", "", "", ""),
+        (
+            true,
+            "compiler output\n",
+            "compiler error\n",
+            "compiler output\n",
+            "compiler error\n",
+        ),
+    ] {
+        let result = crate::compile::CompileResult {
+            exit_code: 1,
+            signaled,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            pending_stderr: None,
+            artifacts: crate::compiler::ArtifactSet::empty(),
+            keepalive: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        replay_compiler_diagnostics(&result, &mut out, &mut err);
+
+        assert_eq!(out, expected_out.as_bytes());
+        assert_eq!(err, expected_err.as_bytes());
+    }
+}
+
+#[test]
 fn cc_hit_validates_both_diagnostic_streams_before_restoring_outputs() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&test_config(dir.path().join("cache"))).unwrap();

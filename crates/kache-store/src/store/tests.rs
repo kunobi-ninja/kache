@@ -7078,6 +7078,31 @@ fn test_incremental_dir_registry_deduplicates_and_cleans() {
 }
 
 #[test]
+fn incremental_cleanup_skips_a_profile_held_by_cargo() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let profile = dir.path().join("target/debug");
+    let incremental_dir = profile.join("incremental");
+    std::fs::create_dir_all(&incremental_dir).unwrap();
+    std::fs::write(incremental_dir.join("state.bin"), b"in use").unwrap();
+    store.remember_incremental_dir(&incremental_dir).unwrap();
+
+    let cargo_lock = std::fs::File::create(profile.join(".cargo-lock")).unwrap();
+    cargo_lock.try_lock().unwrap();
+
+    assert_eq!(store.clean_registered_incremental_dirs().unwrap(), 0);
+    assert_eq!(
+        std::fs::read(incremental_dir.join("state.bin")).unwrap(),
+        b"in use"
+    );
+
+    drop(cargo_lock);
+    assert_eq!(store.clean_registered_incremental_dirs().unwrap(), 1);
+    assert!(!incremental_dir.exists());
+}
+
+#[test]
 fn target_root_registry_is_local_bounded_provenance_with_identity() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());

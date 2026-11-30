@@ -1682,9 +1682,8 @@ pub(crate) fn run_nvcc_for(
     };
     let compile_time_ms = compile_start.elapsed().as_millis() as u64;
 
-    replay_diagnostics(
-        &result.stdout,
-        result.pending_stderr(),
+    replay_compiler_diagnostics(
+        &result,
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
@@ -2670,9 +2669,8 @@ fn run_cc_with_store(
             };
             miss_guard.record_compile_rss(crate_name);
             let compile_time_ms = compile_start.elapsed().as_millis() as u64;
-            replay_diagnostics(
-                &result.stdout,
-                result.pending_stderr(),
+            replay_compiler_diagnostics(
+                &result,
                 crate::invocation::io::stdout(),
                 crate::invocation::io::stderr(),
             );
@@ -5058,9 +5056,8 @@ fn run_parsed_rustc(
 
     // Print rustc output
     if precompiled_time.is_none() {
-        replay_diagnostics(
-            &result.stdout,
-            result.pending_stderr(),
+        replay_compiler_diagnostics(
+            &result,
             crate::invocation::io::stdout(),
             crate::invocation::io::stderr(),
         );
@@ -7038,9 +7035,8 @@ fn adaptive_compile_before_key(
         }
     };
     let compile_time_ms = compile_start.elapsed().as_millis() as u64;
-    replay_diagnostics(
-        &result.stdout,
-        result.pending_stderr(),
+    replay_compiler_diagnostics(
+        &result,
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
@@ -7186,9 +7182,8 @@ fn compile_before_key(
         }
     };
     let compile_time_ms = compile_start.elapsed().as_millis() as u64;
-    replay_diagnostics(
-        &result.stdout,
-        result.pending_stderr(),
+    replay_compiler_diagnostics(
+        &result,
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
@@ -7990,6 +7985,22 @@ fn replay_diagnostics(
     }
     if !stderr.is_empty() {
         let _ = write!(err, "{stderr}");
+    }
+}
+
+/// Replay a compiler result and explain an otherwise silent signal exit.
+fn replay_compiler_diagnostics(
+    result: &crate::compile::CompileResult,
+    mut out: impl std::io::Write,
+    mut err: impl std::io::Write,
+) {
+    let stderr = result.pending_stderr();
+    replay_diagnostics(&result.stdout, stderr, &mut out, &mut err);
+    if result.signaled && result.stdout.is_empty() && stderr.is_empty() {
+        let _ = writeln!(
+            err,
+            "[kache] compiler process was terminated by a signal before producing diagnostics"
+        );
     }
 }
 
@@ -9148,9 +9159,8 @@ fn adaptive_incremental_with_event<R: Into<String>>(
         }
     };
     let compile_time_ms = compile_start.elapsed().as_millis() as u64;
-    replay_diagnostics(
-        &result.stdout,
-        result.pending_stderr(),
+    replay_compiler_diagnostics(
+        &result,
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );
@@ -9495,9 +9505,8 @@ fn cc_compile_before_key(
         }
     };
     let compile_time_ms = compile_start.elapsed().as_millis() as u64;
-    replay_diagnostics(
-        &result.stdout,
-        result.pending_stderr(),
+    replay_compiler_diagnostics(
+        &result,
         crate::invocation::io::stdout(),
         crate::invocation::io::stderr(),
     );

@@ -2863,6 +2863,29 @@ fn positive_or_none(value: i64) -> Option<u64> {
     (value > 0).then_some(value as u64)
 }
 
+/// Lock Cargo's per-profile build file for the duration of incremental cleanup.
+/// An error is treated as busy so uncertainty cannot authorize deletion.
+fn try_lock_cargo_profile(incremental_dir: &Path) -> Option<fs::File> {
+    let profile = incremental_dir.parent()?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(profile.join(".cargo-lock"))
+        .ok()?;
+    match lock.try_lock() {
+        Ok(()) => Some(lock),
+        Err(error) => {
+            tracing::debug!(
+                "could not reserve Cargo profile for incremental cleanup at {}: {error}",
+                profile.display()
+            );
+            None
+        }
+    }
+}
+
 impl<P: ArtifactPolicy> ArtifactStore<P> {
     pub fn open(config: impl Into<Config>) -> Result<Self> {
         Self::open_with_options(
@@ -5849,6 +5872,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 )?;
                 continue;
             }
+
+            // Cargo holds this profile lock for the whole build. Keep it
+            // while removing the directory so a new build cannot start
+            // between the liveness check and the removal.
+            let Some(_profile_lock) = try_lock_cargo_profile(&path) else {
+                tracing::debug!(
+                    "keeping registered incremental dir while its Cargo profile is in use: {}",
+                    path.display()
+                );
+                continue;
+            };
 
             if !path.is_dir() {
                 tracing::warn!(

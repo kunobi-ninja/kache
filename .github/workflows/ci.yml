@@ -744,6 +744,11 @@ jobs:
       - name: Test AUR installation layouts
         run: python3 scripts/test-aur-install.py
 
+      # The AUR and Nix packages and Debian's prerm keep their own copy of the
+      # shim names; this fails when one drifts from SHIM_NAMES.
+      - name: Packaged shim farms match SHIM_NAMES
+        run: python3 scripts/test-shim-farm-packaging.py
+
       # Validate benchmark admission, aggregation, and event capture using
       # fixtures. Real contention timings run separately on a quiet host.
       - name: Perf gate comparison tests

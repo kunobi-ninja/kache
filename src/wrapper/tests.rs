@@ -14922,3 +14922,174 @@ fn only_a_registry_package_names_its_version_for_eviction() {
     );
     assert_eq!(registry_package(&unnamed), None);
 }
+
+#[test]
+fn a_paced_passthrough_holds_one_permit_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.scheduler = true;
+    let cache = config.cache_dir.clone();
+    let value = scheduled_passthrough(
+        &config,
+        true,
+        None,
+        false,
+        |_: &i32| None,
+        || {
+            assert_eq!(scheduler::permits_in_use(&cache), Some(1));
+            Ok(7)
+        },
+    )
+    .unwrap();
+    assert_eq!(value, 7);
+    assert_eq!(scheduler::permits_in_use(&cache), Some(0));
+}
+
+#[test]
+fn an_unpaced_passthrough_takes_no_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.scheduler = true;
+    // Open the pool once so a missing permit reads as zero, not unknown.
+    drop(scheduler::begin_keyless_compile(
+        &config.cache_dir,
+        true,
+        "open",
+        false,
+        None,
+    ));
+    let cache = config.cache_dir.clone();
+    scheduled_passthrough(
+        &config,
+        false,
+        None,
+        false,
+        |_: &()| None,
+        || {
+            assert_eq!(scheduler::permits_in_use(&cache), Some(0));
+            Ok(())
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_event_is_built_after_the_permit_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.scheduler = true;
+    let cache = config.cache_dir.clone();
+    scheduled_passthrough(
+        &config,
+        true,
+        None,
+        false,
+        |_: &()| {
+            assert_eq!(scheduler::permits_in_use(&cache), Some(0));
+            Some(EventInputs::new(
+                "root",
+                "unit",
+                EventResult::Passthrough,
+                1,
+            ))
+        },
+        || Ok(()),
+    )
+    .unwrap();
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].crate_name, "unit");
+    scheduled_passthrough(&config, true, None, false, |_: &()| None, || Ok(())).unwrap();
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events.len(), 1);
+}
+
+#[test]
+fn a_run_error_skips_the_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.scheduler = true;
+    let built = std::cell::Cell::new(false);
+    let result: Result<()> = scheduled_passthrough(
+        &config,
+        true,
+        None,
+        false,
+        |_: &()| {
+            built.set(true);
+            None
+        },
+        || Err(anyhow::anyhow!("boom")),
+    );
+    assert!(result.is_err());
+    assert!(!built.get());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_weight_is_recorded_only_under_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.scheduler = true;
+    let weights = config.cache_dir.join("scheduler").join("weights");
+    let spawn = || {
+        std::process::Command::new("sh")
+            .args(["-c", "true"])
+            .status()
+            .map(|_| ())
+            .map_err(anyhow::Error::from)
+    };
+    scheduled_passthrough(&config, true, None, false, |_: &()| None, spawn).unwrap();
+    let count = || std::fs::read_dir(&weights).map_or(0, Iterator::count);
+    assert_eq!(count(), 0);
+    scheduled_passthrough(
+        &config,
+        true,
+        Some("go:compile:example.com/kacheprobe"),
+        false,
+        |_: &()| None,
+        spawn,
+    )
+    .unwrap();
+    assert_eq!(count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn other_passthrough_reasons_take_no_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = dir.path().join("rustc");
+    kache_fs::testutil::write_executable(&compiler, "#!/bin/sh\nexit 37\n");
+    let invocation = crate::invocation::InvocationEnv::from_parts(
+        std::iter::empty::<(&str, OsString)>(),
+        Some(dir.path().to_path_buf()),
+        None,
+        dir.path().to_path_buf(),
+    );
+    let args = RustcArgs::parse_for(
+        &[
+            compiler.display().to_string(),
+            "--crate-name".into(),
+            "other".into(),
+            "input.rs".into(),
+        ],
+        &invocation,
+    )
+    .unwrap();
+    let mut config = test_config(dir.path().join("cache"));
+    config.scheduler = true;
+    let status = passthrough_with_event(
+        &config,
+        &args,
+        "other",
+        "root",
+        std::time::Instant::now(),
+        "store lookup failed: x",
+        KeyEventRecord::default(),
+    )
+    .unwrap();
+    assert_eq!(status, 37);
+    assert!(!config.cache_dir.join("scheduler").exists());
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events[0].passthrough_reason, "store lookup failed: x");
+}

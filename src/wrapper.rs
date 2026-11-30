@@ -9332,6 +9332,39 @@ fn after_rustc_exit(exit_code: i32, rustc_output: &str, config: &Config, args: &
     crate::out_dir_alias::after_failed_compile(rustc_output, &args.externs);
 }
 
+/// Run an uncached step under the scheduler pool, then log its event.
+///
+/// A permit is held only while `run` executes, and only when `paced` and the
+/// scheduler is on. When the scheduler was consulted (paced, on and usable),
+/// the step's peak RSS is recorded under `weight_key`. `event` runs after the
+/// permit is released and may decline to log by returning `None`; a failed
+/// `run` logs nothing.
+pub(crate) fn scheduled_passthrough<'e, T>(
+    config: &Config,
+    paced: bool,
+    weight_key: Option<&str>,
+    is_link: bool,
+    event: impl FnOnce(&T) -> Option<EventInputs<'e>>,
+    run: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let permit = scheduler::begin_keyless_compile(
+        &config.cache_dir,
+        config.scheduler && paced,
+        weight_key.unwrap_or_default(),
+        is_link,
+        config.test_lease.as_deref(),
+    );
+    let output = run()?;
+    if let Some(key) = weight_key {
+        permit.record_compile_rss(key);
+    }
+    drop(permit);
+    if let Some(inputs) = event(&output) {
+        log_event(config, inputs);
+    }
+    Ok(output)
+}
+
 fn passthrough_with_event<R: Into<String>>(
     config: &Config,
     args: &RustcArgs,
@@ -9356,30 +9389,29 @@ fn passthrough_with_event<R: Into<String>>(
         return Ok(exit_code);
     }
     let reason = reason.into();
-    let permit = (reason == "native runtime warmup").then(|| {
-        scheduler::begin_keyless_compile(
-            &config.cache_dir,
-            config.scheduler,
-            crate_name,
-            args.invokes_linker(),
-            config.test_lease.as_deref(),
+    let paced = reason == "native runtime warmup";
+    let event = |output: &PassthroughOutput| {
+        let elapsed = start.elapsed().as_millis() as u64;
+        after_rustc_exit(output.exit_code, rustc_output_in(&reason), config, args);
+        Some(
+            EventInputs::passthrough(root, crate_name, elapsed, reason, output)
+                .key_record(key_record),
         )
-    });
-    let output = passthrough(
-        args,
-        config.fallback.as_deref(),
-        config.preserve_incremental,
-    )?;
-    if let Some(permit) = &permit {
-        permit.record_compile_rss(crate_name);
-    }
-    drop(permit);
-    let elapsed = start.elapsed().as_millis() as u64;
-    after_rustc_exit(output.exit_code, rustc_output_in(&reason), config, args);
-    log_event(
+    };
+    let output = scheduled_passthrough(
         config,
-        EventInputs::passthrough(root, crate_name, elapsed, reason, &output).key_record(key_record),
-    );
+        paced,
+        Some(crate_name),
+        args.invokes_linker(),
+        event,
+        || {
+            passthrough(
+                args,
+                config.fallback.as_deref(),
+                config.preserve_incremental,
+            )
+        },
+    )?;
     Ok(output.exit_code)
 }
 

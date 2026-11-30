@@ -23,6 +23,10 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+#[allow(dead_code)]
+pub mod go;
+
 /// `<target>/kache-test-bootstrap`, shared by all test binaries in the same
 /// build directory. Cargo 1.100 puts test binaries under `build/<pkg>/<hash>/out`.
 fn bootstrap_target_dir() -> PathBuf {

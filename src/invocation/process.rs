@@ -156,8 +156,8 @@ pub(crate) fn watch_parent() {
     WATCHED_PARENT.store(parent_pid(), Ordering::Relaxed);
 }
 
-/// Stops watching the parent. CLI commands call it because the daemon and
-/// background subcommands outlive the process that started them.
+/// Stops watching the parent. `run_main` calls it before dispatching CLI
+/// commands.
 pub(crate) fn forget_parent() {
     #[cfg(unix)]
     WATCHED_PARENT.store(0, Ordering::Relaxed);

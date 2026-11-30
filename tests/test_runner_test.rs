@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 // so the bootstrap helpers in `common` stay unused here.
 #[allow(dead_code)]
 mod common;
-use common::hermetic_command;
+use common::{hermetic_command, kill_group, lock_slots};
 
 fn kache_binary() -> &'static str {
     env!("CARGO_BIN_EXE_kache")
@@ -199,11 +199,6 @@ fn collect(mut child: Child, status: ExitStatus) -> Output {
     }
 }
 
-fn kill_group(child: &Child) {
-    // SAFETY: signals the process group the runner leads.
-    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-}
-
 fn run(mut command: Command) -> Output {
     let child = command
         .stdin(Stdio::null())
@@ -278,24 +273,6 @@ fn wait_for_handlers(child: &mut Child) {
 /// The permit pool size kache uses on this machine.
 fn pool() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
-}
-
-/// Lock every permit slot file in `range` that is free, as a compile would.
-fn lock_slots(cache: &Path, range: std::ops::Range<u32>) -> Vec<fs::File> {
-    let permits = cache.join("scheduler/permits");
-    fs::create_dir_all(&permits).unwrap();
-    range
-        .filter_map(|index| {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(permits.join(index.to_string()))
-                .unwrap();
-            file.try_lock().ok().map(|()| file)
-        })
-        .collect()
 }
 
 #[test]
@@ -776,6 +753,38 @@ fn a_test_waits_for_a_free_slot() {
     let output = finish(child, Duration::from_secs(60));
     assert!(output.status.success(), "{output:?}");
     assert!(started.exists(), "the test ran once a slot was free");
+}
+
+#[test]
+fn a_queued_runner_whose_parent_dies_leaves_without_running_the_test() {
+    let pool = pool();
+    if pool < 2 {
+        eprintln!("skipped: a pool of one has no test slots");
+        return;
+    }
+    let fixture = Fixture::new();
+    // The first launch of a freshly built binary can take seconds. Launch it
+    // once, unscheduled as in a_test_waits_for_a_free_slot.
+    let mut warm = fixture.runner(&fixture.probe(), "exit7");
+    warm.env("KACHE_SCHEDULER", "0");
+    assert_eq!(run(warm).status.code(), Some(7));
+
+    let held = lock_slots(&fixture.cache(), 0..pool + 8);
+    assert_eq!(held.len() as u32, pool + 8);
+    let mut shell = common::behind_a_shell(&fixture.runner(&fixture.probe(), "started"));
+    common::wait_until_queued(&shell, &fixture.cache(), "the runner never queued");
+
+    common::wait_for_orphan_exit(&mut shell, "the orphaned runner kept waiting");
+    assert!(
+        !fixture.path().join("started").exists(),
+        "an orphaned runner ran its test"
+    );
+    assert_eq!(
+        common::queue_tickets(&fixture.cache()),
+        0,
+        "the runner left its ticket behind"
+    );
+    drop(held);
 }
 
 /// A test that runs `kache test-runner` and a cached compile inside itself

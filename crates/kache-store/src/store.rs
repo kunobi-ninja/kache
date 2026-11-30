@@ -2863,27 +2863,31 @@ fn positive_or_none(value: i64) -> Option<u64> {
     (value > 0).then_some(value as u64)
 }
 
-/// Lock Cargo's per-profile build file for the duration of incremental cleanup.
+/// Lock every Cargo per-profile build file for incremental cleanup.
 /// An error is treated as busy so uncertainty cannot authorize deletion.
-fn try_lock_cargo_profile(incremental_dir: &Path) -> Option<fs::File> {
+fn try_lock_cargo_profile(incremental_dir: &Path) -> Option<Vec<fs::File>> {
     let profile = incremental_dir.parent()?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(profile.join(".cargo-lock"))
-        .ok()?;
-    match lock.try_lock() {
-        Ok(()) => Some(lock),
-        Err(error) => {
-            tracing::debug!(
-                "could not reserve Cargo profile for incremental cleanup at {}: {error}",
-                profile.display()
-            );
-            None
+    let mut locks = Vec::with_capacity(3);
+    for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(profile.join(name))
+            .ok()?;
+        match lock.try_lock() {
+            Ok(()) => locks.push(lock),
+            Err(error) => {
+                tracing::debug!(
+                    "could not reserve Cargo profile for incremental cleanup at {}: {error}",
+                    profile.display()
+                );
+                return None;
+            }
         }
     }
+    Some(locks)
 }
 
 impl<P: ArtifactPolicy> ArtifactStore<P> {
@@ -5873,9 +5877,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 continue;
             }
 
-            // Cargo holds this profile lock for the whole build. Keep it
-            // while removing the directory so a new build cannot start
-            // between the liveness check and the removal.
+            // Cargo holds one of these profile locks for the whole build.
+            // Reserve all of them through removal so no Cargo version can
+            // start between the liveness check and the removal.
             let Some(_profile_lock) = try_lock_cargo_profile(&path) else {
                 tracing::debug!(
                     "keeping registered incremental dir while its Cargo profile is in use: {}",

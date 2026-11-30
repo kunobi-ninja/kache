@@ -7088,16 +7088,24 @@ fn incremental_cleanup_skips_a_profile_held_by_cargo() {
     std::fs::write(incremental_dir.join("state.bin"), b"in use").unwrap();
     store.remember_incremental_dir(&incremental_dir).unwrap();
 
-    let cargo_lock = std::fs::File::create(profile.join(".cargo-lock")).unwrap();
-    cargo_lock.try_lock().unwrap();
+    for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+        let cargo_lock = std::fs::File::create(profile.join(name)).unwrap();
+        cargo_lock.try_lock().unwrap();
 
-    assert_eq!(store.clean_registered_incremental_dirs().unwrap(), 0);
-    assert_eq!(
-        std::fs::read(incremental_dir.join("state.bin")).unwrap(),
-        b"in use"
-    );
+        assert_eq!(
+            store.clean_registered_incremental_dirs().unwrap(),
+            0,
+            "{name}"
+        );
+        assert_eq!(
+            std::fs::read(incremental_dir.join("state.bin")).unwrap(),
+            b"in use",
+            "{name}"
+        );
 
-    drop(cargo_lock);
+        drop(cargo_lock);
+    }
+
     assert_eq!(store.clean_registered_incremental_dirs().unwrap(), 1);
     assert!(!incremental_dir.exists());
 }

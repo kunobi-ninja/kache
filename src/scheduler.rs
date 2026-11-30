@@ -5817,6 +5817,161 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture: the parent an orphaned waiter loses"]
+    fn orphaning_parent_fixture() {
+        let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        spawn_fixture(&root, "scheduler::tests::orphaned_waiter_child_fixture")
+            .wait()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "subprocess fixture for the orphaned waiter tests"]
+    fn orphaned_waiter_child_fixture() {
+        use crate::invocation::process::CommandExt;
+        let cache = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        crate::invocation::process::watch_parent();
+        fs::write(cache.join("orphan-pid.tmp"), std::process::id().to_string()).unwrap();
+        fs::rename(cache.join("orphan-pid.tmp"), cache.join("orphan-pid")).unwrap();
+        pressure::force(Some(Level::Calm));
+        let scheduler = Scheduler::open_with(
+            &cache,
+            1,
+            Duration::from_secs(60),
+            Duration::from_millis(10),
+        )
+        .unwrap();
+        let refused = || {
+            Command::new("sh")
+                .args(["-c", ":"])
+                .invocation_spawn()
+                .err()
+                .map(|error| error.kind())
+        };
+        let line = match std::env::var("KACHE_TEST_ORPHAN_WAIT").unwrap().as_str() {
+            "permit" => {
+                fs::write(cache.join("orphan-ready"), b"ready").unwrap();
+                let permit = scheduler.acquire_permit(1);
+                format!("admitted={} spawn={:?}", permit.is_some(), refused())
+            }
+            "flight" => {
+                fs::write(cache.join("orphan-ready"), b"ready").unwrap();
+                let begin = scheduler.begin_miss(
+                    &FlightIdentity::cc("orphan").with_key("key"),
+                    "orphan",
+                    false,
+                    None,
+                );
+                format!(
+                    "recheck={} permit={} spawn={:?}",
+                    matches!(begin, BeginMiss::Recheck),
+                    matches!(&begin, BeginMiss::Compile(guard) if guard._permit.is_some()),
+                    refused()
+                )
+            }
+            other => panic!("unknown KACHE_TEST_ORPHAN_WAIT {other}"),
+        };
+        fs::write(cache.join("orphan-result.tmp"), line).unwrap();
+        fs::rename(cache.join("orphan-result.tmp"), cache.join("orphan-result")).unwrap();
+    }
+
+    /// Runs a waiter whose parent this test kills once `ready`; returns its result line.
+    #[cfg(unix)]
+    fn orphan_waiter(cache: &Path, mode: &str, mut ready: impl FnMut() -> bool) -> String {
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scheduler::tests::orphaning_parent_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("KACHE_TEST_SCHEDULER_ROOT", cache)
+            .env("KACHE_TEST_ORPHAN_WAIT", mode)
+            // Null stdio keeps the nested test binaries' harness output out of
+            // this run; the waiter inherits it through the parent.
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let fail = |parent: &mut std::process::Child, message: &str| -> ! {
+            let _ = parent.kill();
+            let _ = parent.wait();
+            if let Some(pid) = fs::read_to_string(cache.join("orphan-pid"))
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                // SAFETY: kill takes no pointers; a stale pid at worst fails.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            panic!("{message}");
+        };
+        // Two debug test-binary launches can take seconds (see wait_ready).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !ready() {
+            if parent.try_wait().unwrap().is_some() {
+                fail(&mut parent, "the orphaning parent exited early");
+            }
+            if std::time::Instant::now() >= deadline {
+                fail(&mut parent, "the waiter never became ready");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if parent.try_wait().unwrap().is_some() {
+            fail(&mut parent, "the orphaning parent exited early");
+        }
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let result = cache.join("orphan-result");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !result.exists() {
+            if std::time::Instant::now() >= deadline {
+                fail(&mut parent, "the orphaned waiter kept waiting");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::read_to_string(result).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_whose_parent_dies_leaves_the_queue_and_runs_nothing() {
+        let dir = temp_cache();
+        let cache = dir.path();
+        let holder = test_scheduler(cache, 1).acquire_permit(1).unwrap();
+        let result = orphan_waiter(cache, "permit", || queued(cache).len() == 1);
+        assert_eq!(result, "admitted=false spawn=Some(Interrupted)");
+        assert!(
+            queued(cache).is_empty(),
+            "the waiter removed its own ticket"
+        );
+        assert_eq!(
+            fs::read_dir(scheduler_root(cache).join("waiters"))
+                .unwrap()
+                .count(),
+            0
+        );
+        drop(holder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_flight_waiter_whose_parent_dies_stops_without_compiling() {
+        let dir = temp_cache();
+        let cache = dir.path();
+        let scheduler = test_scheduler(cache, 1);
+        let identity = FlightIdentity::cc("orphan").with_key("key");
+        let flight = StoreLock::try_acquire(&scheduler.flight_path(&identity))
+            .unwrap()
+            .unwrap();
+        let result = orphan_waiter(cache, "flight", || cache.join("orphan-ready").exists());
+        assert_eq!(result, "recheck=false permit=false spawn=Some(Interrupted)");
+        assert!(queued(cache).is_empty());
+        drop(flight);
+    }
+
     /// A ticket held by this thread, as a waiter that last looked at `seen`.
     fn hold_ticket(
         cache: &Path,

@@ -177,6 +177,14 @@ pub fn run(args: &[OsString]) -> i32 {
     match (scheduling, plan(args, &env, scheduler_dir)) {
         (Some(config), Plan::Schedule { key, want }) => {
             let _target_use = target_use;
+            // The lease wait follows the pressure ceiling only with the experiment on,
+            // and the pressure check applies to it as to a compile.
+            let _pressure = scheduler::pressure::InvocationPressureScope::enter(
+                config.scheduler_memory_pressure,
+            );
+            let _tests = scheduler::pressure::TestPressureScope::enter(
+                config.scheduler_test_memory_pressure,
+            );
             run_scheduled(&command, marker, config, &env, &key, want)
         }
         _ => match target_use {

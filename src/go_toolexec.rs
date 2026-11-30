@@ -31,6 +31,9 @@ const USAGE: &str = "Usage: kache toolexec [--root=DIR] <TOOL> [ARGS]...";
 /// Exit code when kache cannot run the tool.
 const RUN_FAILED: i32 = 1;
 
+/// The prefix of the launcher's own messages.
+const TOOLEXEC_LABEL: &str = "kache toolexec: ";
+
 /// Exit code for a launcher call without a tool.
 const USAGE_ERROR: i32 = 2;
 
@@ -46,26 +49,27 @@ pub(crate) fn event_name(tool: &str, import_path: Option<&str>) -> String {
 
 /// Run `command` in place of this process. On Unix the launcher becomes the
 /// tool; elsewhere it waits for it. Returns only when the tool ended or could
-/// not be run.
-pub(crate) fn exec_unchanged(mut command: Command, program: &OsStr) -> i32 {
+/// not be run; a failure prints `label` first (a prefix such as
+/// `"kache toolexec: "`).
+pub(crate) fn exec_unchanged(mut command: Command, program: &OsStr, label: &str) -> i32 {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let error = command.exec();
-        run_failed(program, &error)
+        run_failed(label, program, &error)
     }
     #[cfg(not(unix))]
     {
         match command.status() {
             Ok(status) => status.code().unwrap_or(RUN_FAILED),
-            Err(error) => run_failed(program, &error),
+            Err(error) => run_failed(label, program, &error),
         }
     }
 }
 
-fn run_failed(program: &OsStr, error: &std::io::Error) -> i32 {
+fn run_failed(label: &str, program: &OsStr, error: &dyn std::fmt::Display) -> i32 {
     eprintln!(
-        "kache toolexec: cannot run {}: {error}",
+        "{label}cannot run {}: {error}",
         Path::new(program).display()
     );
     RUN_FAILED
@@ -89,7 +93,11 @@ pub(crate) fn run(args: &[OsString]) -> i32 {
     };
     let active = std::env::var_os(crate::KACHE_ACTIVE_ENV);
     match classify(invocation.tool, invocation.args, active.as_deref()) {
-        Step::Exec => exec_unchanged(unchanged_command(&invocation), invocation.tool),
+        Step::Exec => exec_unchanged(
+            unchanged_command(&invocation),
+            invocation.tool,
+            TOOLEXEC_LABEL,
+        ),
         Step::Pace { tool, is_link } => run_paced(&invocation, tool, is_link),
     }
 }
@@ -104,7 +112,13 @@ fn run_paced(invocation: &Invocation<'_>, tool: &'static str, is_link: bool) -> 
         Ok(config)
     }) {
         Ok(config) if !config.disabled && config.scheduler => config,
-        _ => return exec_unchanged(unchanged_command(invocation), invocation.tool),
+        _ => {
+            return exec_unchanged(
+                unchanged_command(invocation),
+                invocation.tool,
+                TOOLEXEC_LABEL,
+            );
+        }
     };
     crate::init_logging(crate::LogMode::Wrapper);
     let _scopes = crate::enter_scheduler_scopes(&config, None);
@@ -127,22 +141,12 @@ fn run_paced(invocation: &Invocation<'_>, tool: &'static str, is_link: bool) -> 
         Ok(exit_disposition(status.code(), signals::of(&status)))
     };
     let event = |disposition: &Disposition| {
-        if !waited_for_a_permit(&crate::opcounts::scheduler_decisions()) {
-            return None;
-        }
-        let code = match *disposition {
-            Disposition::Exit(code) => code,
-            Disposition::Signal { fallback, .. } => fallback,
-        };
-        Some(
-            EventInputs::new(
-                &root,
-                &name,
-                EventResult::Passthrough,
-                start.elapsed().as_millis() as u64,
-            )
-            .passthrough_reason(GO_TOOL_REASON.into())
-            .exit_code(code),
+        step_event(
+            waited_for_a_permit(&crate::opcounts::scheduler_decisions()),
+            &root,
+            &name,
+            start.elapsed().as_millis() as u64,
+            disposition,
         )
     };
     match scheduled_passthrough(
@@ -154,13 +158,7 @@ fn run_paced(invocation: &Invocation<'_>, tool: &'static str, is_link: bool) -> 
         run_child,
     ) {
         Ok(disposition) => finish(disposition),
-        Err(error) => {
-            eprintln!(
-                "kache toolexec: cannot run {}: {error}",
-                Path::new(invocation.tool).display()
-            );
-            RUN_FAILED
-        }
+        Err(error) => run_failed(TOOLEXEC_LABEL, invocation.tool, &error),
     }
 }
 
@@ -180,12 +178,41 @@ fn waited_for_a_permit(decisions: &[SchedulerDecision]) -> bool {
     })
 }
 
+/// The event for a finished step: one only when the step waited for a permit.
+fn step_event<'a>(
+    waited: bool,
+    root: &'a str,
+    name: &'a str,
+    elapsed_ms: u64,
+    disposition: &Disposition,
+) -> Option<EventInputs<'a>> {
+    if !waited {
+        return None;
+    }
+    let code = match *disposition {
+        Disposition::Exit(code) => code,
+        Disposition::Signal { fallback, .. } => fallback,
+    };
+    Some(
+        EventInputs::new(root, name, EventResult::Passthrough, elapsed_ms)
+            .passthrough_reason(GO_TOOL_REASON.into())
+            .exit_code(code),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn only_a_step_that_waited_logs_an_event() {
+        let done = Disposition::Exit(5);
+        assert!(step_event(false, "/w", "pkg", 3, &done).is_none());
+        assert!(step_event(true, "/w", "pkg", 3, &done).is_some());
     }
 
     #[test]

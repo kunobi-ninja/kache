@@ -438,6 +438,25 @@ fn the_frontend_runs_a_step_kache_leaves_alone_without_the_engine() {
     assert!(engine_ran.exists());
 }
 
+#[test]
+fn a_tool_that_cannot_be_run_is_named_with_the_launcher_prefix() {
+    let fixture = Fixture::new();
+    let tool = fixture.tool("compile", "exit 0\n");
+    fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    let output = run(toolexec_in(
+        &fixture.cache(),
+        Some(fixture.path()),
+        &tool,
+        &["-o", "x"],
+    ));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        text.contains(&format!("kache toolexec: cannot run {}", tool.display())),
+        "{text}"
+    );
+}
+
 /// Weight files recorded so far.
 fn weights(cache: &Path) -> Vec<String> {
     fs::read_dir(cache.join("scheduler/weights"))

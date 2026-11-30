@@ -212,22 +212,23 @@ pub(crate) fn recorded_command(
 /// this counter out of their environment digests.
 pub(crate) const CARGO_SHIM_DEPTH_ENV: &str = kache_shims::CARGO_SHIM.depth_env;
 
-/// How many kache Cargo shims may run one inside the other before the chain
-/// is taken to be a loop. Real nesting stays small: an xtask or a build
-/// script that runs `cargo` adds one level.
+/// How many kache shims of one tool may run one inside the other before the
+/// chain is taken to be a loop. Real nesting stays small: an xtask or a build
+/// script that runs the tool adds one level.
 pub(crate) const MAX_CARGO_SHIMS_ABOVE: u32 = 8;
 
-/// How many kache Cargo shims sit above this process, from the value of
-/// [`CARGO_SHIM_DEPTH_ENV`]. Absent means none. A value that is not a number
-/// counts as one, like [`crate::wrappers_above`].
-fn cargo_shims_above(depth: Option<&OsStr>) -> u32 {
+/// How many kache shims of one tool sit above this process, from the value
+/// of its depth variable, such as [`CARGO_SHIM_DEPTH_ENV`]. Absent means
+/// none. A value that is not a number counts as one, like
+/// [`crate::wrappers_above`].
+pub(crate) fn cargo_shims_above(depth: Option<&OsStr>) -> u32 {
     depth.map_or(0, |depth| {
         depth.to_str().and_then(|v| v.parse().ok()).unwrap_or(1)
     })
 }
 
-/// The [`CARGO_SHIM_DEPTH_ENV`] value the shim hands to the Cargo it runs.
-fn next_cargo_shim_depth(above: u32) -> String {
+/// The depth value a shim hands to the tool it runs.
+pub(crate) fn next_cargo_shim_depth(above: u32) -> String {
     above.saturating_add(1).to_string()
 }
 

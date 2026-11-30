@@ -20,7 +20,7 @@ pub use select::{
 };
 
 mod tool;
-pub use tool::{CARGO_SHIM, TOOL_SHIMS, ToolShim, tool_shim};
+pub use tool::{CARGO_SHIM, GO_SHIM, TOOL_SHIMS, ToolShim, is_optional_tool_shim, tool_shim};
 
 mod compiler_name;
 pub use compiler_name::{

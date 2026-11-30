@@ -194,6 +194,7 @@ fn classify(name: &str, success: bool, bytes: &[u8]) -> Result<(), String> {
     }
     let text = String::from_utf8_lossy(bytes);
     if text.contains("started kache's Cargo shim again")
+        || text.contains("started kache's go shim again")
         || (text.contains("kache wrappers") && text.contains("loop"))
     {
         return Err("the selected program forwards back to a Kache shim".into());
@@ -294,6 +295,14 @@ mod tests {
             }
             _ => panic!("unexpected fixture mode"),
         }
+    }
+
+    #[test]
+    fn a_go_loop_is_reported_as_a_loop() {
+        assert_eq!(
+            classify("go", false, b"started kache's go shim again").unwrap_err(),
+            "the selected program forwards back to a Kache shim"
+        );
     }
 
     #[test]

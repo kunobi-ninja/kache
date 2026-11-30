@@ -402,6 +402,7 @@ mod tests {
             vec!["kache", "status"],
             vec!["renamed-kache", "--help"],
             vec!["cargo", "build"],
+            vec!["go", "build"],
             vec!["kache", "toolexec", "/t/compile", "-V=full"],
             vec!["kache"],
         ] {

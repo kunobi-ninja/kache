@@ -27,6 +27,7 @@ mod explain;
 mod extra_inputs;
 mod fallback;
 mod fallback_planner;
+mod go_proxy;
 mod go_toolexec;
 mod heartbeat;
 mod identity;
@@ -622,6 +623,18 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
     EntryRoute::Argv
 }
 
+/// Run the shim a table row names.
+fn run_tool_shim(
+    shim: &kache_shims::ToolShim,
+    program: &std::ffi::OsStr,
+    args: Vec<std::ffi::OsString>,
+) -> Result<()> {
+    match shim.name {
+        "go" => go_proxy::run_shim(args),
+        _ => cargo_proxy::run_shim(program, args),
+    }
+}
+
 /// The shim table row for a program path, by its file name.
 fn tool_shim_of(program: &std::ffi::OsStr) -> Option<&'static kache_shims::ToolShim> {
     let name = std::path::Path::new(program).file_name()?.to_str()?;
@@ -701,11 +714,13 @@ fn run_main() -> Result<()> {
     // Cargo target runner. Checked before the probe and shim guards, which
     // exit without running anything: a test must always run.
     let raw_args = entry.args;
-    if raw_args.first().and_then(|arg| tool_shim_of(arg)).is_some()
-        && std::env::var_os(platform::SELF_SPAWN_ENV).is_none()
+    if let Some(shim) = raw_args
+        .first()
+        .and_then(|arg| tool_shim_of(arg))
+        .filter(|_| std::env::var_os(platform::SELF_SPAWN_ENV).is_none())
     {
         init_logging(LogMode::Cli);
-        return cargo_proxy::run_shim(&raw_args[0], raw_args[1..].to_vec());
+        return run_tool_shim(shim, &raw_args[0], raw_args[1..].to_vec());
     }
     if let Some(args) = test_runner_args(&raw_args) {
         init_logging(LogMode::Wrapper);

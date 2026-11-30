@@ -1,8 +1,9 @@
 #!/bin/sh
 set -e
 
-# Remove only the canonical farm. Extra names a local admin added with
-# `kache init --shims /usr/lib/kache` are left in place.
+# Remove the canonical farm, and a go link kache added with
+# `kache init --shims /usr/lib/kache --go-shim`. Other names a local admin
+# added are left in place.
 case "$1" in
 remove|deconfigure)
   if [ -d /usr/lib/kache ]; then
@@ -12,6 +13,10 @@ remove|deconfigure)
         rm -f "$path"
       fi
     done
+    # The optional go shim is removed only while it still links to kache.
+    if [ -L /usr/lib/kache/go ] && [ "$(readlink /usr/lib/kache/go)" = /usr/bin/kache ]; then
+      rm -f /usr/lib/kache/go
+    fi
     # `kache init --shims` writes this marker next to the links.
     rm -f /usr/lib/kache/.kache-shims
     rmdir /usr/lib/kache 2>/dev/null || true

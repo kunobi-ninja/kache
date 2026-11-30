@@ -1354,6 +1354,10 @@ pub struct EventStats {
     pub total_elapsed_ms: u64,
     pub hit_elapsed_ms: u64,
     pub miss_elapsed_ms: u64,
+    /// Wrapper time of pass-through, skipped and failed runs that waited for
+    /// the scheduler. A skip with a key and a reason is a miss (see
+    /// [`cache_outcome`]), so it stays out.
+    pub waited_other_elapsed_ms: u64,
     pub hit_compile_time_ms: u64,
     pub miss_compile_time_ms: u64,
     pub total_key_ms: u64,
@@ -1474,8 +1478,12 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
                 stats.miss_elapsed_ms += event.elapsed_ms;
                 stats.miss_compile_time_ms += miss_compile_ms(event);
             }
-            EventResult::Error => stats.errors += 1,
+            EventResult::Error => {
+                stats.errors += 1;
+                add_waited_other_elapsed(&mut stats, event);
+            }
             EventResult::Passthrough | EventResult::Skipped => {
+                add_waited_other_elapsed(&mut stats, event);
                 add_scheduler_waits(&mut stats, event);
                 continue;
             }
@@ -1540,6 +1548,14 @@ fn add_scheduler_waits(stats: &mut EventStats, event: &BuildEvent) {
             permit_wait_ms: event.permit_wait_ms,
             decisions: event.scheduler_decisions.clone(),
         });
+    }
+}
+
+/// Count the wrapper time of a run outside the hit and miss times when it
+/// waited, so a share of tracked wrapper time holds every wait it divides.
+fn add_waited_other_elapsed(stats: &mut EventStats, event: &BuildEvent) {
+    if event.wait_ms() > 0 {
+        stats.waited_other_elapsed_ms += event.elapsed_ms;
     }
 }
 
@@ -1885,6 +1901,7 @@ mod tests {
         assert_eq!(stats.total_prediction_mismatches, 5);
         assert_eq!(stats.total_flight_wait_ms, 107);
         assert_eq!(stats.total_permit_wait_ms, 111);
+        assert_eq!(stats.waited_other_elapsed_ms, 1000);
         assert_eq!(stats.total_unattributed_ms, 47);
     }
 
@@ -2992,6 +3009,7 @@ mod tests {
         assert_eq!(stats.miss_elapsed_ms, 1721);
         assert_eq!(stats.hit_compile_time_ms, 1450);
         assert_eq!(stats.miss_compile_time_ms, 1621);
+        assert_eq!(stats.waited_other_elapsed_ms, 0);
     }
 
     #[test]
@@ -3625,11 +3643,11 @@ mod tests {
         keyed.skip_reason = "admission-threshold".into();
         keyed.flight_wait_ms = 4;
         keyed.permit_wait_ms = 32;
-        // A compile that waited, then failed.
+        // A compile that waited, then failed: its time is outside hit and miss time.
         let mut failed = BuildEvent::new_for_test("failed", EventResult::Error);
         failed.elapsed_ms = 512;
         failed.permit_wait_ms = 64;
-        // A pass-through that took no permit.
+        // A pass-through that took no permit stays out of the waited time.
         let mut idle = BuildEvent::new_for_test("idle", EventResult::Passthrough);
         idle.elapsed_ms = 1024;
 
@@ -3637,6 +3655,7 @@ mod tests {
         let stats = compute_stats(&[passthrough, keyless, keyed, failed, idle]);
         assert_eq!(stats.total_flight_wait_ms, 7);
         assert_eq!(stats.total_permit_wait_ms, 240);
+        assert_eq!(stats.waited_other_elapsed_ms, 704);
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.errors, 1);
         assert_eq!(stats.miss_elapsed_ms, 256);

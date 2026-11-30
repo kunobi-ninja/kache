@@ -497,6 +497,13 @@ pub struct ReportTimeline {
 pub struct TimingBreakdown {
     pub hit_time_ms: u64,
     pub miss_time_ms: u64,
+    /// Wrapper time of pass-through, skipped and failed runs that waited for
+    /// the scheduler. Outside `hit_time_ms` and `miss_time_ms`; their waits
+    /// are in `total_wait_ms`. Unlike `bypass.uncached_compile_time_ms`, it
+    /// holds only runs that waited, includes failed runs, fallbacks and
+    /// probes, and leaves out skips with a cache key, which count as misses.
+    #[serde(default)]
+    pub waited_other_time_ms: u64,
     pub avg_hit_ms: f64,
     pub avg_miss_ms: f64,
     pub avg_hit_overhead_ms: f64,
@@ -1483,6 +1490,7 @@ pub fn generate_report_with_filter(
         timing: TimingBreakdown {
             hit_time_ms: stats.hit_elapsed_ms,
             miss_time_ms: stats.miss_elapsed_ms,
+            waited_other_time_ms: stats.waited_other_elapsed_ms,
             avg_hit_ms: (avg_hit_ms * 10.0).round() / 10.0,
             avg_miss_ms: (avg_miss_ms * 10.0).round() / 10.0,
             avg_hit_overhead_ms: (avg_hit_overhead * 10.0).round() / 10.0,
@@ -3561,17 +3569,51 @@ fn human_download_phase(phase: &str) -> &str {
     }
 }
 
-/// Per-phase rows of the Markdown timing table, as a share of `total_ms`
-/// (tracked wrapper time). Dep-info is indented under key because it is
-/// inside it; unattributed is what the phases leave of the overhead.
-fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
-    let mut row = |label: String, ms: u64| {
-        lines.push(format!(
-            "| {label} | {} | {:.1}% |",
-            crate::term::duration_ms(ms),
-            pct_of(ms, total_ms)
+/// One Markdown timing-table row: a label, its time and its share of
+/// `total_ms`.
+fn share_row(label: &str, ms: u64, total_ms: u64) -> String {
+    format!(
+        "| {label} | {} | {:.1}% |",
+        crate::term::duration_ms(ms),
+        pct_of(ms, total_ms)
+    )
+}
+
+/// The label of the scheduler-wait row, naming its two parts.
+fn scheduler_wait_label(t: &TimingBreakdown) -> String {
+    format!(
+        "Scheduler wait (flight {}, permit {})",
+        crate::term::duration_ms(t.total_flight_wait_ms),
+        crate::term::duration_ms(t.total_permit_wait_ms)
+    )
+}
+
+/// The timing-table row of pass-through, skipped and failed runs that waited,
+/// as a share of `total_ms`: their waits are in the scheduler-wait row, so
+/// their time belongs in the total.
+fn push_waited_other_row(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
+    if t.waited_other_time_ms > 0 {
+        lines.push(share_row(
+            "Other runs that waited (wrapper total)",
+            t.waited_other_time_ms,
+            total_ms,
         ));
-    };
+    }
+}
+
+/// Whether a report shows the scheduler-wait row: always beside the crate
+/// phases, and on its own when only pass-through, skipped or failed runs
+/// waited.
+fn shows_wait_row(s: &ReportSummary, t: &TimingBreakdown) -> bool {
+    s.total_crates > 0 || t.total_wait_ms > 0
+}
+
+/// Per-phase rows of the Markdown timing table, as a share of `total_ms`
+/// (tracked wrapper time, which includes other runs that waited). Dep-info is
+/// indented under key because it is inside it; unattributed is what the
+/// phases leave of the overhead.
+fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) {
+    let mut row = |label: String, ms: u64| lines.push(share_row(&label, ms, total_ms));
     row("Startup".to_string(), t.total_startup_ms);
     row("Key computation".to_string(), t.total_key_ms);
     row(
@@ -3582,14 +3624,7 @@ fn push_phase_rows(lines: &mut Vec<String>, t: &TimingBreakdown, total_ms: u64) 
         t.total_dep_info_ms,
     );
     row("Lookup".to_string(), t.total_lookup_ms);
-    row(
-        format!(
-            "Scheduler wait (flight {}, permit {})",
-            crate::term::duration_ms(t.total_flight_wait_ms),
-            crate::term::duration_ms(t.total_permit_wait_ms)
-        ),
-        t.total_wait_ms,
-    );
+    row(scheduler_wait_label(t), t.total_wait_ms);
     row("Restore".to_string(), t.total_restore_ms);
     row("Store".to_string(), t.total_store_ms);
     row("Unattributed".to_string(), t.total_unattributed_ms);
@@ -3683,7 +3718,7 @@ pub fn format_markdown(report: &BuildReport) -> String {
     lines.push(String::new());
 
     // Timing table
-    let total_ms = t.hit_time_ms + t.miss_time_ms;
+    let total_ms = t.hit_time_ms + t.miss_time_ms + t.waited_other_time_ms;
     lines.push("#### Timing".to_string());
     lines.push("| Phase | Aggregate time | % of tracked wrapper time |".to_string());
     lines.push("|---|---|---|".to_string());
@@ -3707,8 +3742,15 @@ pub fn format_markdown(report: &BuildReport) -> String {
         crate::term::duration_ms(t.miss_time_ms),
         miss_pct
     ));
+    push_waited_other_row(&mut lines, t, total_ms);
     if s.total_crates > 0 {
         push_phase_rows(&mut lines, t, total_ms);
+    } else if shows_wait_row(s, t) {
+        lines.push(share_row(
+            &scheduler_wait_label(t),
+            t.total_wait_ms,
+            total_ms,
+        ));
     }
     lines.push(String::new());
 
@@ -4362,7 +4404,7 @@ pub fn format_github(report: &BuildReport) -> String {
     }
 
     // ── Timing & Prefetch (collapsed) ──
-    let total_ms = t.hit_time_ms + t.miss_time_ms;
+    let total_ms = t.hit_time_ms + t.miss_time_ms + t.waited_other_time_ms;
     let p = &report.prefetch;
     if total_ms > 0 || p.total_hits > 0 {
         lines.push(String::new());
@@ -4384,6 +4426,7 @@ pub fn format_github(report: &BuildReport) -> String {
                 crate::term::duration_ms(t.miss_time_ms),
                 miss_pct
             ));
+            push_waited_other_row(&mut lines, t, total_ms);
         }
         // Per-crate timing breakdown
         if t.total_key_ms > 0 || t.total_lookup_ms > 0 || t.total_restore_ms > 0 {
@@ -4398,28 +4441,34 @@ pub fn format_github(report: &BuildReport) -> String {
                 t.avg_key_ms, t.avg_lookup_ms, t.avg_store_ms
             ));
         }
-        lines.push(format!(
-            "| Startup | {} aggregate (avg {:.1} ms/crate) |",
-            crate::term::duration_ms(t.total_startup_ms),
-            t.avg_startup_ms
-        ));
-        lines.push(format!(
-            "| Dep-info pre-pass | {} runs, {} aggregate (avg {:.1} ms/run) |",
-            t.dep_info_runs,
-            crate::term::duration_ms(t.total_dep_info_ms),
-            t.avg_dep_info_ms
-        ));
-        lines.push(format!(
-            "| Scheduler wait | {} aggregate (flight {}, permit {}) |",
-            crate::term::duration_ms(t.total_wait_ms),
-            crate::term::duration_ms(t.total_flight_wait_ms),
-            crate::term::duration_ms(t.total_permit_wait_ms)
-        ));
-        lines.push(format!(
-            "| Unattributed | {} aggregate (avg {:.1} ms/crate) |",
-            crate::term::duration_ms(t.total_unattributed_ms),
-            t.avg_unattributed_ms
-        ));
+        if s.total_crates > 0 {
+            lines.push(format!(
+                "| Startup | {} aggregate (avg {:.1} ms/crate) |",
+                crate::term::duration_ms(t.total_startup_ms),
+                t.avg_startup_ms
+            ));
+            lines.push(format!(
+                "| Dep-info pre-pass | {} runs, {} aggregate (avg {:.1} ms/run) |",
+                t.dep_info_runs,
+                crate::term::duration_ms(t.total_dep_info_ms),
+                t.avg_dep_info_ms
+            ));
+        }
+        if shows_wait_row(s, t) {
+            lines.push(format!(
+                "| Scheduler wait | {} aggregate (flight {}, permit {}) |",
+                crate::term::duration_ms(t.total_wait_ms),
+                crate::term::duration_ms(t.total_flight_wait_ms),
+                crate::term::duration_ms(t.total_permit_wait_ms)
+            ));
+        }
+        if s.total_crates > 0 {
+            lines.push(format!(
+                "| Unattributed | {} aggregate (avg {:.1} ms/crate) |",
+                crate::term::duration_ms(t.total_unattributed_ms),
+                t.avg_unattributed_ms
+            ));
+        }
         if p.total_hits > 0 {
             lines.push(String::new());
             lines.push(format!(
@@ -4752,6 +4801,8 @@ pub fn format_text(report: &BuildReport) -> String {
             t.avg_dep_info_ms,
             &format!("per run, {} runs", term::count(t.dep_info_runs)),
         ));
+    }
+    if shows_wait_row(s, t) {
         timing.push(vec![
             "Scheduler wait".into(),
             term::duration_ms(t.total_wait_ms),
@@ -4762,6 +4813,8 @@ pub fn format_text(report: &BuildReport) -> String {
                 term::duration_ms(t.total_permit_wait_ms)
             ),
         ]);
+    }
+    if s.total_crates > 0 {
         timing.push(timing_row(
             "Unattributed",
             t.total_unattributed_ms,

@@ -9,6 +9,14 @@ enum Commands {
         args: Vec<std::ffi::OsString>,
     },
 
+    /// Run one Go toolchain step under the scheduler (go's -toolexec hook; experimental)
+    #[command(hide = true)]
+    Toolexec {
+        /// Go tool to run, then its arguments; `--root=DIR` may come first
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+
     /// List cache entries, or one crate's entries in detail
     #[command(display_order = 22)]
     List {

@@ -27,6 +27,7 @@ mod explain;
 mod extra_inputs;
 mod fallback;
 mod fallback_planner;
+mod go_toolexec;
 mod heartbeat;
 mod identity;
 mod incremental_policy;
@@ -332,8 +333,9 @@ fn command_supports_json(command: &Option<Commands>) -> bool {
                 | DaemonCommands::Log,
             ) => false,
         },
-        // Interactive, or Cargo's own output.
+        // Interactive, or a wrapped tool's own output.
         Commands::Cargo { .. }
+        | Commands::Toolexec { .. }
         | Commands::Monitor { .. }
         | Commands::Login { .. }
         | Commands::Completions { .. } => false,
@@ -624,9 +626,19 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
 /// runner (`kache test-runner <binary> <args>`). Behind a compiler-name shim
 /// argv[1] is a compiler argument, so `cc test-runner` stays a compile.
 fn test_runner_args(raw_args: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
+    engine_subcommand_args(raw_args, "test-runner")
+}
+
+/// The arguments after the hidden engine subcommand `name`, when argv[1] is
+/// that name and argv[0] is not a compiler-name shim (behind one, argv[1] is a
+/// compiler argument).
+fn engine_subcommand_args<'a>(
+    raw_args: &'a [std::ffi::OsString],
+    name: &str,
+) -> Option<&'a [std::ffi::OsString]> {
     match raw_args.get(1) {
         Some(arg)
-            if arg == "test-runner"
+            if arg == name
                 && !raw_args.first().is_some_and(|arg0| {
                     compiler::shim::invoked_as_compiler(&arg0.to_string_lossy())
                 }) =>
@@ -635,6 +647,13 @@ fn test_runner_args(raw_args: &[std::ffi::OsString]) -> Option<&[std::ffi::OsStr
         }
         _ => None,
     }
+}
+
+/// The tool and its arguments when go runs kache as its `-toolexec` program
+/// (`kache toolexec [--root=DIR] <tool> <args>`). Behind a compiler-name shim
+/// argv[1] is a compiler argument, so `cc toolexec` stays a compile.
+fn toolexec_args(raw_args: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
+    engine_subcommand_args(raw_args, "toolexec")
 }
 
 /// Run the engine CLI, compiler pipeline or daemon process.
@@ -688,6 +707,11 @@ fn run_main() -> Result<()> {
     if let Some(args) = test_runner_args(&raw_args) {
         init_logging(LogMode::Wrapper);
         std::process::exit(test_runner::run(args));
+    }
+    // Go's -toolexec hook. Also ahead of the probe guard and every config load:
+    // a step must always run.
+    if let Some(args) = toolexec_args(&raw_args) {
+        std::process::exit(go_toolexec::run(args));
     }
     if std::env::var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some() {
         // Prevent unbounded recursion when a probed wrapper calls back into kache.
@@ -1253,6 +1277,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         #[cfg(not(unix))]
         Some(Commands::InstallShims { .. }) => Err(anyhow::anyhow!(UNIX_ONLY_SHIMS)),
         Some(Commands::Cargo { .. }) => unreachable!(),
+        Some(Commands::Toolexec { .. }) => unreachable!(),
         Some(Commands::Config { .. }) => unreachable!(),
         Some(Commands::Login { .. } | Commands::Logout) => unreachable!(),
         Some(Commands::Completions { .. }) => unreachable!(),
@@ -3918,6 +3943,19 @@ mod tests {
             "{argv}"
         );
         assert!(!argv.contains(&format!("-Cincremental={}\n", incremental.display())));
+    }
+
+    #[test]
+    fn toolexec_args_need_kache_s_own_name() {
+        let os = |args: &[&str]| -> Vec<std::ffi::OsString> {
+            args.iter().map(std::ffi::OsString::from).collect()
+        };
+        let args = os(&["kache", "toolexec", "/t/compile", "-V=full"]);
+        assert_eq!(toolexec_args(&args), Some(&args[2..]));
+        let cc = os(&["cc", "toolexec"]);
+        assert_eq!(toolexec_args(&cc), None);
+        let runner = os(&["kache", "test-runner"]);
+        assert_eq!(toolexec_args(&runner), None);
     }
 
     #[test]

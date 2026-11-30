@@ -5410,6 +5410,20 @@ fn averages_from_a_second_read_like_the_total() {
 }
 
 #[test]
+fn go_tool_steps_render_without_a_not_yet_suffix() {
+    let words = uncached_reason_words(crate::go_toolexec::GO_TOOL_REASON);
+    assert_eq!(
+        words,
+        "Go toolchain step: scheduled only; kache does not cache Go outputs"
+    );
+    // A Go step is a compile kache does not cache, not a probe.
+    assert_ne!(
+        passthrough_category(crate::go_toolexec::GO_TOOL_REASON),
+        "not-a-compile"
+    );
+}
+
+#[test]
 fn adaptive_reasons_have_plain_words() {
     assert!(is_edit_rebuild("adaptive seed"));
     assert!(is_edit_rebuild(" adaptive active "));

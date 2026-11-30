@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use std::ffi::OsString;
+use kache_shims::toolexec::{self, Invocation, Step};
+use std::ffi::{OsStr, OsString};
 use std::process::Command;
 
 #[cfg(windows)]
@@ -22,6 +23,11 @@ pub fn run_with_binary_name(version: &str, binary_name: &str) -> Result<i32> {
             .is_none_or(|arg| arg != crate::FORWARDED_ARGV_FLAG),
         "kache-engine points to the client; reinstall both Kache binaries together"
     );
+    if let Some(step) = go_step_to_run_as_is(&args, std::env::var_os("KACHE_ACTIVE").as_deref())
+        && let Some(exit) = run_as_is(&step)
+    {
+        return Ok(exit);
+    }
     let executable = std::env::current_exe().context("locating the Kache client")?;
     let executable = if executable.is_absolute() {
         executable
@@ -81,6 +87,49 @@ pub fn run_with_binary_name(version: &str, binary_name: &str) -> Result<i32> {
         }
     }
     forward_engine(&executable, version, &args, started_at)
+}
+
+/// A Go `-toolexec` step kache runs as it is (a version query, a tool it does
+/// not pace, a step below another kache wrapper), decided from argv the way
+/// `kache toolexec` decides it in the engine. Only for kache's own name: behind
+/// a compiler-name shim, `toolexec` is a compiler argument.
+fn go_step_to_run_as_is<'a>(
+    args: &'a [OsString],
+    kache_active: Option<&OsStr>,
+) -> Option<Invocation<'a>> {
+    let [arg0, command, rest @ ..] = args else {
+        return None;
+    };
+    let names_kache = std::path::Path::new(arg0)
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("kache"));
+    if !names_kache || command != "toolexec" || toolexec::wants_help(rest) {
+        return None;
+    }
+    let step = toolexec::parse(rest)?;
+    (toolexec::classify(step.tool, step.args, kache_active) == Step::Exec).then_some(step)
+}
+
+/// Run `step` in place of this process, without starting the engine. Returns
+/// `None` when the tool could not be started, so the engine reports it in
+/// `kache toolexec`'s words; on Windows it waits for the tool and returns its
+/// exit code.
+fn run_as_is(step: &Invocation<'_>) -> Option<i32> {
+    let mut command = Command::new(step.tool);
+    command.args(step.args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let _ = command.exec();
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        command
+            .status()
+            .ok()
+            .map(|status| status.code().unwrap_or(1))
+    }
 }
 
 fn native_launcher_role(args: &mut [OsString], binary_name: &str) {
@@ -303,6 +352,48 @@ mod tests {
     }
 
     #[test]
+    fn only_go_steps_kache_runs_as_they_are_skip_the_engine() {
+        let compile = "/go/pkg/tool/linux_amd64/compile";
+        let run_as_is = |args: &[&str], active: Option<&str>| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            go_step_to_run_as_is(&args, active.map(OsStr::new)).map(|step| step.tool.to_owned())
+        };
+        for args in [
+            vec!["kache", "toolexec", compile, "-V=full"],
+            vec![
+                "/opt/kache/kache",
+                "toolexec",
+                "--root=/w",
+                compile,
+                "-V=full",
+            ],
+            vec![
+                "KACHE.EXE",
+                "toolexec",
+                "/go/pkg/tool/linux_amd64/cgo",
+                "-objdir",
+                "x",
+            ],
+        ] {
+            assert!(run_as_is(&args, None).is_some(), "{args:?}");
+        }
+        let paced = ["kache", "toolexec", compile, "-o", "x"];
+        assert_eq!(run_as_is(&paced, Some("1")), Some(compile.into()));
+        for args in [
+            &paced[..],
+            &["kache", "toolexec", "--help"],
+            &["kache", "toolexec", "-h", compile],
+            &["kache", "toolexec", "--root=/w"],
+            &["kache", "toolexec"],
+            &["cc", "toolexec", compile, "-V=full"],
+            &["renamed-client", "toolexec", compile, "-V=full"],
+            &["kache", "status", compile, "-V=full"],
+        ] {
+            assert_eq!(run_as_is(args, None), None, "{args:?}");
+        }
+    }
+
+    #[test]
     fn commands_flags_and_cargo_go_to_the_engine_before_configuration() {
         for args in [
             vec!["kache", "init"],
@@ -311,6 +402,7 @@ mod tests {
             vec!["kache", "status"],
             vec!["renamed-kache", "--help"],
             vec!["cargo", "build"],
+            vec!["kache", "toolexec", "/t/compile", "-V=full"],
             vec!["kache"],
         ] {
             assert!(engine_only(

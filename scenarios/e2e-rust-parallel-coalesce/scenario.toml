@@ -9,7 +9,8 @@
 # to miss joins a machine-wide flight (crate + output kind + compiler) and
 # claims the key; the other waits on the flight, then restores. Coalescing
 # happens BEFORE the duplicate compile, not by deduplicating after it. Hits
-# and passthroughs never wait.
+# never wait. A passthrough waits only when it runs a compile that takes a slot,
+# such as the native runtime warmup.
 #
 # The cold assertions are the contract. Four units (heavy1..3 + app), two
 # processes, eight wrapper compile events: with the claim, compiler_runs is

@@ -2,8 +2,9 @@
 //!
 //! After a local and remote miss, the wrapper joins a flight for the
 //! invocation's cache key, then takes a memory-weighted permit, then the
-//! per-key [`crate::store::Store::claim_build`] lock. Hits and passthroughs
-//! never consult this module.
+//! per-key [`crate::store::Store::claim_build`] lock. Hits never consult
+//! this module; a passthrough does only when it runs a compile that takes a
+//! slot, such as the native runtime warmup.
 //!
 //! Lease files live under `<cache>/scheduler/`. Each admitted compile holds
 //! an OS file lock; the kernel releases it if the wrapper dies — the same

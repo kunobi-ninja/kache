@@ -3,7 +3,7 @@ title: Go builds and tests (experimental)
 description: Schedule go build, go vet and go test through kache's machine-wide pool
 ---
 
-Experimental: kache schedules Go builds only. It caches nothing for Go, Go's own build cache decides what rebuilds, and this support may change.
+Experimental: kache only schedules Go builds and tests. It caches nothing for Go, Go's own build cache decides what rebuilds, and this support may change.
 
 When several builds share a machine, Go starts as many compile steps as it has CPUs, on top of whatever Cargo and the C/C++ compilers are running. The Go shim makes each Go build step wait for a slot in the same pool that Rust and C/C++ compiles use.
 
@@ -27,6 +27,15 @@ Without the shim, pass the launcher yourself: `go build -toolexec='kache toolexe
 The shim adds `-toolexec` to the commands that build packages: `go build`, `go install`, `go test`, `go vet` and `go run`. Each compile, assemble, vet and link step of each package then waits for slots in the pool before it runs. `go list` and the other subcommands run untouched.
 
 C compiles that cgo starts keep the pacing and caching of the C/C++ shims. A waiting step prints nothing, like a waiting Rust compile. Kache does not change `GOCACHE`, action IDs or what `go version` prints.
+
+## go test
+
+`go test` waits once for test slots above the compile reserve before it starts. If the wait lasts more than 10 seconds, the shim prints one line on stderr, prefixed `kache go: `, like the one `kache test-runner` prints.
+
+- Without your `-p`, the shim passes `-p` from the slots it holds and from the peak memory of the largest process in the last run with the same working directory and package arguments: go, a compile or link step, or a test binary.
+- With your `-p`, the shim keeps it and holds slots for that many processes.
+- `go test -c`, `go test -list` and a `go test` inside another kache test take no lease. Inside a lease, compiles take no permit of their own.
+- Test results stay cached, because kache never uses `-exec`.
 
 ## Your settings win
 

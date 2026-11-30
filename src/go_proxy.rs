@@ -1,12 +1,13 @@
 //! The opt-in `go` shim: runs the real `go` with kache's `-toolexec` launcher
 //! injected so Go's compile, asm, vet and link steps are paced by the
-//! machine-wide pool.
+//! machine-wide pool, and runs `go test` under a test lease.
 //!
 //! Only the user's own `go` link reaches this code; nothing installs it by
 //! default. cmd/go also reads `$GOROOT/go.env` after the user env file and
 //! this reader does not, so a GOFLAGS set there is not seen.
 
 mod flags;
+mod test_lease;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -118,10 +119,19 @@ pub(crate) fn run_shim(args: Vec<OsString>) -> Result<()> {
             skip_reason(&skip)
         );
     }
+    let depth = next_cargo_shim_depth(above);
+    if subcommand(&args) == Subcommand::Test {
+        let flags = user_flags(Subcommand::Test, &args, &goenv, |file| {
+            std::fs::read_to_string(file).ok()
+        });
+        std::process::exit(test_lease::run_go_test(
+            &env, &go, args, &flags, &goenv, &depth,
+        ));
+    }
     let mut command = env.command(&go).context("preparing the go command")?;
     command
         .args(&args)
-        .env(kache_shims::GO_SHIM.depth_env, next_cargo_shim_depth(above));
+        .env(kache_shims::GO_SHIM.depth_env, depth);
     std::process::exit(crate::go_toolexec::exec_unchanged(
         command,
         go.as_os_str(),
@@ -142,6 +152,8 @@ mod tests {
             goflags: None,
             goenv: Some("off".into()),
             config_dir: None,
+            lease: None,
+            nextest_mode: None,
         }
     }
 

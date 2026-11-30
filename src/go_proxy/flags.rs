@@ -183,6 +183,40 @@ pub(super) fn insert_at(args: &[OsString]) -> usize {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct UserFlags {
     pub(super) toolexec: bool,
+    /// `-p`: `None` when unset, `Some(None)` when set to something that is
+    /// not a positive integer.
+    pub(super) p: Option<Option<u32>>,
+    /// `-c`: go test compiles the test binary and does not run it.
+    pub(super) compile_only: bool,
+    /// `-list`: go test lists tests and does not run them.
+    pub(super) list: bool,
+    /// go test's package arguments, as cmd/go's `testFlags` collects them.
+    pub(super) packages: Vec<OsString>,
+}
+
+/// The value after the `=` of `-name=value`.
+fn inline_value(arg: &OsStr) -> Option<&str> {
+    arg.to_str()?.split_once('=').map(|(_, value)| value)
+}
+
+fn positive(value: &str) -> Option<u32> {
+    value.parse().ok().filter(|n| *n > 0)
+}
+
+/// Record flag `name` set to `value` (`None` for a bare boolean or a missing
+/// value) in `flags`.
+fn note(flags: &mut UserFlags, name: &str, value: Option<&str>) {
+    match name {
+        "toolexec" => flags.toolexec = true,
+        "p" => flags.p = Some(value.and_then(positive)),
+        "c" => {
+            flags.compile_only =
+                value.is_none_or(|v| matches!(v, "1" | "t" | "T" | "TRUE" | "true" | "True"))
+        }
+        // The testing package treats an empty -list as off.
+        "list" => flags.list = value.is_some_and(|v| !v.is_empty()),
+        _ => {}
+    }
 }
 
 /// Scans the flags after the subcommand. Build, install, vet and run stop at the
@@ -208,6 +242,7 @@ pub(super) fn scan_command_line(sub: Subcommand, args: &[OsString]) -> UserFlags
             if in_pkg_list || !list_started {
                 in_pkg_list = true;
                 list_started = true;
+                flags.packages.push(arg.clone());
             } else if !previous_without_value {
                 break;
             }
@@ -217,10 +252,13 @@ pub(super) fn scan_command_line(sub: Subcommand, args: &[OsString]) -> UserFlags
         if is_test && name == "args" {
             break;
         }
-        flags.toolexec |= name == "toolexec";
         if GO_VALUE_FLAGS.contains(&name) {
+            let value = inline_value(arg).or_else(|| args.get(i).and_then(|v| v.to_str()));
+            note(&mut flags, name, value);
             i += usize::from(!has_value);
-        } else if !GO_BOOL_FLAGS.contains(&name) {
+        } else if GO_BOOL_FLAGS.contains(&name) {
+            note(&mut flags, name, inline_value(arg));
+        } else {
             list_started = true;
             after_flag_without_value = !has_value;
         }
@@ -230,11 +268,14 @@ pub(super) fn scan_command_line(sub: Subcommand, args: &[OsString]) -> UserFlags
 
 /// The flags in GOFLAGS, already split into tokens.
 pub(super) fn scan_goflags(tokens: &[String]) -> UserFlags {
-    UserFlags {
-        toolexec: tokens
-            .iter()
-            .any(|t| matches!(flag_name(OsStr::new(t)), Some(("toolexec", _)))),
+    let mut flags = UserFlags::default();
+    for token in tokens {
+        let arg = OsStr::new(token);
+        if let Some((name, _)) = flag_name(arg) {
+            note(&mut flags, name, inline_value(arg));
+        }
     }
+    flags
 }
 
 /// The environment cmd/go reads GOFLAGS from.
@@ -243,6 +284,10 @@ pub(super) struct GoEnv {
     pub(super) goflags: Option<String>,
     pub(super) goenv: Option<OsString>,
     pub(super) config_dir: Option<PathBuf>,
+    /// `KACHE_TEST_LEASE`, inherited from a test above this command.
+    pub(super) lease: Option<PathBuf>,
+    /// `NEXTEST_EXECUTION_MODE`, set whenever nextest runs the command.
+    pub(super) nextest_mode: Option<String>,
 }
 
 impl GoEnv {
@@ -251,6 +296,12 @@ impl GoEnv {
             goflags: env.var_os("GOFLAGS").and_then(|v| v.into_string().ok()),
             goenv: env.var_os("GOENV"),
             config_dir: user_config_dir(std::env::consts::OS, |name| env.var_os(name)),
+            lease: env
+                .var_os(crate::scheduler::TEST_LEASE_ENV)
+                .map(PathBuf::from),
+            nextest_mode: env
+                .var_os("NEXTEST_EXECUTION_MODE")
+                .and_then(|v| v.into_string().ok()),
         }
     }
 }
@@ -314,6 +365,10 @@ pub(super) fn user_flags(
     let goflags = scan_goflags(&goflags);
     UserFlags {
         toolexec: line.toolexec || goflags.toolexec,
+        p: line.p.or(goflags.p),
+        compile_only: line.compile_only || goflags.compile_only,
+        list: line.list || goflags.list,
+        packages: line.packages,
     }
 }
 
@@ -354,6 +409,8 @@ mod tests {
             goflags: goflags.map(str::to_owned),
             goenv: None,
             config_dir: Some("/cfg".into()),
+            lease: None,
+            nextest_mode: None,
         }
     }
 
@@ -422,6 +479,83 @@ mod tests {
         }
         assert!(scan_goflags(&["-tags=x".into(), "--toolexec=t".into()]).toolexec);
         assert!(!scan_goflags(&["-tags=x".into()]).toolexec);
+    }
+
+    #[test]
+    fn user_p_forms() {
+        for argv in [
+            ["test", "-p", "4"],
+            ["test", "-p=4", "x"],
+            ["test", "--p", "4"],
+            ["test", "--p=4", "x"],
+        ] {
+            assert_eq!(
+                scan_command_line(Subcommand::Test, &os(&argv)).p,
+                Some(Some(4)),
+                "{argv:?}"
+            );
+        }
+        assert_eq!(
+            scan_command_line(Subcommand::Test, &os(&["test", "-p=0"])).p,
+            Some(None)
+        );
+        assert_eq!(
+            scan_command_line(Subcommand::Test, &os(&["test", "-p=x"])).p,
+            Some(None)
+        );
+        assert_eq!(scan_goflags(&["-p=3".into()]).p, Some(Some(3)));
+        assert_eq!(scan_goflags(&["-p=".into()]).p, Some(None));
+    }
+
+    #[test]
+    fn look_alike_p_flags_are_not_the_users() {
+        let test = scan_command_line(
+            Subcommand::Test,
+            &os(&["test", "-run", "-p", "./a", "-v", "./b", "-args", "-p", "3"]),
+        );
+        assert_eq!(test.p, None);
+        // -v ends the package list; ./b goes to the test binary.
+        assert_eq!(test.packages, os(&["./a"]));
+        let after = scan_command_line(
+            Subcommand::Test,
+            &os(&["test", "./a", "-v", "./b", "-p", "3"]),
+        );
+        assert_eq!((after.p, after.packages), (None, os(&["./a"])));
+        let unknown = scan_command_line(
+            Subcommand::Test,
+            &os(&["test", "-myflag", "v", "./a", "-p", "2"]),
+        );
+        // v is -myflag's value; ./a ends the scan.
+        assert_eq!((unknown.p, unknown.packages), (None, vec![]));
+        assert_eq!(
+            scan_command_line(Subcommand::Test, &os(&["test", "-myflag", "v", "-p", "2"])).p,
+            Some(Some(2))
+        );
+        let known = scan_command_line(Subcommand::Test, &os(&["test", "./a", "-p", "2", "./b"]));
+        assert_eq!((known.p, known.packages), (Some(Some(2)), os(&["./a"])));
+        assert_eq!(
+            scan_command_line(Subcommand::Run, &os(&["run", ".", "-p", "2"])).p,
+            None
+        );
+        assert_eq!(
+            scan_command_line(Subcommand::Build, &os(&["build", "--", "-p=2"])).p,
+            None
+        );
+    }
+
+    #[test]
+    fn compile_only_and_listing_are_seen() {
+        let flags = scan_command_line(Subcommand::Test, &os(&["test", "-c", "-list=.", "./x"]));
+        assert!(flags.compile_only && flags.list);
+        assert!(scan_command_line(Subcommand::Test, &os(&["test", "-list", "."])).list);
+        let off = scan_command_line(Subcommand::Test, &os(&["test", "-c=false", "./x"]));
+        assert!(!off.compile_only && !off.list);
+        for argv in [["test", "-list=", "./x"], ["test", "./x", "-list"]] {
+            assert!(
+                !scan_command_line(Subcommand::Test, &os(&argv)).list,
+                "{argv:?}"
+            );
+        }
     }
 
     #[test]
@@ -527,6 +661,31 @@ mod tests {
             )
             .toolexec
         );
+    }
+
+    #[test]
+    fn p_c_and_list_in_goflags_count_and_the_command_line_wins() {
+        let none = |_: &Path| None;
+        let test = |args: &[&str], env: &GoEnv, read: &dyn Fn(&Path) -> Option<String>| {
+            user_flags(Subcommand::Test, &os(args), env, read)
+        };
+        assert_eq!(
+            test(&["test"], &go_env(Some("-p=3")), &none).p,
+            Some(Some(3))
+        );
+        assert_eq!(
+            test(&["test"], &go_env(None), &|_| Some("GOFLAGS=-p=4\n".into())).p,
+            Some(Some(4))
+        );
+        assert_eq!(
+            test(&["test", "-p=2"], &go_env(Some("-p=3")), &none).p,
+            Some(Some(2))
+        );
+        assert_eq!(test(&["test"], &go_env(None), &none).p, None);
+        assert!(test(&["test"], &go_env(Some("-c")), &none).compile_only);
+        assert!(test(&["test"], &go_env(Some("-list=.")), &none).list);
+        assert!(!test(&["test"], &go_env(Some("-p=3")), &none).compile_only);
+        assert!(!test(&["test"], &go_env(Some("-p=3")), &none).list);
     }
 
     #[test]

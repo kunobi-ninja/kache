@@ -489,7 +489,7 @@ fn run_failed(program: &OsStr, error: &std::io::Error) -> i32 {
     run_failed_as(scheduler::TEST_RUNNER_LABEL, program, error)
 }
 
-fn run_failed_as(label: &str, program: &OsStr, error: &std::io::Error) -> i32 {
+pub(crate) fn run_failed_as(label: &str, program: &OsStr, error: &std::io::Error) -> i32 {
     eprintln!("{}", cannot_run_line(label, program, error));
     RUN_FAILED
 }

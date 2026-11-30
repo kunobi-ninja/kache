@@ -7,17 +7,20 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 // Only the env plumbing and the Go helpers are shared; the bootstrap helpers in
 // `common` stay unused here.
 #[allow(dead_code)]
 mod common;
-use common::go::strip_ambient_kache_env;
+use common::go::{pool, strip_ambient_kache_env};
 use common::hermetic_command;
 
 /// A fake go: `version` prints a version line, anything else is logged one
-/// argument per line, then the shim depth and the test lease it saw.
+/// argument per line, then the shim depth and the test lease it saw. With
+/// `FAKE_GO_RELEASE` set it then signals `<file>.ready` and waits for that file
+/// (a TERM makes it write `<file>.term` and exit 0).
 fn fake_go(dir: &Path) -> PathBuf {
     write_script(
         &dir.join("go"),
@@ -31,6 +34,12 @@ for arg in "$@"; do
 done
 printf 'depth=%s\n' "$KACHE_GO_SHIM_DEPTH" >> "$FAKE_GO_LOG"
 printf 'lease=%s\n' "${KACHE_TEST_LEASE-unset}" >> "$FAKE_GO_LOG"
+if [ -n "$FAKE_GO_RELEASE" ]; then
+  trap ': > "$FAKE_GO_RELEASE.term"; exit 0' TERM
+  : > "$FAKE_GO_RELEASE.ready"
+  i=0
+  while [ ! -e "$FAKE_GO_RELEASE" ] && [ "$i" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
+fi
 exit ${FAKE_GO_EXIT-0}
 "#,
     )
@@ -51,12 +60,27 @@ fn shim_dir(root: &Path) -> PathBuf {
     dir
 }
 
+/// `sleep` linked into `dir`, the one external command the waiting fake go
+/// uses, so that no system directory has to be on its `PATH`.
+fn tool_dir(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let sleep = std::env::split_paths(&path)
+        .map(|entry| entry.join("sleep"))
+        .find(|candidate| candidate.is_file())
+        .expect("a sleep on PATH");
+    symlink(sleep, dir.join("sleep")).unwrap();
+    dir.to_path_buf()
+}
+
 /// One scenario's directories and the fake go on a `PATH` of its own. The
-/// fake scripts need no external command, so no system directory is on it.
+/// fake scripts use no external command but `sleep`, so no system directory is
+/// on it.
 struct Fixture {
     _root: tempfile::TempDir,
     root: PathBuf,
     shims: PathBuf,
+    tools: PathBuf,
     log: PathBuf,
 }
 
@@ -66,11 +90,13 @@ impl Fixture {
         let root = fs::canonicalize(dir.path()).unwrap();
         fake_go(&root.join("fake"));
         let shims = shim_dir(&root);
+        let tools = tool_dir(&root.join("tools"));
         let log = root.join("go.log");
         Self {
             _root: dir,
             root,
             shims,
+            tools,
             log,
         }
     }
@@ -87,13 +113,14 @@ impl Fixture {
             .current_dir(&self.root)
             .env(
                 "PATH",
-                std::env::join_paths([&self.shims, &self.root.join("fake")]).unwrap(),
+                std::env::join_paths([&self.shims, &self.root.join("fake"), &self.tools]).unwrap(),
             )
             .env("FAKE_GO_LOG", &self.log)
             .env("GOENV", "off")
             .env_remove("GOFLAGS")
             .env_remove("KACHE_REAL_GO")
-            .env_remove("FAKE_GO_EXIT");
+            .env_remove("FAKE_GO_EXIT")
+            .env_remove("FAKE_GO_RELEASE");
         command
     }
 
@@ -163,6 +190,251 @@ fn go_build_gets_toolexec_after_a_leading_chdir() {
         ]
     );
     assert_eq!(logged[4..], ["./...", "depth=1", "lease=unset"]);
+}
+
+/// The test slots a lease of the cache holds right now: marker files another
+/// handle has locked.
+fn held_test_slots(cache: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(cache.join("scheduler/tests")) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let file = fs::File::open(entry.path()).unwrap();
+            matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+        })
+        .count()
+}
+
+/// The test slots above the compile reserve in a pool of `pool`.
+fn test_slots(pool: u32) -> u32 {
+    pool - (pool / 4).max(1)
+}
+
+fn wait_for_file(path: &Path, child: &mut std::process::Child) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        assert!(child.try_wait().unwrap().is_none(), "the shim ended early");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn is_injected_p(line: &str) -> bool {
+    line.starts_with("-p=")
+}
+
+#[test]
+fn go_test_runs_under_a_lease_with_p_from_the_slots_held() {
+    if pool() < 2 {
+        return; // No test slot above the compile reserve.
+    }
+    let fixture = Fixture::new();
+    let output = fixture.run(&["test", "./..."]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let logged = fixture.logged();
+    let slots = test_slots(pool());
+    let held = slots.min(1 + slots / 2);
+    assert_eq!(logged[0], "test");
+    assert_eq!(logged[1], format!("-p={held}"), "{logged:?}");
+    assert!(logged[2].starts_with("-toolexec="), "{logged:?}");
+    assert_eq!(logged[3], "./...");
+    assert_eq!(logged[4], "depth=1");
+    let lease = logged[5].strip_prefix("lease=").unwrap();
+    assert!(
+        Path::new(lease).starts_with(fixture.root.join("cache/scheduler/tests")),
+        "{logged:?}"
+    );
+}
+
+#[test]
+fn a_user_p_is_kept_and_gets_a_fixed_lease() {
+    if pool() < 2 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let release = fixture.root.join("release");
+    let mut child = fixture
+        .command()
+        .env("FAKE_GO_RELEASE", &release)
+        .args(["test", "-p=2", "./..."])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&fixture.root.join("release.ready"), &mut child);
+    let held = held_test_slots(&fixture.root.join("cache"));
+    fs::write(&release, "").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(held, test_slots(pool()).min(2) as usize);
+    let logged = fixture.logged();
+    assert_eq!(
+        logged.iter().filter(|line| line.starts_with("-p")).count(),
+        1,
+        "{logged:?}"
+    );
+    assert_eq!(logged[2], "-p=2", "{logged:?}");
+}
+
+#[test]
+fn a_p_in_goflags_is_kept() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("GOFLAGS", "-p=3")
+        .args(["test", "./..."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let logged = fixture.logged();
+    assert!(!logged.iter().any(|line| is_injected_p(line)), "{logged:?}");
+    assert!(logged[1].starts_with("-toolexec="), "{logged:?}");
+}
+
+#[test]
+fn go_test_c_and_list_take_no_lease() {
+    let fixture = Fixture::new();
+    for args in [
+        ["test", "-c", "./x"],
+        ["test", "-list=.", "./x"],
+        ["test", "-list", "."],
+    ] {
+        let _ = fs::remove_file(&fixture.log);
+        let output = fixture.run(&args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let logged = fixture.logged();
+        assert!(logged.contains(&"lease=unset".to_owned()), "{logged:?}");
+        assert!(!logged.iter().any(|line| is_injected_p(line)), "{logged:?}");
+        assert!(logged[1].starts_with("-toolexec="), "{logged:?}");
+    }
+}
+
+#[test]
+fn go_test_under_a_covering_lease_takes_no_lease_or_p() {
+    if pool() < 2 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let tests = fixture.root.join("cache/scheduler/tests");
+    fs::create_dir_all(&tests).unwrap();
+    let marker = tests.join((pool() - 1).to_string());
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&marker)
+        .unwrap();
+    held.try_lock().unwrap();
+    let output = fixture
+        .command()
+        .env("KACHE_TEST_LEASE", &marker)
+        .args(["test", "./..."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let logged = fixture.logged();
+    assert!(
+        logged.contains(&format!("lease={}", marker.display())),
+        "{logged:?}"
+    );
+    assert!(!logged.iter().any(|line| is_injected_p(line)), "{logged:?}");
+}
+
+#[test]
+fn go_test_exit_codes_and_termination_pass_through() {
+    if pool() < 2 {
+        return;
+    }
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .env("FAKE_GO_EXIT", "3")
+        .args(["test", "./..."])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+
+    let release = fixture.root.join("release");
+    let mut child = fixture
+        .command()
+        .env("FAKE_GO_RELEASE", &release)
+        .args(["test", "./..."])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_file(&fixture.root.join("release.ready"), &mut child);
+    // SAFETY: signals the shim process only.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shim did not end after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(
+        fixture.root.join("release.term").exists(),
+        "go never saw the TERM"
+    );
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn a_disabled_scheduler_or_kache_runs_go_test_unleased() {
+    let fixture = Fixture::new();
+    for (name, value) in [("KACHE_SCHEDULER", "0"), ("KACHE_DISABLED", "1")] {
+        let _ = fs::remove_file(&fixture.log);
+        let output = fixture
+            .command()
+            .env(name, value)
+            .args(["test", "./..."])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {}", stderr(&output));
+        let logged = fixture.logged();
+        assert!(
+            logged.contains(&"lease=unset".to_owned()),
+            "{name}: {logged:?}"
+        );
+        assert!(
+            !logged.iter().any(|line| is_injected_p(line)),
+            "{name}: {logged:?}"
+        );
+        assert!(logged[1].starts_with("-toolexec="), "{name}: {logged:?}");
+    }
+}
+
+#[test]
+fn a_config_error_runs_go_test_unleased() {
+    let fixture = Fixture::new();
+    // Valid TOML that configuration loading rejects.
+    let config = fixture.root.join("bad.toml");
+    fs::write(&config, "[cache]\nbuild_script_image = \"x\"\n").unwrap();
+    let output = fixture
+        .command()
+        .env("KACHE_CONFIG", &config)
+        .args(["test", "./..."])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let logged = fixture.logged();
+    assert!(logged.contains(&"lease=unset".to_owned()), "{logged:?}");
+    assert!(!logged.iter().any(|line| is_injected_p(line)), "{logged:?}");
+    assert!(logged[1].starts_with("-toolexec="), "{logged:?}");
 }
 
 #[test]

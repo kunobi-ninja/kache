@@ -144,10 +144,12 @@ fn run_probe_with_deadline(
             crate::KACHE_ACTIVE_ENV,
             crate::MAX_WRAPPERS_ABOVE.to_string(),
         )
-        .env(
-            crate::cargo_proxy::CARGO_SHIM_DEPTH_ENV,
-            crate::cargo_proxy::MAX_CARGO_SHIMS_ABOVE.to_string(),
-        )
+        .envs(kache_shims::TOOL_SHIMS.iter().map(|shim| {
+            (
+                shim.depth_env,
+                crate::cargo_proxy::MAX_CARGO_SHIMS_ABOVE.to_string(),
+            )
+        }))
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             output.try_clone().map_err(|error| error.to_string())?,

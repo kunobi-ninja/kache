@@ -622,6 +622,12 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
     EntryRoute::Argv
 }
 
+/// The shim table row for a program path, by its file name.
+fn tool_shim_of(program: &std::ffi::OsStr) -> Option<&'static kache_shims::ToolShim> {
+    let name = std::path::Path::new(program).file_name()?.to_str()?;
+    kache_shims::tool_shim(name)
+}
+
 /// The test binary and its arguments when kache runs as a Cargo target
 /// runner (`kache test-runner <binary> <args>`). Behind a compiler-name shim
 /// argv[1] is a compiler argument, so `cc test-runner` stays a compile.
@@ -695,11 +701,8 @@ fn run_main() -> Result<()> {
     // Cargo target runner. Checked before the probe and shim guards, which
     // exit without running anything: a test must always run.
     let raw_args = entry.args;
-    if raw_args.first().is_some_and(|arg| {
-        std::path::Path::new(arg)
-            .file_name()
-            .is_some_and(|name| name == "cargo")
-    }) && std::env::var_os(platform::SELF_SPAWN_ENV).is_none()
+    if raw_args.first().and_then(|arg| tool_shim_of(arg)).is_some()
+        && std::env::var_os(platform::SELF_SPAWN_ENV).is_none()
     {
         init_logging(LogMode::Cli);
         return cargo_proxy::run_shim(&raw_args[0], raw_args[1..].to_vec());
@@ -1713,7 +1716,8 @@ fn original_compiler_request(args: &[String], env: &invocation::InvocationEnv) -
         || env.var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some()
         || env.var_os(build_script::SHIM_PATH_ENV).is_some()
         || platform::is_self_spawn(args, env.var_os(platform::SELF_SPAWN_ENV).as_deref())
-        || compiler::command_basename(&args[0]) == Some("cargo")
+        || compiler::command_basename(&args[0])
+            .is_some_and(|name| kache_shims::tool_shim(name).is_some())
     {
         return false;
     }

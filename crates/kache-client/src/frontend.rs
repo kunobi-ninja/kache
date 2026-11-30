@@ -226,7 +226,7 @@ fn engine_only(args: &[OsString]) -> bool {
     let name = std::path::Path::new(arg0.as_ref())
         .file_stem()
         .and_then(|name| name.to_str());
-    if name == Some("cargo") {
+    if name.is_some_and(|name| kache_shims::tool_shim(name).is_some()) {
         return true;
     }
     let Some(first) = args.get(1) else {

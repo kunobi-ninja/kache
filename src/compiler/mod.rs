@@ -2284,8 +2284,8 @@ pub(crate) mod shim {
 
     pub(crate) fn real_tool_override(name: &str) -> Option<&'static str> {
         let name = super::strip_windows_exe_suffix(name);
-        if name.eq_ignore_ascii_case("cargo") {
-            Some("KACHE_REAL_CARGO")
+        if let Some(shim) = kache_shims::tool_shim(&name.to_ascii_lowercase()) {
+            Some(shim.real_env)
         } else if name.eq_ignore_ascii_case("rustdoc") {
             Some("KACHE_REAL_RUSTDOC")
         } else {

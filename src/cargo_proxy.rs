@@ -210,7 +210,7 @@ pub(crate) fn recorded_command(
 /// value counts the kache Cargo shims above the process that reads it. No
 /// cache key reads it, and the probe and cc memos and target receipts leave
 /// this counter out of their environment digests.
-pub(crate) const CARGO_SHIM_DEPTH_ENV: &str = "KACHE_CARGO_SHIM_DEPTH";
+pub(crate) const CARGO_SHIM_DEPTH_ENV: &str = kache_shims::CARGO_SHIM.depth_env;
 
 /// How many kache Cargo shims may run one inside the other before the chain
 /// is taken to be a loop. Real nesting stays small: an xtask or a build
@@ -405,7 +405,7 @@ fn real_cargo_program(shimmed: bool) -> Result<PathBuf> {
         .map_err(anyhow::Error::msg)?
         .context("finding Cargo behind the kache shim");
     }
-    let program = std::env::var_os("KACHE_REAL_CARGO")
+    let program = std::env::var_os(kache_shims::CARGO_SHIM.real_env)
         .or_else(|| crate::blaze::returning_cargo(&crate::invocation::InvocationEnv::capture()))
         .or_else(|| std::env::var_os("CARGO"))
         .or_else(|| {

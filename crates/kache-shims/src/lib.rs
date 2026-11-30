@@ -19,6 +19,9 @@ pub use select::{
     running_identity, select, select_frontend,
 };
 
+mod tool;
+pub use tool::{CARGO_SHIM, TOOL_SHIMS, ToolShim, tool_shim};
+
 mod compiler_name;
 pub use compiler_name::{
     compiler_driver, compiler_launcher_driver, is_cc_compiler_name, is_compiler_shim_name,

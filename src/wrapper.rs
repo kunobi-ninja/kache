@@ -7615,6 +7615,13 @@ fn written_while_building(
 ) -> Vec<PathBuf> {
     let probe_dir =
         crate::config::probe_memo_dir_for(env).unwrap_or_else(|_| config.cache_dir.join("probes"));
+    // Older clients can still write under the unscoped probe root while
+    // sharing this workspace. Neither layout belongs in a source stamp.
+    let old_probe_root = env
+        .var_os("KACHE_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::default_cache_dir_for(env));
+    let old_probe_dir = env.resolve(&old_probe_root.join("probes"));
     let mut written = crate::build_script_inputs::excluded_roots(
         None,
         [
@@ -7623,6 +7630,7 @@ fn written_while_building(
             probe_dir.as_path(),
         ]
         .into_iter()
+        .chain(old_probe_dir.as_deref())
         .chain(store.map(Store::cache_dir)),
     );
     if let Some(home) = crate::build_script_inputs::cargo_home(&|name| env.var_os(name)) {

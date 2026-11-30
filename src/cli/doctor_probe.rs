@@ -46,7 +46,8 @@ fn probe() -> Result<()> {
     let source = root.join("lib.rs");
     fs::write(&source, "pub fn answer() -> u32 { 42 }\n")?;
     let exe = crate::platform::frontend_executable().context("locating the running frontend")?;
-    let mut command = crate::platform::self_command(&exe, "rustc");
+    let _daemon = ProbeDaemon::start(&exe, root, &config);
+    let mut command = probe_command(&exe, "rustc", root, &config);
     command
         .args([
             "--crate-name",
@@ -59,16 +60,6 @@ fn probe() -> Result<()> {
         ])
         .arg(&output)
         .arg(&source)
-        .current_dir(root)
-        .env("KACHE_CONFIG", &config)
-        .env("KACHE_HOST_CONFIG", "")
-        .env("KACHE_LOG", "off")
-        .env("KACHE_LOG_FILE_PATH", root.join("probe.log"))
-        .env("TMPDIR", root)
-        .env("TMP", root)
-        .env("TEMP", root)
-        .env_remove("KACHE_LOG_FILE")
-        .env_remove("KACHE_ACTIVE")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .env_remove("OUT_DIR")
@@ -124,6 +115,61 @@ fn probe() -> Result<()> {
     Ok(())
 }
 
+/// `subcommand` of this kache, configured for the probe's isolated cache.
+fn probe_command(exe: &Path, subcommand: &str, root: &Path, config: &Path) -> Command {
+    let mut command = crate::platform::self_command(exe, subcommand);
+    command
+        .current_dir(root)
+        .env("KACHE_CONFIG", config)
+        .env("KACHE_HOST_CONFIG", "")
+        .env("KACHE_LOG", "off")
+        .env("KACHE_LOG_FILE_PATH", root.join("probe.log"))
+        .env("TMPDIR", root)
+        .env("TMP", root)
+        .env("TEMP", root)
+        .env_remove("KACHE_LOG_FILE")
+        .env_remove("KACHE_ACTIVE");
+    command
+}
+
+/// The probe cache's daemon, stopped when this is dropped. Declared after the
+/// fixture, so it stops before the fixture is removed, rather than lingering
+/// until it notices its socket is gone. Started up front so that no compile
+/// leaves a daemon still starting when the probe ends.
+struct ProbeDaemon {
+    stop: Command,
+    log: std::path::PathBuf,
+}
+
+impl ProbeDaemon {
+    fn start(exe: &Path, root: &Path, config: &Path) -> Self {
+        let log = root.join("daemon.log");
+        // Best effort: a daemon that cannot start leaves the compiles to run
+        // as a build would without one, which is what the probe then checks.
+        let _ = run(
+            probe_command(exe, "daemon", root, config).arg("start"),
+            &log,
+            DAEMON_START_TIMEOUT,
+        );
+        let mut stop = probe_command(exe, "daemon", root, config);
+        stop.arg("stop");
+        Self { stop, log }
+    }
+}
+
+impl Drop for ProbeDaemon {
+    fn drop(&mut self) {
+        // Nothing to report from a destructor; a failed stop leaves the
+        // daemon to exit once it finds its socket removed with the fixture.
+        let _ = run(&mut self.stop, &self.log, DAEMON_STOP_TIMEOUT);
+    }
+}
+
+/// `daemon start` waits up to 8 s for readiness.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(30);
+/// `daemon stop` waits up to 35 s for the drain.
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(45);
+
 /// File-backed output avoids blocked pipes; the managed child owns its process
 /// tree so a deadline also stops compiler descendants.
 fn run(command: &mut Command, log: &Path, timeout: Duration) -> Result<()> {
@@ -163,6 +209,24 @@ fn run(command: &mut Command, log: &Path, timeout: Duration) -> Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_daemon_starts_and_stops_with_the_probe_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record");
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "").unwrap();
+        let kache = dir.path().join("kache");
+        kache_fs::testutil::write_executable(
+            &kache,
+            "#!/bin/sh\n[ -f \"$KACHE_CONFIG\" ] && printf '%s %s\\n' \"$1\" \"$2\" >> record\n",
+        );
+        let recorded = || fs::read_to_string(&record).unwrap_or_default();
+        let daemon = ProbeDaemon::start(&kache, dir.path(), &config);
+        assert_eq!(recorded(), "daemon start\n");
+        drop(daemon);
+        assert_eq!(recorded(), "daemon start\ndaemon stop\n");
+    }
 
     #[test]
     fn failed_and_stalled_compilers_return_details_and_finish() {

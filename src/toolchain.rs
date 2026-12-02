@@ -632,6 +632,7 @@ mod tests {
     #[test]
     fn only_listed_files_name_two_toolchains() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(root.join(ARCHITECTURE_DOC).is_file());
         let list = toolchains();
         let ids: Vec<&str> = list.iter().map(|toolchain| toolchain.names.id).collect();
         for file in GENERIC {

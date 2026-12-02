@@ -1,0 +1,45 @@
+# Toolchains
+
+A language or build tool plugs into kache through one registry. Read this before you change code that names a tool.
+
+## Two kinds of integration
+
+A cached compiler implements `Compiler` and registers in `COMPILER_ADAPTERS` (`src/compiler/mod.rs`). Everything else a language or build tool brings registers a row in `TOOLCHAINS`. The two lists stay apart because `Compiler` is built around a cache key.
+
+## Two halves
+
+Names live in `crates/kache-shims/src/toolchain/`, the lexical half. Of the two halves, the frontend can link only `kache-shims`. It routes by name before the engine starts, so the names are const data and pure functions.
+
+Behaviour lives in this folder, the engine half. The test `the_two_halves_pair_up` keeps each toolchain's two rows together.
+
+## What a row carries
+
+| Capability | Generic part | What a toolchain supplies |
+| --- | --- | --- |
+| Driver shim | Real-tool lookup, loop guard, loop message (`driver.rs`) | Names, the two variables, the words of the message, an optional selector, the run function |
+| Hidden hook command | Routing by argv[1], log mode (`src/toolchain.rs`) | The command name and its run function |
+| Shim probe | One loop over all rows (`src/shim_diagnostics.rs`) | The tool, the label, the arguments, the fix text |
+| Harness variables | `under_test_harness` | The variables its test harness sets |
+
+## The kit
+
+Toolchains share these files and name none of themselves in them.
+
+- `driver.rs`: the real tool, the loop guard, the message.
+- `test_lease.rs`: the test lease, the lease marker, signal forwarding, peak RSS.
+- `src/process.rs`: exec or wait, exit codes and signals.
+- `crates/kache-client/src/replace.rs`: replacing the process in the client.
+- `crates/kache-client/src/frontend.rs`: sending a call under a driver's name to the engine.
+
+## Members
+
+`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner`, which stay where they are.
+
+## The rule
+
+A kit file names no toolchain. No Rust file under `src/`, `tests/`, `crates/kache-shims/src/` or `crates/kache-client/src/` names a second toolchain, except the two `registry.rs` list files. The guard tests in `src/toolchain.rs` fail when this breaks.
+
+## More
+
+- [Adding a toolchain](adding-a-toolchain.md)
+- [Kinds not built yet](future-kinds.md)

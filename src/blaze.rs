@@ -141,7 +141,7 @@ pub(crate) fn try_run(
             return Ok(None);
         }
     };
-    crate::test_runner::signals::forward_to(child.id());
+    crate::process::signals::forward_to(child.id());
     let status = child.wait().context("waiting for Blaze")?;
     if let Some(root) = event_root(env, args) {
         let root = root.to_string_lossy();

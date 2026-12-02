@@ -97,16 +97,7 @@ fn forward_engine(
 ) -> Result<i32> {
     let (mut command, _argv_file) =
         forwarded_command(executable, version, args, started_at, cfg!(windows))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        Err(command.exec()).context("starting the Kache engine")
-    }
-    #[cfg(not(unix))]
-    {
-        let status = command.status().context("starting the Kache engine")?;
-        Ok(status.code().unwrap_or(1))
-    }
+    crate::replace::exec_or_wait(&mut command).context("starting the Kache engine")
 }
 
 fn forwarded_command(

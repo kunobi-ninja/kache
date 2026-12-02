@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::process::{self, exit_disposition, finish, signals};
 use crate::scheduler::{self, TestWant};
 
 mod delegate;
@@ -39,6 +40,9 @@ const NEXTEST_WAIT: Duration = Duration::from_secs(120);
 /// Exit code when the test binary cannot be run: the code a failed test run
 /// gives Cargo.
 const RUN_FAILED: i32 = 101;
+
+/// Prefix of the runner's own lines on stderr.
+const LABEL: &str = "kache test-runner: ";
 
 const HELP: &str =
     "Run a test binary as Cargo's target runner, paced by the machine-wide scheduler";
@@ -305,28 +309,6 @@ fn lease_env(want: TestWant, marker: &Path, held: u32) -> Vec<(&'static str, OsS
     vars
 }
 
-/// How the runner ends once the test binary has exited.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Disposition {
-    /// Exit with this code.
-    Exit(i32),
-    /// Die of `signal` as the binary did, or exit with `fallback` when
-    /// raising it returns.
-    Signal { signal: i32, fallback: i32 },
-}
-
-/// Map the binary's exit code or terminating signal to the runner's end.
-pub(crate) fn exit_disposition(code: Option<i32>, signal: Option<i32>) -> Disposition {
-    match (code, signal) {
-        (Some(code), _) => Disposition::Exit(code),
-        (None, Some(signal)) => Disposition::Signal {
-            signal,
-            fallback: 128 + signal,
-        },
-        (None, None) => Disposition::Exit(RUN_FAILED),
-    }
-}
-
 /// Set [`delegate::DELEGATE_ENV`] for a delegated runner, and clear one
 /// this runner inherited, so a test that starts Cargo again gets its own
 /// project runner.
@@ -353,20 +335,7 @@ fn test_command(args: &[OsString], marker: Option<String>) -> Command {
 /// `marker` is set as [`delegate::DELEGATE_ENV`] when a project runner
 /// comes first.
 fn exec(args: &[OsString], marker: Option<String>) -> i32 {
-    let mut command = test_command(args, marker);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let error = command.exec();
-        run_failed(&args[0], &error)
-    }
-    #[cfg(not(unix))]
-    {
-        match command.status() {
-            Ok(status) => status.code().unwrap_or(RUN_FAILED),
-            Err(error) => run_failed(&args[0], &error),
-        }
-    }
+    process::exec_unchanged(test_command(args, marker), LABEL, RUN_FAILED)
 }
 
 /// Run the binary under a test lease, then record its peak RSS. While it
@@ -417,105 +386,8 @@ fn run_scheduled(
 }
 
 fn run_failed(program: &OsStr, error: &std::io::Error) -> i32 {
-    eprintln!(
-        "kache test-runner: cannot run {}: {error}",
-        Path::new(program).display()
-    );
+    eprintln!("{}", process::cannot_run_line(LABEL, program, error));
     RUN_FAILED
-}
-
-/// The runner's exit code. A signal death re-raises the signal first.
-pub(crate) fn finish(disposition: Disposition) -> i32 {
-    match disposition {
-        Disposition::Exit(code) => code,
-        Disposition::Signal { signal, fallback } => {
-            signals::raise(signal);
-            fallback
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) mod signals {
-    use std::sync::atomic::{AtomicI32, Ordering};
-
-    static CHILD: AtomicI32 = AtomicI32::new(0);
-
-    extern "C" fn forward(signal: libc::c_int) {
-        // SAFETY: `kill` is async-signal-safe, and `forward_to` stores the
-        // pid before it installs this handler.
-        unsafe { libc::kill(CHILD.load(Ordering::SeqCst), signal) };
-    }
-
-    /// Leave terminal interrupts to the child, which shares the process
-    /// group and receives them itself, and pass termination on to it. The
-    /// runner then exits the way the child does.
-    pub(crate) fn forward_to(child: u32) {
-        CHILD.store(child as libc::pid_t, Ordering::SeqCst);
-        let handler = forward as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        for (signal, action) in [
-            (libc::SIGINT, libc::SIG_IGN),
-            (libc::SIGQUIT, libc::SIG_IGN),
-            (libc::SIGTERM, handler),
-            (libc::SIGHUP, handler),
-        ] {
-            // SAFETY: a zeroed `sigaction` is a valid empty action; the
-            // handler only calls `kill`.
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = action;
-                sa.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(signal, &sa, std::ptr::null_mut());
-            }
-        }
-    }
-
-    pub(crate) fn of(status: &std::process::ExitStatus) -> Option<i32> {
-        use std::os::unix::process::ExitStatusExt;
-        status.signal()
-    }
-
-    /// Die of `signal` without dumping core: the child already did.
-    pub(crate) fn raise(signal: i32) {
-        // SAFETY: plain libc calls on values owned here.
-        unsafe {
-            let no_core = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            libc::setrlimit(libc::RLIMIT_CORE, &no_core);
-            libc::signal(signal, libc::SIG_DFL);
-            let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, signal);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
-            libc::raise(signal);
-        }
-    }
-}
-
-// Named apart from the Unix module so the Linux mutation lane, which never
-// compiles it, can exclude it by name.
-#[cfg(windows)]
-pub(crate) use windows_signals as signals;
-
-#[cfg(windows)]
-pub(crate) mod windows_signals {
-    /// Leave Ctrl-C to the child, which shares the console and receives it
-    /// itself. The runner then exits the way the child does.
-    pub(crate) fn forward_to(_child: u32) {
-        // SAFETY: a null handler with TRUE makes this process ignore Ctrl-C.
-        unsafe {
-            windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 1);
-        }
-    }
-
-    pub(crate) fn of(_status: &std::process::ExitStatus) -> Option<i32> {
-        None
-    }
-
-    pub(super) fn raise(_signal: i32) {}
 }
 
 #[cfg(test)]
@@ -842,25 +714,5 @@ mod tests {
             lease_env(TestWant::Fixed(3), marker, 3),
             vec![(scheduler::TEST_LEASE_ENV, OsString::from(marker))]
         );
-    }
-
-    #[test]
-    fn exit_disposition_keeps_codes_and_signals() {
-        assert_eq!(exit_disposition(Some(7), None), Disposition::Exit(7));
-        assert_eq!(exit_disposition(Some(0), Some(9)), Disposition::Exit(0));
-        assert_eq!(
-            exit_disposition(None, Some(6)),
-            Disposition::Signal {
-                signal: 6,
-                fallback: 134,
-            }
-        );
-        assert_eq!(exit_disposition(None, None), Disposition::Exit(101));
-    }
-
-    #[test]
-    fn finish_returns_the_exit_code() {
-        assert_eq!(finish(Disposition::Exit(7)), 7);
-        assert_eq!(finish(Disposition::Exit(0)), 0);
     }
 }

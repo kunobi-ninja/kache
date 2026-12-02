@@ -118,12 +118,10 @@ pub(crate) fn run_shim(shim: &OsStr, cargo_args: Vec<OsString>) -> Result<()> {
     .context("protecting target directories while Cargo runs")?;
     if let Some(status) = crate::blaze::try_run(&config, &env, shim, &cargo, &cargo_args)? {
         drop(lease);
-        std::process::exit(crate::test_runner::finish(
-            crate::test_runner::exit_disposition(
-                status.code(),
-                crate::test_runner::signals::of(&status),
-            ),
-        ));
+        std::process::exit(crate::process::finish(crate::process::exit_disposition(
+            status.code(),
+            crate::process::signals::of(&status),
+        )));
     }
     let mut command = Command::new(&cargo);
     record_launch(&mut command, &cargo_args, env.cwd());
@@ -372,7 +370,7 @@ fn run_cargo_and_exit(
     config: &crate::config::Config,
 ) -> Result<()> {
     let disposition = run_cargo_guarded(command, cargo, lease, config)?;
-    std::process::exit(crate::test_runner::finish(disposition));
+    std::process::exit(crate::process::finish(disposition));
 }
 
 /// `cargo <subcommand>`, for a cleanup that has to wait for this command.
@@ -430,7 +428,7 @@ fn run_cargo_guarded(
     cargo: &Path,
     _lease: crate::target_use::Lease,
     config: &crate::config::Config,
-) -> Result<crate::test_runner::Disposition> {
+) -> Result<crate::process::Disposition> {
     let mut capture = crate::target_liveness::Capture::prepare(&command, cargo, config);
     // Start the reader before changing Cargo's stdout mode. If the OS cannot
     // create a thread, Cargo retains its ordinary output and execution path.
@@ -455,7 +453,7 @@ fn run_cargo_guarded(
     let mut child = command
         .spawn()
         .with_context(|| format!("running Cargo program {cargo:?}"))?;
-    crate::test_runner::signals::forward_to(child.id());
+    crate::process::signals::forward_to(child.id());
     let status = match (capture.as_mut(), reader) {
         (Some(capture), Some((ready, messages))) => match child.stdout.take() {
             Some(stdout) => {
@@ -478,9 +476,9 @@ fn run_cargo_guarded(
     {
         tracing::warn!(%error, "target liveness receipt not recorded");
     }
-    Ok(crate::test_runner::exit_disposition(
+    Ok(crate::process::exit_disposition(
         status.code(),
-        crate::test_runner::signals::of(&status),
+        crate::process::signals::of(&status),
     ))
 }
 

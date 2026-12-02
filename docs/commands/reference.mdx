@@ -40,6 +40,7 @@ These are for CI, scripts and integrations, and are not listed by `kache --help`
 | `save-manifest` | Publish build metadata for later prefetch |
 | `telemetry` | Write cache counters and this machine's shared-cache state as OTLP JSON for Kartero (`write`), or send build timeline records to the planner service (`push`) |
 | `test-runner` | Run a test binary as Cargo's target runner, paced by the scheduler |
+| `go-toolexec` | Run one Go toolchain step under the scheduler, as the program of go's `-toolexec` flag (experimental) |
 | `report` | Same report as `kache stats --full`, kept for scripts |
 | `gc`, `purge`, `targets` | What `kache clean` does now (`targets` lists what `kache clean --dry-run` shows), kept for scripts |
 | `targets share` | Find target files that duplicate stored blobs; `--apply` replaces them with clones. See [Sharing target files](#sharing-target-files) |
@@ -649,6 +650,10 @@ runner = ["kache", "test-runner"]
 ```
 
 Cargo runs each test binary as `kache test-runner <binary> <args>`. A test binary waits for slots in the scheduler's pool, then runs with its arguments, stdin, exit code and signals unchanged. On macOS it also gets the `DYLD_*` variables Cargo passed, such as the `DYLD_FALLBACK_LIBRARY_PATH` that lets a binary linked against Rust dylibs (Bevy's `dynamic_linking`) find the standard library. macOS hides these variables from the signed `kache` binaries, so the runner reads them from the environment the process started with. Binaries without Cargo's hash suffix (`cargo run` targets, doctests), `--list` and `--bench` runs start at once, as does everything when the scheduler is off. Cargo is the caller, so the command is not listed in `kache --help`. See [Test runner](/docs/getting-started/configuration#test-runner).
+
+## `kache go-toolexec`
+
+Go runs every toolchain step through the program its `-toolexec` flag names, as `kache go-toolexec <tool> <args>`. Compile, assemble, vet and link steps wait for slots in the scheduler's pool, then run unchanged. Other tools and version queries run at once. Kache does not cache Go outputs, so Go's own cache decides what rebuilds. The command is experimental. Go is the caller, so it is not listed in `kache --help`. `--root=DIR` names the directory that event log entries use as their root.
 
 ## `kache completions`
 

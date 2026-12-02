@@ -24,6 +24,7 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
     names: &kache_shims::toolchain::rust::TOOLCHAIN,
     display: "Rust",
     drivers: &[CARGO_SHIM],
+    steps: &[],
     // Cargo's target runner.
     commands: &[HookCommand {
         command: "test-runner",

@@ -17,6 +17,7 @@ Behaviour lives in this folder, the engine half. The test `the_two_halves_pair_u
 | Capability | Generic part | What a toolchain supplies |
 | --- | --- | --- |
 | Driver shim | Real-tool lookup, loop guard, loop message (`driver.rs`) | Names, the two variables, the words of the message, an optional selector, the run function |
+| Step hook | Help, usage, the direct or paced run of a step, its event (`step.rs`) | The command name, its help line, a `classify` function, the unit a step builds |
 | Hidden hook command | Routing by argv[1], log mode (`src/toolchain.rs`) | The command name and its run function |
 | Shim probe | One loop over all rows (`src/shim_diagnostics.rs`) | The tool, the label, the arguments, the fix text |
 | Harness variables | `under_test_harness` | The variables its test harness sets |
@@ -26,14 +27,16 @@ Behaviour lives in this folder, the engine half. The test `the_two_halves_pair_u
 Toolchains share these files and name none of themselves in them.
 
 - `driver.rs`: the real tool, the loop guard, the message.
+- `step.rs`: one step of a build, run as it is or under a permit.
 - `test_lease.rs`: the test lease, the lease marker, signal forwarding, peak RSS.
 - `src/process.rs`: exec or wait, exit codes and signals.
+- `src/scheduler/step.rs`: step scopes and the keyless permit.
 - `crates/kache-client/src/replace.rs`: replacing the process in the client.
 - `crates/kache-client/src/frontend.rs`: sending a call under a driver's name to the engine.
 
 ## Members
 
-`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner`, which stay where they are.
+`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner`, which stay where they are. `go.rs` holds the rows of Go.
 
 ## The rule
 

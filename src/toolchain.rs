@@ -8,24 +8,21 @@ use crate::LogMode;
 use crate::invocation::InvocationEnv;
 
 pub(crate) mod driver;
+mod go;
 mod registry;
 pub(crate) mod rust;
+pub(crate) mod step;
 pub(crate) mod test_lease;
 
 /// What one language's build tools bring, beside its cached compilers.
 pub(crate) struct Toolchain {
     /// The same toolchain's row in the lexical half.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the tests that pair the two halves and guard the file rule"
-        )
-    )]
     pub(crate) names: &'static kache_shims::toolchain::Toolchain,
     /// The toolchain's name in a sentence.
     pub(crate) display: &'static str,
     pub(crate) drivers: &'static [DriverShim],
+    /// The engine side of `names.step_hooks`.
+    pub(crate) steps: &'static [PacedStep],
     pub(crate) commands: &'static [HookCommand],
     /// The checks `kache doctor` and `kache init` run on the tools behind
     /// installed shims.
@@ -56,6 +53,16 @@ pub(crate) struct LoopWords {
     pub(crate) example: Option<&'static str>,
 }
 
+/// The code behind a step hook: a hidden `kache <command>` that a build tool
+/// runs every step of a build through. Dispatched like a [`HookCommand`].
+pub(crate) struct PacedStep {
+    pub(crate) hook: &'static kache_shims::toolchain::StepHook,
+    /// The first line of the command's help.
+    pub(crate) help: &'static str,
+    /// The unit a step belongs to, for its weight key and its event name.
+    pub(crate) unit: fn(&InvocationEnv) -> Option<String>,
+}
+
 /// A hidden `kache <command>` that a build tool calls. Dispatched before the
 /// configuration loads and before the probe guard: the tool behind it must
 /// always run.
@@ -83,6 +90,8 @@ pub(crate) struct Probe {
 /// configuration.
 pub(crate) enum Entry<'a> {
     Driver(&'static DriverShim),
+    /// The step hook, its toolchain and the arguments after the command.
+    Step(&'static Toolchain, &'static PacedStep, &'a [OsString]),
     /// The command and the arguments after it.
     Command(&'static HookCommand, &'a [OsString]),
 }
@@ -152,9 +161,10 @@ pub(crate) fn entry(argv: &[OsString], self_spawn: bool) -> Option<Entry<'_>> {
 
 /// [`entry`] over the given list. A driver is found by the file name of
 /// `argv[0]`, unless kache started this process for a subcommand of its own.
-/// A hidden command is found by `argv[1]`, never behind a compiler-name shim,
-/// where `argv[1]` is a compiler argument. `compiler_name` is asked only once
-/// `argv[1]` is a registered command, because the answer can cost a probe.
+/// A step hook or a hidden command is found by `argv[1]`, never behind a
+/// compiler-name shim, where `argv[1]` is a compiler argument. `compiler_name`
+/// is asked only once `argv[1]` is a registered command, because the answer can
+/// cost a probe.
 pub(crate) fn entry_in<'a>(
     list: &'static [&'static Toolchain],
     argv: &'a [OsString],
@@ -171,14 +181,33 @@ pub(crate) fn entry_in<'a>(
         return Some(Entry::Driver(shim));
     }
     let name = argv.get(1)?;
-    let command = list
-        .iter()
-        .flat_map(|toolchain| toolchain.commands)
-        .find(|command| name == command.command)?;
+    let rest = &argv[2..];
+    let entry = paced_step_in(list, name)
+        .map(|(toolchain, step)| Entry::Step(toolchain, step, rest))
+        .or_else(|| {
+            list.iter()
+                .flat_map(|toolchain| toolchain.commands)
+                .find(|command| name == command.command)
+                .map(|command| Entry::Command(command, rest))
+        })?;
     if compiler_name(&arg0.to_string_lossy()) {
         return None;
     }
-    Some(Entry::Command(command, &argv[2..]))
+    Some(entry)
+}
+
+/// The step hook registered under `command`, with its toolchain.
+fn paced_step_in(
+    list: &'static [&'static Toolchain],
+    command: &OsStr,
+) -> Option<(&'static Toolchain, &'static PacedStep)> {
+    list.iter().find_map(|toolchain| {
+        toolchain
+            .steps
+            .iter()
+            .find(|step| command == step.hook.command)
+            .map(|step| (*toolchain, step))
+    })
 }
 
 /// Run the route [`entry`] found for `argv`.
@@ -187,6 +216,9 @@ pub(crate) fn run(entry: Entry<'_>, argv: &[OsString]) -> anyhow::Result<()> {
         Entry::Driver(shim) => {
             crate::init_logging(LogMode::Cli);
             (shim.run)(driver::prepare(shim, &argv[0], argv[1..].to_vec())?)
+        }
+        Entry::Step(toolchain, paced, args) => {
+            std::process::exit(step::run(toolchain, paced, args))
         }
         Entry::Command(command, args) => {
             if let Some(mode) = command.log {
@@ -213,6 +245,17 @@ pub(crate) mod fake {
         real_env: "KACHE_REAL_OTHER",
         depth_env: "KACHE_OTHER_SHIM_DEPTH",
     };
+    /// A step hook that paces a tool whose file name is `pace`.
+    pub(crate) const FAKE_STEP: kache_shims::toolchain::StepHook =
+        kache_shims::toolchain::StepHook {
+            command: "fake-step",
+            classify: paces_pace,
+        };
+    pub(crate) const FAKE_PACED: PacedStep = PacedStep {
+        hook: &FAKE_STEP,
+        help: "Run one fake step under kache's scheduler",
+        unit: fake_unit,
+    };
     const WORDS: LoopWords = LoopWords {
         tool: "fake",
         manages: "Fake",
@@ -238,9 +281,11 @@ pub(crate) mod fake {
             names: &kache_shims::toolchain::Toolchain {
                 id: "fake",
                 drivers: &[FAKEC],
+                step_hooks: &[FAKE_STEP],
             },
             display: "Fake",
             drivers: &[shim(&FAKEC, None)],
+            steps: &[FAKE_PACED],
             commands: &[HookCommand {
                 command: "fake-hook",
                 log: None,
@@ -266,9 +311,11 @@ pub(crate) mod fake {
             names: &kache_shims::toolchain::Toolchain {
                 id: "other",
                 drivers: &[OTHERC],
+                step_hooks: &[],
             },
             display: "Other",
             drivers: &[shim(&OTHERC, None)],
+            steps: &[],
             commands: &[HookCommand {
                 command: "other-hook",
                 log: Some(LogMode::Wrapper),
@@ -291,6 +338,21 @@ pub(crate) mod fake {
     fn no_command(_: &[OsString]) -> i32 {
         0
     }
+
+    fn paces_pace(tool: &OsStr, _args: &[OsString]) -> kache_shims::toolchain::Step {
+        if Path::new(tool).file_name() == Some(OsStr::new("pace")) {
+            kache_shims::toolchain::Step::Pace {
+                kind: "compile",
+                is_link: false,
+            }
+        } else {
+            kache_shims::toolchain::Step::Direct
+        }
+    }
+
+    fn fake_unit(env: &InvocationEnv) -> Option<String> {
+        env.var("FAKE_UNIT").ok()
+    }
 }
 
 #[cfg(test)]
@@ -312,6 +374,9 @@ mod tests {
         let argv = os(argv);
         match entry_in(FAKE, &argv, self_spawn, |arg0| arg0 == "cc") {
             Some(Entry::Driver(shim)) => format!("driver {}", shim.names.name),
+            Some(Entry::Step(toolchain, step, args)) => {
+                format!("step {} {} {args:?}", toolchain.names.id, step.hook.command)
+            }
             Some(Entry::Command(command, args)) => {
                 format!("command {} {args:?}", command.command)
             }
@@ -321,7 +386,7 @@ mod tests {
 
     #[test]
     fn entry_routes_by_kind_and_never_behind_a_compiler_name() {
-        let cases: [(&[&str], bool, &str); 15] = [
+        let cases: [(&[&str], bool, &str); 20] = [
             (&["fakec", "build"], false, "driver fakec"),
             (&["/x/shims/fakec"], false, "driver fakec"),
             (&["otherc", "build"], false, "driver otherc"),
@@ -350,7 +415,26 @@ mod tests {
                 true,
                 r#"command fake-hook ["x"]"#,
             ),
+            (
+                &["kache", "fake-step", "/t/x"],
+                false,
+                r#"step fake fake-step ["/t/x"]"#,
+            ),
+            (
+                &[
+                    "/opt/kache/kache",
+                    "fake-step",
+                    "--root=/w",
+                    "/t/pace",
+                    "-o",
+                ],
+                true,
+                r#"step fake fake-step ["--root=/w", "/t/pace", "-o"]"#,
+            ),
+            (&["kache", "fake-step"], false, "step fake fake-step []"),
+            (&["kache", "Fake-step", "/t/x"], false, "none"),
             // Behind a compiler-name shim argv[1] is a compiler argument.
+            (&["cc", "fake-step", "/t/x"], false, "none"),
             (&["cc", "fake-hook", "x"], false, "none"),
             (&["kache", "build"], false, "none"),
             (&["kache"], false, "none"),
@@ -383,6 +467,9 @@ mod tests {
         let argv = os(&["mystery", "fake-hook"]);
         assert!(entry_in(FAKE, &argv, false, compiler_name).is_some());
         assert_eq!(asked.get(), 1);
+        let argv = os(&["mystery", "fake-step", "/t/x"]);
+        assert!(entry_in(FAKE, &argv, false, compiler_name).is_some());
+        assert_eq!(asked.get(), 2);
     }
 
     #[test]
@@ -443,6 +530,19 @@ mod tests {
         assert!(under_test_harness(|_| Some(OsString::new())));
     }
 
+    /// Every hidden command of a toolchain: its step hooks, then the others.
+    fn hidden_commands(toolchain: &Toolchain) -> impl Iterator<Item = &'static str> {
+        let steps = toolchain.steps.iter().map(|step| step.hook.command);
+        steps.chain(toolchain.commands.iter().map(|command| command.command))
+    }
+
+    #[test]
+    fn hidden_commands_are_the_step_hooks_and_the_hook_commands() {
+        let of = |toolchain: &Toolchain| hidden_commands(toolchain).collect::<Vec<_>>();
+        assert_eq!(of(FAKE[0]), ["fake-step", "fake-hook"]);
+        assert_eq!(of(FAKE[1]), ["other-hook"]);
+    }
+
     fn twice<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
         let mut names: Vec<&str> = names.collect();
         names.sort_unstable();
@@ -494,6 +594,26 @@ mod tests {
                     shim.names.name
                 );
             }
+            let hooks = |hooks: &[kache_shims::toolchain::StepHook]| -> Vec<&'static str> {
+                hooks.iter().map(|hook| hook.command).collect()
+            };
+            assert_eq!(
+                hooks(toolchain.names.step_hooks),
+                hooks(row.step_hooks),
+                "{id}: the engine row holds other step hooks than the kache-shims row; \
+                 see {ARCHITECTURE_DOC}"
+            );
+            let paced: Vec<&str> = toolchain
+                .steps
+                .iter()
+                .map(|step| step.hook.command)
+                .collect();
+            assert_eq!(
+                hooks(row.step_hooks),
+                paced,
+                "{id}: the step hooks kache-shims names (left) and the step hooks the engine \
+                 runs (right) differ; see {ARCHITECTURE_DOC}"
+            );
         }
         for (what, repeated) in [
             (
@@ -518,8 +638,7 @@ mod tests {
                 twice(
                     engine
                         .iter()
-                        .flat_map(|toolchain| toolchain.commands)
-                        .map(|command| command.command),
+                        .flat_map(|toolchain| hidden_commands(toolchain)),
                 ),
             ),
         ] {
@@ -541,8 +660,11 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/commands/reference.mdx");
         let reference = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        for command in toolchains().iter().flat_map(|toolchain| toolchain.commands) {
-            let heading = format!("## `kache {}`", command.command);
+        for command in toolchains()
+            .iter()
+            .flat_map(|toolchain| hidden_commands(toolchain))
+        {
+            let heading = format!("## `kache {command}`");
             assert!(
                 reference.lines().any(|line| line == heading),
                 "docs/commands/reference.mdx has no heading {heading}"
@@ -556,10 +678,11 @@ mod tests {
         "crates/kache-shims/src/toolchain/registry.rs",
     ];
     /// Generic files outside the kit directories. They name no toolchain.
-    const GENERIC: [&str; 5] = [
+    const GENERIC: [&str; 6] = [
         "src/toolchain.rs",
         "crates/kache-shims/src/toolchain.rs",
         "src/process.rs",
+        "src/scheduler/step.rs",
         "crates/kache-client/src/replace.rs",
         "crates/kache-client/src/frontend.rs",
     ];
@@ -574,8 +697,9 @@ mod tests {
     ];
 
     /// The ids of the toolchains whose tokens occur in `text`: the module path,
-    /// each driver's two variables and each hidden command in quotes. A driver
-    /// name is no token, it is an ordinary word in tests and fixtures.
+    /// each driver's two variables and each hidden command, a step hook's
+    /// too, in quotes. A driver name is no token, it is an ordinary word in
+    /// tests and fixtures.
     fn toolchains_named(text: &str, list: &[&Toolchain]) -> Vec<&'static str> {
         list.iter()
             .filter(|toolchain| {
@@ -584,10 +708,8 @@ mod tests {
                     || names.drivers.iter().any(|driver| {
                         text.contains(driver.real_env) || text.contains(driver.depth_env)
                     })
-                    || toolchain
-                        .commands
-                        .iter()
-                        .any(|command| text.contains(&format!("\"{}\"", command.command)))
+                    || hidden_commands(toolchain)
+                        .any(|command| text.contains(&format!("\"{command}\"")))
             })
             .map(|toolchain| toolchain.names.id)
             .collect()
@@ -680,6 +802,7 @@ mod tests {
             toolchains_named(r#"env.var("KACHE_REAL_FAKE"); arg == "other-hook""#, FAKE),
             ["fake", "other"]
         );
+        assert_eq!(toolchains_named(r#"arg == "fake-step""#, FAKE), ["fake"]);
         for token in [
             "toolchain::other",
             "KACHE_REAL_OTHER",
@@ -689,7 +812,7 @@ mod tests {
             assert_eq!(toolchains_named(token, FAKE), ["other"], "{token}");
         }
         // A driver name, a bare id and a command outside quotes are ordinary words.
-        assert!(toolchains_named(r#""fakec" other other-hook"#, FAKE).is_empty());
+        assert!(toolchains_named(r#""fakec" other other-hook fake-step"#, FAKE).is_empty());
 
         for (path, kit) in [
             ("src/toolchain/driver.rs", true),

@@ -46,6 +46,7 @@ mod permit_wait;
 pub(crate) mod pressure;
 mod priority;
 mod queue;
+pub(crate) mod step;
 use anyhow::Result;
 pub(crate) use budget::{BudgetWait, InvocationWaitScope};
 use kache_core::scheduler::SchedulerPressure;

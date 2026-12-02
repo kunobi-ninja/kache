@@ -2126,11 +2126,7 @@ pub(crate) mod shim {
     /// `kache --help`, ran the C-family probe on kache and left its negative
     /// memo in the default cache folder.
     pub(crate) fn names_kache(arg0: &str) -> bool {
-        super::command_basename(arg0)
-            .map(super::strip_windows_exe_suffix)
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case("kache") || name.eq_ignore_ascii_case("kache-engine")
-            })
+        kache_shims::toolchain::names_kache(std::ffi::OsStr::new(arg0))
     }
 
     /// The real compiler behind a shim: the first `name` on `PATH` that is not

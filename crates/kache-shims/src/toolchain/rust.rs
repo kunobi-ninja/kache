@@ -11,6 +11,7 @@ pub const CARGO: Driver = Driver {
 pub const TOOLCHAIN: Toolchain = Toolchain {
     id: "rust",
     drivers: &[CARGO],
+    step_hooks: &[],
 };
 
 #[cfg(test)]

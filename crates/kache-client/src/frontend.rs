@@ -22,6 +22,19 @@ pub fn run_with_binary_name(version: &str, binary_name: &str) -> Result<i32> {
             .is_none_or(|arg| arg != crate::FORWARDED_ARGV_FLAG),
         "kache-engine points to the client; reinstall both Kache binaries together"
     );
+    // A step that needs no slot runs here, without the engine. A tool that
+    // cannot start falls through, so the engine reports it.
+    if let Some(step) =
+        kache_shims::toolchain::direct_step(&args, || std::env::var_os("KACHE_ACTIVE"))
+    {
+        let mut command = Command::new(step.tool);
+        command.args(step.args);
+        #[cfg(target_os = "macos")]
+        crate::restore_dyld_env(&mut command);
+        if let Ok(code) = crate::replace::exec_or_wait(&mut command) {
+            return Ok(code);
+        }
+    }
     let executable = std::env::current_exe().context("locating the Kache client")?;
     let executable = if executable.is_absolute() {
         executable
@@ -174,6 +187,9 @@ fn engine_only(args: &[OsString]) -> bool {
     let Some(first) = args.get(1) else {
         return true;
     };
+    if kache_shims::toolchain::step_hook(first).is_some() {
+        return true;
+    }
     let Some(first) = first.to_str() else {
         return false;
     };
@@ -291,6 +307,22 @@ mod tests {
         )
         .unwrap();
         assert!(file.is_none(), "short invocations stay inline");
+    }
+
+    #[test]
+    fn every_step_hook_command_goes_to_the_engine() {
+        let hooks: Vec<_> = kache_shims::toolchain::toolchains()
+            .iter()
+            .flat_map(|toolchain| toolchain.step_hooks)
+            .collect();
+        assert!(!hooks.is_empty(), "no step hook is registered");
+        for hook in hooks {
+            let argv = |arg0: &str| [arg0, hook.command, "/t/tool"].map(OsString::from);
+            assert!(engine_only(&argv("kache")), "{}", hook.command);
+            assert!(engine_only(&argv("/opt/kache/kache")), "{}", hook.command);
+            // Behind a compiler-name shim the command is a compiler argument.
+            assert!(!engine_only(&argv("cc")), "{}", hook.command);
+        }
     }
 
     #[test]

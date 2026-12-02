@@ -47,14 +47,20 @@ finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
 dependencies and build scripts keep their existing compilation paths.
 
-Kache looks for compatible donors among eight recently built target directories
-in the local cache index. Each receiver keeps its own compiler state and lock.
+Kache looks for a compatible donor in every target directory the local cache
+index records as built, most recent first, up to 128 of them. A donor unit
+qualifies only when the key it published for its last successful compile
+matches the receiver's, so it does not matter how recently its target was
+used. Each receiver keeps its own compiler state and lock.
 The import clones files with copy-on-write where the filesystem supports it
 and uses independent copies otherwise. No imported file shares an inode with
 the donor, including ThinLTO bitcode that rustc can rewrite in place.
 A busy donor, incompatible flags, unsupported arguments or unfinished
 state leaves the receiver compiling without an imported seed. Each candidate
-import is limited to 1 GiB, 65,536 entries and 256 donor units.
+import is limited to 65,536 entries and 256 donor units, and to 1 GiB of
+files that have to be copied. Files the filesystem clones copy-on-write, as
+APFS, Btrfs, XFS and ReFS do, count only toward a 16 GiB limit on the whole
+import.
 
 For recognized rustc layouts, the import keeps the newest finalized session
 per crate, using the timestamp in its name. Tied timestamps and unfamiliar
@@ -115,8 +121,12 @@ private run. The existing limit of eight builds or 15 minutes of inactivity
 still returns the unit to a cache check. These private outputs are never stored
 or uploaded as ordinary artifact-cache entries.
 
-Use the same relative package layout in both checkouts. Target paths outside
-the compiler's working directory can prevent compatibility. Older compilers
+Use the same relative package layout in both checkouts. A target or build
+directory outside the checkout, such as one Cargo's `build.build-dir` places
+per workspace, is compared by the paths under it, so each checkout may use its
+own. Other paths outside the compiler's working directory must be the same
+in both checkouts. Cargo can attach a lint to its short flag, as in
+`-Adead_code`; such a lint name is compared like any other flag. Older compilers
 retain target-local incremental behavior. `KACHE_UNSTABLE=1` still enables
 experimental compiler probing independently of the automatic-seeding setting.
 

@@ -112,7 +112,7 @@ rustPlatform.buildRustPackage {
   env.RUSTC_WRAPPER = "";
 
   postInstall = lib.optionalString stdenv.hostPlatform.isUnix ''
-    # Links kache_shims::farm::SHIM_NAMES; scripts/test-shim-farm-packaging.py
+    # Links kache_shims::farm::SHIM_NAMES; scripts/test-aur-install.py
     # checks the list.
     mkdir -p $out/lib/kache
     for name in cc c++ gcc g++ clang clang++ cargo rustdoc; do

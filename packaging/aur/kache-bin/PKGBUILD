@@ -41,7 +41,7 @@ package() {
   install -Dm0644 kache.elvish "$pkgdir/usr/share/elvish/lib/kache.elv"
 
   # Compiler-name farm (ccache's /usr/lib/ccache). Keep in sync with
-  # kache_shims::farm::SHIM_NAMES (scripts/test-shim-farm-packaging.py
+  # kache_shims::farm::SHIM_NAMES (scripts/test-aur-install.py
   # checks). Symlink target is the installed path, not the extracted srcdir
   # binary.
   install -d "$pkgdir/usr/lib/kache"

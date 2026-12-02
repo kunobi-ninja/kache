@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Exercise the shipped AUR package functions with both release layouts."""
+"""Check package installation, shim names, and Debian shim cleanup."""
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SHIM_MARKER = ".kache-shims"
 ENGINE = """#!/bin/sh
 if [ "$1" = completions ]; then
   printf 'completion:%s\\n' "$2"
@@ -19,6 +21,14 @@ fi
 FRONTEND = """#!/bin/sh
 exec "$(dirname "$0")/kache-engine" "$@"
 """
+
+
+def shim_names():
+    source = (ROOT / "crates/kache-shims/src/farm.rs").read_text()
+    body = re.search(r"pub const SHIM_NAMES: &\[&str\] = &\[(.*?)\];", source, re.S)
+    if body is None:
+        raise AssertionError("Cannot find SHIM_NAMES in the shim farm source")
+    return re.findall(r'"([^"]+)"', body.group(1))
 
 
 class AurInstallationTests(unittest.TestCase):
@@ -77,7 +87,16 @@ class AurInstallationTests(unittest.TestCase):
                     (destination / "usr/share" / relative).read_text(),
                     f"completion:{shell}\n",
                 )
-            self.assertTrue((destination / "usr/lib/kache/.kache-shims").is_file())
+            farm = destination / "usr/lib/kache"
+            self.assertTrue((farm / SHIM_MARKER).is_file())
+            self.assertEqual(
+                {
+                    entry.name: entry.readlink()
+                    for entry in farm.iterdir()
+                    if entry.name != SHIM_MARKER
+                },
+                {name: Path("/usr/bin/kache") for name in shim_names()},
+            )
 
     def test_legacy_archives_install_and_run(self):
         for package in ["kache-bin", "kache-git"]:
@@ -93,6 +112,31 @@ class AurInstallationTests(unittest.TestCase):
         for package in ["kache-bin", "kache-git"]:
             with self.subTest(package=package):
                 self.install(package, companion=True, launchers=True)
+
+
+class ShimFarmPackagingTests(unittest.TestCase):
+    def test_nix_farm_links_every_canonical_name(self):
+        source = (ROOT / "packaging/nix/package.nix").read_text()
+        loop = re.search(r"for name in ([^;]+); do\s+ln -s \$out/bin/kache", source)
+        self.assertIsNotNone(loop, "Nix must link the packaged shim farm")
+        self.assertCountEqual(loop.group(1).split(), shim_names())
+
+    def test_debian_prerm_removes_the_farm_postinst_creates(self):
+        # postinst runs `kache init --shims --canonical-only`.
+        with tempfile.TemporaryDirectory(prefix="kache-prerm-") as directory:
+            farm = Path(directory) / "shims"
+            farm.mkdir()
+            for name in shim_names():
+                (farm / name).symlink_to("/usr/bin/kache")
+            (farm / SHIM_MARKER).touch()
+            script = (ROOT / "packaging/debian/prerm").read_text()
+            subprocess.run(
+                ["sh", "-c", script.replace("/usr/lib/kache", str(farm)), "prerm", "remove"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertFalse(farm.exists())
 
 
 if __name__ == "__main__":

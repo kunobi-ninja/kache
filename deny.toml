@@ -24,6 +24,13 @@ ignore = [
   # protocol's event types. Moving to `time` or `jiff` is its own change;
   # re-evaluate when that lands or a vulnerability is reported.
   "RUSTSEC-2026-0543",
+  # RUSTSEC-2026-0620: curve25519-dalek's AVX-512 backend can compute a wrong
+  # scalar multiplication. 5.x is on the fixed 5.1.0; 4.1.3 has no fixed
+  # release and comes in through kunobi-auth (ssh-key -> ed25519-dalek). On
+  # 4.x the AVX-512 backend needs a nightly compiler, and Kache builds on
+  # stable with the default backend. Re-evaluate when ssh-key moves to
+  # curve25519-dalek 5.
+  "RUSTSEC-2026-0620",
 ]
 
 [bans]

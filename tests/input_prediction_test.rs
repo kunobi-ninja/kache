@@ -1520,9 +1520,8 @@ fn kaches_own_directories_apart_inside_the_workspace_keep_the_record_guarded() {
     assert_eq!(warm.dep_info_runs, 0, "the record kept its guard");
 }
 
-/// Under a trust domain the store sits in a directory of its own, and the
-/// tree memos stay in the probe directory beside it. With the cache inside
-/// the workspace, neither is part of the workspace guard.
+/// With the cache inside the workspace, the guard ignores probe memos from
+/// both current clients and older clients that write beside a trust domain.
 #[test]
 fn a_cache_inside_the_workspace_keeps_the_record_guarded_under_a_trust_domain() {
     build_kache();
@@ -1534,10 +1533,10 @@ fn a_cache_inside_the_workspace_keeps_the_record_guarded_under_a_trust_domain() 
     // The runtime follows the cache into the trust-domain directory.
     let _daemon = common::DaemonGuard::new(kache_binary(), unit.cache.join("ci"));
     assert_eq!(unit.build(&a, true, None).result, "miss");
-    // A tree memo another unit wrote.
-    let probes = unit.cache.join("probes");
-    std::fs::create_dir_all(&probes).unwrap();
-    std::fs::write(probes.join("another-unit"), "memo").unwrap();
+    for probes in [unit.cache.join("ci/probes"), unit.cache.join("probes")] {
+        std::fs::create_dir_all(&probes).unwrap();
+        std::fs::write(probes.join("another-unit"), "memo").unwrap();
+    }
     let warm = unit.build(&a, true, None);
     assert_eq!(warm.result, "local_hit");
     assert_eq!(warm.dep_info_runs, 0, "the record kept its guard");

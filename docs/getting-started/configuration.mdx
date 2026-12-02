@@ -348,6 +348,8 @@ The equivalent environment setting is `KACHE_READONLY_STORE=/kache-host`. The va
 
 The read-only path is used as configured. `KACHE_TRUST_DOMAIN` isolates your writable store and runtime, but does not change this path. Mount a store that the job is allowed to read for its trust domain.
 
+Compiler probe results live in `probes/` under the writable store, including its trust domain when configured.
+
 The local store is not designed for sharing across machines. To share between machines, use a [remote](#remote-settings).
 
 ### Index mode

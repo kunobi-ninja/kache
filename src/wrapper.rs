@@ -7606,9 +7606,8 @@ fn discovery_flight_dir(config: &Config, discovery: &KeyDiscovery) -> Option<Pat
 /// GitLab CI caches only paths inside the project, so a job keeps Kache's
 /// cache and Cargo's home there, and Cargo records in its home when builds
 /// use downloaded crates. The rest of Cargo's home still counts: with the
-/// home in the project's `.cargo`, its `config.toml` is the project's. Under
-/// a trust domain the probe directory, which holds the tree memos, stays in
-/// the base cache directory, outside the domain's own cache.
+/// home in the project's `.cargo`, its `config.toml` is the project's. Probe
+/// memos follow the configured writable store and its trust domain.
 fn written_while_building(
     config: &Config,
     store: Option<&Store>,
@@ -7616,6 +7615,13 @@ fn written_while_building(
 ) -> Vec<PathBuf> {
     let probe_dir =
         crate::config::probe_memo_dir_for(env).unwrap_or_else(|_| config.cache_dir.join("probes"));
+    // Older clients can still write under the unscoped probe root while
+    // sharing this workspace. Neither layout belongs in a source stamp.
+    let old_probe_root = env
+        .var_os("KACHE_CACHE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::config::default_cache_dir_for(env));
+    let old_probe_dir = env.resolve(&old_probe_root.join("probes"));
     let mut written = crate::build_script_inputs::excluded_roots(
         None,
         [
@@ -7624,6 +7630,7 @@ fn written_while_building(
             probe_dir.as_path(),
         ]
         .into_iter()
+        .chain(old_probe_dir.as_deref())
         .chain(store.map(Store::cache_dir)),
     );
     if let Some(home) = crate::build_script_inputs::cargo_home(&|name| env.var_os(name)) {

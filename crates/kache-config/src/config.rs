@@ -1870,6 +1870,27 @@ impl Config {
         Ok((config, provenance))
     }
 
+    fn configured_cache_dir_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+        ignore_env: bool,
+    ) -> Result<PathBuf> {
+        let cache_dir = env_or_ignored_for(invocation, "KACHE_CACHE_DIR", ignore_env)
+            .map(|s| shellexpand_for(invocation, &s))
+            .or_else(|_| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|c| c.cache.as_ref())
+                    .and_then(|c| c.local_store.as_ref())
+                    .map(|s| shellexpand_for(invocation, s))
+                    .ok_or(())
+            })
+            .unwrap_or_else(|_| default_cache_dir_for(invocation));
+
+        resolve_invocation_path(invocation, &cache_dir)
+    }
+
     fn load_resolved_for(
         invocation: &InvocationEnv,
         file_config: Result<FileConfig>,
@@ -1886,20 +1907,7 @@ impl Config {
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
-        let cache_dir = env_or_ignored_for(invocation, "KACHE_CACHE_DIR", ignore_env)
-            .map(|s| shellexpand_for(invocation, &s))
-            .or_else(|_| {
-                file_config
-                    .as_ref()
-                    .ok()
-                    .and_then(|c| c.cache.as_ref())
-                    .and_then(|c| c.local_store.as_ref())
-                    .map(|s| shellexpand_for(invocation, s))
-                    .ok_or(())
-            })
-            .unwrap_or_else(|_| default_cache_dir_for(invocation));
-
-        let cache_dir = resolve_invocation_path(invocation, &cache_dir)?;
+        let cache_dir = Self::configured_cache_dir_for(invocation, &file_config, ignore_env)?;
 
         let readonly_store = env_or_ignored_for(invocation, "KACHE_READONLY_STORE", ignore_env)
             .ok()
@@ -4633,28 +4641,28 @@ pub fn default_cache_executables() -> bool {
     cfg!(target_os = "linux") || cfg!(target_os = "macos")
 }
 
-/// Where probe memos (CRT placements, build-script tree digests) live: under
-/// the cache directory the environment selects, else the default one. Callers
-/// without a loaded configuration use this; the configured `cache_dir` wins
-/// where one is at hand.
+/// Where probe memos live for this process's effective configuration.
 pub fn probe_memo_dir() -> PathBuf {
     let invocation = InvocationEnv::capture();
     probe_memo_dir_for(&invocation).unwrap_or_else(|_| {
-        invocation
-            .var_os("KACHE_CACHE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| default_cache_dir_for(&invocation))
+        let domain = invocation.var("KACHE_TRUST_DOMAIN").ok();
+        isolate_cache_dir_for_trust_domain(default_cache_dir_for(&invocation), domain.as_deref())
             .join("probes")
     })
 }
 
-/// Probe memos belong to the invoking client's store selection.
+/// Probe memos follow the configured writable store, including its trust domain.
 pub fn probe_memo_dir_for(invocation: &InvocationEnv) -> Result<PathBuf> {
-    let base = invocation
-        .var_os("KACHE_CACHE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_cache_dir_for(invocation));
-    Ok(resolve_invocation_path(invocation, &base)?.join("probes"))
+    invocation
+        .derived_path(Path::new(""), "probe-memo-dir", || {
+            let file_config = Config::load_file_config_for(invocation);
+            let ignore_env = Config::ignore_env_enabled(&file_config);
+            let cache_dir =
+                Config::configured_cache_dir_for(invocation, &file_config, ignore_env).ok()?;
+            let domain = invocation.var("KACHE_TRUST_DOMAIN").ok();
+            Some(isolate_cache_dir_for_trust_domain(cache_dir, domain.as_deref()).join("probes"))
+        })
+        .context("resolving the configured probe memo directory")
 }
 
 pub fn default_cache_dir() -> PathBuf {
@@ -6138,6 +6146,38 @@ pull_request_prefix = "pr/42"
         );
         // Loading another request cannot overwrite the original snapshot.
         assert_eq!(Config::load_for(&one).unwrap().key_salt, a.key_salt);
+    }
+
+    #[test]
+    fn probe_memos_follow_the_writable_store_and_trust_domain() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("kache.toml"),
+            "[cache]\nlocal_store = 'local'\nreadonly_store = 'base'\nignore_env = true\n",
+        )
+        .unwrap();
+        let invocation = snapshot(
+            root.path(),
+            &[
+                ("KACHE_CONFIG", "kache.toml"),
+                ("KACHE_HOST_CONFIG", ""),
+                ("KACHE_CACHE_DIR", "ignored"),
+                ("KACHE_TRUST_DOMAIN", "trusted"),
+            ],
+        );
+        let expected = root.path().join("local/trusted/probes");
+        assert_eq!(probe_memo_dir_for(&invocation).unwrap(), expected);
+        assert_eq!(
+            Config::load_for(&invocation)
+                .unwrap()
+                .cache_dir
+                .join("probes"),
+            expected,
+        );
+        assert!(
+            !expected.exists(),
+            "resolving the path must not create memos"
+        );
     }
 
     #[test]

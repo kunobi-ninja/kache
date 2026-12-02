@@ -3501,16 +3501,69 @@ fn shared_hardlink_restores_are_off_unless_switched_on() {
 
 #[test]
 fn probe_memos_live_under_the_configured_cache_dir() {
-    let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: the process-state lock serialises environment edits.
-    unsafe { std::env::set_var("KACHE_CACHE_DIR", dir.path()) };
-    let probes = probe_memo_dir();
-    unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
-    assert_eq!(probes, dir.path().join("probes"));
-    let default = probe_memo_dir();
-    assert_eq!(default, default_cache_dir().join("probes"));
-    assert!(default.is_absolute());
+    let invocation = InvocationEnv::from_parts(
+        [
+            ("KACHE_HOST_CONFIG", ""),
+            ("KACHE_CONFIG", "missing-kache.toml"),
+        ],
+        Some(dir.path().to_path_buf()),
+        Some(dir.path().to_path_buf()),
+        dir.path().to_path_buf(),
+    );
+    let mut overridden = invocation.clone();
+    overridden.set("KACHE_CACHE_DIR", "compiler-cache");
+    assert_eq!(
+        probe_memo_dir_for(&overridden).unwrap(),
+        dir.path().join("compiler-cache/probes")
+    );
+    assert_eq!(
+        probe_memo_dir_for(&invocation).unwrap(),
+        default_cache_dir_for(&invocation).join("probes")
+    );
+}
+
+#[test]
+fn process_probe_memo_dir_respects_config_and_trust_domain() {
+    const CHILD: &str = "KACHE_TEST_PROCESS_PROBE_MEMO_DIR";
+    if std::env::var_os(CHILD).is_some() {
+        let current = std::env::current_dir().unwrap();
+        assert_eq!(probe_memo_dir(), current.join("store/build/probes"));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    #[cfg(unix)]
+    let work = {
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        alias
+    };
+    let config = dir.path().join("kache.toml");
+    std::fs::write(
+        &config,
+        "[cache]\nlocal_store = 'store'\nignore_env = true\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "config::tests::process_probe_memo_dir_respects_config_and_trust_domain",
+        ])
+        .current_dir(work)
+        .env("KACHE_CONFIG", config)
+        .env("KACHE_HOST_CONFIG", "")
+        .env("KACHE_TRUST_DOMAIN", "build")
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{output:?}"
+    );
 }
 
 #[test]

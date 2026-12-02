@@ -2295,22 +2295,32 @@ pub(crate) mod shim {
         }
     }
 
-    /// Select a shim's tool without changing a rustup proxy's invocation name.
-    /// Diagnostics use this same snapshot-based selection as the runtime shim.
+    /// [`real_tool_with`] for a tool kache knows by name: its variable from
+    /// [`real_tool_override`], and the pick of the driver registered under
+    /// that name.
     pub(crate) fn real_tool_for(
         name: &str,
         env: &super::InvocationEnv,
         executable: Option<&Path>,
     ) -> Result<Option<PathBuf>, String> {
-        let selected = real_tool_override(name)
+        let select = crate::toolchain::driver_shim(name).and_then(|shim| shim.select);
+        real_tool_with(name, env, executable, real_tool_override(name), select)
+    }
+
+    /// Select a shim's tool without changing a rustup proxy's invocation name.
+    /// Diagnostics use this same snapshot-based selection as the runtime shim.
+    /// The tool is the one `real_env` names, then the pick of `select`, then
+    /// the first on `PATH` that is not kache.
+    pub(crate) fn real_tool_with(
+        name: &str,
+        env: &super::InvocationEnv,
+        executable: Option<&Path>,
+        real_env: Option<&'static str>,
+        select: Option<fn(&super::InvocationEnv) -> Option<std::ffi::OsString>>,
+    ) -> Result<Option<PathBuf>, String> {
+        let selected = real_env
             .and_then(|key| env.var_os(key))
-            .or_else(|| {
-                if name == "cargo" {
-                    crate::blaze::returning_cargo(env)
-                } else {
-                    None
-                }
-            });
+            .or_else(|| select.and_then(|select| select(env)));
         let path = if let Some(selected) = selected {
             env.resolve_program(Path::new(&selected))
                 .and_then(|path| env.resolve(&path))
@@ -2339,7 +2349,7 @@ pub(crate) mod shim {
             return Err(format!(
                 "the selected {name} program {} points back to a Kache shim; set {} to the real tool",
                 path.display(),
-                real_tool_override(name).unwrap_or("the tool path"),
+                real_env.unwrap_or("the tool path"),
             ));
         }
         Ok(Some(path))

@@ -1,11 +1,19 @@
 //! Rust's rows in the engine half of the toolchain registry.
 
-use super::{DriverShim, HookCommand, Toolchain};
+use super::{DriverShim, HookCommand, LoopWords, Toolchain};
 use crate::LogMode;
 
 /// The `cargo` shim.
 pub(crate) const CARGO_SHIM: DriverShim = DriverShim {
     names: &kache_shims::toolchain::rust::CARGO,
+    words: LoopWords {
+        tool: "Cargo",
+        manages: "Rust",
+        example: Some("$HOME/.cargo/bin/cargo"),
+    },
+    // When Blaze calls the shim back, the shim runs the Cargo it found before
+    // it started Blaze.
+    select: Some(crate::blaze::returning_cargo),
     run: crate::cargo_proxy::run_shim,
 };
 
@@ -23,8 +31,11 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::path::Path;
 
+    use super::super::driver::loop_message;
     use super::super::{Entry, driver_shim, entry, entry_in, toolchains};
+    use super::CARGO_SHIM;
     use crate::LogMode;
 
     fn os(args: &[&str]) -> Vec<OsString> {
@@ -52,6 +63,22 @@ mod tests {
             }
             _ => panic!("kache test-runner is a hidden command"),
         }
+    }
+
+    #[test]
+    fn the_cargo_row_renders_the_pinned_loop_message() {
+        assert_eq!(
+            loop_message(
+                &CARGO_SHIM,
+                Path::new("/opt/other-tool/shims-1834/cargo"),
+                8
+            ),
+            "the Cargo program kache found, `/opt/other-tool/shims-1834/cargo`, started kache's \
+             Cargo shim again, and the chain is now 8 levels deep. That program is probably \
+             another tool's shim, mise for example, that runs the first `cargo` on PATH when \
+             the tool does not manage Rust. Set KACHE_REAL_CARGO to the real Cargo, for \
+             example $HOME/.cargo/bin/cargo."
+        );
     }
 
     #[test]

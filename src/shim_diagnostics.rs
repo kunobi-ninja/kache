@@ -2,6 +2,7 @@
 
 use crate::compiler::shim;
 use crate::invocation::{InvocationEnv, process::CommandExt};
+use crate::toolchain::driver;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -144,10 +145,6 @@ fn run_probe_with_deadline(
             crate::KACHE_ACTIVE_ENV,
             crate::MAX_WRAPPERS_ABOVE.to_string(),
         )
-        .env(
-            crate::cargo_proxy::CARGO_SHIM_DEPTH_ENV,
-            crate::cargo_proxy::MAX_CARGO_SHIMS_ABOVE.to_string(),
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             output.try_clone().map_err(|error| error.to_string())?,
@@ -155,6 +152,10 @@ fn run_probe_with_deadline(
         .stderr(Stdio::from(
             output.try_clone().map_err(|error| error.to_string())?,
         ));
+    // A fallback into a driver's shim stops at that shim's loop guard.
+    for names in kache_shims::toolchain::drivers() {
+        command.env(names.depth_env, driver::MAX_SHIMS_ABOVE.to_string());
+    }
     let mut child = command
         .invocation_spawn_in_group()
         .map_err(|error| error.to_string())?;
@@ -191,7 +192,7 @@ fn classify(name: &str, success: bool, bytes: &[u8]) -> Result<(), String> {
         return Err("version probe exceeded 64 KiB of output".into());
     }
     let text = String::from_utf8_lossy(bytes);
-    if text.contains("started kache's Cargo shim again")
+    if text.contains(driver::LOOP_MARKER)
         || (text.contains("kache wrappers") && text.contains("loop"))
     {
         return Err("the selected program forwards back to a Kache shim".into());
@@ -211,6 +212,7 @@ fn classify(name: &str, success: bool, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::toolchain::{driver_shim, driver_shim_in, fake::TOOLCHAINS as FAKE};
     use std::fs::{File, OpenOptions};
 
     fn fixture(mode: &str) -> Command {
@@ -314,11 +316,20 @@ mod tests {
             classify("cargo", false, b"cargo 1\n").unwrap_err(),
             "version probe exited unsuccessfully"
         );
-        assert!(
-            classify("cargo", false, b"started kache's Cargo shim again")
-                .unwrap_err()
-                .contains("forwards back")
-        );
+        // Every driver's shim stops a chain with the same sentence: Cargo's, and
+        // one whose row has no example path.
+        let cargo_shim = driver_shim("cargo").unwrap();
+        let fake_shim = driver_shim_in(FAKE, "fakec").unwrap();
+        for loop_message in [
+            driver::loop_message(cargo_shim, Path::new("/opt/other-tool/shims-1834/cargo"), 8),
+            driver::loop_message(fake_shim, Path::new("/opt/other-tool/shims/fakec"), 8),
+        ] {
+            assert_eq!(
+                classify("cargo", false, loop_message.as_bytes()).unwrap_err(),
+                "the selected program forwards back to a Kache shim",
+                "{loop_message}"
+            );
+        }
         assert!(
             classify("rustdoc", false, b"kache wrappers form a loop")
                 .unwrap_err()

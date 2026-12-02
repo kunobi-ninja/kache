@@ -523,6 +523,60 @@ echo 'cargo 1.99.0'
     );
 }
 
+/// `kache cargo` finds Cargo another way than the `cargo` shim does: after
+/// `KACHE_REAL_CARGO` it runs the Cargo that `CARGO` names, and only then the
+/// first one on `PATH`.
+#[test]
+fn kache_cargo_still_honours_the_cargo_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cache = dir.path().join("cache");
+    let named = dir.path().join("named");
+    let first = dir.path().join("first-on-path");
+    let calls = dir.path().join("calls");
+    std::fs::create_dir_all(home.join(".cargo")).unwrap();
+    for (directory, who) in [(&named, "named"), (&first, "first-on-path")] {
+        std::fs::create_dir_all(directory).unwrap();
+        kache_fs::testutil::write_executable(
+            &directory.join("cargo"),
+            format!("#!/bin/sh\necho \"{who} $*\" >> \"$CALLS\"\necho 'cargo 1.99.0'\n"),
+        );
+    }
+    let path = std::env::join_paths(
+        std::iter::once(first.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = hermetic_command(KACHE_BIN, &cache, Some(&cache.join("config.toml")))
+        .current_dir(&home)
+        .args(["cargo", "--", "build"])
+        .env("HOME", &home)
+        .env("CARGO_HOME", home.join(".cargo"))
+        .env("CALLS", &calls)
+        .env("PATH", path)
+        .env("CARGO", named.join("cargo"))
+        .env_remove("KACHE_REAL_CARGO")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = std::fs::read_to_string(calls).unwrap();
+    assert!(
+        calls
+            .lines()
+            .any(|line| line.starts_with("named ") && line.ends_with(" build")),
+        "{calls}"
+    );
+    assert!(
+        calls.lines().all(|line| line.starts_with("named ")),
+        "{calls}"
+    );
+}
+
 /// A stand-in Cargo that reports 1.91.0 under the `+new` selector and
 /// `version` otherwise, and records the arguments of any other command.
 fn versioned_fake_cargo(path: &Path, version: &str) {

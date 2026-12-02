@@ -5,9 +5,11 @@ use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
 use crate::LogMode;
+use crate::invocation::InvocationEnv;
 
+pub(crate) mod driver;
 mod registry;
-mod rust;
+pub(crate) mod rust;
 
 /// What one language's build tools bring, beside its cached compilers.
 pub(crate) struct Toolchain {
@@ -27,8 +29,22 @@ pub(crate) struct Toolchain {
 /// The code behind a driver's name on `PATH`.
 pub(crate) struct DriverShim {
     pub(crate) names: &'static kache_shims::toolchain::Driver,
-    /// Called with `argv[0]` and the arguments after it.
-    pub(crate) run: fn(&OsStr, Vec<OsString>) -> anyhow::Result<()>,
+    pub(crate) words: LoopWords,
+    /// The toolchain's own pick of the real tool, after the variable
+    /// `names.real_env` and before `PATH`.
+    pub(crate) select: Option<fn(&InvocationEnv) -> Option<OsString>>,
+    /// Called with the real tool resolved and the loop guard passed.
+    pub(crate) run: fn(driver::DriverCall) -> anyhow::Result<()>,
+}
+
+/// The words a driver's loop message is written with.
+pub(crate) struct LoopWords {
+    /// The tool, as a sentence names it.
+    pub(crate) tool: &'static str,
+    /// What another tool's shim manages when it provides the driver.
+    pub(crate) manages: &'static str,
+    /// A usual path of the real tool, where one exists.
+    pub(crate) example: Option<&'static str>,
 }
 
 /// A hidden `kache <command>` that a build tool calls. Dispatched before the
@@ -56,13 +72,6 @@ pub(crate) fn toolchains() -> &'static [&'static Toolchain] {
 }
 
 /// The shim for a driver's exact, case-sensitive name.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the first caller outside tests arrives with the driver prelude"
-    )
-)]
 pub(crate) fn driver_shim(name: &str) -> Option<&'static DriverShim> {
     driver_shim_in(toolchains(), name)
 }
@@ -123,7 +132,7 @@ pub(crate) fn run(entry: Entry<'_>, argv: &[OsString]) -> anyhow::Result<()> {
     match entry {
         Entry::Driver(shim) => {
             crate::init_logging(LogMode::Cli);
-            (shim.run)(&argv[0], argv[1..].to_vec())
+            (shim.run)(driver::prepare(shim, &argv[0], argv[1..].to_vec())?)
         }
         Entry::Command(command, args) => {
             if let Some(mode) = command.log {
@@ -134,16 +143,13 @@ pub(crate) fn run(entry: Entry<'_>, argv: &[OsString]) -> anyhow::Result<()> {
     }
 }
 
+/// Rows that are never registered, for the tests of generic code. A row type
+/// that gains a field gets it here once.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use super::*;
-    use std::cell::Cell;
-    use std::collections::BTreeSet;
 
-    /// Where the registry and its rules are described. Every guard names it.
-    const ARCHITECTURE_DOC: &str = "src/toolchain/README.md";
-
-    const FAKEC: kache_shims::toolchain::Driver = kache_shims::toolchain::Driver {
+    pub(crate) const FAKEC: kache_shims::toolchain::Driver = kache_shims::toolchain::Driver {
         name: "fakec",
         real_env: "KACHE_REAL_FAKE",
         depth_env: "KACHE_FAKE_SHIM_DEPTH",
@@ -153,16 +159,33 @@ mod tests {
         real_env: "KACHE_REAL_OTHER",
         depth_env: "KACHE_OTHER_SHIM_DEPTH",
     };
-    static FAKE: &[&Toolchain] = &[
+    const WORDS: LoopWords = LoopWords {
+        tool: "fake",
+        manages: "Fake",
+        example: None,
+    };
+
+    /// A driver row for `names` that runs nothing.
+    pub(crate) const fn shim(
+        names: &'static kache_shims::toolchain::Driver,
+        select: Option<fn(&InvocationEnv) -> Option<OsString>>,
+    ) -> DriverShim {
+        DriverShim {
+            names,
+            words: WORDS,
+            select,
+            run: no_driver,
+        }
+    }
+
+    /// Two toolchains that are not registered.
+    pub(crate) static TOOLCHAINS: &[&Toolchain] = &[
         &Toolchain {
             names: &kache_shims::toolchain::Toolchain {
                 id: "fake",
                 drivers: &[FAKEC],
             },
-            drivers: &[DriverShim {
-                names: &FAKEC,
-                run: no_driver,
-            }],
+            drivers: &[shim(&FAKEC, None)],
             commands: &[HookCommand {
                 command: "fake-hook",
                 log: None,
@@ -174,10 +197,7 @@ mod tests {
                 id: "other",
                 drivers: &[OTHERC],
             },
-            drivers: &[DriverShim {
-                names: &OTHERC,
-                run: no_driver,
-            }],
+            drivers: &[shim(&OTHERC, None)],
             commands: &[HookCommand {
                 command: "other-hook",
                 log: Some(LogMode::Wrapper),
@@ -186,13 +206,24 @@ mod tests {
         },
     ];
 
-    fn no_driver(_: &OsStr, _: Vec<OsString>) -> anyhow::Result<()> {
+    fn no_driver(_: driver::DriverCall) -> anyhow::Result<()> {
         Ok(())
     }
 
     fn no_command(_: &[OsString]) -> i32 {
         0
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::TOOLCHAINS as FAKE;
+    use super::*;
+    use std::cell::Cell;
+    use std::collections::BTreeSet;
+
+    /// Where the registry and its rules are described. Every guard names it.
+    const ARCHITECTURE_DOC: &str = "src/toolchain/README.md";
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()

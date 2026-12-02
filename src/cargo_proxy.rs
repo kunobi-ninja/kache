@@ -9,6 +9,7 @@
 mod check_targets;
 mod lease_scope;
 
+use crate::toolchain::driver;
 use anyhow::{Context, Result, bail};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader, Write};
@@ -98,10 +99,12 @@ pub(crate) fn run(cargo_args: Vec<OsString>) -> Result<()> {
 }
 
 /// Cargo reached through the `cargo` link in Kache's shim directory.
-pub(crate) fn run_shim(shim: &OsStr, cargo_args: Vec<OsString>) -> Result<()> {
-    let cargo = real_cargo_program(true)?;
-    let env = crate::invocation::InvocationEnv::capture();
-    let depth = cargo_child_depth(&env, &cargo)?;
+pub(crate) fn run_shim(call: driver::DriverCall) -> Result<()> {
+    let cargo = call.real;
+    let env = call.env;
+    let depth = call.child_depth;
+    let cargo_args = call.args;
+    let shim = &call.argv0;
     let config =
         crate::config::Config::load_for(&env).context("loading the cache configuration")?;
     let what = cargo_command_label(cargo_args.iter().map(OsString::as_os_str));
@@ -210,59 +213,13 @@ pub(crate) fn recorded_command(
 /// this counter out of their environment digests.
 pub(crate) const CARGO_SHIM_DEPTH_ENV: &str = kache_shims::toolchain::rust::CARGO.depth_env;
 
-/// How many kache Cargo shims may run one inside the other before the chain
-/// is taken to be a loop. Real nesting stays small: an xtask or a build
-/// script that runs `cargo` adds one level.
-pub(crate) const MAX_CARGO_SHIMS_ABOVE: u32 = 8;
-
-/// How many kache Cargo shims sit above this process, from the value of
-/// [`CARGO_SHIM_DEPTH_ENV`]. Absent means none. A value that is not a number
-/// counts as one, like [`crate::wrappers_above`].
-fn cargo_shims_above(depth: Option<&OsStr>) -> u32 {
-    depth.map_or(0, |depth| {
-        depth.to_str().and_then(|v| v.parse().ok()).unwrap_or(1)
-    })
-}
-
-/// The [`CARGO_SHIM_DEPTH_ENV`] value the shim hands to the Cargo it runs.
-fn next_cargo_shim_depth(above: u32) -> String {
-    above.saturating_add(1).to_string()
-}
-
-/// Stop a chain of Cargo shims that only a loop could produce.
-///
-/// `cargo` is the program [`real_cargo_program`] found. It is not kache, yet
-/// it started kache's Cargo shim again. Another tool's shim does that when it
-/// falls back to the first `cargo` on PATH. Nothing left on PATH is known to
-/// be the real Cargo, so kache stops and names the cause, where the loop
-/// would otherwise start processes without end.
-fn check_cargo_shim_depth(above: u32, cargo: &Path) -> Result<()> {
-    if above < MAX_CARGO_SHIMS_ABOVE {
-        return Ok(());
-    }
-    bail!(
-        "the Cargo program kache found, `{}`, started kache's Cargo shim again, and the \
-         chain is now {above} levels deep. That program is probably another tool's shim, \
-         mise for example, that runs the first `cargo` on PATH when the tool does not \
-         manage Rust. Set KACHE_REAL_CARGO to the real Cargo, for example \
-         $HOME/.cargo/bin/cargo.",
-        cargo.display()
-    )
-}
-
-/// Both the shim and the explicit proxy can be reached through another
-/// Cargo launcher. Count every child, including Cargo discovery probes.
-fn cargo_child_depth(env: &crate::invocation::InvocationEnv, cargo: &Path) -> Result<String> {
-    let above = cargo_shims_above(env.var_os(CARGO_SHIM_DEPTH_ENV).as_deref());
-    check_cargo_shim_depth(above, cargo)?;
-    Ok(next_cargo_shim_depth(above))
-}
-
 fn run_with_source(cargo_args: Vec<OsString>) -> Result<()> {
     let cwd = std::env::current_dir().context("resolving the Cargo working directory")?;
-    let cargo = real_cargo_program(false)?;
+    let cargo = real_cargo_program()?;
     let env = crate::invocation::InvocationEnv::capture();
-    let depth = cargo_child_depth(&env, &cargo)?;
+    // The explicit proxy can be reached through another Cargo launcher too.
+    // Count every child, including Cargo discovery probes.
+    let depth = driver::child_depth(&crate::toolchain::rust::CARGO_SHIM, &env, &cargo)?;
     let config = crate::config::Config::load_for(&env)?;
     let check_target = check_targets::plan(&cwd, &cargo_args, &cargo, &config, &env);
 
@@ -392,17 +349,9 @@ fn cargo_command_label<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> String 
     }
 }
 
-fn real_cargo_program(shimmed: bool) -> Result<PathBuf> {
-    if shimmed {
-        let env = crate::invocation::InvocationEnv::capture();
-        return crate::compiler::shim::real_tool_for(
-            "cargo",
-            &env,
-            crate::platform::frontend_executable().ok().as_deref(),
-        )
-        .map_err(anyhow::Error::msg)?
-        .context("finding Cargo behind the kache shim");
-    }
+/// The Cargo that `kache cargo` runs. The `cargo` shim finds its Cargo in
+/// [`driver::prepare`], which does not read `CARGO`.
+fn real_cargo_program() -> Result<PathBuf> {
     let program = std::env::var_os("KACHE_REAL_CARGO")
         .or_else(|| crate::blaze::returning_cargo(&crate::invocation::InvocationEnv::capture()))
         .or_else(|| std::env::var_os("CARGO"))
@@ -1345,50 +1294,6 @@ mod tests {
             ]),
             "cargo build"
         );
-    }
-
-    #[test]
-    fn cargo_shim_depth_counts_shims_above() {
-        assert_eq!(cargo_shims_above(None), 0);
-        assert_eq!(cargo_shims_above(Some(OsStr::new("3"))), 3);
-        assert_eq!(cargo_shims_above(Some(OsStr::new("x"))), 1);
-    }
-
-    #[test]
-    fn cargo_shim_depth_stops_at_eight_and_names_the_program() {
-        let cargo = Path::new("/opt/other-tool/shims-1834/cargo");
-        check_cargo_shim_depth(7, cargo).unwrap();
-        let error = check_cargo_shim_depth(8, cargo).unwrap_err().to_string();
-        assert!(
-            error.contains("`/opt/other-tool/shims-1834/cargo`"),
-            "{error}"
-        );
-        assert!(error.contains("8 levels deep"), "{error}");
-        assert!(error.contains("KACHE_REAL_CARGO"), "{error}");
-    }
-
-    #[test]
-    fn the_cargo_loop_message_is_pinned() {
-        let error = check_cargo_shim_depth(8, Path::new("/opt/other-tool/shims-1834/cargo"))
-            .unwrap_err()
-            .to_string();
-        assert_eq!(
-            error,
-            "the Cargo program kache found, `/opt/other-tool/shims-1834/cargo`, started kache's \
-             Cargo shim again, and the chain is now 8 levels deep. That program is probably \
-             another tool's shim, mise for example, that runs the first `cargo` on PATH when \
-             the tool does not manage Rust. Set KACHE_REAL_CARGO to the real Cargo, for \
-             example $HOME/.cargo/bin/cargo."
-        );
-    }
-
-    #[test]
-    fn cargo_shim_hands_cargo_one_more_level() {
-        let next =
-            |depth: Option<&str>| next_cargo_shim_depth(cargo_shims_above(depth.map(OsStr::new)));
-        assert_eq!(next(Some("3")), "4");
-        assert_eq!(next(None), "1");
-        assert_eq!(next_cargo_shim_depth(u32::MAX), "4294967295");
     }
 
     #[test]

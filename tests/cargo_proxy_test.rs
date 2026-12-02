@@ -2056,6 +2056,25 @@ fn cargo_shim_stops_a_loop_through_another_tools_cargo_shim() {
 }
 
 #[test]
+fn a_cargo_shim_without_a_real_cargo_names_what_it_looked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut command = shimmed_cargo_version(dir.path(), &[]);
+    command
+        .env("PATH", dir.path().join("shims"))
+        .env_remove("KACHE_BLAZE_REAL_CARGO")
+        .env_remove("CARGO");
+
+    let (status, stderr) = run_shim_chain(command, dir.path());
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr
+            .trim_end()
+            .ends_with("finding Cargo behind the kache shim"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn nested_cargo_shims_hand_cargo_one_more_level() {
     for (depth, expected) in [(Some("7"), "8"), (None, "1")] {
         let dir = tempfile::tempdir().unwrap();

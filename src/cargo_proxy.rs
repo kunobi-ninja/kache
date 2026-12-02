@@ -1370,6 +1370,21 @@ mod tests {
     }
 
     #[test]
+    fn the_cargo_loop_message_is_pinned() {
+        let error = check_cargo_shim_depth(8, Path::new("/opt/other-tool/shims-1834/cargo"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "the Cargo program kache found, `/opt/other-tool/shims-1834/cargo`, started kache's \
+             Cargo shim again, and the chain is now 8 levels deep. That program is probably \
+             another tool's shim, mise for example, that runs the first `cargo` on PATH when \
+             the tool does not manage Rust. Set KACHE_REAL_CARGO to the real Cargo, for \
+             example $HOME/.cargo/bin/cargo."
+        );
+    }
+
+    #[test]
     fn cargo_shim_hands_cargo_one_more_level() {
         let next =
             |depth: Option<&str>| next_cargo_shim_depth(cargo_shims_above(depth.map(OsStr::new)));

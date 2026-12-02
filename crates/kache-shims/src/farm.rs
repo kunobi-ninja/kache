@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 /// The canonical drivers. Versioned drivers ([`is_versioned_driver`]) are
 /// linked when found on `PATH`; target-prefixed compiler names are opt-in.
 /// The AUR, Debian and Nix packages list these names too;
-/// `scripts/test-shim-farm-packaging.py` fails when they drift.
+/// `scripts/test-aur-install.py` fails when they drift.
 pub const SHIM_NAMES: &[&str] = &[
     "cc", "c++", "gcc", "g++", "clang", "clang++", "cargo", "rustdoc",
 ];

@@ -105,6 +105,7 @@ mod test_runner;
 mod test_support;
 mod timeline;
 mod timeline_client;
+mod toolchain;
 mod toolchain_dylib;
 use kache_ipc as transport;
 mod tree_stamp;
@@ -454,7 +455,7 @@ fn diagnostic_log_path_for(env: &invocation::InvocationEnv) -> PathBuf {
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024; // 5 MB
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LogMode {
+pub(crate) enum LogMode {
     Wrapper,
     Cli,
     TerminalUi,
@@ -490,7 +491,7 @@ fn detect_log_mode_with_rustc(
     }
 }
 
-fn init_logging(mode: LogMode) {
+pub(crate) fn init_logging(mode: LogMode) {
     // Keep the bridge open to every level. Each request's dispatcher applies
     // its own filter, which can be more verbose than the daemon's filter.
     tracing_log::LogTracer::init().expect("install log compatibility bridge");
@@ -621,23 +622,6 @@ fn entry_route(argv: &[String], self_spawn: Option<&std::ffi::OsStr>) -> EntryRo
     EntryRoute::Argv
 }
 
-/// The test binary and its arguments when kache runs as a Cargo target
-/// runner (`kache test-runner <binary> <args>`). Behind a compiler-name shim
-/// argv[1] is a compiler argument, so `cc test-runner` stays a compile.
-fn test_runner_args(raw_args: &[std::ffi::OsString]) -> Option<&[std::ffi::OsString]> {
-    match raw_args.get(1) {
-        Some(arg)
-            if arg == "test-runner"
-                && !raw_args.first().is_some_and(|arg0| {
-                    compiler::shim::invoked_as_compiler(&arg0.to_string_lossy())
-                }) =>
-        {
-            Some(&raw_args[2..])
-        }
-        _ => None,
-    }
-}
-
 /// Run the engine CLI, compiler pipeline or daemon process.
 pub fn main() -> std::process::ExitCode {
     match run_main() {
@@ -674,21 +658,15 @@ fn run_main() -> Result<()> {
     if let Some(notifier) = &mut readiness {
         let _ = notifier.progress("starting kache");
     }
-    // Cargo target runner. Checked before the probe and shim guards, which
-    // exit without running anything: a test must always run.
+    // A toolchain's driver shim or hidden command. Checked before the probe
+    // and shim guards, which exit without running anything: the tool behind
+    // it must always run.
     let raw_args = entry.args;
-    if raw_args.first().is_some_and(|arg| {
-        std::path::Path::new(arg)
-            .file_name()
-            .is_some_and(|name| name == "cargo")
-    }) && std::env::var_os(platform::SELF_SPAWN_ENV).is_none()
-    {
-        init_logging(LogMode::Cli);
-        return cargo_proxy::run_shim(&raw_args[0], raw_args[1..].to_vec());
-    }
-    if let Some(args) = test_runner_args(&raw_args) {
-        init_logging(LogMode::Wrapper);
-        std::process::exit(test_runner::run(args));
+    if let Some(entry) = toolchain::entry(
+        &raw_args,
+        std::env::var_os(platform::SELF_SPAWN_ENV).is_some(),
+    ) {
+        return toolchain::run(entry, &raw_args);
     }
     if std::env::var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some() {
         // Prevent unbounded recursion when a probed wrapper calls back into kache.
@@ -1689,7 +1667,8 @@ fn original_compiler_request(args: &[String], env: &invocation::InvocationEnv) -
         || env.var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some()
         || env.var_os(build_script::SHIM_PATH_ENV).is_some()
         || platform::is_self_spawn(args, env.var_os(platform::SELF_SPAWN_ENV).as_deref())
-        || compiler::command_basename(&args[0]) == Some("cargo")
+        || compiler::command_basename(&args[0])
+            .is_some_and(|name| kache_shims::toolchain::driver(name).is_some())
     {
         return false;
     }
@@ -3882,36 +3861,6 @@ mod tests {
             "{argv}"
         );
         assert!(!argv.contains(&format!("-Cincremental={}\n", incremental.display())));
-    }
-
-    #[test]
-    fn test_runner_args_take_everything_after_the_subcommand() {
-        let os = |args: &[&str]| -> Vec<std::ffi::OsString> {
-            args.iter().map(std::ffi::OsString::from).collect()
-        };
-        let argv = os(&[
-            "kache",
-            "test-runner",
-            "/t/probe-0123456789abcdef",
-            "--exact",
-        ]);
-        assert_eq!(
-            test_runner_args(&argv),
-            Some(&argv[2..]),
-            "the binary and its arguments"
-        );
-        let bare = os(&["kache", "test-runner"]);
-        assert_eq!(test_runner_args(&bare), Some(&bare[2..]));
-        assert_eq!(
-            test_runner_args(&os(&["kache", "rustc", "test-runner"])),
-            None
-        );
-        assert_eq!(test_runner_args(&os(&["kache"])), None);
-        // A compile through a shim whose first input is named `test-runner`.
-        assert_eq!(
-            test_runner_args(&os(&["/x/shims/cc", "test-runner", "-o", "app"])),
-            None
-        );
     }
 
     #[test]

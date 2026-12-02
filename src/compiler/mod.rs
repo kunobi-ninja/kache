@@ -2284,8 +2284,10 @@ pub(crate) mod shim {
 
     pub(crate) fn real_tool_override(name: &str) -> Option<&'static str> {
         let name = super::strip_windows_exe_suffix(name);
-        if name.eq_ignore_ascii_case("cargo") {
-            Some("KACHE_REAL_CARGO")
+        if let Some(driver) =
+            kache_shims::toolchain::drivers().find(|driver| driver.name.eq_ignore_ascii_case(name))
+        {
+            Some(driver.real_env)
         } else if name.eq_ignore_ascii_case("rustdoc") {
             Some("KACHE_REAL_RUSTDOC")
         } else {
@@ -2725,6 +2727,7 @@ mod shim_tests {
         }
         assert_eq!(real_tool_override("cc"), None);
         assert_eq!(real_tool_override("CARGO.EXE"), Some("KACHE_REAL_CARGO"));
+        assert_eq!(real_tool_override("rustdoc"), Some("KACHE_REAL_RUSTDOC"));
     }
 
     #[cfg(unix)]

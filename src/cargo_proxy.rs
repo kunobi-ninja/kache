@@ -208,7 +208,7 @@ pub(crate) fn recorded_command(
 /// value counts the kache Cargo shims above the process that reads it. No
 /// cache key reads it, and the probe and cc memos and target receipts leave
 /// this counter out of their environment digests.
-pub(crate) const CARGO_SHIM_DEPTH_ENV: &str = "KACHE_CARGO_SHIM_DEPTH";
+pub(crate) const CARGO_SHIM_DEPTH_ENV: &str = kache_shims::toolchain::rust::CARGO.depth_env;
 
 /// How many kache Cargo shims may run one inside the other before the chain
 /// is taken to be a loop. Real nesting stays small: an xtask or a build

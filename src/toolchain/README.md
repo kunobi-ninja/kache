@@ -43,7 +43,7 @@ Toolchains share these files and name none of themselves in them.
 
 ## The rule
 
-A kit file names no toolchain. No Rust file under `src/`, `tests/`, `crates/kache-shims/src/` or `crates/kache-client/src/` names a second toolchain, except the two `registry.rs` list files. The guard tests in `src/toolchain.rs` fail when this breaks.
+A kit file names no toolchain. Four files may name two: the two `registry.rs` list files, `tests/toolchain_interop_test.rs` and the fixture lists in `tests/common/mod.rs`. No other Rust file under `src/`, `tests/`, `crates/kache-shims/src/` or `crates/kache-client/src/` names a second toolchain. The guard tests in `src/toolchain.rs` fail when this breaks.
 
 ## More
 

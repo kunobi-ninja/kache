@@ -5,47 +5,19 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 // Only the env plumbing and the Go and process helpers are shared; this file
 // drives the Cargo-built binary, so the bootstrap helpers in `common` stay
 // unused here.
 #[allow(dead_code)]
 mod common;
-use common::go::{go_command, go_on_path, write_probe_module};
-use common::process::run;
+use common::go::{go_command, go_tool_dir, real_go, write_probe_module};
+use common::process::{stdout, succeed};
 use common::{hermetic_command, strip_ambient_kache_env};
 
 fn kache_binary() -> &'static str {
     env!("CARGO_BIN_EXE_kache")
-}
-
-/// `go`, or `None` with a note when the machine has none.
-fn real_go(test: &str) -> Option<PathBuf> {
-    let go = go_on_path();
-    if go.is_none() {
-        eprintln!("skipping {test}: no go on PATH");
-    }
-    go
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-/// Run `command`, which must succeed.
-fn succeed(command: Command) -> Output {
-    let output = run(command);
-    assert_eq!(output.status.code(), Some(0), "{output:?}");
-    output
-}
-
-/// Where `go` keeps its tools.
-fn tool_dir(go: &Path, home: &Path) -> PathBuf {
-    let mut command = go_command(go, &home.join("cache"), home);
-    command.args(["env", "GOTOOLDIR"]);
-    PathBuf::from(stdout(&succeed(command)).trim())
 }
 
 #[test]
@@ -55,7 +27,7 @@ fn version_queries_match_the_real_tools_byte_for_byte() {
     };
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
-    let tools = tool_dir(&go, dir.path());
+    let tools = go_tool_dir(&go, dir.path());
     for name in ["compile", "asm", "link", "vet"] {
         let tool = tools.join(name);
         let mut own = Command::new(&tool);
@@ -87,7 +59,7 @@ fn a_hand_set_toolexec_build_is_a_no_op_the_second_time() {
         command.current_dir(&module).args(args);
         succeed(command)
     };
-    let tools = tool_dir(&go, dir.path());
+    let tools = go_tool_dir(&go, dir.path());
     let out = module.join("out");
     let out = out.to_str().unwrap();
     go_in_module(&["build", &flag, "-o", out, "."]);

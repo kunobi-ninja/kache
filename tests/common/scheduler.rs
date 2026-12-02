@@ -13,6 +13,23 @@ pub fn pool() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
 }
 
+/// How many of those slots tests can take: the ones above the compile reserve.
+#[allow(dead_code)]
+pub fn test_slots() -> u32 {
+    pool() - (pool() / 4).max(1)
+}
+
+/// Whether the pool has a test slot, with a note on a machine where it has
+/// none.
+#[allow(dead_code)]
+pub fn has_test_slots(test: &str) -> bool {
+    let has = test_slots() > 0;
+    if !has {
+        eprintln!("skipping {test}: a one-slot pool");
+    }
+    has
+}
+
 /// Lock every permit slot file in `range` that is free, as a compile would.
 #[allow(dead_code)]
 pub fn lock_slots(cache: &Path, range: Range<u32>) -> Vec<fs::File> {

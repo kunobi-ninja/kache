@@ -799,12 +799,14 @@ mod tests {
     }
 
     /// Files that may name two toolchains.
-    const ALLOWED_TWO: [&str; 2] = [
+    const ALLOWED_TWO: [&str; 4] = [
         "src/toolchain/registry.rs",
         "crates/kache-shims/src/toolchain/registry.rs",
+        "tests/toolchain_interop_test.rs",
+        "tests/common/mod.rs",
     ];
     /// Generic files outside the kit directories. They name no toolchain.
-    const GENERIC: [&str; 7] = [
+    const GENERIC: [&str; 8] = [
         "src/toolchain.rs",
         "crates/kache-shims/src/toolchain.rs",
         "src/process.rs",
@@ -812,6 +814,7 @@ mod tests {
         "crates/kache-client/src/replace.rs",
         "crates/kache-client/src/frontend.rs",
         "tests/paced_step_test.rs",
+        "tests/optional_shim_init_test.rs",
     ];
     /// Every file below these is a kit file, except the list file and a
     /// registered toolchain's own file or directory.
@@ -908,7 +911,7 @@ mod tests {
             let named = toolchains_named(text, list);
             assert!(
                 named.len() < 2 || ALLOWED_TWO.contains(&file.as_str()),
-                "{file} names {named:?} and only the list files may name two toolchains; \
+                "{file} names {named:?} and only {ALLOWED_TWO:?} may name two toolchains; \
                  see {ARCHITECTURE_DOC}"
             );
             assert!(

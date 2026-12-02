@@ -14,11 +14,15 @@ use std::process::{Child, Command, Output};
 use std::time::Duration;
 
 // Only the env plumbing, the fixtures and the process and scheduler helpers
-// are shared; this file drives the Cargo-built binary, so the bootstrap
-// helpers in `common` stay unused here.
+// are shared; this file drives the built binary, so the bootstrap helpers in
+// `common` stay unused here.
 #[allow(dead_code)]
 mod common;
-use common::process::{finish, kill_group, run, spawn, wait_for_file};
+use common::process::{
+    WAIT_FOR_RELEASE, copy_binary, finish, kill_group, run, spawn, wait_for_file,
+};
+#[cfg(target_os = "macos")]
+use common::process::{build_dyld_probe, hardened_kache};
 use common::scheduler::{held_permits, lock_slots, pool, wait_until_queued};
 use common::{StepFixture, hermetic_command, step_fixtures, strip_ambient_kache_env};
 
@@ -26,12 +30,6 @@ const UNIT: &str = "example.com/kacheprobe";
 
 /// Arguments with which every fixture's tool waits for a slot.
 const PACED_ARGS: &[&str] = &["-o", "x"];
-
-/// Waits for `$D/release`, a minute at most.
-const WAIT_FOR_RELEASE: &str = "i=0
-while [ ! -e \"$D/release\" ] && [ \"$i\" -lt 1200 ]; do sleep 0.05; i=$((i + 1)); done
-[ -e \"$D/release\" ] || exit 3
-";
 
 fn kache_binary() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_kache"))
@@ -155,18 +153,6 @@ fn make_unrunnable(tool: &Path) {
     fs::set_permissions(tool, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
-/// Copy a binary in a child process, so a concurrent fork of this test process
-/// cannot inherit a writable executable and fail with ETXTBSY.
-fn copy_binary(from: &Path, to: &Path) {
-    let copied = Command::new("cp")
-        .arg("-p")
-        .arg(from)
-        .arg(to)
-        .status()
-        .unwrap();
-    assert!(copied.success(), "{copied}");
-}
-
 #[test]
 fn every_registered_step_hook_has_a_fixture() {
     let registered: Vec<_> = kache_shims::toolchain::toolchains()
@@ -179,7 +165,10 @@ fn every_registered_step_hook_has_a_fixture() {
         .map(|fixture| fixture.command)
         .collect();
     assert!(!registered.is_empty(), "no step hook is registered");
-    assert_eq!(covered, registered);
+    assert_eq!(
+        covered, registered,
+        "step_fixtures in tests/common/mod.rs lists every registered step hook"
+    );
 }
 
 #[test]
@@ -465,44 +454,16 @@ fn a_step_under_a_held_lease_takes_no_permit() {
 
 /// The released `kache` and `kache-engine` run with the hardened runtime, and
 /// dyld removes every `DYLD_*` variable from their environment. A tool that
-/// finds its libraries that way must still see them. The copies here are
-/// signed the same way, without a certificate. The probe is a binary because
-/// `/bin/sh` drops the variables itself.
+/// finds its libraries that way must still see them.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_hardened_kache_passes_the_dyld_variables_to_a_step() {
     for case in cases() {
-        let bin = case.path().join("bin");
-        fs::create_dir(&bin).unwrap();
-        let client = bin.join("kache");
-        let engine = bin.join("kache-engine");
-        copy_binary(kache_binary(), &client);
-        copy_binary(&kache_binary().with_file_name("kache-engine"), &engine);
-        let signed = Command::new("codesign")
-            .args(["--force", "--sign", "-", "--options", "runtime"])
-            .arg(&client)
-            .arg(&engine)
-            .output()
-            .unwrap();
-        assert!(signed.status.success(), "{signed:?}");
-        let renamed = bin.join("renamed-client");
+        let client = hardened_kache(kache_binary(), &case.path().join("bin"));
+        let renamed = client.with_file_name("renamed-client");
         copy_binary(&client, &renamed);
-
-        let source = case.path().join("probe.rs");
-        fs::write(
-            &source,
-            r#"fn main() { println!("{}", std::env::var("DYLD_LIBRARY_PATH").unwrap_or_default()); }"#,
-        )
-        .unwrap();
         let tool = case.tool("step", "exit 9\n");
-        let built = Command::new("rustc")
-            .arg("-o")
-            .arg(&tool)
-            .arg(&source)
-            .env_remove("RUSTC_WRAPPER")
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "{built:?}");
+        build_dyld_probe(&tool);
 
         // Through the client alone, as a paced step, and through the engine's
         // direct branch: a client under another name runs no step itself.

@@ -66,7 +66,7 @@ kache-config = { version = "2.4.0", path = "crates/kache-config" }
 kache-protocol = { version = "2.4.0", path = "crates/kache-protocol" }
 kache-ipc = { version = "2.4.0", path = "crates/kache-ipc", features = ["async"] }
 foldhash = "0.2"
-kunobi-daemon = { version = "0.10.3", features = ["wire-async", "local-async", "launch"] }
+kunobi-daemon = { version = "0.10.4", features = ["wire-async", "local-async", "launch"] }
 kache-format = { version = "2.4.0", path = "crates/kache-format" }
 kache-fs = { version = "2.4.0", path = "crates/kache-fs" }
 kache-store = { version = "2.4.0", path = "crates/kache-store" }
@@ -132,7 +132,7 @@ tempfile = "3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # `kache login` and planner bearer sessions. The -core features keep reqwest
 # on `rustls-no-provider`, so ring stays the only TLS provider (no aws-lc).
-kunobi-auth = { version = "1.1.0", default-features = false, features = ["client-core", "browser-login-core", "rust_crypto"] }
+kunobi-auth = { version = "2.0.0", default-features = false, features = ["client-core", "browser-login-core", "rust_crypto"] }
 interprocess = { version = "2.4.8", features = ["tokio"] }
 unicode-normalization = "0.1.26"
 # Used by `src/compiler/flags.rs` (the cc / future Swift / future MSVC

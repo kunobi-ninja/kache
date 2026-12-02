@@ -1152,7 +1152,6 @@ impl TestLease {
     /// Release every slot but the lowest `keep` (at least one: the slot
     /// whose marker the binary's children were given), and wake the
     /// requests waiting for them. The number released.
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub fn shrink_to(&mut self, keep: u32) -> u32 {
         let keep = keep.max(1) as usize;
         if self._slots.len() <= keep {
@@ -1313,6 +1312,9 @@ pub struct LeaseAsk {
     pub want: TestWant,
     /// The longest wait for them.
     pub wait: Duration,
+    /// How many slots above its floor an elastic want keeps. It releases the
+    /// rest once the lease is taken.
+    pub spare_cap: Option<u32>,
     /// The prefix of the wait notice, which names the runner.
     pub label: &'static str,
 }
@@ -1325,7 +1327,13 @@ pub struct LeaseAsk {
 /// marker could not be locked.
 pub fn acquire_test_lease(cache_dir: &Path, pool: u32, ask: LeaseAsk) -> Option<TestLease> {
     match open_for_lease(cache_dir, pool, ask) {
-        Ok(scheduler) => scheduler.acquire_test_lease(ask.want),
+        Ok(scheduler) => {
+            let mut lease = scheduler.acquire_test_lease(ask.want)?;
+            if let Some(keep) = spare_keep(ask.want, pool, ask.spare_cap) {
+                lease.shrink_to(keep);
+            }
+            Some(lease)
+        }
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); running without a lease");
             None
@@ -1341,6 +1349,16 @@ fn open_for_lease(cache_dir: &Path, pool: u32, ask: LeaseAsk) -> Result<Schedule
         label: ask.label,
         ..scheduler
     })
+}
+
+/// The slots a capped elastic lease keeps: its floor, clamped as the lease
+/// clamps it, plus `spare_cap`. `None` when nothing is capped. A lease
+/// exists only when the pool has test slots, so the floor is never zero.
+fn spare_keep(want: TestWant, pool: u32, spare_cap: Option<u32>) -> Option<u32> {
+    match (want, spare_cap) {
+        (TestWant::Elastic(floor), Some(cap)) => Some(test_need(floor, pool).saturating_add(cap)),
+        _ => None,
+    }
 }
 
 /// The fewest slots a test binary takes: its last recorded peak RSS in the
@@ -5332,6 +5350,7 @@ mod tests {
         let ask = LeaseAsk {
             want: TestWant::Fixed(1),
             wait: Duration::from_secs(1),
+            spare_cap: None,
             label: "kache fake: ",
         };
         let scheduler = open_for_lease(dir.path(), 4, ask).unwrap();
@@ -5441,6 +5460,7 @@ mod tests {
         let ask = |want| LeaseAsk {
             want,
             wait: BUDGET,
+            spare_cap: None,
             label: "",
         };
         assert!(acquire_test_lease(dir.path(), 4, ask(TestWant::Fixed(1))).is_none());
@@ -5455,6 +5475,31 @@ mod tests {
             Some(lease.marker_path()),
             &scheduler_root(dir.path())
         ));
+    }
+
+    #[test]
+    fn spare_keep_caps_only_elastic_wants() {
+        assert_eq!(spare_keep(TestWant::Elastic(1), 8, Some(3)), Some(4));
+        // test_need clamps 9 to 6, plus 3.
+        assert_eq!(spare_keep(TestWant::Elastic(9), 8, Some(3)), Some(9));
+        assert_eq!(spare_keep(TestWant::Elastic(1), 8, None), None);
+        assert_eq!(spare_keep(TestWant::Fixed(2), 8, Some(3)), None);
+    }
+
+    #[test]
+    fn a_capped_elastic_lease_releases_its_spare_slots() {
+        let dir = temp_cache();
+        let held = |spare_cap| {
+            let ask = LeaseAsk {
+                want: TestWant::Elastic(1),
+                wait: BUDGET,
+                spare_cap,
+                label: "",
+            };
+            acquire_test_lease(dir.path(), 8, ask).map(|lease| lease.held())
+        };
+        assert_eq!(held(Some(2)), Some(3));
+        assert_eq!(held(None), Some(6));
     }
 
     #[test]

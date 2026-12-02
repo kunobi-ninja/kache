@@ -7,9 +7,11 @@
 //! so Go's own cache keys and results stay Go's.
 //!
 //! The optional `go` shim runs the real go with that program injected as
-//! `-toolexec`. Nothing installs the shim by default.
+//! `-toolexec`, and `go test` under a test lease. Nothing installs the shim by
+//! default.
 
 mod flags;
+mod test;
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -17,8 +19,8 @@ use std::path::Path;
 use anyhow::Context as _;
 
 use super::driver::{self, DriverCall};
-use super::{DriverShim, LoopWords, MissingReal, Offer, PacedStep, Probe, Toolchain};
-use flags::{GoEnv, Skip, Subcommand, injected, subcommand, toolexec_value, user_flags};
+use super::{DriverShim, LoopWords, MissingReal, Offer, PacedStep, Probe, Toolchain, test_lease};
+use flags::{GoEnv, Skip, Subcommand, UserFlags, injected, subcommand, toolexec_value, user_flags};
 
 /// The prefix of the shim's own messages.
 const GO_LABEL: &str = "kache go: ";
@@ -67,21 +69,32 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
     harness_env: &[],
 };
 
-/// The arguments to run go with: `-toolexec` injected for the subcommands that
-/// compile, unless the user set one or there is no hook program to name. A
-/// `Skip` says why the arguments stay as they are.
-fn launch_args(
+/// The user's flags for a subcommand that compiles, scanned once for the
+/// injection and the test lease. Another subcommand has none, and no file is
+/// read for it.
+fn compile_flags(
+    sub: Subcommand,
     args: &[OsString],
     env: &GoEnv,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Option<UserFlags> {
+    (sub != Subcommand::Other).then(|| user_flags(sub, args, env, read))
+}
+
+/// The arguments to run go with: `-toolexec` injected for the subcommands that
+/// compile, unless the user set one or there is no hook program to name.
+/// `flags` is what [`compile_flags`] found. A `Skip` says why the arguments
+/// stay as they are.
+fn launch_args(
+    args: &[OsString],
+    flags: Option<&UserFlags>,
     hook: Option<&Path>,
     root: &Path,
-    read: impl Fn(&Path) -> Option<String>,
 ) -> (Vec<OsString>, Option<Skip>) {
-    let sub = subcommand(args);
-    let Some(hook) = hook else {
+    let (Some(flags), Some(hook)) = (flags, hook) else {
         return (args.to_vec(), None);
     };
-    if sub == Subcommand::Other || user_flags(sub, args, env, read).toolexec {
+    if flags.toolexec {
         return (args.to_vec(), None);
     }
     match toolexec_value(hook, root) {
@@ -105,14 +118,25 @@ fn run_driver(call: DriverCall) -> anyhow::Result<()> {
         .context("resolving the go working directory")?;
     let hook = driver::hook_program();
     let env = GoEnv::from_env(&call.env);
-    let (args, skip) = launch_args(&call.args, &env, hook.as_deref(), root, |file| {
-        std::fs::read_to_string(file).ok()
-    });
+    let read = |file: &Path| std::fs::read_to_string(file).ok();
+    let sub = subcommand(&call.args);
+    let flags = compile_flags(sub, &call.args, &env, read);
+    let (args, skip) = launch_args(&call.args, flags.as_ref(), hook.as_deref(), root);
     if let Some(skip) = skip {
         eprintln!(
             "{GO_LABEL}{}; running go without -toolexec, so its build steps are not scheduled",
             skip_reason(&skip)
         );
+    }
+    if let (Subcommand::Test, Some(flags)) = (sub, &flags) {
+        std::process::exit(test_lease::run_driver_test(
+            &call,
+            GO_LABEL,
+            test::eligible(flags),
+            &test::key(root, &flags.packages),
+            |floor, pool| (test::want(flags.p, floor), test::spare_cap(flags.p, pool)),
+            |held| test::args_with_p(args, flags.p, held),
+        ));
     }
     let mut command = call.command().context("preparing the go command")?;
     command.args(args);
@@ -130,8 +154,8 @@ mod tests {
 
     use super::super::driver::loop_message;
     use super::super::{Entry, MissingReal, driver_shim, entry_in, toolchains};
-    use super::flags::{GoEnv, Skip};
-    use super::{GO_LABEL, SHIM, TOOLCHAIN, launch_args, skip_reason};
+    use super::flags::{GoEnv, Skip, Subcommand, UserFlags, subcommand};
+    use super::{GO_LABEL, SHIM, TOOLCHAIN, compile_flags, launch_args, skip_reason};
     use crate::invocation::InvocationEnv;
     use crate::shim_diagnostics::fix_text;
 
@@ -241,13 +265,29 @@ mod tests {
     }
 
     fn launch(argv: &[&str], env: &GoEnv, root: &str) -> (Vec<OsString>, Option<Skip>) {
-        launch_args(
-            &os(argv),
-            env,
-            Some(Path::new("/k/kache")),
-            Path::new(root),
-            |_| None,
-        )
+        let args = os(argv);
+        let flags = compile_flags(subcommand(&args), &args, env, |_| None);
+        let hook = Some(Path::new("/k/kache"));
+        launch_args(&args, flags.as_ref(), hook, Path::new(root))
+    }
+
+    #[test]
+    fn flags_are_scanned_only_for_a_subcommand_that_compiles() {
+        let env = GoEnv {
+            goflags: None,
+            goenv: Some("/x/go.env".into()),
+            config_dir: None,
+        };
+        let flags = compile_flags(Subcommand::Test, &os(&["test", "-p=3"]), &env, |file| {
+            assert_eq!(file, Path::new("/x/go.env"));
+            Some("GOFLAGS=-toolexec=mine\n".into())
+        });
+        let flags = flags.expect("go test compiles");
+        assert_eq!((flags.toolexec, flags.p), (true, Some(Some(3))));
+        let other = compile_flags(Subcommand::Other, &os(&["version"]), &env, |file| {
+            panic!("go version read {}", file.display())
+        });
+        assert_eq!(other, None);
     }
 
     #[test]
@@ -265,7 +305,8 @@ mod tests {
             ..env.clone()
         };
         assert_eq!(launch(&["build"], &mine, "/w").0, os(&["build"]));
-        let without_hook = launch_args(&os(&["build"]), &env, None, Path::new("/w"), |_| None);
+        let flags = UserFlags::default();
+        let without_hook = launch_args(&os(&["build"]), Some(&flags), None, Path::new("/w"));
         assert_eq!(without_hook, (os(&["build"]), None));
     }
 

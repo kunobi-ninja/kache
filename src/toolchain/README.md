@@ -17,6 +17,7 @@ Behaviour lives in this folder, the engine half. The test `the_two_halves_pair_u
 | Capability | Generic part | What a toolchain supplies |
 | --- | --- | --- |
 | Driver shim | Real-tool lookup, loop guard, loop message (`driver.rs`) | Names, the two variables, the words of the message, an optional selector, the run function |
+| Driver test under a lease | The gate, the floor, the wait and the run without a lease (`test_lease.rs`) | Whether the run is eligible, its weight key, what it asks for and its arguments |
 | Step hook | Help, usage, the direct or paced run of a step, its event (`step.rs`) | The command name, its help line, a `classify` function, the unit a step builds |
 | Hidden hook command | Routing by argv[1], log mode (`src/toolchain.rs`) | The command name and its run function |
 | Optional shim offer | The decision in `kache init`, `--with`, the lines init prints (`offer.rs`) | The title, the pitch and the note of the offer |

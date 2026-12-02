@@ -344,8 +344,10 @@ fn run_scheduled(
             ask: LeaseAsk {
                 want,
                 wait: test_lease::wait_budget(env.under_harness),
+                spare_cap: None,
                 label: LABEL,
             },
+            shrink: true,
             failed_exit: RUN_FAILED,
         },
         |lease| {

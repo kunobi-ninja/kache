@@ -48,8 +48,9 @@ fn event_name(id: &str, kind: &str, unit: Option<String>) -> String {
     unit.unwrap_or_else(|| format!("{id} {kind}"))
 }
 
-/// Whether a step waits for a slot under this configuration.
-fn paces(config: &Config) -> bool {
+/// Whether a step or a driver's test waits for slots under this
+/// configuration.
+pub(super) fn paces(config: &Config) -> bool {
     !config.disabled && config.scheduler
 }
 

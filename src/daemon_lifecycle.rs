@@ -95,10 +95,7 @@ fn ensure_with_lock(config: &Config, force: bool, wait_for_starter: bool) -> Res
     match replacement::run(
         &lock,
         Mode::Exclusive,
-        Budgets {
-            setup: DAEMON_START_TIMEOUT,
-            drain: Some(Duration::from_secs(35)),
-        },
+        Budgets::new(DAEMON_START_TIMEOUT, Some(Duration::from_secs(35))),
         &mut driver,
     ) {
         Ok(outcome) => Ok(ensured_after_replacement(outcome, || {
@@ -319,10 +316,10 @@ impl Driver for KacheReplacement<'_> {
                     let mut evidence =
                         Signaled::new(ReadinessProbe(config), channel, DAEMON_START_TIMEOUT);
                     match await_selection(
-                        Budget {
-                            commit: deadline.saturating_duration_since(Instant::now()),
-                            proof: Duration::ZERO,
-                        },
+                        Budget::new(
+                            deadline.saturating_duration_since(Instant::now()),
+                            Duration::ZERO,
+                        ),
                         &mut evidence,
                     ) {
                         Ok(Selection::Current(_)) => return Ok(Progress::Done),
@@ -343,7 +340,7 @@ impl Driver for KacheReplacement<'_> {
                 }
             }
             Step::Commit => {}
-            Step::Retire => unreachable!("Kache uses exclusive replacement"),
+            _ => anyhow::bail!("unsupported daemon replacement step {step:?}"),
         }
         Ok(Progress::Done)
     }

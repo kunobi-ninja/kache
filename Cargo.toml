@@ -66,7 +66,7 @@ kache-config = { version = "2.4.0", path = "crates/kache-config" }
 kache-protocol = { version = "2.4.0", path = "crates/kache-protocol" }
 kache-ipc = { version = "2.4.0", path = "crates/kache-ipc", features = ["async"] }
 foldhash = "0.2"
-kunobi-daemon = { version = "0.10.4", features = ["wire-async", "local-async", "launch"] }
+kunobi-daemon = { version = "0.11.0", features = ["wire-async", "local-async", "launch"] }
 kache-format = { version = "2.4.0", path = "crates/kache-format" }
 kache-fs = { version = "2.4.0", path = "crates/kache-fs" }
 kache-store = { version = "2.4.0", path = "crates/kache-store" }

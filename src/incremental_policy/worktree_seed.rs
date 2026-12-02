@@ -10,6 +10,9 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 const REMAP_PREFIX: &str = if cfg!(windows) { r"C:\src" } else { "/src" };
 const MAX_DONORS: usize = 256;
 const MAX_COPY_FILES: usize = 65_536;
+/// A key prefix for a path operand under the unit's target directory. No
+/// argument can hold a NUL byte, so no literal operand spells it.
+const TARGET_TOKEN: &str = "\0kache-target";
 
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
@@ -56,8 +59,20 @@ impl Lease {
             candidate.push(format!("-Zremap-cwd-prefix={REMAP_PREFIX}"));
         }
         let prefix = prefix.unwrap_or(REMAP_PREFIX);
-        let Some(mut normalized) = portable_args(&candidate, args.source_file.as_deref(), &cwd)
+        let Some(mut normalized) =
+            portable_args(&candidate, args.source_file.as_deref(), &cwd, None)
         else {
+            return isolated;
+        };
+        // A build directory outside the checkout (`build.build-dir`) is a
+        // different absolute path in every checkout. Key its operands
+        // relative to it; rustc still receives them as they are.
+        let Some(mut keyed) = portable_args(
+            &candidate,
+            args.source_file.as_deref(),
+            &cwd,
+            seed_target_anchor(args.target_dir().as_deref(), &cwd),
+        ) else {
             return isolated;
         };
         // A mismatched invocation had incremental stripped by compiler_args.
@@ -95,6 +110,7 @@ impl Lease {
         if inject_bootstrap {
             // Bootstrap permits cwd remapping, not unstable source features.
             normalized.push("-Zallow-features=".into());
+            keyed.push("-Zallow-features=".into());
         }
         let Some(identity) =
             crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
@@ -102,13 +118,7 @@ impl Lease {
         else {
             return isolated;
         };
-        let key = portable_key(
-            args,
-            &normalized,
-            &self.unit.policy_guard,
-            bootstrap,
-            &identity,
-        );
+        let key = portable_key(args, &keyed, &self.unit.policy_guard, bootstrap, &identity);
         if empty_directory(&self.unit.rustc_dir) {
             for donor_profile in donor_profiles {
                 if import(&self.unit, donor_profile, &key, max_bytes) {
@@ -223,30 +233,64 @@ fn portable_key(
     hasher.finalize().to_hex().to_string()
 }
 
-fn relative(value: &str, cwd: &Path) -> Option<String> {
+/// The target directory whose operands a seed key may name relative to it:
+/// one outside `cwd` and never an ancestor of it, so never a filesystem root.
+/// Inside `cwd`, its operands are already relative.
+fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Path> {
+    target.filter(|target| {
+        target.is_absolute() && !target.starts_with(cwd) && !cwd.starts_with(target)
+    })
+}
+
+fn relative(value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     let path = Path::new(value);
     match path.strip_prefix(cwd) {
         Ok(tail) if !tail.as_os_str().is_empty() => Some(tail.to_str()?.to_owned()),
         Ok(_) => Some(".".into()),
-        Err(_) => Some(value.to_owned()),
+        Err(_) => match target.map(|target| path.strip_prefix(target)) {
+            Some(Ok(tail)) => Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?)),
+            _ => Some(value.to_owned()),
+        },
     }
 }
 
-fn path_operand(flag: &str, value: &str, cwd: &Path) -> Option<String> {
+fn path_operand(flag: &str, value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     if matches!(flag, "--extern" | "-L") {
         if let Some((name, path)) = value.split_once('=') {
-            return Some(format!("{name}={}", relative(path, cwd)?));
+            return Some(format!("{name}={}", relative(path, cwd, target)?));
         }
         if flag == "--extern" {
             return Some(value.into());
         }
     }
-    relative(value, cwd)
+    relative(value, cwd, target)
+}
+
+/// A lint attached to its short flag, `-Adead_code` or `-Wclippy::all`.
+/// Only a lint name: a value that could be a path or another option is left
+/// to decline the seed.
+fn attached_lint(arg: &str) -> bool {
+    let Some(lint) = ["-A", "-W", "-D", "-F"]
+        .into_iter()
+        .find_map(|flag| arg.strip_prefix(flag))
+    else {
+        return false;
+    };
+    !lint.is_empty()
+        && lint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
 }
 
 /// An allowlist prevents treating a cfg string or an unknown flag's operand
-/// as a filesystem path. Unmodeled flags decline portable seeding.
-fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<Vec<String>> {
+/// as a filesystem path. Unmodeled flags decline portable seeding. With
+/// `target`, a path operand under it is spelled relative to it, for the key.
+fn portable_args(
+    args: &[String],
+    source: Option<&Path>,
+    cwd: &Path,
+    target: Option<&Path>,
+) -> Option<Vec<String>> {
     let source = source?;
     // Absolute and relative source operands produce different file!() values
     // even with remap-cwd-prefix. Keep that caller-visible choice intact.
@@ -264,7 +308,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
         if matches!(flag, "--out-dir" | "-o" | "--extern" | "-L") {
             let value = attached.or_else(|| iter.next().map(String::as_str))?;
-            let rewritten = path_operand(flag, value, cwd)?;
+            let rewritten = path_operand(flag, value, cwd, target)?;
             if attached.is_some() {
                 result.push(format!("{flag}={rewritten}"));
             } else {
@@ -294,7 +338,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
         } else if arg.starts_with("-C") || arg.starts_with("--codegen=") {
             result.push(arg.clone());
         } else if let Some(value) = arg.strip_prefix("-L").filter(|value| !value.is_empty()) {
-            result.push(format!("-L{}", path_operand("-L", value, cwd)?));
+            result.push(format!("-L{}", path_operand("-L", value, cwd, target)?));
         } else if matches!(
             flag,
             "--crate-name"
@@ -325,7 +369,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
             if attached.is_none() {
                 result.push(iter.next()?.clone());
             }
-        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") {
+        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") || attached_lint(arg) {
             result.push(arg.clone());
         } else if !arg.starts_with('-') && arg == source && !saw_source {
             result.push(arg.clone());
@@ -381,6 +425,11 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) ->
         {
             continue;
         }
+        // Match the key before touching the donor's lock: most units in a
+        // build directory belong to other crates or flags.
+        if !holds_seed_key(&entry.path(), key) {
+            continue;
+        }
         let donor = AdaptiveUnit {
             source_file: None,
             dep_info: None,
@@ -409,9 +458,8 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) ->
             continue;
         }
         let _lock = UnitLock(file);
-        let marker = donor.unit_dir.join(MARKER);
-        if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
-            || fs::read_to_string(marker).ok().as_deref() != Some(key)
+        // Again under the lock: the owner may have replaced it since.
+        if !holds_seed_key(&donor.unit_dir, key)
             || !matches!(
                 donor.load_state(),
                 LoadedState::Missing
@@ -446,6 +494,13 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) ->
         }
     }
     false
+}
+
+/// Whether a unit directory published `key` as its seed marker.
+fn holds_seed_key(unit_dir: &Path, key: &str) -> bool {
+    let marker = unit_dir.join(MARKER);
+    fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
+        && fs::read_to_string(marker).ok().as_deref() == Some(key)
 }
 
 struct CopyBudget {
@@ -746,7 +801,7 @@ mod tests {
             linker.clone(),
             remap.clone(),
         ];
-        let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd).unwrap();
+        let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd, None).unwrap();
         let relative = PathBuf::from("target").join("debug").join("deps");
         assert_eq!(
             normalized,
@@ -769,15 +824,15 @@ mod tests {
             "--future-path-option={}",
             cwd.join("input").display()
         ));
-        assert!(portable_args(&unsupported, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(&unsupported, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
         let without_remap = &args[..args.len() - 1];
-        assert!(portable_args(without_remap, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(without_remap, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
         let mut twice = args.to_vec();
         twice.extend([
             "-Z".into(),
             format!("remap-cwd-prefix={}", cwd.join("other").display()),
         ]);
-        assert!(portable_args(&twice, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(&twice, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
     }
 
     #[test]
@@ -786,7 +841,7 @@ mod tests {
         let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
         let args = vec!["src/lib.rs".into(), remap.clone()];
         assert_eq!(
-            portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path()),
+            portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None),
             Some(args.clone())
         );
         for invalid in [
@@ -795,7 +850,7 @@ mod tests {
             vec![remap.clone()],
         ] {
             assert!(
-                portable_args(&invalid, Some(Path::new("src/lib.rs")), cwd.path()).is_none(),
+                portable_args(&invalid, Some(Path::new("src/lib.rs")), cwd.path(), None).is_none(),
                 "{invalid:?}"
             );
         }
@@ -803,7 +858,8 @@ mod tests {
             portable_args(
                 &["-source.rs".into(), remap],
                 Some(Path::new("-source.rs")),
-                cwd.path()
+                cwd.path(),
+                None
             )
             .is_none()
         );
@@ -825,17 +881,110 @@ mod tests {
                 args.extend(lint);
                 args.push(remap.clone());
                 assert_eq!(
-                    portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path()),
+                    portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None),
                     Some(args.clone()),
                     "{args:?}"
                 );
             }
             let dangling = vec!["src/lib.rs".into(), remap.clone(), flag.to_string()];
             assert!(
-                portable_args(&dangling, Some(Path::new("src/lib.rs")), cwd.path()).is_none(),
+                portable_args(&dangling, Some(Path::new("src/lib.rs")), cwd.path(), None).is_none(),
                 "{dangling:?}"
             );
         }
+    }
+
+    /// Cargo can attach a lint to its short flag (`-Adead_code_pub_in_binary`).
+    #[test]
+    fn short_lint_flags_seed_attached_and_only_with_a_lint_name() {
+        let cwd = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let portable = |flag: &str| {
+            let args: Vec<String> = vec!["src/lib.rs".into(), flag.into(), remap.clone()];
+            let result = portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None);
+            assert!(result.as_ref().is_none_or(|result| *result == args));
+            result.is_some()
+        };
+        for flag in ["-A", "-W", "-D", "-F"] {
+            for lint in ["dead_code", "rust-2018-idioms", "clippy::all", "Warnings"] {
+                assert!(portable(&format!("{flag}{lint}")), "{flag}{lint}");
+            }
+            for other in ["/work/lints.toml", "a=b", "a,b", "a.b", "C:\\lints", "a b"] {
+                assert!(!portable(&format!("{flag}{other}")), "{flag}{other}");
+            }
+        }
+        assert!(!portable("-Xdead_code"));
+        assert!(!portable("-dead_code"));
+    }
+
+    #[test]
+    fn only_a_target_outside_the_checkout_anchors_a_seed_key() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let work = Path::new(root).join("work").join("one");
+        let outside = Path::new(root).join("build").join("one");
+        assert_eq!(
+            seed_target_anchor(Some(&outside), &work),
+            Some(outside.as_path())
+        );
+        for refused in [
+            work.join("target"),
+            work.clone(),
+            Path::new(root).join("work"),
+            PathBuf::from(root),
+            PathBuf::from("build/one"),
+        ] {
+            assert_eq!(
+                seed_target_anchor(Some(&refused), &work),
+                None,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(seed_target_anchor(None, &work), None);
+    }
+
+    /// A build directory outside the checkout keys as the same operands in
+    /// every checkout; what rustc receives keeps the real paths.
+    #[test]
+    fn operands_under_an_outside_target_key_relative_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let keyed = |checkout: &str, build: &str, rlib: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = temp.path().join(build);
+            let deps = target.join("debug").join("deps");
+            let elsewhere = temp.path().join("elsewhere").join(rlib);
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", deps.display()),
+                "--extern".into(),
+                format!("dep={}", deps.join(rlib).display()),
+                format!("-Ldependency={}", deps.display()),
+                "-L".into(),
+                format!("native={}", target.display()),
+                "--extern".into(),
+                format!("other={}", elsewhere.display()),
+                remap.clone(),
+            ];
+            let source = Some(Path::new("src/lib.rs"));
+            let plain = portable_args(&args, source, &cwd, None).unwrap();
+            assert_eq!(plain, args, "rustc receives the real operands");
+            portable_args(&args, source, &cwd, Some(&target)).unwrap()
+        };
+        let one = keyed("one", "build-one", "libdep.rlib");
+        let deps = Path::new(TARGET_TOKEN).join("debug").join("deps");
+        assert_eq!(
+            one[1],
+            format!(
+                "--out-dir={TARGET_TOKEN}/{}",
+                Path::new("debug").join("deps").display()
+            )
+        );
+        assert!(one[3].starts_with("dep=\0kache-target/"), "{}", one[3]);
+        assert_eq!(one[6], format!("native={TARGET_TOKEN}/"));
+        assert!(!one[8].contains(TARGET_TOKEN), "{}", one[8]);
+        assert!(!deps.as_os_str().is_empty());
+        assert_eq!(one, keyed("two/deeper", "x/build-two", "libdep.rlib"));
+        assert_ne!(one, keyed("two", "build-two", "libdep-other.rlib"));
     }
 
     #[test]
@@ -856,7 +1005,7 @@ mod tests {
         let mut expected = args.clone();
         expected[2] = ".".into();
         assert_eq!(
-            portable_args(&args, Some(Path::new("src/lib.rs")), cwd),
+            portable_args(&args, Some(Path::new("src/lib.rs")), cwd, None),
             Some(expected)
         );
     }
@@ -870,12 +1019,14 @@ mod tests {
             &args_a.all_args,
             args_a.source_file.as_deref(),
             &temp.path().join("one"),
+            None,
         )
         .unwrap();
         let b = portable_args(
             &args_b.all_args,
             args_b.source_file.as_deref(),
             &temp.path().join("two/deeper"),
+            None,
         )
         .unwrap();
         let key = portable_key(&args_a, &a, b"guard", None, "compiler-v1");

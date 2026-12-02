@@ -4879,6 +4879,7 @@ mod tests {
             nextest_mode: None,
             rust_test_threads: Some("1".into()),
             pkg_name: Some("lease_fixture".into()),
+            under_harness: false,
         };
         let live_plan = crate::test_runner::plan(&args, &env, Some(dir.path()));
         let identity = FlightIdentity::rustc("nested", &["lib".into()], false).with_key("lease");

@@ -22,20 +22,14 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use crate::process::{self, exit_disposition, finish, signals};
-use crate::scheduler::{self, TestWant};
+use crate::scheduler::{self, LeaseAsk, TestWant};
+use crate::toolchain::test_lease::{self, LeasedRun};
 
 mod delegate;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-mod usage;
 #[cfg(unix)]
 pub(crate) use delegate::runner_var;
-
-/// Wait budget under nextest, which counts the wait toward its own
-/// `slow-timeout` and `terminate-after`.
-const NEXTEST_WAIT: Duration = Duration::from_secs(120);
 
 /// Exit code when the test binary cannot be run: the code a failed test run
 /// gives Cargo.
@@ -66,6 +60,8 @@ pub(crate) struct TestEnv {
     pub(crate) lease: Option<PathBuf>,
     /// `CARGO_PKG_NAME` of the package the binary belongs to.
     pub(crate) pkg_name: Option<String>,
+    /// Whether a test harness runs the binary and times it.
+    pub(crate) under_harness: bool,
 }
 
 impl TestEnv {
@@ -75,6 +71,9 @@ impl TestEnv {
             rust_test_threads: std::env::var("RUST_TEST_THREADS").ok(),
             lease: std::env::var_os(scheduler::TEST_LEASE_ENV).map(PathBuf::from),
             pkg_name: std::env::var("CARGO_PKG_NAME").ok(),
+            under_harness: crate::toolchain::under_test_harness(|name| {
+                std::env::var(name).ok().map(OsString::from)
+            }),
         }
     }
 }
@@ -238,10 +237,11 @@ pub(crate) fn plan(args: &[OsString], env: &TestEnv, cache_dir: Option<&Path>) -
     let floor = scheduler::test_floor(cache_dir, &key);
     let want = if per_test {
         TestWant::Fixed(floor)
-    } else if let Some(threads) = declared_threads(rest, env.rust_test_threads.as_deref()) {
-        TestWant::Fixed(threads.max(floor))
     } else {
-        TestWant::Elastic(floor)
+        test_lease::want_for(
+            declared_threads(rest, env.rust_test_threads.as_deref()),
+            floor,
+        )
     };
     Plan::Schedule { key, want }
 }
@@ -288,25 +288,14 @@ fn positive(value: &str) -> Option<u32> {
     value.parse().ok().filter(|threads| *threads > 0)
 }
 
-/// How long to wait for a lease before running without one.
-pub(crate) fn wait_budget(env: &TestEnv) -> Duration {
-    if env.nextest_mode.is_some() {
-        NEXTEST_WAIT
-    } else {
-        scheduler::WAIT_TIMEOUT
+/// libtest's thread count for a leased test binary with an elastic want:
+/// the number of slots held. Without it, libtest starts a thread per CPU and
+/// the lease bounds nothing.
+fn lease_threads(want: TestWant, held: u32) -> Option<(&'static str, OsString)> {
+    match want {
+        TestWant::Elastic(_) => Some(("RUST_TEST_THREADS", held.to_string().into())),
+        TestWant::Fixed(_) => None,
     }
-}
-
-/// Variables a leased test binary gets: the lease marker, and for an
-/// elastic want the number of slots held as libtest's thread count.
-/// Without that, libtest starts a thread per CPU and the lease bounds
-/// nothing.
-fn lease_env(want: TestWant, marker: &Path, held: u32) -> Vec<(&'static str, OsString)> {
-    let mut vars = vec![(scheduler::TEST_LEASE_ENV, marker.as_os_str().to_owned())];
-    if let TestWant::Elastic(_) = want {
-        vars.push(("RUST_TEST_THREADS", held.to_string().into()));
-    }
-    vars
 }
 
 /// Set [`delegate::DELEGATE_ENV`] for a delegated runner, and clear one
@@ -338,9 +327,8 @@ fn exec(args: &[OsString], marker: Option<String>) -> i32 {
     process::exec_unchanged(test_command(args, marker), LABEL, RUN_FAILED)
 }
 
-/// Run the binary under a test lease, then record its peak RSS. While it
-/// runs, the lease shrinks to the slots it uses (see [`usage`]), never below
-/// the slots its memory takes.
+/// Run the binary under a test lease (see [`test_lease::run_leased`]). An
+/// elastic want also gets the slots held as libtest's thread count.
 fn run_scheduled(
     args: &[OsString],
     marker: Option<String>,
@@ -349,40 +337,25 @@ fn run_scheduled(
     key: &str,
     want: TestWant,
 ) -> i32 {
-    let ask = scheduler::LeaseAsk {
-        want,
-        wait: wait_budget(env),
-        label: LABEL,
-    };
-    let lease = scheduler::acquire_test_lease(cache_dir, scheduler::default_pool_size(), ask);
-    let mut command = test_command(args, marker);
-    if let Some(lease) = &lease {
-        command.envs(lease_env(want, lease.marker_path(), lease.held()));
-    }
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => return run_failed(&args[0], &error),
-    };
-    signals::forward_to(child.id());
-    let status = match lease {
-        Some(mut lease) => {
-            lease.name_holder(&Path::new(&args[0]).to_string_lossy());
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            {
-                usage::wait(&mut child, lease, want)
+    test_lease::run_leased(
+        LeasedRun {
+            cache_dir,
+            key,
+            ask: LeaseAsk {
+                want,
+                wait: test_lease::wait_budget(env.under_harness),
+                label: LABEL,
+            },
+            failed_exit: RUN_FAILED,
+        },
+        |lease| {
+            let mut command = test_command(args, marker);
+            if let Some(lease) = lease {
+                command.envs(lease_threads(want, lease.held()));
             }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                child.wait()
-            }
-        }
-        None => child.wait(),
-    };
-    scheduler::record_test_rss(cache_dir, key);
-    match status {
-        Ok(status) => finish(exit_disposition(status.code(), signals::of(&status))),
-        Err(error) => run_failed(&args[0], &error),
-    }
+            command
+        },
+    )
 }
 
 fn run_failed(program: &OsStr, error: &std::io::Error) -> i32 {
@@ -462,6 +435,7 @@ mod tests {
             rust_test_threads: None,
             lease: None,
             pkg_name: Some("demo".into()),
+            under_harness: false,
         }
     }
 
@@ -696,28 +670,11 @@ mod tests {
     }
 
     #[test]
-    fn wait_budget_is_shorter_under_nextest() {
-        assert_eq!(wait_budget(&env()), scheduler::WAIT_TIMEOUT);
-        let nextest = TestEnv {
-            nextest_mode: Some("process-per-test".into()),
-            ..env()
-        };
-        assert_eq!(wait_budget(&nextest), Duration::from_secs(120));
-    }
-
-    #[test]
-    fn lease_env_sets_threads_only_for_elastic_wants() {
-        let marker = Path::new("/cache/scheduler/tests/2");
+    fn only_an_elastic_want_gets_libtests_thread_count() {
         assert_eq!(
-            lease_env(TestWant::Elastic(1), marker, 3),
-            vec![
-                (scheduler::TEST_LEASE_ENV, OsString::from(marker)),
-                ("RUST_TEST_THREADS", OsString::from("3")),
-            ]
+            lease_threads(TestWant::Elastic(1), 4),
+            Some(("RUST_TEST_THREADS", OsString::from("4")))
         );
-        assert_eq!(
-            lease_env(TestWant::Fixed(3), marker, 3),
-            vec![(scheduler::TEST_LEASE_ENV, OsString::from(marker))]
-        );
+        assert_eq!(lease_threads(TestWant::Fixed(4), 4), None);
     }
 }

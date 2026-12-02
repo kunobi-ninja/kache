@@ -10,6 +10,7 @@ use crate::invocation::InvocationEnv;
 pub(crate) mod driver;
 mod registry;
 pub(crate) mod rust;
+pub(crate) mod test_lease;
 
 /// What one language's build tools bring, beside its cached compilers.
 pub(crate) struct Toolchain {
@@ -24,6 +25,9 @@ pub(crate) struct Toolchain {
     pub(crate) names: &'static kache_shims::toolchain::Toolchain,
     pub(crate) drivers: &'static [DriverShim],
     pub(crate) commands: &'static [HookCommand],
+    /// Variables the toolchain's test harness sets in every test it runs. A
+    /// test waits less for a lease under a harness that times it.
+    pub(crate) harness_env: &'static [&'static str],
 }
 
 /// The code behind a driver's name on `PATH`.
@@ -84,6 +88,22 @@ pub(crate) fn driver_shim_in(
     list.iter()
         .flat_map(|toolchain| toolchain.drivers)
         .find(|shim| shim.names.name == name)
+}
+
+/// Whether a test harness runs this process: `var` finds any registered
+/// toolchain's harness variable set, to any value.
+pub(crate) fn under_test_harness(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    under_test_harness_in(toolchains(), var)
+}
+
+/// [`under_test_harness`] over the given list.
+pub(crate) fn under_test_harness_in(
+    list: &'static [&'static Toolchain],
+    var: impl Fn(&str) -> Option<OsString>,
+) -> bool {
+    list.iter()
+        .flat_map(|toolchain| toolchain.harness_env)
+        .any(|name| var(name).is_some())
 }
 
 /// The route `argv` takes through the registry, if a toolchain owns it.
@@ -191,6 +211,7 @@ pub(crate) mod fake {
                 log: None,
                 run: no_command,
             }],
+            harness_env: &["FAKE_HARNESS"],
         },
         &Toolchain {
             names: &kache_shims::toolchain::Toolchain {
@@ -203,6 +224,7 @@ pub(crate) mod fake {
                 log: Some(LogMode::Wrapper),
                 run: no_command,
             }],
+            harness_env: &["OTHER_HARNESS"],
         },
     ];
 
@@ -324,6 +346,24 @@ mod tests {
         }
         assert!(driver_shim_in(toolchains(), "fakec").is_none());
         assert!(driver_shim("fakec").is_none());
+    }
+
+    #[test]
+    fn a_harness_variable_of_any_toolchain_counts() {
+        let set = |set: &'static str| {
+            move |name: &str| (name == set).then(|| OsString::from("process-per-test"))
+        };
+        assert!(under_test_harness_in(FAKE, set("FAKE_HARNESS")));
+        assert!(under_test_harness_in(FAKE, set("OTHER_HARNESS")));
+        assert!(!under_test_harness_in(FAKE, set("UNRELATED")));
+        assert!(!under_test_harness_in(FAKE, |_| None));
+        assert!(
+            under_test_harness_in(FAKE, |name| (name == "FAKE_HARNESS").then(OsString::new)),
+            "set to the empty string is set"
+        );
+        // The real registry: no variable set is no harness, every one set is.
+        assert!(!under_test_harness(|_| None));
+        assert!(under_test_harness(|_| Some(OsString::new())));
     }
 
     fn twice<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {

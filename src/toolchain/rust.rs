@@ -26,6 +26,8 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
         log: Some(LogMode::Wrapper),
         run: crate::test_runner::run,
     }],
+    // Set by nextest in every test binary it runs.
+    harness_env: &["NEXTEST_EXECUTION_MODE"],
 };
 
 #[cfg(test)]
@@ -34,7 +36,7 @@ mod tests {
     use std::path::Path;
 
     use super::super::driver::loop_message;
-    use super::super::{Entry, driver_shim, entry, entry_in, toolchains};
+    use super::super::{Entry, driver_shim, entry, entry_in, toolchains, under_test_harness};
     use super::CARGO_SHIM;
     use crate::LogMode;
 
@@ -63,6 +65,9 @@ mod tests {
             }
             _ => panic!("kache test-runner is a hidden command"),
         }
+        assert!(under_test_harness(|name| {
+            (name == "NEXTEST_EXECUTION_MODE").then(OsString::new)
+        }));
     }
 
     #[test]

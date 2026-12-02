@@ -2792,9 +2792,9 @@ dependencies = [
 
 [[package]]
 name = "kunobi-daemon"
-version = "0.10.4"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "200372a539bd13f9b68b24a65cdecca811066eaec1f15d0be070386e4937d4ec"
+checksum = "2e3b2efc490c316e18084b4a5cd795f3ee3f201d849994f27a387d93b7958c4a"
 dependencies = [
  "buffa",
  "interprocess",

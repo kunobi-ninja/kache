@@ -879,7 +879,9 @@ jobs:
     if: github.event_name != 'pull_request' || needs.changes.outputs.nix == 'true'
     # A cold macOS build compiles the optimized binary and tests separately;
     # allow time for the full test suite after both compilations finish.
-    timeout-minutes: ${{ matrix.os == 'macOS' && 75 || 40 }}
+    # Successful runs on hosted Macs took 49-72 minutes in November 2026, and
+    # compiling the release tests alone took 48-62.
+    timeout-minutes: ${{ matrix.os == 'macOS' && 100 || 40 }}
     strategy:
       fail-fast: false
       matrix:

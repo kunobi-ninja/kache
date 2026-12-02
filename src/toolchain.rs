@@ -9,6 +9,8 @@ use crate::invocation::InvocationEnv;
 
 pub(crate) mod driver;
 mod go;
+#[cfg(any(test, unix))]
+pub(crate) mod offer;
 mod registry;
 pub(crate) mod rust;
 pub(crate) mod step;
@@ -41,6 +43,27 @@ pub(crate) struct DriverShim {
     pub(crate) select: Option<fn(&InvocationEnv) -> Option<OsString>>,
     /// Called with the real tool resolved and the loop guard passed.
     pub(crate) run: fn(driver::DriverCall) -> anyhow::Result<()>,
+    /// The words `kache init` offers the shim with. Set for an optional
+    /// driver, which init links on request only.
+    #[cfg_attr(
+        not(any(test, unix)),
+        expect(dead_code, reason = "read by kache init's offer, which is Unix-only")
+    )]
+    pub(crate) offer: Option<Offer>,
+}
+
+/// The words `kache init` offers an optional driver shim with.
+#[cfg_attr(
+    not(any(test, unix)),
+    expect(dead_code, reason = "read by kache init's offer, which is Unix-only")
+)]
+pub(crate) struct Offer {
+    /// The shim in a sentence, with its maturity.
+    pub(crate) title: &'static str,
+    /// What the shim does for a build.
+    pub(crate) pitch: &'static str,
+    /// What to know before linking it.
+    pub(crate) note: &'static str,
 }
 
 /// The words a driver's loop message is written with.
@@ -82,8 +105,26 @@ pub(crate) struct Probe {
     pub(crate) label: &'static str,
     /// The arguments that make the tool print its name and version.
     pub(crate) args: &'static [&'static str],
+    /// Variables set for the probe's run of the tool.
+    pub(crate) env: &'static [(&'static str, &'static str)],
     /// What to do when the check fails. `{real_env}` and `{tool}` are filled in.
     pub(crate) fix: &'static str,
+    /// What to report for a linked shim with no real tool behind it.
+    pub(crate) missing_real: MissingReal,
+    /// Whether `kache doctor` shows a passing "not installed" row while the
+    /// shim is not linked.
+    pub(crate) absent_row: bool,
+}
+
+/// What a probe reports for a linked shim with no real tool behind it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum MissingReal {
+    /// No row. A farm links every default name, and the tool behind one need
+    /// not be installed.
+    Skip,
+    /// A failing row. The shim was linked on request, for a tool that was
+    /// there.
+    Fail,
 }
 
 /// The routes a toolchain can own, decided before clap and before the
@@ -114,6 +155,22 @@ pub(crate) fn driver_shim_in(
     list.iter()
         .flat_map(|toolchain| toolchain.drivers)
         .find(|shim| shim.names.name == name)
+}
+
+/// The drivers `kache init` links on request only, toolchain by toolchain.
+#[cfg(any(test, unix))]
+pub(crate) fn offers() -> impl Iterator<Item = &'static DriverShim> {
+    offers_in(toolchains())
+}
+
+/// [`offers`] over the given list.
+#[cfg(any(test, unix))]
+pub(crate) fn offers_in(
+    list: &'static [&'static Toolchain],
+) -> impl Iterator<Item = &'static DriverShim> {
+    list.iter()
+        .flat_map(|toolchain| toolchain.drivers)
+        .filter(|shim| shim.offer.is_some())
 }
 
 /// Every registered probe with its toolchain, toolchain by toolchain.
@@ -245,7 +302,13 @@ pub(crate) mod fake {
         name: "otherc",
         real_env: "KACHE_REAL_OTHER",
         depth_env: "KACHE_OTHER_SHIM_DEPTH",
-        optional: false,
+        optional: true,
+    };
+    const SPAREC: kache_shims::toolchain::Driver = kache_shims::toolchain::Driver {
+        name: "sparec",
+        real_env: "KACHE_REAL_SPARE",
+        depth_env: "KACHE_SPARE_SHIM_DEPTH",
+        optional: true,
     };
     /// A step hook that paces a tool whose file name is `pace`.
     pub(crate) const FAKE_STEP: kache_shims::toolchain::StepHook =
@@ -264,20 +327,32 @@ pub(crate) mod fake {
         example: None,
     };
 
-    /// A driver row for `names` that runs nothing.
+    /// A driver row for `names` that runs nothing and has no offer.
     pub(crate) const fn shim(
         names: &'static kache_shims::toolchain::Driver,
         select: Option<fn(&InvocationEnv) -> Option<OsString>>,
+    ) -> DriverShim {
+        offered(names, select, None)
+    }
+
+    /// A driver row for `names` that runs nothing.
+    const fn offered(
+        names: &'static kache_shims::toolchain::Driver,
+        select: Option<fn(&InvocationEnv) -> Option<OsString>>,
+        offer: Option<Offer>,
     ) -> DriverShim {
         DriverShim {
             names,
             words: WORDS,
             select,
             run: no_driver,
+            offer,
         }
     }
 
-    /// Two toolchains that are not registered.
+    /// Two toolchains that are not registered. The first has a driver that
+    /// is linked by default, and a probe whose shim is linked on request. The
+    /// second has two optional drivers.
     pub(crate) static TOOLCHAINS: &[&Toolchain] = &[
         &Toolchain {
             names: &kache_shims::toolchain::Toolchain {
@@ -298,13 +373,19 @@ pub(crate) mod fake {
                     tool: "fakec",
                     label: "fakec shim chain",
                     args: &["--version"],
+                    env: &[("FAKE_MODE", "local")],
                     fix: "set {real_env} to the real {tool}.",
+                    missing_real: MissingReal::Fail,
+                    absent_row: true,
                 },
                 Probe {
                     tool: "fakedoc",
                     label: "fakedoc shim chain",
                     args: &["--version"],
+                    env: &[],
                     fix: "set {real_env} to the real {tool}.",
+                    missing_real: MissingReal::Skip,
+                    absent_row: false,
                 },
             ],
             harness_env: &["FAKE_HARNESS"],
@@ -312,11 +393,30 @@ pub(crate) mod fake {
         &Toolchain {
             names: &kache_shims::toolchain::Toolchain {
                 id: "other",
-                drivers: &[OTHERC],
+                drivers: &[OTHERC, SPAREC],
                 step_hooks: &[],
             },
             display: "Other",
-            drivers: &[shim(&OTHERC, None)],
+            drivers: &[
+                offered(
+                    &OTHERC,
+                    None,
+                    Some(Offer {
+                        title: "otherc shim (EXPERIMENTAL)",
+                        pitch: "otherc builds wait for a slot",
+                        note: "Other support may change.",
+                    }),
+                ),
+                offered(
+                    &SPAREC,
+                    None,
+                    Some(Offer {
+                        title: "sparec shim",
+                        pitch: "sparec builds wait too",
+                        note: "Spare support is new.",
+                    }),
+                ),
+            ],
             steps: &[],
             commands: &[HookCommand {
                 command: "other-hook",
@@ -327,7 +427,10 @@ pub(crate) mod fake {
                 tool: "otherc",
                 label: "otherc shim chain",
                 args: &["version"],
+                env: &[],
                 fix: "set {real_env} to the real {tool}.",
+                missing_real: MissingReal::Skip,
+                absent_row: false,
             }],
             harness_env: &["OTHER_HARNESS"],
         },
@@ -494,6 +597,20 @@ mod tests {
     }
 
     #[test]
+    fn offers_are_the_drivers_with_an_offer() {
+        let found: Vec<&str> = offers_in(FAKE).map(|shim| shim.names.name).collect();
+        assert_eq!(found, ["otherc", "sparec"]);
+        // The real registry: every optional driver, and no other.
+        let optional: Vec<&str> = kache_shims::toolchain::drivers()
+            .filter(|driver| driver.optional)
+            .map(|driver| driver.name)
+            .collect();
+        assert!(!optional.is_empty());
+        let offered: Vec<&str> = offers().map(|shim| shim.names.name).collect();
+        assert_eq!(offered, optional);
+    }
+
+    #[test]
     fn probes_walk_the_list_they_are_given() {
         let found: Vec<(&str, &str)> = probes_in(FAKE)
             .map(|(toolchain, probe)| (toolchain.display, probe.tool))
@@ -593,6 +710,13 @@ mod tests {
                     row.drivers.contains(shim.names),
                     "{id}: driver {} runs under other names than kache-shims holds; \
                      see {ARCHITECTURE_DOC}",
+                    shim.names.name
+                );
+                assert_eq!(
+                    shim.offer.is_some(),
+                    shim.names.optional,
+                    "{id}: driver {} needs an offer exactly when kache-shims marks it \
+                     optional; see {ARCHITECTURE_DOC}",
                     shim.names.name
                 );
             }

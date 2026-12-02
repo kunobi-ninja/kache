@@ -922,23 +922,30 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             from_path,
             canonical_only,
             force,
+            with,
             ..
-        }) => install_shims(dir, force, from_path, canonical_only),
+        }) => install_shims(dir, force, from_path, canonical_only, &with),
         #[cfg(not(unix))]
-        Some(Commands::Init { shims: Some(_), .. }) => Err(anyhow::anyhow!(UNIX_ONLY_SHIMS)),
+        Some(Commands::Init { shims: Some(_), .. }) => {
+            Err(anyhow::anyhow!("{UNIX_ONLY_SHIMS} {USE_CC_CXX}"))
+        }
         Some(Commands::Init {
             yes,
             no_service,
             no_shell,
             check,
+            with,
             ..
         }) => {
+            // An optional driver shim is a link in the shim directory too.
+            #[cfg(not(unix))]
+            anyhow::ensure!(with.is_empty(), UNIX_ONLY_SHIMS);
             if json && !yes && !check {
                 return Err(machine::invalid_arguments(
                     "`kache init --json` needs `--check` to preview or `--yes` to apply setup.",
                 ));
             }
-            cli::init(yes, no_service, no_shell, check)
+            cli::init(yes, no_service, no_shell, check, &with)
         }
         Some(Commands::Doctor {
             fix,
@@ -1228,9 +1235,11 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             force,
             from_path,
             canonical_only,
-        }) => install_shims(dir, force, from_path, canonical_only),
+        }) => install_shims(dir, force, from_path, canonical_only, &[]),
         #[cfg(not(unix))]
-        Some(Commands::InstallShims { .. }) => Err(anyhow::anyhow!(UNIX_ONLY_SHIMS)),
+        Some(Commands::InstallShims { .. }) => {
+            Err(anyhow::anyhow!("{UNIX_ONLY_SHIMS} {USE_CC_CXX}"))
+        }
         Some(Commands::Cargo { .. }) => unreachable!(),
         Some(Commands::Config { .. }) => unreachable!(),
         Some(Commands::Login { .. } | Commands::Logout) => unreachable!(),
@@ -1887,24 +1896,36 @@ fn clean_scope(path: Option<PathBuf>, orphans: bool, stale_hours: Option<u64>) -
 }
 
 /// `kache init --shims` and the hidden `kache install-shims`: compiler-name
-/// links to kache in `dir`, by default `~/.local/lib/kache/shims`.
+/// links to kache in `dir`, by default `~/.local/lib/kache/shims`. `with`
+/// names the optional driver shims to link as well.
 #[cfg(unix)]
 fn install_shims(
     dir: Option<PathBuf>,
     force: bool,
     from_path: bool,
     canonical_only: bool,
+    with: &[String],
 ) -> Result<()> {
     let dir = dir
         .or_else(compiler::shim::default_shim_dir)
         .context("no home directory; pass the shim directory to use")?;
-    let extra = if canonical_only {
+    let mut extra = if canonical_only {
         Vec::new()
     } else {
         let path = std::env::var_os("PATH").unwrap_or_default();
         compiler::shim::names_on_path(&path, from_path)
     };
+    // `--canonical-only` limits the compiler names, not the shims named with
+    // `--with`. Nothing is asked here: a named shim links, and one linked
+    // before stays.
+    let planned = toolchain::offer::plan(with, true, false, Some(&dir), |_| Ok(false))?;
+    extra.extend(toolchain::offer::link_names(&planned));
     cli::install_shims_named(&dir, force, &extra)?;
+    // The install report names each link made and each entry of the same
+    // name left in place. This adds the named shims that have no tool.
+    for line in toolchain::offer::no_tool_lines(&planned) {
+        println!("{line}");
+    }
     shim_diagnostics::validate_init(&dir)
 }
 
@@ -1912,7 +1933,10 @@ fn install_shims(
 /// (#310).
 #[cfg(not(unix))]
 const UNIX_ONLY_SHIMS: &str = "shim installation is Unix-only for now: it relies on symlinks, and \
-     the Windows `.exe` shim story differs (kunobi-ninja/kache#310). Use `CC`/`CXX` there.";
+     the Windows `.exe` shim story differs (kunobi-ninja/kache#310).";
+/// What replaces a compiler shim off Unix.
+#[cfg(not(unix))]
+const USE_CC_CXX: &str = "Use `CC`/`CXX` there.";
 
 /// Entries in each top list of the full report by default.
 const DEFAULT_REPORT_TOP: usize = 10;
@@ -3412,6 +3436,42 @@ mod tests {
     }
 
     #[test]
+    fn the_with_flag_is_marked_experimental() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let init = command.find_subcommand_mut("init").unwrap();
+        let help = init.render_long_help().to_string();
+        let entry = help
+            .split_once("--with <NAME>")
+            .map(|(_, entry)| entry.trim_start())
+            .unwrap_or_else(|| panic!("no --with entry in:\n{help}"));
+        assert!(entry.starts_with("EXPERIMENTAL:"), "{help}");
+
+        let parsed = |args: &[&str]| Cli::try_parse_from(["kache", "init"].iter().chain(args));
+        let conflict = parsed(&["--with", "x", "--no-shell"]).err().unwrap();
+        assert_eq!(conflict.kind(), clap::error::ErrorKind::ArgumentConflict);
+        // Repeatable, with and without --shims.
+        for args in [
+            &["--with", "x", "--with", "y"][..],
+            &["--shims", "--with", "x", "--with", "y"],
+        ] {
+            let cli = parsed(args).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            assert!(
+                matches!(
+                    cli.command,
+                    Some(Commands::Init { ref with, .. }) if with == &["x", "y"]
+                ),
+                "{args:?}"
+            );
+        }
+        let plain = parsed(&[]).unwrap_or_else(|error| panic!("{error}"));
+        assert!(matches!(
+            plain.command,
+            Some(Commands::Init { ref with, .. }) if with.is_empty()
+        ));
+    }
+
+    #[test]
     fn doctor_fix_help_names_only_what_fix_does() {
         use clap::CommandFactory;
         let mut command = Cli::command();
@@ -3464,7 +3524,7 @@ mod tests {
     fn init_shims_creates_the_links_in_the_named_directory() {
         let dir = tempfile::tempdir().unwrap();
         let farm = dir.path().join("farm");
-        install_shims(Some(farm.clone()), false, false, true).unwrap();
+        install_shims(Some(farm.clone()), false, false, true, &[]).unwrap();
         for name in ["cc", "c++", "cargo"] {
             assert!(
                 farm.join(name)
@@ -3473,6 +3533,65 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_shims_links_nothing_for_an_unknown_optional_shim() {
+        let dir = tempfile::tempdir().unwrap();
+        let farm = dir.path().join("farm");
+        let error = install_shims(
+            Some(farm.clone()),
+            false,
+            false,
+            true,
+            &["no-such-shim".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.starts_with("unknown optional shim `no-such-shim`; available: "),
+            "{error}"
+        );
+        assert!(!farm.exists());
+    }
+
+    /// Without `--force` a file of an optional shim's name stays as it is,
+    /// with the tool on PATH (the install skips the name) and without.
+    #[cfg(unix)]
+    #[test]
+    fn init_shims_leaves_a_file_of_an_optional_shims_name_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        const BODY: &str = "#!/bin/sh\nexit 0\n";
+        let dir = tempfile::tempdir().unwrap();
+        let farm = dir.path().join("farm");
+        std::fs::create_dir(&farm).unwrap();
+        let names: Vec<String> = toolchain::offers()
+            .map(|driver| driver.names.name.to_owned())
+            .collect();
+        assert!(!names.is_empty());
+        for name in &names {
+            let file = farm.join(name);
+            std::fs::write(&file, BODY).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        install_shims(Some(farm.clone()), false, false, true, &names).unwrap();
+
+        for name in &names {
+            let file = farm.join(name);
+            assert!(
+                file.symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_file()),
+                "{name}"
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), BODY, "{name}");
+        }
+        assert!(
+            farm.join("cc")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+        );
     }
 
     #[test]

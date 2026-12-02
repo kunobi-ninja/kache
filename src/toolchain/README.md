@@ -19,7 +19,8 @@ Behaviour lives in this folder, the engine half. The test `the_two_halves_pair_u
 | Driver shim | Real-tool lookup, loop guard, loop message (`driver.rs`) | Names, the two variables, the words of the message, an optional selector, the run function |
 | Step hook | Help, usage, the direct or paced run of a step, its event (`step.rs`) | The command name, its help line, a `classify` function, the unit a step builds |
 | Hidden hook command | Routing by argv[1], log mode (`src/toolchain.rs`) | The command name and its run function |
-| Shim probe | One loop over all rows (`src/shim_diagnostics.rs`) | The tool, the label, the arguments, the fix text |
+| Optional shim offer | The decision in `kache init`, `--with`, the lines init prints (`offer.rs`) | The title, the pitch and the note of the offer |
+| Shim probe | One loop over all rows (`src/shim_diagnostics.rs`) | The tool, the label, the arguments and variables, the fix text, what a missing tool and an unlinked shim report |
 | Harness variables | `under_test_harness` | The variables its test harness sets |
 
 ## The kit
@@ -27,6 +28,7 @@ Behaviour lives in this folder, the engine half. The test `the_two_halves_pair_u
 Toolchains share these files and name none of themselves in them.
 
 - `driver.rs`: the real tool, the loop guard, the message.
+- `offer.rs`: the optional shims of `kache init`, from the decision to the lines it prints.
 - `step.rs`: one step of a build, run as it is or under a permit.
 - `test_lease.rs`: the test lease, the lease marker, signal forwarding, peak RSS.
 - `src/process.rs`: exec or wait, exit codes and signals.

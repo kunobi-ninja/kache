@@ -162,6 +162,12 @@ enum Commands {
         /// With --shims, replace existing entries instead of refusing
         #[arg(long, requires = "shims")]
         force: bool,
+
+        /// EXPERIMENTAL: also link an optional driver shim by name
+        /// (repeatable). `kache init` in a terminal offers each one whose tool
+        /// is on PATH.
+        #[arg(long, value_name = "NAME", conflicts_with = "no_shell")]
+        with: Vec<String>,
     },
 
     /// Diagnose setup issues and verify cache integrity

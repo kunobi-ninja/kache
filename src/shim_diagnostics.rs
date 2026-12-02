@@ -2,7 +2,7 @@
 
 use crate::compiler::shim;
 use crate::invocation::{InvocationEnv, process::CommandExt};
-use crate::toolchain::{self, Probe, Toolchain, driver};
+use crate::toolchain::{self, MissingReal, Probe, Toolchain, driver};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -56,7 +56,8 @@ fn shim_on_path(name: &str, env: &InvocationEnv, executable: Option<&Path>) -> b
 }
 
 /// Probe the tools behind the shims on `PATH`, and the tools in `forced`,
-/// which a setting names outside `PATH`.
+/// which a setting names outside `PATH`. A row that asks for it also reports
+/// a shim that is not linked, as a passing row.
 pub(crate) fn inspect(env: &InvocationEnv, forced: &[&str]) -> Vec<Diagnostic> {
     let executable = crate::platform::frontend_executable().ok();
     inspect_for(env, forced, executable.as_deref(), toolchain::probes())
@@ -71,16 +72,27 @@ fn inspect_for(
     let mut diagnostics = Vec::new();
     for (toolchain, probe) in rows {
         if !forced.contains(&probe.tool) && !shim_on_path(probe.tool, env, executable) {
+            if probe.absent_row {
+                diagnostics.push(Diagnostic {
+                    toolchain: toolchain.display,
+                    label: probe.label,
+                    pass: true,
+                    detail: "not installed".to_owned(),
+                    fix: None,
+                });
+            }
             continue;
         }
         let result = match shim::real_tool_for(probe.tool, env, executable) {
-            // A farm links every name. The tool behind one need not be installed.
-            Ok(None) => continue,
+            Ok(None) => match probe.missing_real {
+                MissingReal::Skip => continue,
+                MissingReal::Fail => Err(format!("no real {} found behind the shim", probe.tool)),
+            },
             Ok(Some(program)) => env
                 .command(&program)
                 .map_err(|error| error.to_string())
                 .and_then(|mut command| {
-                    command.args(probe.args);
+                    command.args(probe.args).envs(probe.env.iter().copied());
                     run_probe(&mut command, probe.tool, env.temp_dir(), PROBE_TIMEOUT)
                 })
                 .map(|()| program.clone())
@@ -292,6 +304,12 @@ mod tests {
         }
     }
 
+    /// The registered probes of Rust. Another toolchain's row can report a
+    /// shim that is not linked.
+    fn rust_probes() -> impl Iterator<Item = (&'static Toolchain, &'static Probe)> {
+        toolchain::probes().filter(|(toolchain, _)| toolchain.display == "Rust")
+    }
+
     fn failed(toolchain: &'static str, label: &'static str) -> Diagnostic {
         Diagnostic {
             toolchain,
@@ -350,6 +368,98 @@ mod tests {
             checks[0].detail,
             format!("{} --version succeeded", program.display())
         );
+        assert!(checks[0].fix.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_environment_reaches_the_probe() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        // The first row sets a variable for its probe. The other sets none.
+        kache_fs::testutil::write_executable(
+            &root.join("fakec"),
+            "#!/bin/sh\n[ \"${FAKE_MODE-}\" = local ] || exit 1\nprintf 'fakec 1.0\\n'\n",
+        );
+        kache_fs::testutil::write_executable(
+            &root.join("otherc"),
+            "#!/bin/sh\n[ -z \"${FAKE_MODE-}\" ] || exit 1\nprintf 'otherc 1.0\\n'\n",
+        );
+        let env = InvocationEnv::from_parts(
+            [("PATH", std::env::join_paths([&root]).unwrap())],
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        let checks = inspect_for(&env, &["fakec", "otherc"], None, toolchain::probes_in(FAKE));
+        let rows: Vec<_> = checks
+            .iter()
+            .map(|check| (check.label, check.pass, check.detail.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "fakec shim chain",
+                    true,
+                    format!("{} --version succeeded", root.join("fakec").display())
+                ),
+                (
+                    "otherc shim chain",
+                    true,
+                    format!("{} version succeeded", root.join("otherc").display())
+                ),
+            ]
+        );
+    }
+
+    /// A marked farm in `root` that links `names`, alone on `PATH`.
+    fn farm_of(root: &Path, names: &[&str]) -> InvocationEnv {
+        let shims = root.join("shims");
+        std::fs::create_dir(&shims).unwrap();
+        kache_shims::farm::write_marker(&shims).unwrap();
+        for name in names {
+            let link = shims.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+            std::fs::write(link, "shim").unwrap();
+        }
+        InvocationEnv::from_parts(
+            [("PATH", std::env::join_paths([&shims]).unwrap())],
+            Some(root.to_path_buf()),
+            None,
+            root.to_path_buf(),
+        )
+    }
+
+    #[test]
+    fn a_linked_shim_without_its_tool_fails_or_skips_by_row() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        // Both shims are linked and neither has a tool behind it.
+        let env = farm_of(&root, &["fakec", "otherc"]);
+        let checks = inspect_for(&env, &[], None, toolchain::probes_in(FAKE));
+        assert_eq!(checks.len(), 1, "the second row skips a missing tool");
+        assert_eq!(checks[0].toolchain, "Fake");
+        assert_eq!(checks[0].label, "fakec shim chain");
+        assert!(!checks[0].pass);
+        assert_eq!(checks[0].detail, "no real fakec found behind the shim");
+        assert_eq!(
+            checks[0].fix.as_deref(),
+            Some("set KACHE_REAL_FAKE to the real fakec.")
+        );
+    }
+
+    #[test]
+    fn an_unlinked_optional_shim_reports_not_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        // No shim is linked. Only the first row asks for a row then.
+        let env = farm_of(&root, &[]);
+        let checks = inspect_for(&env, &[], None, toolchain::probes_in(FAKE));
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].toolchain, "Fake");
+        assert_eq!(checks[0].label, "fakec shim chain");
+        assert!(checks[0].pass);
+        assert_eq!(checks[0].detail, "not installed");
         assert!(checks[0].fix.is_none());
     }
 
@@ -645,12 +755,12 @@ mod tests {
             root.clone(),
         );
         assert!(
-            inspect_for(&env, &[], None, toolchain::probes()).is_empty(),
+            inspect_for(&env, &[], None, rust_probes()).is_empty(),
             "unmanaged tools must not produce Rust shim checks"
         );
         // An absolute build.rustdoc shim can be configured outside PATH.
         // That makes rustdoc relevant without making the ordinary Cargo relevant.
-        let checks = inspect_for(&env, &["rustdoc"], None, toolchain::probes());
+        let checks = inspect_for(&env, &["rustdoc"], None, rust_probes());
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].label, "rustdoc shim chain");
         assert!(!checks[0].pass);
@@ -683,7 +793,7 @@ mod tests {
         assert!(shim_on_path("cargo", &env, None));
         assert!(!shim_on_path("rustdoc", &env, None));
         // With no Rust tool behind the farm, C/C++ setup remains valid.
-        assert!(inspect_for(&env, &[], None, toolchain::probes()).is_empty());
+        assert!(inspect_for(&env, &[], None, rust_probes()).is_empty());
         let broken = InvocationEnv::from_parts(
             [
                 ("PATH", path.clone()),
@@ -700,7 +810,7 @@ mod tests {
             None,
             root.clone(),
         );
-        let checks = inspect_for(&broken, &["rustdoc"], None, toolchain::probes());
+        let checks = inspect_for(&broken, &["rustdoc"], None, rust_probes());
         assert_eq!(checks.len(), 2);
         assert!(
             checks

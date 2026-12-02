@@ -17,7 +17,7 @@ use std::path::Path;
 use anyhow::Context as _;
 
 use super::driver::{self, DriverCall};
-use super::{DriverShim, LoopWords, PacedStep, Toolchain};
+use super::{DriverShim, LoopWords, MissingReal, Offer, PacedStep, Probe, Toolchain};
 use flags::{GoEnv, Skip, Subcommand, injected, subcommand, toolexec_value, user_flags};
 
 /// The prefix of the shim's own messages.
@@ -33,6 +33,11 @@ const SHIM: DriverShim = DriverShim {
     },
     select: None,
     run: run_driver,
+    offer: Some(Offer {
+        title: "go shim (EXPERIMENTAL)",
+        pitch: "go build and go test wait for the slots other builds use",
+        note: "Go support is scheduling only and may change.",
+    }),
 };
 
 pub(super) const TOOLCHAIN: Toolchain = Toolchain {
@@ -46,7 +51,19 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
         unit: |env| env.var("TOOLEXEC_IMPORTPATH").ok(),
     }],
     commands: &[],
-    probes: &[],
+    probes: &[Probe {
+        tool: "go",
+        label: "Go shim (experimental)",
+        args: &["version"],
+        // The probe runs in the user's directory. With a local toolchain,
+        // `go version` answers under a go.mod that asks for a newer go, and
+        // never fetches one.
+        env: &[("GOTOOLCHAIN", "local")],
+        fix: "Install Go or set {real_env} to the real {tool} executable. Then rerun kache doctor.",
+        // The shim is linked only with a real go behind it.
+        missing_real: MissingReal::Fail,
+        absent_row: true,
+    }],
     harness_env: &[],
 };
 
@@ -112,10 +129,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::super::driver::loop_message;
-    use super::super::{Entry, driver_shim, entry_in, toolchains};
+    use super::super::{Entry, MissingReal, driver_shim, entry_in, toolchains};
     use super::flags::{GoEnv, Skip};
     use super::{GO_LABEL, SHIM, TOOLCHAIN, launch_args, skip_reason};
     use crate::invocation::InvocationEnv;
+    use crate::shim_diagnostics::fix_text;
 
     fn os(args: &[&str]) -> Vec<OsString> {
         args.iter().map(OsString::from).collect()
@@ -183,6 +201,34 @@ mod tests {
              again, and the chain is now 8 levels deep. That program is probably another \
              tool's shim, mise for example, that runs the first `go` on PATH when the tool \
              does not manage Go. Set KACHE_REAL_GO to the real go."
+        );
+    }
+
+    #[test]
+    fn the_go_shim_is_offered_as_experimental() {
+        let offer = SHIM.offer.as_ref().expect("the go shim is optional");
+        assert_eq!(offer.title, "go shim (EXPERIMENTAL)");
+        assert_eq!(
+            offer.pitch,
+            "go build and go test wait for the slots other builds use"
+        );
+        assert_eq!(offer.note, "Go support is scheduling only and may change.");
+    }
+
+    #[test]
+    fn the_go_probe_runs_go_version_with_a_local_toolchain() {
+        let [probe] = TOOLCHAIN.probes else {
+            panic!("Go has one probe");
+        };
+        assert_eq!(probe.tool, "go");
+        assert_eq!(probe.label, "Go shim (experimental)");
+        assert_eq!(probe.args, ["version"]);
+        assert_eq!(probe.env, [("GOTOOLCHAIN", "local")]);
+        assert!(matches!(probe.missing_real, MissingReal::Fail));
+        assert!(probe.absent_row);
+        assert_eq!(
+            fix_text(probe, "KACHE_REAL_GO"),
+            "Install Go or set KACHE_REAL_GO to the real go executable. Then rerun kache doctor."
         );
     }
 

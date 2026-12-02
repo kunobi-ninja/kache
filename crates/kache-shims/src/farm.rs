@@ -272,7 +272,7 @@ pub struct Installed {
     pub replaced: Vec<String>,
     pub current: Vec<String>,
     pub skipped: Vec<String>,
-    /// Versioned shims removed by [`prune`].
+    /// Versioned and optional shims removed by [`prune`].
     pub pruned: Vec<String>,
     pub marked: bool,
 }

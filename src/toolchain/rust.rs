@@ -1,6 +1,6 @@
 //! Rust's rows in the engine half of the toolchain registry.
 
-use super::{DriverShim, HookCommand, LoopWords, Probe, Toolchain};
+use super::{DriverShim, HookCommand, LoopWords, MissingReal, Probe, Toolchain};
 use crate::LogMode;
 
 /// The `cargo` shim.
@@ -15,6 +15,7 @@ pub(crate) const CARGO_SHIM: DriverShim = DriverShim {
     // it started Blaze.
     select: Some(crate::blaze::returning_cargo),
     run: crate::cargo_proxy::run_shim,
+    offer: None,
 };
 
 /// What a failed probe asks for.
@@ -36,14 +37,20 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
             tool: "cargo",
             label: "Cargo shim chain",
             args: &["--version"],
+            env: &[],
             fix: RUST_FIX,
+            missing_real: MissingReal::Skip,
+            absent_row: false,
         },
         // Probed when its shim is on PATH, or when build.rustdoc names it.
         Probe {
             tool: "rustdoc",
             label: "rustdoc shim chain",
             args: &["--version"],
+            env: &[],
             fix: RUST_FIX,
+            missing_real: MissingReal::Skip,
+            absent_row: false,
         },
     ],
     // Set by nextest in every test binary it runs.
@@ -56,7 +63,9 @@ mod tests {
     use std::path::Path;
 
     use super::super::driver::loop_message;
-    use super::super::{Entry, driver_shim, entry, entry_in, toolchains, under_test_harness};
+    use super::super::{
+        Entry, MissingReal, driver_shim, entry, entry_in, toolchains, under_test_harness,
+    };
     use super::{CARGO_SHIM, TOOLCHAIN};
     use crate::LogMode;
     use crate::shim_diagnostics::fix_text;
@@ -120,7 +129,12 @@ mod tests {
             assert_eq!(probe.tool, tool);
             assert_eq!(probe.label, label);
             assert_eq!(probe.args, ["--version"]);
+            // A farm links both names on a machine without Rust.
+            assert!(probe.env.is_empty());
+            assert!(matches!(probe.missing_real, MissingReal::Skip));
+            assert!(!probe.absent_row);
         }
+        assert!(CARGO_SHIM.offer.is_none());
         assert_eq!(
             fix_text(cargo, "KACHE_REAL_CARGO"),
             "Activate Rust in your version manager, or set KACHE_REAL_CARGO to the real cargo \

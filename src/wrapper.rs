@@ -9356,24 +9356,25 @@ fn passthrough_with_event<R: Into<String>>(
         return Ok(exit_code);
     }
     let reason = reason.into();
-    let permit = (reason == "native runtime warmup").then(|| {
-        scheduler::begin_keyless_compile(
+    let run = || {
+        passthrough(
+            args,
+            config.fallback.as_deref(),
+            config.preserve_incremental,
+        )
+    };
+    let output = if reason == "native runtime warmup" {
+        scheduler::step::with_keyless_permit(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            Some(crate_name),
             args.invokes_linker(),
             config.test_lease.as_deref(),
-        )
-    });
-    let output = passthrough(
-        args,
-        config.fallback.as_deref(),
-        config.preserve_incremental,
-    )?;
-    if let Some(permit) = &permit {
-        permit.record_compile_rss(crate_name);
-    }
-    drop(permit);
+            run,
+        )?
+    } else {
+        run()?
+    };
     let elapsed = start.elapsed().as_millis() as u64;
     after_rustc_exit(output.exit_code, rustc_output_in(&reason), config, args);
     log_event(

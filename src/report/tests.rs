@@ -1368,7 +1368,7 @@ fn probe_events_split_out_of_passthroughs() {
 
     // The summary line labels probes distinctly so a clean build's probe
     // traffic doesn't read as a caching problem.
-    let summary = format_bypass_summary(&bypass);
+    let summary = format_bypass_summary(&bypass, 0);
     assert!(summary.contains("1 probe"), "got: {summary}");
     assert!(summary.contains("1 passthrough"), "got: {summary}");
 }
@@ -3716,16 +3716,126 @@ fn test_bypass_total_sums_passthroughs_probes_and_skipped() {
     assert_eq!(bypass_total(&BypassAnalysis::default()), 0);
 }
 
+/// A step kache only scheduled (`scheduled-only|…`) is no compile it failed
+/// to cache: it has its own count and stays out of the refusals.
+#[test]
+fn scheduled_only_steps_have_their_own_count() {
+    let passthrough = |name: &str, reason: &str| {
+        let mut event = test_event(name, EventResult::Passthrough, 40, 0, 0, "");
+        event.passthrough_reason = reason.to_string();
+        event
+    };
+    let scheduled = passthrough("example.com/x", "scheduled-only|Fake step");
+    let refusal = passthrough("a.c", "unsupported|x");
+    let probe = passthrough("rustc", "not-a-compile|y");
+    let events = vec![scheduled.clone(), refusal.clone(), probe];
+
+    let timeline = build_report_timeline(&events);
+    assert_eq!(timeline.scheduled_only_count, 1);
+    assert_eq!(timeline.passthrough_count, 1);
+    assert_eq!(timeline.probe_count, 1);
+    assert_eq!(
+        uncached_reason_words("scheduled-only|Fake step"),
+        "scheduled only: Fake step"
+    );
+
+    assert!(is_scheduled_only(&scheduled));
+    assert!(!is_scheduled_only(&refusal));
+    assert!(!ran_compiler_uncached(&scheduled));
+    assert!(ran_compiler_uncached(&refusal));
+    let bypass = build_bypass_analysis(&events, 10);
+    assert_eq!(bypass.uncached_compiles, 1);
+    assert_eq!(bypass.passthroughs, 1);
+    assert_eq!(bypass.probes, 1);
+    // The lists of what kache did not cache hold the refusal and the probe.
+    let reasons: Vec<&str> = bypass.reasons.iter().map(|r| r.reason.as_str()).collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(
+        !reasons.contains(&"scheduled-only|Fake step"),
+        "{reasons:?}"
+    );
+    let slowest: Vec<&str> = bypass
+        .slowest
+        .iter()
+        .map(|detail| detail.crate_name.as_str())
+        .collect();
+    assert_eq!(slowest.len(), 2, "{slowest:?}");
+    assert!(!slowest.contains(&"example.com/x"), "{slowest:?}");
+
+    assert_eq!(
+        format_bypass_summary(&bypass, timeline.scheduled_only_count),
+        "1 passthrough / 1 probe / 1 scheduled only"
+    );
+    assert_eq!(
+        format_bypass_summary(&BypassAnalysis::default(), 2),
+        "2 scheduled only"
+    );
+}
+
+#[test]
+fn the_schema_and_the_json_report_carry_the_scheduled_only_count() {
+    let schema: serde_json::Value = serde_json::from_str(REPORT_SCHEMA_JSON).unwrap();
+    let documented = &schema["properties"]["timeline"]["properties"]["scheduled_only_count"];
+    assert_eq!(documented["type"], "integer");
+    assert_eq!(documented["minimum"], 0);
+
+    let timeline = ReportTimeline {
+        scheduled_only_count: 3,
+        ..Default::default()
+    };
+    let mut json = serde_json::to_value(&timeline).unwrap();
+    assert_eq!(json["scheduled_only_count"], 3);
+    // A report written before the count existed still reads.
+    json.as_object_mut().unwrap().remove("scheduled_only_count");
+    let older: ReportTimeline = serde_json::from_value(json).unwrap();
+    assert_eq!(older.scheduled_only_count, 0);
+}
+
+#[test]
+fn every_summary_shows_steps_kache_only_scheduled() {
+    type Format = fn(&BuildReport) -> String;
+    let formats: [(Format, &str); 3] = [
+        (format_markdown, "| Passthroughs / skipped |"),
+        (format_github, "| **Passthroughs / skipped** |"),
+        (format_text, "Not cached"),
+    ];
+    for (format, row) in formats {
+        let blank = format(&blank_report());
+        assert!(!blank.contains(row), "{row}: {blank}");
+
+        let mut report = blank_report();
+        report.timeline.scheduled_only_count = 2;
+        let text = format(&report);
+        let line = text.lines().find(|line| line.contains(row));
+        assert!(
+            line.is_some_and(|line| line.contains("2 scheduled only")),
+            "{row}: {text}"
+        );
+
+        let mut report = blank_report();
+        report.summary.passthroughs = 1;
+        report.bypass.passthroughs = 1;
+        let text = format(&report);
+        let line = text.lines().find(|line| line.contains(row));
+        assert!(
+            line.is_some_and(|line| {
+                line.contains("1 passthrough") && !line.contains("scheduled only")
+            }),
+            "{row}: {text}"
+        );
+    }
+}
+
 #[test]
 fn test_format_bypass_summary_variants() {
-    assert_eq!(format_bypass_summary(&BypassAnalysis::default()), "none");
+    assert_eq!(format_bypass_summary(&BypassAnalysis::default(), 0), "none");
 
     // Singular vs plural, with fallback breakdown.
     let one = BypassAnalysis {
         passthroughs: 1,
         ..Default::default()
     };
-    assert_eq!(format_bypass_summary(&one), "1 passthrough");
+    assert_eq!(format_bypass_summary(&one, 0), "1 passthrough");
 
     let many = BypassAnalysis {
         passthroughs: 3,
@@ -3734,7 +3844,7 @@ fn test_format_bypass_summary_variants() {
         ..Default::default()
     };
     assert_eq!(
-        format_bypass_summary(&many),
+        format_bypass_summary(&many, 0),
         "3 passthroughs (2 via fallback) / 1 skipped"
     );
 }
@@ -5236,7 +5346,7 @@ fn an_edit_rebuild_counts_as_compiled_and_not_cached() {
     assert_eq!(bypass.uncached_compiles, 4);
     assert_eq!(bypass.uncached_compile_time_ms, 5_300);
     assert_eq!(
-        format_bypass_summary(&bypass),
+        format_bypass_summary(&bypass, 0),
         "2 edit rebuilds / 2 passthroughs (1 via fallback) / 2 skipped / 1 probe"
     );
 

@@ -13,6 +13,7 @@ Finds the path to record for a running binary so it survives an upgrade, and man
 - `farm::is_versioned_driver` recognizes a versioned C or C++ driver (`clang-19`, `g++-13`) by name, so a caller can link the ones on `PATH` without running them.
 - `farm::status` reports a farm as active, broken, not first on `PATH`, or not installed.
 - `Fs` is the read-only filesystem interface selection and status use, so each rule can be tested with fake paths.
+- `toolchain` holds the const rows of Kache's toolchain registry: the build drivers Kache stands in for, the step hooks build tools call, and the names of their variables. See the [toolchain overview](https://github.com/kunobi-ninja/kache/blob/main/src/toolchain/README.md).
 
 `install` is Unix only.
 

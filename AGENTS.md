@@ -43,3 +43,5 @@ Every PR targets `main`. Do not stack PRs on each other's branches. After one me
 Work in a git worktree. Do not mix unrelated dirty-tree WIP into the PR.
 
 People keep running `cargo`. There is no `kache build`. Caching is `kache init` / `RUSTC_WRAPPER`.
+
+A change to a language or build tool goes through the toolchain registry. Read `src/toolchain/README.md` first.

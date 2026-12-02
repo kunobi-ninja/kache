@@ -9,6 +9,7 @@
     "windows",
     "c-cpp",
     "cuda",
+    "go",
     "rustdoc",
     "blaze",
     "troubleshooting",

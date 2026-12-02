@@ -1,5 +1,7 @@
 //! Upgrade-safe paths to an installed binary ([`select`], [`detect`]) and the
-//! compiler-name shim farms that point at it ([`farm`]).
+//! compiler-name shim farms that point at it ([`farm`]). The lexical half of
+//! the toolchain registry ([`toolchain`]) names the build drivers kache stands
+//! in for and the step hooks build tools call.
 
 mod companion;
 pub mod farm;
@@ -7,6 +9,7 @@ pub use companion::{FrontendImage, engine_beside, engine_for, frontend_for};
 mod fs;
 mod program;
 mod select;
+pub mod toolchain;
 pub use program::resolve_program_on_path_with;
 
 #[cfg(unix)]

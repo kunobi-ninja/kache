@@ -40,6 +40,7 @@ These are for CI, scripts and integrations, and are not listed by `kache --help`
 | `save-manifest` | Publish build metadata for later prefetch |
 | `telemetry` | Write cache counters and this machine's shared-cache state as OTLP JSON for Kartero (`write`), or send build timeline records to the planner service (`push`) |
 | `test-runner` | Run a test binary as Cargo's target runner, paced by the scheduler |
+| `go-toolexec` | Run one Go toolchain step under the scheduler, as the program of go's `-toolexec` flag (experimental). See [Go builds and tests](/docs/getting-started/go) |
 | `report` | Same report as `kache stats --full`, kept for scripts |
 | `gc`, `purge`, `targets` | What `kache clean` does now (`targets` lists what `kache clean --dry-run` shows), kept for scripts |
 | `targets share` | Find target files that duplicate stored blobs; `--apply` replaces them with clones. See [Sharing target files](#sharing-target-files) |
@@ -177,7 +178,10 @@ kache init --check
 kache init --no-service
 kache init --no-shell
 kache init --yes
+kache init --with go
 ```
+
+`--with <name>` also links an experimental optional shim, such as `go`. See [Optional shims](#optional-shims).
 
 `--check` (also `--dry-run` or `-n`) lists the changes init would make, including the `build.rustdoc` edit, without writing. It ends with the `kache init` command and flags that apply them, or says there is nothing to change. With `--json`, each entry in `steps` says what init does to one component: `configure`, `update`, `keep`, or why it cannot (`unsupported`, `unavailable`, `manual`). `free_space_recovery` is `ask` when an interactive run would ask about removing idle targets. A `backup` step names each existing file init would copy before editing it. After a real run, `steps` says what was done: a declined step is `skip`, and one that did not succeed is `failed`. `--no-service` skips login-service installation. `--no-shell` leaves shell startup files alone: no shim directory on `PATH` (C/C++ compilers, `cargo` and `rustdoc`), no `build.rustdoc` edit and no test pacing. Cargo's native dependencies are still configured through `[env]`. When the service cannot be installed, such as on a Linux host without a systemd user session or a Windows account that Task Scheduler refuses, init reports why and starts the daemon directly.
 
@@ -212,6 +216,14 @@ Use paths that work in this project; rustup proxies are supported. `KACHE_REAL_R
 The farm is `~/.local/lib/kache/shims` unless a directory follows `--shims`, as in `kache init --shims /usr/lib/kache`. It also links each versioned C and C++ compiler on `PATH` (`clang-19`, `clang++-19`, `gcc-13`), matched by name without running it; `--canonical-only` leaves those out. The hidden `kache install-shims` does the same, for older scripts. `--from-path` also wraps every other compiler name on `PATH`, such as target-prefixed drivers. Put the directory before the real compilers in `PATH`. If the directory then holds only Kache links, Kache also writes a `.kache-shims` marker. When Kache looks for the real compiler, it skips everything in a marked directory. A directory that also holds other files, such as a real compiler, is left unmarked.
 
 The links point at a path that survives upgrades when one reaches the running binary: Homebrew's `opt` link, a Nix profile, mise's `latest` alias, or a `kache` on `PATH` outside version directories. Without `--force`, existing entries are kept, except in a directory Kache created, marked, or filled only with Kache links. There a rerun replaces Kache links whose target is missing or not executable, and moves Kache links into a version directory to the upgrade-safe path. Other links are kept. See [C and C++](/docs/getting-started/c-cpp#upgrades).
+
+### Optional shims
+
+An optional shim is a link that `kache init` does not make by default. It links only when the real tool is on `PATH`. Without `--with`, `kache init` in a terminal asks, with a default of no, and `kache init --shims`, `--yes` and piped input add no link. A rerun keeps the link while the real tool is on `PATH` and removes it once none is. Init and doctor check the tool behind the link. `--with <name>` links the shim without asking, can be repeated, and conflicts with `--no-shell`. It works with `--shims`, and `--canonical-only` does not turn it off. A name that is not an optional shim is rejected with the valid names, and a name whose tool is not on `PATH` links nothing and says so. Unix only.
+
+| Name | Status | What it schedules |
+| --- | --- | --- |
+| `go` | experimental | Go build steps and `go test`. See [Go builds and tests](/docs/getting-started/go) |
 
 ## `kache doctor`
 
@@ -649,6 +661,10 @@ runner = ["kache", "test-runner"]
 ```
 
 Cargo runs each test binary as `kache test-runner <binary> <args>`. A test binary waits for slots in the scheduler's pool, then runs with its arguments, stdin, exit code and signals unchanged. On macOS it also gets the `DYLD_*` variables Cargo passed, such as the `DYLD_FALLBACK_LIBRARY_PATH` that lets a binary linked against Rust dylibs (Bevy's `dynamic_linking`) find the standard library. macOS hides these variables from the signed `kache` binaries, so the runner reads them from the environment the process started with. Binaries without Cargo's hash suffix (`cargo run` targets, doctests), `--list` and `--bench` runs start at once, as does everything when the scheduler is off. Cargo is the caller, so the command is not listed in `kache --help`. See [Test runner](/docs/getting-started/configuration#test-runner).
+
+## `kache go-toolexec`
+
+Go runs every toolchain step through the program its `-toolexec` flag names, as `kache go-toolexec <tool> <args>`. Compile, assemble, vet and link steps wait for slots in the scheduler's pool, then run unchanged. Other tools and version queries run at once. Kache does not cache Go outputs, so Go's own cache decides what rebuilds. The command is experimental. Go is the caller, so it is not listed in `kache --help`. `--root=DIR` names the directory that event log entries use as their root. See [Go builds and tests](/docs/getting-started/go) for what waits, the Windows response-file limit and the event log.
 
 ## `kache completions`
 

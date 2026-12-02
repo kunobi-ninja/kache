@@ -10903,18 +10903,137 @@ fn doctor_lists_volume_stores_under_storage_and_only_live_daemon_labels() {
 #[test]
 fn init_preview_ends_with_the_flags_given_or_nothing_to_change() {
     assert_eq!(
-        preview_end(true, false, false, false),
+        preview_end(true, false, false, false, &[]),
         "Preview only. Run kache init to apply."
     );
     assert_eq!(
-        preview_end(true, true, true, true),
+        preview_end(true, true, true, true, &[]),
         "Preview only. Run kache init --no-service --no-shell --yes to apply."
     );
     assert_eq!(
-        preview_end(true, false, true, false),
+        preview_end(true, false, true, false, &[]),
         "Preview only. Run kache init --no-shell to apply."
     );
-    assert_eq!(preview_end(false, true, false, false), "Nothing to change.");
+    assert_eq!(
+        preview_end(true, false, false, false, &["otherc".to_string()]),
+        "Preview only. Run kache init --with otherc to apply."
+    );
+    assert_eq!(
+        preview_end(false, true, false, false, &["otherc".to_string()]),
+        "Nothing to change."
+    );
+}
+
+#[test]
+fn init_command_keeps_each_optional_shim_asked_for() {
+    assert_eq!(
+        init_command(false, false, true, &["otherc".to_string()]),
+        "kache init --yes --with otherc"
+    );
+    assert_eq!(
+        init_command(
+            true,
+            false,
+            false,
+            &["otherc".to_string(), "sparec".to_string()]
+        ),
+        "kache init --no-service --with otherc --with sparec"
+    );
+    assert_eq!(init_command(false, false, false, &[]), "kache init");
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_shims_name_a_driver_by_its_own_name() {
+    let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        stale_shims_detail(&names(&["gcc-13", "g++-13"]), "~/s"),
+        "no real compiler on PATH behind gcc-13, g++-13 in ~/s"
+    );
+    assert_eq!(
+        stale_shims_detail(&names(&["cargo"]), "~/s"),
+        "no real cargo on PATH behind cargo in ~/s"
+    );
+    assert_eq!(
+        stale_shims_detail(&names(&["gcc-13", "cargo"]), "~/s"),
+        "no real compiler on PATH behind gcc-13; no real cargo on PATH behind cargo in ~/s"
+    );
+    // Every optional driver is a registered one, so it gets its own name too.
+    for driver in kache_shims::toolchain::drivers().filter(|driver| driver.optional) {
+        let tool = driver.name;
+        assert_eq!(
+            stale_shims_detail(&names(&[tool]), "~/s"),
+            format!("no real {tool} on PATH behind {tool} in ~/s")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_ready_plan_gains_shim_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let farm = dir.path().join("farm");
+    install_shims_named(&farm, false, &[]).unwrap();
+    assert!(shim_dir_is_ready(&farm, &[]));
+    let ready = |extra: Vec<String>| CompilerPlan::Ready {
+        shell: crate::init_shell::Shell::Zsh,
+        shim_dir: farm.clone(),
+        edits: Vec::new(),
+        extra,
+        shims_ready: true,
+    };
+    let fields = |plan: CompilerPlan| match plan {
+        CompilerPlan::Ready {
+            extra, shims_ready, ..
+        } => (extra, shims_ready),
+        _ => panic!("not a ready plan"),
+    };
+    assert_eq!(ready(Vec::new()).shim_dir(), Some(farm.as_path()));
+    // A name the farm does not link yet makes the plan install again.
+    assert_eq!(
+        fields(ready(Vec::new()).with_shims(vec!["gcc-99".to_string()])),
+        (vec!["gcc-99".to_string()], false)
+    );
+    assert_eq!(
+        fields(ready(Vec::new()).with_shims(Vec::new())),
+        (Vec::new(), true)
+    );
+    assert_eq!(
+        fields(ready(vec!["gcc-99".to_string()]).with_shims(vec!["gcc-99".to_string()])).0,
+        vec!["gcc-99".to_string()]
+    );
+    let no_home = CompilerPlan::NoHome;
+    assert_eq!(no_home.shim_dir(), None);
+    assert!(matches!(
+        no_home.with_shims(vec!["gcc-99".to_string()]),
+        CompilerPlan::NoHome
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn shim_names_accept_a_registered_driver() {
+    // A driver the farm does not link by default is no compiler name.
+    for driver in kache_shims::toolchain::drivers() {
+        assert!(
+            shim_names(&[driver.name.to_string()])
+                .unwrap()
+                .contains(&driver.name.to_string()),
+            "{}",
+            driver.name
+        );
+    }
+    assert!(
+        shim_names(&["gcc-99".to_string()])
+            .unwrap()
+            .contains(&"gcc-99".to_string())
+    );
+    assert_eq!(
+        shim_names(&["not-a-compiler".to_string()])
+            .unwrap_err()
+            .to_string(),
+        "`not-a-compiler` is not a compiler name kache can wrap"
+    );
 }
 
 #[test]

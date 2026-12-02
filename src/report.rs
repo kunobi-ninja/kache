@@ -67,6 +67,10 @@ pub struct GcStatsPersisted {
 
 pub(crate) const GC_STATS_FILE: &str = "gc_stats.json";
 
+/// The kind of a pass-through reason for a step kache only scheduled: the
+/// step waited for a slot and ran as it was. Kache never meant to cache it.
+pub(crate) const SCHEDULED_ONLY: &str = "scheduled-only";
+
 /// Read `cache_dir/gc_stats.json`, or `None` when it is absent. A file that
 /// does not parse also reads as `None`, with a warning, so a damaged record
 /// does not pass silently.
@@ -489,6 +493,10 @@ pub struct ReportTimeline {
     /// [`ReportSummary::probes`]).
     #[serde(default)]
     pub probe_count: usize,
+    /// Steps kache only scheduled, split out of `passthrough_count` (see
+    /// [`SCHEDULED_ONLY`]).
+    #[serde(default)]
+    pub scheduled_only_count: usize,
     pub skipped_count: usize,
     pub error_count: usize,
 }
@@ -1679,6 +1687,7 @@ fn build_report_timeline(events: &[BuildEvent]) -> ReportTimeline {
     let mut compiled_count = 0;
     let mut passthrough_count = 0;
     let mut probe_count = 0;
+    let mut scheduled_only_count = 0;
     let mut skipped_count = 0;
     let mut error_count = 0;
 
@@ -1701,6 +1710,10 @@ fn build_report_timeline(events: &[BuildEvent]) -> ReportTimeline {
             // counted on its own so `passthrough_count` means refusals.
             EventResult::Passthrough if is_probe_passthrough(event) => {
                 probe_count += 1;
+            }
+            // A step kache only scheduled is no refusal either.
+            EventResult::Passthrough if is_scheduled_only(event) => {
+                scheduled_only_count += 1;
             }
             EventResult::Passthrough => {
                 passthrough_count += 1;
@@ -1729,6 +1742,7 @@ fn build_report_timeline(events: &[BuildEvent]) -> ReportTimeline {
         compiled_count,
         passthrough_count,
         probe_count,
+        scheduled_only_count,
         skipped_count,
         error_count,
     }
@@ -2017,6 +2031,8 @@ pub(crate) fn build_bypass_analysis(events: &[BuildEvent], top: usize) -> Bypass
                 EventResult::Passthrough | EventResult::Skipped
             )
         })
+        // A step kache only scheduled is none of the compiles listed here.
+        .filter(|event| !is_scheduled_only(event))
         .map(to_bypass_detail)
         .collect();
 
@@ -2127,13 +2143,15 @@ fn uncached_compile_totals(events: &[BuildEvent]) -> BypassAnalysis {
 }
 
 /// A compile kache ran and did not store: a passthrough it ran directly, or
-/// a compile whose store it declined. A probe compiles nothing, and a
-/// fallback wrapper may have served its own hit without compiling.
+/// a compile whose store it declined. A probe compiles nothing, a step kache
+/// only scheduled was never its to store, and a fallback wrapper may have
+/// served its own hit without compiling.
 pub(crate) fn ran_compiler_uncached(event: &BuildEvent) -> bool {
     match event.result {
         EventResult::Passthrough => {
             !event.fallback
                 && !is_probe_passthrough(event)
+                && !is_scheduled_only(event)
                 && !event.passthrough_reason.starts_with("blaze-command|")
         }
         EventResult::Skipped => !event.skip_reason.is_empty(),
@@ -2204,6 +2222,7 @@ pub(crate) fn uncached_reason_words(reason: &str) -> String {
 fn kind_words(kind: &str) -> String {
     match kind {
         "not-a-compile" => "not a compile".to_string(),
+        SCHEDULED_ONLY => "scheduled only".to_string(),
         other => other.to_string(),
     }
 }
@@ -2474,6 +2493,12 @@ fn passthrough_category(reason: &str) -> &str {
 pub(crate) fn is_probe_passthrough(e: &BuildEvent) -> bool {
     matches!(e.result, EventResult::Passthrough)
         && passthrough_category(&e.passthrough_reason) == "not-a-compile"
+}
+
+/// Whether an event is a step kache only scheduled (see [`SCHEDULED_ONLY`]).
+/// Only a passthrough event carries a pass-through reason.
+pub(crate) fn is_scheduled_only(event: &BuildEvent) -> bool {
+    passthrough_category(&event.passthrough_reason) == SCHEDULED_ONLY
 }
 
 fn build_network_analysis(transfers: &[TransferEvent], top: usize) -> NetworkAnalysis {
@@ -3032,7 +3057,7 @@ fn format_seed_summary(seeds: &SeedSummary) -> Option<(String, String)> {
     Some((format!("{} of {looked}", seeds.imported), note))
 }
 
-fn format_bypass_summary(bypass: &BypassAnalysis) -> String {
+fn format_bypass_summary(bypass: &BypassAnalysis, scheduled_only: usize) -> String {
     let mut parts = Vec::new();
     if bypass.edit_rebuilds > 0 {
         parts.push(format!(
@@ -3063,6 +3088,10 @@ fn format_bypass_summary(bypass: &BypassAnalysis) -> String {
         // Probes are not refusals — label them so a clean build's probe
         // traffic doesn't read as a caching problem.
         parts.push(format!("{} probe{}", bypass.probes, plural(bypass.probes)));
+    }
+    if scheduled_only > 0 {
+        // Nor are steps kache only scheduled.
+        parts.push(format!("{scheduled_only} scheduled only"));
     }
     if parts.is_empty() {
         "none".to_string()
@@ -3671,10 +3700,14 @@ pub fn format_markdown(report: &BuildReport) -> String {
     if s.errors > 0 {
         lines.push(format!("| Errors | {} |", s.errors));
     }
-    if s.passthroughs > 0 || s.skipped > 0 || s.probes > 0 {
+    if s.passthroughs > 0
+        || s.skipped > 0
+        || s.probes > 0
+        || report.timeline.scheduled_only_count > 0
+    {
         lines.push(format!(
             "| Passthroughs / skipped | {} |",
-            format_bypass_summary(&report.bypass)
+            format_bypass_summary(&report.bypass, report.timeline.scheduled_only_count)
         ));
     }
     if let Some((count, note)) = format_seed_summary(&report.bypass.seeds) {
@@ -4041,10 +4074,14 @@ pub fn format_github(report: &BuildReport) -> String {
     if s.errors > 0 {
         lines.push(format!("| **Errors** | {} |", s.errors));
     }
-    if s.passthroughs > 0 || s.skipped > 0 || s.probes > 0 {
+    if s.passthroughs > 0
+        || s.skipped > 0
+        || s.probes > 0
+        || report.timeline.scheduled_only_count > 0
+    {
         lines.push(format!(
             "| **Passthroughs / skipped** | {} |",
-            format_bypass_summary(&report.bypass)
+            format_bypass_summary(&report.bypass, report.timeline.scheduled_only_count)
         ));
     }
 
@@ -4111,7 +4148,7 @@ pub fn format_github(report: &BuildReport) -> String {
         lines.push("<details>".to_string());
         lines.push(format!(
             "<summary><strong>Passthroughs & skips</strong> — {}</summary>",
-            format_bypass_summary(&report.bypass)
+            format_bypass_summary(&report.bypass, report.timeline.scheduled_only_count)
         ));
         lines.push(String::new());
         push_bypass_tables(&mut lines, &report.bypass);
@@ -4559,10 +4596,14 @@ pub fn format_text(report: &BuildReport) -> String {
     if s.errors > 0 {
         summary.push(("Errors", term::count(s.errors as u64), String::new()));
     }
-    if s.passthroughs > 0 || s.skipped > 0 || s.probes > 0 {
+    if s.passthroughs > 0
+        || s.skipped > 0
+        || s.probes > 0
+        || report.timeline.scheduled_only_count > 0
+    {
         summary.push((
             "Not cached",
-            format_bypass_summary(&report.bypass),
+            format_bypass_summary(&report.bypass, report.timeline.scheduled_only_count),
             String::new(),
         ));
     }

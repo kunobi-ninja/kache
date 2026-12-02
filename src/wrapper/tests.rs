@@ -14922,3 +14922,65 @@ fn only_a_registry_package_names_its_version_for_eviction() {
     );
     assert_eq!(registry_package(&unnamed), None);
 }
+
+/// Pass a call of a `rustc` stub that exits with `code` through for `reason`,
+/// with the scheduler on. Returns the exit code and the configuration.
+#[cfg(unix)]
+fn passthrough_of_a_stub(dir: &Path, name: &str, code: i32, reason: &str) -> (i32, Config) {
+    let compiler = dir.join("rustc");
+    kache_fs::testutil::write_executable(&compiler, format!("#!/bin/sh\nexit {code}\n"));
+    let invocation = crate::invocation::InvocationEnv::from_parts(
+        std::iter::empty::<(&str, OsString)>(),
+        Some(dir.to_path_buf()),
+        None,
+        dir.to_path_buf(),
+    );
+    let args = RustcArgs::parse_for(
+        &[
+            compiler.display().to_string(),
+            "--crate-name".into(),
+            name.into(),
+            "input.rs".into(),
+        ],
+        &invocation,
+    )
+    .unwrap();
+    let mut config = test_config(dir.join("cache"));
+    config.scheduler = true;
+    let status = passthrough_with_event(
+        &config,
+        &args,
+        name,
+        "root",
+        std::time::Instant::now(),
+        reason,
+        KeyEventRecord::default(),
+    )
+    .unwrap();
+    (status, config)
+}
+
+#[cfg(unix)]
+#[test]
+fn other_passthrough_reasons_take_no_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, config) = passthrough_of_a_stub(dir.path(), "other", 37, "store lookup failed: x");
+    assert_eq!(status, 37);
+    assert!(!config.cache_dir.join("scheduler").exists());
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events[0].passthrough_reason, "store lookup failed: x");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_warmup_passthrough_records_rss_and_releases_its_permit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (status, config) = passthrough_of_a_stub(dir.path(), "warmup", 0, "native runtime warmup");
+    assert_eq!(status, 0);
+    // The permit recorded the compiler's peak RSS under the crate name and
+    // was released before the event.
+    let weight = blake3::hash(b"warmup").to_hex().to_string();
+    let weights = config.cache_dir.join("scheduler").join("weights");
+    assert!(weights.join(weight).is_file());
+    assert_eq!(scheduler::permits_in_use(&config.cache_dir), Some(0));
+}

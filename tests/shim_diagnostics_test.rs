@@ -67,44 +67,81 @@ fn init_detects_projected_fallback_loops_and_real_overrides_repair_both_tools() 
     ] {
         assert!(error.contains(expected), "missing {expected}: {error}");
     }
+    assert!(
+        error
+            .lines()
+            .any(|line| line == "error: Rust shim setup needs attention:"),
+        "{error}"
+    );
+    for (label, tool, var) in [
+        ("Cargo shim chain", "cargo", "KACHE_REAL_CARGO"),
+        ("rustdoc shim chain", "rustdoc", "KACHE_REAL_RUSTDOC"),
+    ] {
+        let line = format!(
+            "{label}: {}: the selected program forwards back to a Kache shim. Activate Rust in your version manager, or set {var} to the real {tool} executable (a rustup proxy is supported). Then rerun kache doctor.",
+            manager.join(tool).display()
+        );
+        assert!(error.contains(&line), "missing {line}: {error}");
+    }
     // The interactive shell can put the manager before Kache. Doctor must
     // still discover and diagnose the Kache farm later in that PATH.
-    let mut doctor = common::hermetic_command(
-        env!("CARGO_BIN_EXE_kache"),
-        &root.join("cache"),
-        Some(&root.join("config.toml")),
-    );
-    doctor
-        .current_dir(&root)
-        .env("HOME", &root)
-        .env("CARGO_HOME", root.join(".cargo"))
-        .env("PATH", std::env::join_paths([&manager, &farm]).unwrap())
-        .env("KACHE_TEST_FARM", &farm)
-        .env_remove("KACHE_REAL_CARGO")
-        .env_remove("KACHE_REAL_RUSTDOC")
-        .env_remove("KACHE_TEST_REAL_TOOLS")
-        .env_remove("KACHE_BLAZE_REAL_CARGO")
-        .args(["--json", "doctor"]);
-    let output = assert_cmd::Command::from_std(doctor)
-        .timeout(Duration::from_secs(30))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    for label in ["Cargo shim chain", "rustdoc shim chain"] {
-        let check = report["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|check| check["label"] == label)
+    let doctor = |overrides: &[(&str, std::path::PathBuf)]| {
+        let mut doctor = common::hermetic_command(
+            env!("CARGO_BIN_EXE_kache"),
+            &root.join("cache"),
+            Some(&root.join("config.toml")),
+        );
+        doctor
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("CARGO_HOME", root.join(".cargo"))
+            .env("PATH", std::env::join_paths([&manager, &farm]).unwrap())
+            .env("KACHE_TEST_FARM", &farm)
+            .env_remove("KACHE_REAL_CARGO")
+            .env_remove("KACHE_REAL_RUSTDOC")
+            .env_remove("KACHE_TEST_REAL_TOOLS")
+            .env_remove("KACHE_BLAZE_REAL_CARGO")
+            .args(["--json", "doctor"]);
+        for (var, value) in overrides {
+            doctor.env(var, value);
+        }
+        let output = assert_cmd::Command::from_std(doctor)
+            .timeout(Duration::from_secs(30))
+            .output()
             .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        ["Cargo shim chain", "rustdoc shim chain"].map(|label| {
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["label"] == label)
+                .unwrap()
+                .clone()
+        })
+    };
+    for check in doctor(&[]) {
         assert_eq!(check["pass"], false, "{check}");
         assert!(
             check["detail"].as_str().unwrap().contains("forwards back"),
+            "{check}"
+        );
+    }
+    // A real override repairs both rows, and the row names the program run.
+    let repaired = doctor(&[
+        ("KACHE_REAL_CARGO", real.join("cargo")),
+        ("KACHE_REAL_RUSTDOC", real.join("rustdoc")),
+    ]);
+    for (check, tool) in repaired.iter().zip(["cargo", "rustdoc"]) {
+        assert_eq!(check["pass"], true, "{check}");
+        assert_eq!(
+            check["detail"],
+            format!("{} --version succeeded", real.join(tool).display()),
             "{check}"
         );
     }

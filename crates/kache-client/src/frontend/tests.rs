@@ -4,7 +4,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 const FIXTURE: &str = "frontend::boundary_tests::frontend_process_fixture";
@@ -69,9 +70,17 @@ fn frontend_images_fixture() {
     )
     .unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let stubs = std::env::var_os("KACHE_FRONTEND_STUBS").unwrap_or_default();
+    for stub in std::env::split_paths(&stubs).filter(|stub| stub != Path::new("")) {
+        let stub = directory.join(stub);
+        std::fs::write(&stub, "#!/bin/sh\nexit 23\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 }
 
-fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> i32 {
+/// A directory that holds the frontend as `kache`, a fake engine that exits
+/// 29 beside it, and a tool that exits 23 at each of `stubs`.
+fn images(stubs: &[&Path]) -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let directory = root.path().canonicalize().unwrap();
     // Another test's fork must never inherit a writable frontend or engine FD.
@@ -79,9 +88,82 @@ fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> 
         .args(["--exact", IMAGES, "--ignored", "--nocapture"])
         .env_clear()
         .env("KACHE_FRONTEND_IMAGES", &directory)
+        .env("KACHE_FRONTEND_STUBS", std::env::join_paths(stubs).unwrap())
         .output()
         .unwrap();
     assert!(prepared.status.success(), "{prepared:?}");
+    (root, directory)
+}
+
+fn wait(child: Child) -> ExitStatus {
+    let mut child = ChildGuard {
+        child,
+        finished: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            child.finished = true;
+            return status;
+        }
+        assert!(Instant::now() < deadline, "frontend did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Run the frontend in `directory` as `kache <command> <tool>`, followed by
+/// the fixture's own arguments: libtest reads them, the tool ignores them.
+/// Returns the exit code and whether the engine was started.
+fn run_step(directory: &Path, command: &str, tool: &Path) -> (i32, bool) {
+    let forwarded = directory.join("forwarded");
+    let _ = std::fs::remove_file(&forwarded);
+    let config = directory.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let mut frontend = Command::new(directory.join("kache"));
+    frontend
+        .arg0("kache")
+        .arg(command)
+        .arg(tool)
+        .args(["--exact", FIXTURE, "--ignored", "--nocapture"])
+        .env_clear()
+        .env("PATH", env!("PATH"))
+        .env("HOME", directory)
+        .env("TMPDIR", directory)
+        .env("KACHE_CONFIG", &config)
+        .env("KACHE_HOST_CONFIG", "")
+        .env("KACHE_CACHE_DIR", directory.join("cache"))
+        .env("KACHE_RUNTIME_DIR", directory.join("runtime"))
+        .env("FORWARDED_FILE", &forwarded)
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = wait(frontend.spawn().unwrap());
+    let code = status.code().expect("frontend was terminated by a signal");
+    (code, forwarded.exists())
+}
+
+#[test]
+fn a_direct_step_runs_in_the_client() {
+    let hooks: Vec<_> = kache_shims::toolchain::toolchains()
+        .iter()
+        .flat_map(|toolchain| toolchain.step_hooks)
+        .collect();
+    assert!(!hooks.is_empty(), "no step hook is registered");
+    let (_root, directory) = images(&[Path::new("stub")]);
+    let stub = directory.join("stub");
+    for hook in hooks {
+        let command = hook.command;
+        assert_eq!(
+            run_step(&directory, command, &stub),
+            (23, false),
+            "{command}: a tool the hook leaves alone runs without the engine"
+        );
+    }
+}
+
+fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> i32 {
+    let (_root, directory) = images(&[]);
     let frontend = directory.join("kache");
     let config = directory.join("config.toml");
     std::fs::write(&config, "").unwrap();

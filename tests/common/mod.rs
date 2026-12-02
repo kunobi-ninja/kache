@@ -18,10 +18,108 @@
 //! each doing their own (cargo's build-dir lock serializes them).
 
 use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+pub mod go;
+pub mod process;
+pub mod scheduler;
+
+/// What the generic step suite needs to know about one toolchain's step hook.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub struct StepFixture {
+    pub command: &'static str,
+    pub id: &'static str,
+    /// A kind of step that waits for a slot.
+    pub kind: &'static str,
+    /// The kind of step that runs the linker.
+    pub link_kind: &'static str,
+    /// Write a fake tool under `root` that the hook paces as `kind`. The body
+    /// is `script`.
+    pub paced_tool: fn(root: &Path, kind: &str, script: &str) -> PathBuf,
+    /// Arguments with which a paced tool is run as it is.
+    pub direct_args: &'static [&'static str],
+    /// The variable that names the unit a step builds.
+    pub unit_env: &'static str,
+}
+
+/// One fixture for each registered step hook.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn step_fixtures() -> Vec<StepFixture> {
+    vec![go::step_fixture()]
+}
+
+/// What the suite of optional driver shims needs to know about one of them.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub struct OptionalShimFixture {
+    pub name: &'static str,
+    /// Write a fake real tool of that name into a directory. It answers the
+    /// shim's probe.
+    pub fake_tool: fn(dir: &Path) -> PathBuf,
+    /// The title of the shim's offer in `kache init`.
+    pub offer_title: &'static str,
+    /// The label of the shim's row in `kache doctor`.
+    pub doctor_label: &'static str,
+}
+
+/// One fixture for each optional driver shim.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn optional_shim_fixtures() -> Vec<OptionalShimFixture> {
+    vec![go::shim_fixture()]
+}
+
+/// `kache` in a home of its own, with `path` as its PATH.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn init_command(root: &Path, path: &OsStr) -> Command {
+    init_command_as(Path::new(env!("CARGO_BIN_EXE_kache")), root, path)
+}
+
+/// [`init_command`], run through `program`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn init_command_as(program: &Path, root: &Path, path: &OsStr) -> Command {
+    let cache = root.join("cache");
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut command = hermetic_command(program, &cache, Some(&cache.join("missing-kache.toml")));
+    strip_ambient_kache_env(&mut command);
+    command
+        .current_dir(root)
+        .env("PATH", path)
+        .env("HOME", &home)
+        .env("CARGO_HOME", home.join(".cargo"))
+        .env("SHELL", "/bin/bash")
+        .env_remove("ZDOTDIR")
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("KACHE_LOG", "off");
+    for driver in kache_shims::toolchain::drivers() {
+        command.env_remove(driver.real_env);
+    }
+    command
+}
+
+/// The inherited PATH with `first` in front, so the other tools answer init's
+/// checks. With `without_tool`, every directory that holds a tool of that name
+/// is dropped.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn init_path(first: Option<&Path>, without_tool: Option<&str>) -> OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let rest = std::env::split_paths(&inherited)
+        .filter(|dir| without_tool.is_none_or(|tool| !dir.join(tool).exists()));
+    std::env::join_paths(first.map(Path::to_path_buf).into_iter().chain(rest)).unwrap()
+}
 
 /// `<target>/kache-test-bootstrap`, shared by all test binaries in the same
 /// build directory. Cargo 1.100 puts test binaries under `build/<pkg>/<hash>/out`.
@@ -257,8 +355,6 @@ pub fn hermetic_command(
         .env_remove("KACHE_SOCKET_PATH")
         .env_remove("KACHE_EVENT_ROOT")
         .env_remove("KACHE_ACTIVE")
-        // Left behind when the suite itself runs through kache's Cargo shim.
-        .env_remove("KACHE_CARGO_SHIM_DEPTH")
         .env_remove("KACHE_CARGO_COMMAND")
         .env_remove("KACHE_UNSTABLE")
         .env_remove("KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME")
@@ -279,11 +375,37 @@ pub fn hermetic_command(
         // unit with an OUT_DIR.
         .env_remove("OUT_DIR")
         .env("KACHE_HOST_CONFIG", "");
+    // Left behind when the suite itself runs through one of kache's driver
+    // shims.
+    for driver in kache_shims::toolchain::drivers() {
+        command.env_remove(driver.depth_env);
+    }
     match config {
         Some(path) => command.env("KACHE_CONFIG", path),
         None => command.env_remove("KACHE_CONFIG"),
     };
     command
+}
+
+/// Clear what the suite's own harness leaves on a child kache. The suite
+/// runs under Cargo or nextest, on machines where `kache init` may have
+/// exported a target runner. A child kache that inherits a lease, a scheduler
+/// switch, a nextest variable or that runner does not behave as the test
+/// expects, whatever toolchain the test is about.
+#[allow(dead_code)]
+pub fn strip_ambient_kache_env(command: &mut Command) {
+    command
+        .env_remove("KACHE_TEST_LEASE")
+        .env_remove("KACHE_SCHEDULER")
+        .env_remove("KACHE_DISABLED");
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        // `kache init` may have exported a runner for this machine.
+        let runner = text.starts_with("CARGO_TARGET_") && text.ends_with("_RUNNER");
+        if text.starts_with("NEXTEST") || runner {
+            command.env_remove(name);
+        }
+    }
 }
 
 /// A scratch directory on the *repository's* filesystem, for tests whose

@@ -138,6 +138,7 @@
         "compiled_count": { "type": "integer", "minimum": 0 },
         "passthrough_count": { "type": "integer", "minimum": 0 },
         "probe_count": { "type": "integer", "minimum": 0 },
+        "scheduled_only_count": { "type": "integer", "minimum": 0 },
         "skipped_count": { "type": "integer", "minimum": 0 },
         "error_count": { "type": "integer", "minimum": 0 }
       }

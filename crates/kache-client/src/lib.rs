@@ -20,6 +20,7 @@ mod dyld_env;
 pub use dyld_env::restore_dyld_env;
 mod frontend;
 pub use frontend::{run, run_with_binary_name};
+pub mod replace;
 
 /// Internal argv envelope passed from the frontend to its companion engine.
 pub const FORWARDED_ARGV_FLAG: &str = "--kache-forwarded-argv-v1";

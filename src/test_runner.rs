@@ -349,12 +349,12 @@ fn run_scheduled(
     key: &str,
     want: TestWant,
 ) -> i32 {
-    let lease = scheduler::acquire_test_lease(
-        cache_dir,
-        scheduler::default_pool_size(),
+    let ask = scheduler::LeaseAsk {
         want,
-        wait_budget(env),
-    );
+        wait: wait_budget(env),
+        label: LABEL,
+    };
+    let lease = scheduler::acquire_test_lease(cache_dir, scheduler::default_pool_size(), ask);
     let mut command = test_command(args, marker);
     if let Some(lease) = &lease {
         command.envs(lease_env(want, lease.marker_path(), lease.held()));
@@ -688,6 +688,11 @@ mod tests {
             ..env()
         };
         assert_eq!(want(&other_mode), TestWant::Elastic(1));
+    }
+
+    #[test]
+    fn the_runner_label_is_pinned() {
+        assert_eq!(LABEL, "kache test-runner: ");
     }
 
     #[test]

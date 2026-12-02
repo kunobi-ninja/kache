@@ -56,13 +56,14 @@ package() {
   install -Dm0644 kache.elvish "$pkgdir/usr/share/elvish/lib/kache.elv"
 
   # Compiler-name farm (ccache's /usr/lib/ccache). Keep in sync with
-  # compiler::shim::SHIM_NAMES.
+  # kache_shims::farm::SHIM_NAMES (scripts/test-aur-install.py
+  # checks).
   install -d "$pkgdir/usr/lib/kache"
-  for name in cc c++ gcc g++ clang clang++ cargo; do
+  for name in cc c++ gcc g++ clang clang++ cargo rustdoc; do
     ln -s /usr/bin/kache "$pkgdir/usr/lib/kache/$name"
   done
   # Marks the farm so another kache on PATH skips it (see
-  # compiler::shim::SHIM_DIR_MARKER).
+  # kache_shims::farm::MARKER).
   install -Dm0644 /dev/null "$pkgdir/usr/lib/kache/.kache-shims"
 
   install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

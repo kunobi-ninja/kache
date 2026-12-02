@@ -112,12 +112,14 @@ rustPlatform.buildRustPackage {
   env.RUSTC_WRAPPER = "";
 
   postInstall = lib.optionalString stdenv.hostPlatform.isUnix ''
+    # Links kache_shims::farm::SHIM_NAMES; scripts/test-aur-install.py
+    # checks the list.
     mkdir -p $out/lib/kache
     for name in cc c++ gcc g++ clang clang++ cargo rustdoc; do
       ln -s $out/bin/kache $out/lib/kache/$name
     done
     # Marks the farm so another kache on PATH skips it (see
-    # compiler::shim::SHIM_DIR_MARKER).
+    # kache_shims::farm::MARKER).
     touch $out/lib/kache/.kache-shims
     ln -s lib/kache $out/shims
   '';

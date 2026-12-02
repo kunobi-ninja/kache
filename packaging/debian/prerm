@@ -1,12 +1,14 @@
 #!/bin/sh
 set -e
 
-# Remove only the canonical farm. Extra names a local admin added with
-# `kache init --shims /usr/lib/kache` are left in place.
+# Remove only the canonical farm: kache_shims::farm::SHIM_NAMES, which
+# postinst links (scripts/test-aur-install.py checks the names).
+# Extra names a local admin added with `kache init --shims /usr/lib/kache`
+# are left in place.
 case "$1" in
 remove|deconfigure)
   if [ -d /usr/lib/kache ]; then
-    for name in cc c++ gcc g++ clang clang++ cargo; do
+    for name in cc c++ gcc g++ clang clang++ cargo rustdoc; do
       path="/usr/lib/kache/$name"
       if [ -L "$path" ]; then
         rm -f "$path"

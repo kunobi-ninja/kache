@@ -9,17 +9,20 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-// Only the env plumbing is shared; this file drives the Cargo-built binary,
-// so the bootstrap helpers in `common` stay unused here.
+// Only the env plumbing and the process and scheduler helpers are shared;
+// this file drives the Cargo-built binary, so the bootstrap helpers in
+// `common` stay unused here.
 #[allow(dead_code)]
 mod common;
 use common::hermetic_command;
+use common::process::{finish, kill_group, wait_for_file};
+use common::scheduler::{lock_slots, pool};
 
 fn kache_binary() -> &'static str {
     env!("CARGO_BIN_EXE_kache")
@@ -137,19 +140,9 @@ impl Fixture {
             .env("PROBE_MODE", mode)
             .env("PROBE_DIR", self.path())
             .env("KACHE_BIN", kache_binary())
-            .env_remove("KACHE_TEST_LEASE")
             .env_remove("RUST_TEST_THREADS")
-            .env_remove("KACHE_SCHEDULER")
-            .env_remove("KACHE_DISABLED")
             .process_group(0);
-        for (name, _) in std::env::vars_os() {
-            let text = name.to_string_lossy();
-            // `kache init` may have exported a runner for this machine.
-            let runner = text.starts_with("CARGO_TARGET_") && text.ends_with("_RUNNER");
-            if text.starts_with("NEXTEST") || runner {
-                command.env_remove(name);
-            }
-        }
+        common::strip_ambient_kache_env(&mut command);
         command
     }
 
@@ -162,48 +155,6 @@ impl Fixture {
     }
 }
 
-/// Wait for `child`, killing its whole process group at `timeout`.
-fn finish(mut child: Child, timeout: Duration) -> Output {
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            kill_group(&child);
-            let _ = child.wait();
-            let output = collect(child, ExitStatus::from_raw(0));
-            panic!(
-                "test runner still running after {timeout:?}\nstderr:\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    collect(child, status)
-}
-
-fn collect(mut child: Child, status: ExitStatus) -> Output {
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_end(&mut stdout).unwrap();
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_end(&mut stderr).unwrap();
-    }
-    Output {
-        status,
-        stdout,
-        stderr,
-    }
-}
-
-fn kill_group(child: &Child) {
-    // SAFETY: signals the process group the runner leads.
-    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-}
-
 fn run(mut command: Command) -> Output {
     let child = command
         .stdin(Stdio::null())
@@ -212,22 +163,6 @@ fn run(mut command: Command) -> Output {
         .spawn()
         .expect("spawn kache test-runner");
     finish(child, Duration::from_secs(60))
-}
-
-fn wait_for_file(path: &Path, child: &mut Child) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !path.exists() {
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the runner exited before {} appeared",
-            path.display()
-        );
-        if Instant::now() >= deadline {
-            kill_group(child);
-            panic!("{} never appeared", path.display());
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 /// Wait until the runner ignores SIGINT and SIGQUIT and catches SIGTERM and
@@ -273,29 +208,6 @@ fn wait_for_handlers(child: &mut Child) {
         let _ = child;
         std::thread::sleep(Duration::from_millis(500));
     }
-}
-
-/// The permit pool size kache uses on this machine.
-fn pool() -> u32 {
-    std::thread::available_parallelism().map_or(1, |n| n.get() as u32)
-}
-
-/// Lock every permit slot file in `range` that is free, as a compile would.
-fn lock_slots(cache: &Path, range: std::ops::Range<u32>) -> Vec<fs::File> {
-    let permits = cache.join("scheduler/permits");
-    fs::create_dir_all(&permits).unwrap();
-    range
-        .filter_map(|index| {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(permits.join(index.to_string()))
-                .unwrap();
-            file.try_lock().ok().map(|()| file)
-        })
-        .collect()
 }
 
 #[test]

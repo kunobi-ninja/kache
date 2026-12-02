@@ -23,6 +23,37 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+pub mod go;
+pub mod process;
+pub mod scheduler;
+
+/// What the generic step suite needs to know about one toolchain's step hook.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub struct StepFixture {
+    pub command: &'static str,
+    pub id: &'static str,
+    /// A kind of step that waits for a slot.
+    pub kind: &'static str,
+    /// The kind of step that runs the linker.
+    pub link_kind: &'static str,
+    /// Write a fake tool under `root` that the hook paces as `kind`. The body
+    /// is `script`.
+    pub paced_tool: fn(root: &Path, kind: &str, script: &str) -> PathBuf,
+    /// Arguments with which a paced tool is run as it is.
+    pub direct_args: &'static [&'static str],
+    /// The variable that names the unit a step builds.
+    pub unit_env: &'static str,
+}
+
+/// One fixture for each registered step hook.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn step_fixtures() -> Vec<StepFixture> {
+    vec![go::step_fixture()]
+}
+
 /// `<target>/kache-test-bootstrap`, shared by all test binaries in the same
 /// build directory. Cargo 1.100 puts test binaries under `build/<pkg>/<hash>/out`.
 fn bootstrap_target_dir() -> PathBuf {
@@ -287,6 +318,27 @@ pub fn hermetic_command(
         None => command.env_remove("KACHE_CONFIG"),
     };
     command
+}
+
+/// Clear what the suite's own harness leaves on a child kache. The suite
+/// runs under Cargo or nextest, on machines where `kache init` may have
+/// exported a target runner. A child kache that inherits a lease, a scheduler
+/// switch, a nextest variable or that runner does not behave as the test
+/// expects, whatever toolchain the test is about.
+#[allow(dead_code)]
+pub fn strip_ambient_kache_env(command: &mut Command) {
+    command
+        .env_remove("KACHE_TEST_LEASE")
+        .env_remove("KACHE_SCHEDULER")
+        .env_remove("KACHE_DISABLED");
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        // `kache init` may have exported a runner for this machine.
+        let runner = text.starts_with("CARGO_TARGET_") && text.ends_with("_RUNNER");
+        if text.starts_with("NEXTEST") || runner {
+            command.env_remove(name);
+        }
+    }
 }
 
 /// A scratch directory on the *repository's* filesystem, for tests whose

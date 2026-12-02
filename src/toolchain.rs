@@ -678,13 +678,14 @@ mod tests {
         "crates/kache-shims/src/toolchain/registry.rs",
     ];
     /// Generic files outside the kit directories. They name no toolchain.
-    const GENERIC: [&str; 6] = [
+    const GENERIC: [&str; 7] = [
         "src/toolchain.rs",
         "crates/kache-shims/src/toolchain.rs",
         "src/process.rs",
         "src/scheduler/step.rs",
         "crates/kache-client/src/replace.rs",
         "crates/kache-client/src/frontend.rs",
+        "tests/paced_step_test.rs",
     ];
     /// Every file below these is a kit file, except the list file and a
     /// registered toolchain's own file or directory.

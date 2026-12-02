@@ -1,0 +1,35 @@
+name: Rustdoc packaging adoption preflight
+
+on:
+  push:
+    branches: [review-contribution/pr-2125-rustdoc-packaging-preflight]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      RUSTC_WRAPPER: ""
+      KACHE_TEST_USE_CARGO_BIN_EXE: "1"
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check out the exact adoption candidate
+        run: |
+          test "$(git rev-parse HEAD^)" = c6360c2d5a9c39c2c4b95b2d4b890db9f8b106de
+          git switch --detach c6360c2d5a9c39c2c4b95b2d4b890db9f8b106de
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
+        with:
+          version: 2026.6.9
+          install: true
+          cache: false
+      - name: Verify packaged shim farms
+        run: python3 scripts/test-aur-install.py
+      - run: just check

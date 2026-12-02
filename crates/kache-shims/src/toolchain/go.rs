@@ -3,7 +3,14 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 
-use super::{Step, StepHook, Toolchain};
+use super::{Driver, Step, StepHook, Toolchain};
+
+pub const DRIVER: Driver = Driver {
+    name: "go",
+    real_env: "KACHE_REAL_GO",
+    depth_env: "KACHE_GO_SHIM_DEPTH",
+    optional: true,
+};
 
 /// The program of go's `-toolexec` flag.
 pub const TOOLEXEC: StepHook = StepHook {
@@ -13,7 +20,7 @@ pub const TOOLEXEC: StepHook = StepHook {
 
 pub const TOOLCHAIN: Toolchain = Toolchain {
     id: "go",
-    drivers: &[],
+    drivers: &[DRIVER],
     step_hooks: &[TOOLEXEC],
 };
 
@@ -68,7 +75,7 @@ fn classify(tool: &OsStr, args: &[OsString]) -> Step {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{direct_step, step_hook};
+    use super::super::{direct_step, driver, step_hook};
     use super::*;
 
     fn os(args: &[&str]) -> Vec<OsString> {
@@ -179,8 +186,20 @@ mod tests {
         );
         assert_eq!(TOOLEXEC.command, "go-toolexec");
         assert_eq!(TOOLCHAIN.id, "go");
-        assert!(TOOLCHAIN.drivers.is_empty());
         assert_eq!(TOOLCHAIN.step_hooks.len(), 1);
+    }
+
+    #[test]
+    fn the_go_row_names_its_variables() {
+        assert_eq!(driver("go"), Some(&DRIVER));
+        assert_eq!(DRIVER.name, "go");
+        assert_eq!(DRIVER.real_env, "KACHE_REAL_GO");
+        assert_eq!(DRIVER.depth_env, "KACHE_GO_SHIM_DEPTH");
+        assert!(driver("go").is_some_and(|row| row.optional));
+        assert_eq!(TOOLCHAIN.drivers, [DRIVER]);
+        for name in ["Go", "go.exe", "gofmt", ""] {
+            assert_eq!(driver(name), None, "{name:?}");
+        }
     }
 
     #[test]

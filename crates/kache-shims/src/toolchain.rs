@@ -17,6 +17,8 @@ pub struct Driver {
     pub real_env: &'static str,
     /// The variable that counts the kache shims of this driver above a process.
     pub depth_env: &'static str,
+    /// Linked on request, and pruned once the real tool is gone.
+    pub optional: bool,
 }
 
 /// The names one language's build tools bring. The engine pairs each row with
@@ -181,11 +183,13 @@ mod tests {
         name: "fakec",
         real_env: "KACHE_REAL_FAKE",
         depth_env: "KACHE_FAKE_SHIM_DEPTH",
+        optional: false,
     };
     const OTHERC: Driver = Driver {
         name: "otherc",
         real_env: "KACHE_REAL_OTHER",
         depth_env: "KACHE_OTHER_SHIM_DEPTH",
+        optional: false,
     };
     /// Paces a tool whose file name is `pace`.
     fn paces_pace(tool: &OsStr, _args: &[OsString]) -> Step {
@@ -386,7 +390,7 @@ mod tests {
 
     #[test]
     fn the_farm_links_every_registered_driver() {
-        for driver in drivers() {
+        for driver in drivers().filter(|driver| !driver.optional) {
             assert!(
                 crate::farm::SHIM_NAMES.contains(&driver.name),
                 "{} is a registered driver and farm::SHIM_NAMES does not link it",

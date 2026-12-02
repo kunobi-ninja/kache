@@ -117,15 +117,18 @@ pub fn is_ready(dir: &Path, target: &Path, names: &[String], fs: &dyn Fs) -> boo
     })
 }
 
-/// A versioned driver name nothing keeps. A tool probing `PATH` for it would
-/// pick the shim, which then has no compiler to run.
+/// A versioned driver name, or the name of an optional driver, that nothing
+/// keeps. A tool probing `PATH` for it would pick the shim, which then has
+/// nothing to run.
 fn is_stale(name: &str, keep: &dyn Fn(&str) -> bool) -> bool {
-    is_versioned_driver(name) && !keep(name)
+    (is_versioned_driver(name)
+        || crate::toolchain::driver(name).is_some_and(|driver| driver.optional))
+        && !keep(name)
 }
 
-/// Versioned driver shims in `dir` that `keep` rejects, sorted. Canonical
-/// names are never listed. Empty unless kache owns `dir`: marked, or holding
-/// only kache shims.
+/// Versioned and optional driver shims in `dir` that `keep` rejects, sorted.
+/// Canonical names are never listed. Empty unless kache owns `dir`: marked, or
+/// holding only kache shims.
 pub fn stale_versioned(
     dir: &Path,
     target: &Path,

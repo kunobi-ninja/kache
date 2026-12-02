@@ -5,13 +5,40 @@
 //! waits for a slot in the machine-wide pool and then runs the tool unchanged;
 //! other tools and version queries run at once. Kache never caches Go outputs,
 //! so Go's own cache keys and results stay Go's.
+//!
+//! The optional `go` shim runs the real go with that program injected as
+//! `-toolexec`. Nothing installs the shim by default.
 
-use super::{PacedStep, Toolchain};
+mod flags;
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use anyhow::Context as _;
+
+use super::driver::{self, DriverCall};
+use super::{DriverShim, LoopWords, PacedStep, Toolchain};
+use flags::{GoEnv, Skip, Subcommand, injected, subcommand, toolexec_value, user_flags};
+
+/// The prefix of the shim's own messages.
+const GO_LABEL: &str = "kache go: ";
+
+/// The `go` shim.
+const SHIM: DriverShim = DriverShim {
+    names: &kache_shims::toolchain::go::DRIVER,
+    words: LoopWords {
+        tool: "go",
+        manages: "Go",
+        example: None,
+    },
+    select: None,
+    run: run_driver,
+};
 
 pub(super) const TOOLCHAIN: Toolchain = Toolchain {
     names: &kache_shims::toolchain::go::TOOLCHAIN,
     display: "Go",
-    drivers: &[],
+    drivers: &[SHIM],
     steps: &[PacedStep {
         hook: &kache_shims::toolchain::go::TOOLEXEC,
         help: "Run one Go toolchain step under kache's scheduler (experimental; go's -toolexec hook)",
@@ -23,13 +50,71 @@ pub(super) const TOOLCHAIN: Toolchain = Toolchain {
     harness_env: &[],
 };
 
+/// The arguments to run go with: `-toolexec` injected for the subcommands that
+/// compile, unless the user set one or there is no hook program to name. A
+/// `Skip` says why the arguments stay as they are.
+fn launch_args(
+    args: &[OsString],
+    env: &GoEnv,
+    hook: Option<&Path>,
+    root: &Path,
+    read: impl Fn(&Path) -> Option<String>,
+) -> (Vec<OsString>, Option<Skip>) {
+    let sub = subcommand(args);
+    let Some(hook) = hook else {
+        return (args.to_vec(), None);
+    };
+    if sub == Subcommand::Other || user_flags(sub, args, env, read).toolexec {
+        return (args.to_vec(), None);
+    }
+    match toolexec_value(hook, root) {
+        Ok(value) => (injected(args, &[format!("-toolexec={value}").into()]), None),
+        Err(skip) => (args.to_vec(), Some(skip)),
+    }
+}
+
+fn skip_reason(skip: &Skip) -> &'static str {
+    match skip {
+        Skip::Quotes => "the kache path or the working directory contains both quote characters",
+        Skip::NotUtf8 => "the kache path or the working directory is not UTF-8",
+    }
+}
+
+/// Go reached through the `go` link in a kache shim directory.
+fn run_driver(call: DriverCall) -> anyhow::Result<()> {
+    let root = call
+        .env
+        .cwd()
+        .context("resolving the go working directory")?;
+    let hook = driver::hook_program();
+    let env = GoEnv::from_env(&call.env);
+    let (args, skip) = launch_args(&call.args, &env, hook.as_deref(), root, |file| {
+        std::fs::read_to_string(file).ok()
+    });
+    if let Some(skip) = skip {
+        eprintln!(
+            "{GO_LABEL}{}; running go without -toolexec, so its build steps are not scheduled",
+            skip_reason(&skip)
+        );
+    }
+    let mut command = call.command().context("preparing the go command")?;
+    command.args(args);
+    std::process::exit(crate::process::exec_unchanged(
+        command,
+        GO_LABEL,
+        driver::FAILED_EXIT,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
-    use super::super::{Entry, entry_in, toolchains};
-    use super::TOOLCHAIN;
+    use super::super::driver::loop_message;
+    use super::super::{Entry, driver_shim, entry_in, toolchains};
+    use super::flags::{GoEnv, Skip};
+    use super::{GO_LABEL, SHIM, TOOLCHAIN, launch_args, skip_reason};
     use crate::invocation::InvocationEnv;
 
     fn os(args: &[&str]) -> Vec<OsString> {
@@ -75,5 +160,99 @@ mod tests {
             Some("example.com/kacheprobe")
         );
         assert_eq!((step.unit)(&env(&[("PATH", "/bin")])), None);
+    }
+
+    #[test]
+    fn the_go_row_routes_the_go_driver() {
+        assert_eq!(
+            driver_shim("go").map(|shim| shim.names.real_env),
+            Some("KACHE_REAL_GO")
+        );
+        let argv = os(&["/x/shims/go", "build", "./..."]);
+        assert!(matches!(
+            entry_in(toolchains(), &argv, false, |_| false),
+            Some(Entry::Driver(shim)) if shim.names.name == "go"
+        ));
+    }
+
+    #[test]
+    fn the_go_row_renders_its_loop_message() {
+        assert_eq!(
+            loop_message(&SHIM, Path::new("/opt/other-tool/shims/go"), 8),
+            "the go program kache found, `/opt/other-tool/shims/go`, started kache's go shim \
+             again, and the chain is now 8 levels deep. That program is probably another \
+             tool's shim, mise for example, that runs the first `go` on PATH when the tool \
+             does not manage Go. Set KACHE_REAL_GO to the real go."
+        );
+    }
+
+    fn env() -> GoEnv {
+        GoEnv {
+            goflags: None,
+            goenv: Some("off".into()),
+            config_dir: None,
+        }
+    }
+
+    fn launch(argv: &[&str], env: &GoEnv, root: &str) -> (Vec<OsString>, Option<Skip>) {
+        launch_args(
+            &os(argv),
+            env,
+            Some(Path::new("/k/kache")),
+            Path::new(root),
+            |_| None,
+        )
+    }
+
+    #[test]
+    fn build_gets_toolexec_unless_the_user_set_one() {
+        let env = env();
+        assert_eq!(
+            launch(&["build", "./..."], &env, "/w"),
+            (
+                os(&["build", "-toolexec=/k/kache go-toolexec --root=/w", "./..."]),
+                None
+            )
+        );
+        let mine = GoEnv {
+            goflags: Some("-toolexec=mine".into()),
+            ..env.clone()
+        };
+        assert_eq!(launch(&["build"], &mine, "/w").0, os(&["build"]));
+        let without_hook = launch_args(&os(&["build"]), &env, None, Path::new("/w"), |_| None);
+        assert_eq!(without_hook, (os(&["build"]), None));
+    }
+
+    #[test]
+    fn list_and_other_subcommands_pass_through_untouched() {
+        for argv in [
+            vec!["list", "-export", "./..."],
+            vec!["version"],
+            vec!["env", "GOFLAGS"],
+            vec![],
+        ] {
+            assert_eq!(launch(&argv, &env(), "/w"), (os(&argv), None), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_both_quotes_root_skips_injection_with_a_reason() {
+        assert_eq!(
+            launch(&["build"], &env(), "/a'b\"c"),
+            (os(&["build"]), Some(Skip::Quotes))
+        );
+    }
+
+    #[test]
+    fn skip_reasons_are_worded_for_the_user() {
+        assert_eq!(
+            skip_reason(&Skip::Quotes),
+            "the kache path or the working directory contains both quote characters"
+        );
+        assert_eq!(
+            skip_reason(&Skip::NotUtf8),
+            "the kache path or the working directory is not UTF-8"
+        );
+        assert_eq!(GO_LABEL, "kache go: ");
     }
 }

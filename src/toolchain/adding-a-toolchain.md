@@ -3,7 +3,7 @@
 1. Add the lexical row in `crates/kache-shims/src/toolchain/<id>.rs` and one line in `crates/kache-shims/src/toolchain/registry.rs`.
    - A step hook also needs a `classify` function there. It decides from a step's tool and arguments whether the step waits for a slot.
 2. Add the engine row in `src/toolchain/<id>.rs` and one line in `src/toolchain/registry.rs`.
-3. For a driver shim, add its name to `farm::SHIM_NAMES` in `crates/kache-shims/src/farm.rs` and to the link loops under `packaging/`. The farm does not read the registry yet. The test `the_farm_links_every_registered_driver` fails when the name is missing.
+3. For a driver shim that is not optional, add its name to `farm::SHIM_NAMES` in `crates/kache-shims/src/farm.rs` and to the link loops under `packaging/`. The farm does not read the registry yet. The test `the_farm_links_every_registered_driver` fails when the name is missing.
 4. Keep the tool's own flag knowledge in its own module, not in the kit.
 5. For each hidden command, add a row to the hidden-commands table in `docs/commands/reference.mdx` and a ``## `kache <command>` `` section.
 6. Add a row to the "Current support" table in `docs/index.mdx`.

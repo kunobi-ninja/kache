@@ -1007,6 +1007,35 @@ fn stale_shims_are_listed_only_where_kache_owns_the_directory() {
 }
 
 #[test]
+fn an_optional_driver_link_is_stale_only_without_its_real_tool() {
+    let optional: Vec<&str> = crate::toolchain::drivers()
+        .filter(|driver| driver.optional)
+        .map(|driver| driver.name)
+        .collect();
+    assert!(!optional.is_empty());
+    for name in optional {
+        let (_dir, root) = scratch();
+        let (shims, target) = farm_with_versions(&root, &[name]);
+        assert_eq!(
+            stale_versioned(&shims, &target, &|_| false, &RealFs),
+            [name],
+            "a driver that is always linked is never listed"
+        );
+        assert!(stale_versioned(&shims, &target, &|kept| kept == name, &RealFs).is_empty());
+        assert_eq!(prune(&shims, &target, &|_| false).unwrap(), [name]);
+        assert!(std::fs::symlink_metadata(shims.join(name)).is_err());
+        assert!(is_symlink(&shims.join("cargo")));
+    }
+}
+
+#[test]
+fn packaged_names_hold_no_optional_driver() {
+    for driver in crate::toolchain::drivers().filter(|driver| driver.optional) {
+        assert!(!SHIM_NAMES.contains(&driver.name), "{}", driver.name);
+    }
+}
+
+#[test]
 fn prune_removes_the_stale_shims_and_nothing_else() {
     let (_dir, root) = scratch();
     let (shims, target) = farm_with_versions(&root, &["gcc-14", "gcc-15"]);

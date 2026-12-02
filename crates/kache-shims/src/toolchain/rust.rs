@@ -6,6 +6,7 @@ pub const CARGO: Driver = Driver {
     name: "cargo",
     real_env: "KACHE_REAL_CARGO",
     depth_env: "KACHE_CARGO_SHIM_DEPTH",
+    optional: false,
 };
 
 pub const TOOLCHAIN: Toolchain = Toolchain {

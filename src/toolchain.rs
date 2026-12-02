@@ -239,11 +239,13 @@ pub(crate) mod fake {
         name: "fakec",
         real_env: "KACHE_REAL_FAKE",
         depth_env: "KACHE_FAKE_SHIM_DEPTH",
+        optional: false,
     };
     const OTHERC: kache_shims::toolchain::Driver = kache_shims::toolchain::Driver {
         name: "otherc",
         real_env: "KACHE_REAL_OTHER",
         depth_env: "KACHE_OTHER_SHIM_DEPTH",
+        optional: false,
     };
     /// A step hook that paces a tool whose file name is `pace`.
     pub(crate) const FAKE_STEP: kache_shims::toolchain::StepHook =

@@ -3,10 +3,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context as _, bail};
 
-use super::DriverShim;
+use super::{DriverShim, Toolchain, driver_shim_in, toolchains};
 use crate::invocation::InvocationEnv;
 
 /// How many kache shims of one driver may run one inside the other before
@@ -14,12 +15,16 @@ use crate::invocation::InvocationEnv;
 /// a build script that runs the driver adds one level.
 pub(crate) const MAX_SHIMS_ABOVE: u32 = 8;
 
+/// Exit code when the real tool cannot run.
+pub(crate) const FAILED_EXIT: i32 = 1;
+
 /// The words every driver's loop message holds. `kache doctor` finds a loop by
 /// them in the output of a probe.
 pub(crate) const LOOP_MARKER: &str = "shim again, and the chain is now";
 
 /// A driver's call with the real tool resolved and the loop guard passed.
 pub(crate) struct DriverCall {
+    shim: &'static DriverShim,
     pub(crate) argv0: OsString,
     /// The arguments after `argv[0]`.
     pub(crate) args: Vec<OsString>,
@@ -28,6 +33,18 @@ pub(crate) struct DriverCall {
     pub(crate) real: PathBuf,
     /// The value of the driver's depth variable for the program it runs.
     pub(crate) child_depth: String,
+}
+
+impl DriverCall {
+    /// The real tool in the caller's environment, one shim deeper. The caller
+    /// adds the arguments.
+    pub(crate) fn command(&self) -> std::io::Result<Command> {
+        let mut command = self.env.command(&self.real)?;
+        command.env(self.shim.names.depth_env, &self.child_depth);
+        #[cfg(target_os = "macos")]
+        kache_client::restore_dyld_env(&mut command);
+        Ok(command)
+    }
 }
 
 /// Find the real tool behind `shim` and check the chain of shims above this
@@ -67,12 +84,46 @@ fn prepare_in(
     .with_context(|| format!("finding {} behind the kache shim", shim.words.tool))?;
     let child_depth = child_depth(shim, &env, &real)?;
     Ok(DriverCall {
+        shim,
         argv0: argv0.to_owned(),
         args,
         env,
         real,
         child_depth,
     })
+}
+
+/// The kache a driver names to its tool as the program of a step hook.
+pub(crate) fn hook_program() -> Option<PathBuf> {
+    let selection = crate::platform::frontend_selection().ok()?;
+    Some(through_shim_link(selection.path))
+}
+
+/// The kache behind `selected`. Where the OS reports the link a process was
+/// started through (macOS), the selection is the shim link itself. Running that
+/// link with a hook's command would start the driver, so it is followed once, to
+/// the path `kache init` wrote, which survives an upgrade.
+fn through_shim_link(selected: PathBuf) -> PathBuf {
+    through_shim_link_in(toolchains(), selected)
+}
+
+/// [`through_shim_link`] over the given list.
+fn through_shim_link_in(list: &'static [&'static Toolchain], selected: PathBuf) -> PathBuf {
+    let is_driver_name = selected
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| driver_shim_in(list, name).is_some());
+    if !is_driver_name {
+        return selected;
+    }
+    match std::fs::read_link(&selected) {
+        // Joining an absolute target yields the target.
+        Ok(target) => match selected.parent() {
+            Some(directory) => directory.join(target),
+            None => target,
+        },
+        Err(_) => selected,
+    }
 }
 
 /// How many kache shims of one driver sit above this process, from the value
@@ -277,6 +328,73 @@ mod tests {
             error.contains(&format!("`{}`", on_path.display())),
             "{error}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_runs_the_real_tool_one_level_deeper() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let on_path = stub(&root, "on-path");
+        let env = snapshot(
+            &[
+                ("PATH", on_path.parent().unwrap().as_os_str()),
+                ("KACHE_FAKE_SHIM_DEPTH", OsStr::new("2")),
+            ],
+            Some(&root),
+        );
+        let call = prepare_in(
+            &FAKE_SHIM,
+            OsStr::new("fakec"),
+            vec!["build".into()],
+            env,
+            None,
+        )
+        .unwrap();
+        let command = call.command().unwrap();
+        assert_eq!(command.get_program(), on_path);
+        assert_eq!(command.get_current_dir(), Some(root.as_path()));
+        assert_eq!(command.get_args().count(), 0, "the caller adds them");
+        let value = |name: &str| {
+            command
+                .get_envs()
+                .find(|(key, _)| *key == name)
+                .and_then(|(_, value)| value)
+        };
+        assert_eq!(value("KACHE_FAKE_SHIM_DEPTH"), Some(OsStr::new("3")));
+        assert_eq!(value("PATH"), on_path.parent().map(Path::as_os_str));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shim_link_is_followed_once_to_the_kache_it_names() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let follow = |path: PathBuf| through_shim_link_in(fake::TOOLCHAINS, path);
+
+        let link = root.join("fakec");
+        symlink("/opt/kache/bin/kache", &link).unwrap();
+        assert_eq!(follow(link), Path::new("/opt/kache/bin/kache"));
+
+        // A relative target starts at the link's directory, and a target that
+        // is a link itself stays as it is written.
+        let kache = root.join("kache");
+        symlink("/opt/kache/bin/kache", &kache).unwrap();
+        let link = root.join("otherc");
+        symlink("kache", &link).unwrap();
+        assert_eq!(follow(link), kache);
+
+        // Not a driver's name, and a driver's name that is no link.
+        assert_eq!(follow(kache.clone()), kache);
+        let plain = root.join("bin").join("fakec");
+        assert_eq!(follow(plain.clone()), plain);
+
+        for driver in kache_shims::toolchain::drivers() {
+            let link = root.join(driver.name);
+            symlink("/opt/kache/bin/kache", &link).unwrap();
+            assert_eq!(through_shim_link(link), Path::new("/opt/kache/bin/kache"));
+        }
     }
 
     #[test]

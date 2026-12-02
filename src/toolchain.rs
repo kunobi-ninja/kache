@@ -23,8 +23,13 @@ pub(crate) struct Toolchain {
         )
     )]
     pub(crate) names: &'static kache_shims::toolchain::Toolchain,
+    /// The toolchain's name in a sentence.
+    pub(crate) display: &'static str,
     pub(crate) drivers: &'static [DriverShim],
     pub(crate) commands: &'static [HookCommand],
+    /// The checks `kache doctor` and `kache init` run on the tools behind
+    /// installed shims.
+    pub(crate) probes: &'static [Probe],
     /// Variables the toolchain's test harness sets in every test it runs. A
     /// test waits less for a lease under a harness that times it.
     pub(crate) harness_env: &'static [&'static str],
@@ -62,6 +67,18 @@ pub(crate) struct HookCommand {
     pub(crate) run: fn(&[OsString]) -> i32,
 }
 
+/// A bounded check of the tool behind one shim.
+pub(crate) struct Probe {
+    /// The shim's name, and the tool the probe runs.
+    pub(crate) tool: &'static str,
+    /// The check's row label.
+    pub(crate) label: &'static str,
+    /// The arguments that make the tool print its name and version.
+    pub(crate) args: &'static [&'static str],
+    /// What to do when the check fails. `{real_env}` and `{tool}` are filled in.
+    pub(crate) fix: &'static str,
+}
+
 /// The routes a toolchain can own, decided before clap and before the
 /// configuration.
 pub(crate) enum Entry<'a> {
@@ -88,6 +105,23 @@ pub(crate) fn driver_shim_in(
     list.iter()
         .flat_map(|toolchain| toolchain.drivers)
         .find(|shim| shim.names.name == name)
+}
+
+/// Every registered probe with its toolchain, toolchain by toolchain.
+pub(crate) fn probes() -> impl Iterator<Item = (&'static Toolchain, &'static Probe)> {
+    probes_in(toolchains())
+}
+
+/// [`probes`] over the given list.
+pub(crate) fn probes_in(
+    list: &'static [&'static Toolchain],
+) -> impl Iterator<Item = (&'static Toolchain, &'static Probe)> {
+    list.iter().flat_map(|toolchain| {
+        toolchain
+            .probes
+            .iter()
+            .map(move |probe| (*toolchain, probe))
+    })
 }
 
 /// Whether a test harness runs this process: `var` finds any registered
@@ -205,12 +239,27 @@ pub(crate) mod fake {
                 id: "fake",
                 drivers: &[FAKEC],
             },
+            display: "Fake",
             drivers: &[shim(&FAKEC, None)],
             commands: &[HookCommand {
                 command: "fake-hook",
                 log: None,
                 run: no_command,
             }],
+            probes: &[
+                Probe {
+                    tool: "fakec",
+                    label: "fakec shim chain",
+                    args: &["--version"],
+                    fix: "set {real_env} to the real {tool}.",
+                },
+                Probe {
+                    tool: "fakedoc",
+                    label: "fakedoc shim chain",
+                    args: &["--version"],
+                    fix: "set {real_env} to the real {tool}.",
+                },
+            ],
             harness_env: &["FAKE_HARNESS"],
         },
         &Toolchain {
@@ -218,11 +267,18 @@ pub(crate) mod fake {
                 id: "other",
                 drivers: &[OTHERC],
             },
+            display: "Other",
             drivers: &[shim(&OTHERC, None)],
             commands: &[HookCommand {
                 command: "other-hook",
                 log: Some(LogMode::Wrapper),
                 run: no_command,
+            }],
+            probes: &[Probe {
+                tool: "otherc",
+                label: "otherc shim chain",
+                args: &["version"],
+                fix: "set {real_env} to the real {tool}.",
             }],
             harness_env: &["OTHER_HARNESS"],
         },
@@ -346,6 +402,27 @@ mod tests {
         }
         assert!(driver_shim_in(toolchains(), "fakec").is_none());
         assert!(driver_shim("fakec").is_none());
+    }
+
+    #[test]
+    fn probes_walk_the_list_they_are_given() {
+        let found: Vec<(&str, &str)> = probes_in(FAKE)
+            .map(|(toolchain, probe)| (toolchain.display, probe.tool))
+            .collect();
+        assert_eq!(
+            found,
+            [("Fake", "fakec"), ("Fake", "fakedoc"), ("Other", "otherc")]
+        );
+        // The real registry: every row's probes, each with its own toolchain.
+        let listed: usize = toolchains()
+            .iter()
+            .map(|toolchain| toolchain.probes.len())
+            .sum();
+        assert!(listed >= 1);
+        assert_eq!(probes().count(), listed);
+        assert!(probes().all(|(toolchain, probe)| {
+            toolchain.probes.iter().any(|own| own.label == probe.label)
+        }));
     }
 
     #[test]

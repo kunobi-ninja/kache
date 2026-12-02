@@ -25,6 +25,8 @@ rustPlatform.buildRustPackage {
       ../../assets
       ../../build.rs
       ../../crates
+      # The command reference a unit test searches for each hidden command.
+      ../../docs/commands/reference.mdx
       # The report schema the unit tests validate reports against.
       ../../docs/commands/report.schema.json
       ../../launcher

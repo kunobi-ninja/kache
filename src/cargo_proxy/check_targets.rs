@@ -54,7 +54,10 @@ pub(super) fn plan(
     // workspace discovery, including members with an explicit workspace path.
     let mut locate = env.command(cargo).ok()?;
     locate
-        .env(CARGO_SHIM_DEPTH_ENV, cargo_child_depth(env, cargo).ok()?)
+        .env(
+            CARGO_SHIM_DEPTH_ENV,
+            driver::child_depth(&crate::toolchain::rust::CARGO_SHIM, env, cargo).ok()?,
+        )
         .current_dir(cwd)
         .args(split_toolchain_selector(args).0)
         .args(["locate-project", "--workspace", "--message-format", "plain"]);

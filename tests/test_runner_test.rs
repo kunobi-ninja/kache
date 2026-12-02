@@ -560,6 +560,14 @@ fn a_missing_binary_fails_like_a_failed_test() {
     let missing = fixture.path().join("gone-0123456789abcdef");
     let scheduled = run(fixture.runner(&missing, "exit7"));
     assert_eq!(scheduled.status.code(), Some(101), "{scheduled:?}");
+    let stderr = String::from_utf8_lossy(&scheduled.stderr);
+    assert!(
+        stderr.starts_with(&format!(
+            "kache test-runner: cannot run {}: ",
+            missing.display()
+        )),
+        "{stderr}"
+    );
     let mut plain = fixture.runner(&missing, "exit7");
     plain.env("KACHE_SCHEDULER", "0");
     assert_eq!(run(plain).status.code(), Some(101));

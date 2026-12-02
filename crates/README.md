@@ -11,7 +11,7 @@ opening the cache, loading application configuration, or starting a runtime.
 | `kache-format` | Cache-entry metadata and format validation. |
 | `kache-fs` | Filesystem operations, identities, and allocation measurements. |
 | `kache-store` | Local artifact storage and its database. |
-| `kache-shims` | Installed-binary selection and compiler-name links. |
+| `kache-shims` | Installed-binary selection, compiler-name links, and the names of the toolchain registry. |
 | `kache-protocol` | Shared local-daemon request payloads and reporting records. |
 | `kache-ipc` | Local endpoint naming, transport, listener ownership, and peer checks. |
 
@@ -28,6 +28,8 @@ Configuration and cache/runtime path resolution live in `kache-config`.
 Application policy such as planner admission, pipeline orchestration, service
 installation, and CLI presentation stays in the engine. Adapters turn runtime
 state into protocol records.
+
+Toolchain integration (driver shims, hook commands, test pacing) is described in [`src/toolchain/README.md`](../src/toolchain/README.md).
 
 ## Application processes
 

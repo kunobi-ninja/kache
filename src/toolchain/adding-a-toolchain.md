@@ -1,0 +1,24 @@
+# Adding a toolchain
+
+1. Add the lexical row in `crates/kache-shims/src/toolchain/<id>.rs` and one line in `crates/kache-shims/src/toolchain/registry.rs`.
+2. Add the engine row in `src/toolchain/<id>.rs` and one line in `src/toolchain/registry.rs`.
+3. For a driver shim, add its name to `farm::SHIM_NAMES` in `crates/kache-shims/src/farm.rs` and to the link loops under `packaging/`. The farm does not read the registry yet. The test `the_farm_links_every_registered_driver` fails when the name is missing.
+4. Keep the tool's own flag knowledge in its own module, not in the kit.
+5. For each hidden command, add a row to the hidden-commands table in `docs/commands/reference.mdx` and a ``## `kache <command>` `` section.
+6. Add a row to the "Current support" table in `docs/index.mdx`.
+
+## The allowed-files rule
+
+Two files may name two toolchains: `src/toolchain/registry.rs` and `crates/kache-shims/src/toolchain/registry.rs`. User docs may name any.
+
+A kit file is every `.rs` file under `src/toolchain/` and `crates/kache-shims/src/toolchain/` that is not `registry.rs` and not a registered toolchain's `<id>.rs` or `<id>/`, plus the generic files listed in `src/toolchain.rs`. A kit file names no toolchain.
+
+A file names a toolchain when it contains one of that toolchain's tokens: `toolchain::<id>`, either variable of one of its drivers, or one of its hidden commands in quotes. A driver name alone is not a token.
+
+Three tests guard this:
+
+- `only_listed_files_name_two_toolchains` fails when a file names two toolchains and is not listed, or when a kit file names one.
+- `the_two_halves_pair_up` fails when a toolchain has a row in one half only, or registers a name twice.
+- `every_hidden_command_is_in_the_command_reference` fails when `docs/commands/reference.mdx` has no ``## `kache <command>` `` heading for a hidden command.
+
+If the kit lacks something, extend the kit. Do not copy it, and do not branch on a tool's name.

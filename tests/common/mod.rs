@@ -257,8 +257,6 @@ pub fn hermetic_command(
         .env_remove("KACHE_SOCKET_PATH")
         .env_remove("KACHE_EVENT_ROOT")
         .env_remove("KACHE_ACTIVE")
-        // Left behind when the suite itself runs through kache's Cargo shim.
-        .env_remove("KACHE_CARGO_SHIM_DEPTH")
         .env_remove("KACHE_CARGO_COMMAND")
         .env_remove("KACHE_UNSTABLE")
         .env_remove("KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME")
@@ -279,6 +277,11 @@ pub fn hermetic_command(
         // unit with an OUT_DIR.
         .env_remove("OUT_DIR")
         .env("KACHE_HOST_CONFIG", "");
+    // Left behind when the suite itself runs through one of kache's driver
+    // shims.
+    for driver in kache_shims::toolchain::drivers() {
+        command.env_remove(driver.depth_env);
+    }
     match config {
         Some(path) => command.env("KACHE_CONFIG", path),
         None => command.env_remove("KACHE_CONFIG"),

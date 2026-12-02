@@ -1,7 +1,8 @@
-//! Bounded checks of the Rust tools behind installed shims, outside builds.
+//! Bounded checks of the tools behind installed shims, outside builds.
 
 use crate::compiler::shim;
 use crate::invocation::{InvocationEnv, process::CommandExt};
+use crate::toolchain::{self, Probe, Toolchain, driver};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -15,6 +16,12 @@ fn output_exceeds_limit(length: u64) -> bool {
 }
 
 pub(crate) struct Diagnostic {
+    /// The display name of the probe's toolchain.
+    #[cfg_attr(
+        not(any(test, unix)),
+        expect(dead_code, reason = "read by kache init's report, which is Unix-only")
+    )]
+    pub(crate) toolchain: &'static str,
     pub(crate) label: &'static str,
     pub(crate) pass: bool,
     pub(crate) detail: String,
@@ -48,77 +55,114 @@ fn shim_on_path(name: &str, env: &InvocationEnv, executable: Option<&Path>) -> b
         })
 }
 
-pub(crate) fn inspect(env: &InvocationEnv, configured_rustdoc: bool) -> Vec<Diagnostic> {
+/// Probe the tools behind the shims on `PATH`, and the tools in `forced`,
+/// which a setting names outside `PATH`.
+pub(crate) fn inspect(env: &InvocationEnv, forced: &[&str]) -> Vec<Diagnostic> {
     let executable = crate::platform::frontend_executable().ok();
-    inspect_for(env, configured_rustdoc, executable.as_deref())
+    inspect_for(env, forced, executable.as_deref(), toolchain::probes())
 }
 
 fn inspect_for(
     env: &InvocationEnv,
-    configured_rustdoc: bool,
+    forced: &[&str],
     executable: Option<&Path>,
+    rows: impl Iterator<Item = (&'static Toolchain, &'static Probe)>,
 ) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
-    for (name, label) in [
-        ("cargo", "Cargo shim chain"),
-        ("rustdoc", "rustdoc shim chain"),
-    ] {
-        if !(configured_rustdoc && name == "rustdoc") && !shim_on_path(name, env, executable) {
+    for (toolchain, probe) in rows {
+        if !forced.contains(&probe.tool) && !shim_on_path(probe.tool, env, executable) {
             continue;
         }
-        let result = match shim::real_tool_for(name, env, executable) {
-            // Installing C/C++ shims does not require a Rust toolchain.
+        let result = match shim::real_tool_for(probe.tool, env, executable) {
+            // A farm links every name. The tool behind one need not be installed.
             Ok(None) => continue,
             Ok(Some(program)) => env
                 .command(&program)
                 .map_err(|error| error.to_string())
                 .and_then(|mut command| {
-                    command.arg("--version");
-                    run_probe(&mut command, name, env.temp_dir(), PROBE_TIMEOUT)
+                    command.args(probe.args);
+                    run_probe(&mut command, probe.tool, env.temp_dir(), PROBE_TIMEOUT)
                 })
                 .map(|()| program.clone())
                 .map_err(|reason| format!("{}: {reason}", program.display())),
             Err(error) => Err(error),
         };
         let (pass, detail) = match result {
-            Ok(program) => (true, format!("{} --version succeeded", program.display())),
+            Ok(program) => (
+                true,
+                format!("{} {} succeeded", program.display(), probe.args.join(" ")),
+            ),
             Err(error) => (false, error),
         };
         diagnostics.push(Diagnostic {
-            label,
+            toolchain: toolchain.display,
+            label: probe.label,
             pass,
             detail,
-            fix: (!pass).then(|| {
-                format!(
-                    "Activate Rust in your version manager, or set {} to the real {name} executable (a rustup proxy is supported). Then rerun kache doctor.",
-                    shim::real_tool_override(name).expect("Rust shim tool"),
-                )
-            }),
+            fix: (!pass).then(|| fix_text(probe, real_env_of(toolchain, probe))),
         });
     }
     diagnostics
 }
 
-#[cfg(unix)]
-pub(crate) fn validate_init(shims: &Path) -> anyhow::Result<()> {
-    let env = projected_env(&InvocationEnv::capture(), shims)?;
-    let failures = inspect(&env, false)
-        .into_iter()
-        .filter(|check| !check.pass)
+/// The probe's fix with its variable and tool filled in.
+pub(crate) fn fix_text(probe: &Probe, real_env: &str) -> String {
+    probe
+        .fix
+        .replace("{real_env}", real_env)
+        .replace("{tool}", probe.tool)
+}
+
+/// The variable that names the probed tool: that of the toolchain's driver of
+/// the same name, else the one kache knows for the tool.
+fn real_env_of(toolchain: &Toolchain, probe: &Probe) -> &'static str {
+    toolchain
+        .drivers
+        .iter()
+        .find(|shim| shim.names.name == probe.tool)
+        .map(|shim| shim.names.real_env)
+        .or_else(|| shim::real_tool_override(probe.tool))
+        .unwrap_or("the tool path")
+}
+
+/// The error `kache init` reports: a header that names the toolchain when
+/// every failure is its own, then one line per failure.
+#[cfg(any(test, unix))]
+fn init_failure(failed: &[Diagnostic]) -> String {
+    let header = match failed.first() {
+        Some(first)
+            if failed
+                .iter()
+                .all(|check| check.toolchain == first.toolchain) =>
+        {
+            format!("{} shim setup", first.toolchain)
+        }
+        _ => "Shim setup".to_owned(),
+    };
+    let rows = failed
+        .iter()
         .map(|check| {
             format!(
                 "{}: {}. {}",
                 check.label,
                 check.detail,
-                check.fix.unwrap_or_default()
+                check.fix.as_deref().unwrap_or_default()
             )
         })
         .collect::<Vec<_>>();
-    anyhow::ensure!(
-        failures.is_empty(),
-        "Rust shim setup needs attention:\n{}",
-        failures.join("\n")
-    );
+    format!("{header} needs attention:\n{}", rows.join("\n"))
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_init(shims: &Path) -> anyhow::Result<()> {
+    let env = projected_env(&InvocationEnv::capture(), shims)?;
+    let failed = inspect(&env, &[])
+        .into_iter()
+        .filter(|check| !check.pass)
+        .collect::<Vec<_>>();
+    if !failed.is_empty() {
+        anyhow::bail!("{}", init_failure(&failed));
+    }
     Ok(())
 }
 
@@ -144,10 +188,6 @@ fn run_probe_with_deadline(
             crate::KACHE_ACTIVE_ENV,
             crate::MAX_WRAPPERS_ABOVE.to_string(),
         )
-        .env(
-            crate::cargo_proxy::CARGO_SHIM_DEPTH_ENV,
-            crate::cargo_proxy::MAX_CARGO_SHIMS_ABOVE.to_string(),
-        )
         .stdin(Stdio::null())
         .stdout(Stdio::from(
             output.try_clone().map_err(|error| error.to_string())?,
@@ -155,6 +195,10 @@ fn run_probe_with_deadline(
         .stderr(Stdio::from(
             output.try_clone().map_err(|error| error.to_string())?,
         ));
+    // A fallback into a driver's shim stops at that shim's loop guard.
+    for names in kache_shims::toolchain::drivers() {
+        command.env(names.depth_env, driver::MAX_SHIMS_ABOVE.to_string());
+    }
     let mut child = command
         .invocation_spawn_in_group()
         .map_err(|error| error.to_string())?;
@@ -191,7 +235,7 @@ fn classify(name: &str, success: bool, bytes: &[u8]) -> Result<(), String> {
         return Err("version probe exceeded 64 KiB of output".into());
     }
     let text = String::from_utf8_lossy(bytes);
-    if text.contains("started kache's Cargo shim again")
+    if text.contains(driver::LOOP_MARKER)
         || (text.contains("kache wrappers") && text.contains("loop"))
     {
         return Err("the selected program forwards back to a Kache shim".into());
@@ -211,7 +255,103 @@ fn classify(name: &str, success: bool, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::toolchain::{driver_shim, driver_shim_in, fake::TOOLCHAINS as FAKE};
     use std::fs::{File, OpenOptions};
+
+    #[test]
+    fn the_fix_names_the_rows_variable_and_tool() {
+        let (_, probe) = toolchain::probes_in(FAKE).next().unwrap();
+        assert_eq!(
+            fix_text(probe, "KACHE_REAL_FAKE"),
+            "set KACHE_REAL_FAKE to the real fakec."
+        );
+        let (_, probe) = toolchain::probes_in(FAKE).nth(1).unwrap();
+        assert_eq!(
+            fix_text(probe, "the tool path"),
+            "set the tool path to the real fakedoc."
+        );
+    }
+
+    #[test]
+    fn the_variable_comes_from_the_rows_driver_or_the_override() {
+        let rows: Vec<_> = toolchain::probes_in(FAKE).collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(real_env_of(rows[0].0, rows[0].1), "KACHE_REAL_FAKE");
+        // The second probe's tool has no driver row and no override.
+        assert_eq!(real_env_of(rows[1].0, rows[1].1), "the tool path");
+        assert_eq!(real_env_of(rows[2].0, rows[2].1), "KACHE_REAL_OTHER");
+        // rustdoc has no driver row; the override supplies its variable.
+        for (tool, variable) in [
+            ("cargo", "KACHE_REAL_CARGO"),
+            ("rustdoc", "KACHE_REAL_RUSTDOC"),
+        ] {
+            let (toolchain, probe) = toolchain::probes()
+                .find(|(_, probe)| probe.tool == tool)
+                .unwrap_or_else(|| panic!("no {tool} probe"));
+            assert_eq!(real_env_of(toolchain, probe), variable, "{tool}");
+        }
+    }
+
+    fn failed(toolchain: &'static str, label: &'static str) -> Diagnostic {
+        Diagnostic {
+            toolchain,
+            label,
+            pass: false,
+            detail: format!("{label} broke"),
+            fix: Some(format!("Repair {label}.")),
+        }
+    }
+
+    #[test]
+    fn the_header_names_the_toolchain_when_all_failures_are_its_own() {
+        assert_eq!(
+            init_failure(&[failed("Rust", "one"), failed("Rust", "two")]),
+            "Rust shim setup needs attention:\n\
+             one: one broke. Repair one.\n\
+             two: two broke. Repair two."
+        );
+        assert_eq!(
+            init_failure(&[failed("Fake", "one")]),
+            "Fake shim setup needs attention:\none: one broke. Repair one."
+        );
+        for mixed in [
+            [failed("Rust", "one"), failed("Fake", "two")],
+            [failed("Fake", "one"), failed("Rust", "two")],
+        ] {
+            assert_eq!(
+                init_failure(&mixed),
+                "Shim setup needs attention:\n\
+                 one: one broke. Repair one.\n\
+                 two: two broke. Repair two."
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_success_detail_repeats_the_probe_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let program = root.join("fakec");
+        kache_fs::testutil::write_executable(&program, "#!/bin/sh\nprintf 'fakec 1.0\\n'\n");
+        let env = InvocationEnv::from_parts(
+            [("PATH", std::env::join_paths([&root]).unwrap())],
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        // Forced, so no shim is needed; the other rows are neither forced nor linked.
+        let checks = inspect_for(&env, &["fakec"], None, toolchain::probes_in(FAKE));
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].pass, "{}", checks[0].detail);
+        assert_eq!(checks[0].toolchain, "Fake");
+        assert_eq!(checks[0].label, "fakec shim chain");
+        assert_eq!(
+            checks[0].detail,
+            format!("{} --version succeeded", program.display())
+        );
+        assert!(checks[0].fix.is_none());
+    }
 
     fn fixture(mode: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -314,11 +454,20 @@ mod tests {
             classify("cargo", false, b"cargo 1\n").unwrap_err(),
             "version probe exited unsuccessfully"
         );
-        assert!(
-            classify("cargo", false, b"started kache's Cargo shim again")
-                .unwrap_err()
-                .contains("forwards back")
-        );
+        // Every driver's shim stops a chain with the same sentence: Cargo's, and
+        // one whose row has no example path.
+        let cargo_shim = driver_shim("cargo").unwrap();
+        let fake_shim = driver_shim_in(FAKE, "fakec").unwrap();
+        for loop_message in [
+            driver::loop_message(cargo_shim, Path::new("/opt/other-tool/shims-1834/cargo"), 8),
+            driver::loop_message(fake_shim, Path::new("/opt/other-tool/shims/fakec"), 8),
+        ] {
+            assert_eq!(
+                classify("cargo", false, loop_message.as_bytes()).unwrap_err(),
+                "the selected program forwards back to a Kache shim",
+                "{loop_message}"
+            );
+        }
         assert!(
             classify("rustdoc", false, b"kache wrappers form a loop")
                 .unwrap_err()
@@ -496,12 +645,12 @@ mod tests {
             root.clone(),
         );
         assert!(
-            inspect_for(&env, false, None).is_empty(),
+            inspect_for(&env, &[], None, toolchain::probes()).is_empty(),
             "unmanaged tools must not produce Rust shim checks"
         );
         // An absolute build.rustdoc shim can be configured outside PATH.
         // That makes rustdoc relevant without making the ordinary Cargo relevant.
-        let checks = inspect_for(&env, true, None);
+        let checks = inspect_for(&env, &["rustdoc"], None, toolchain::probes());
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].label, "rustdoc shim chain");
         assert!(!checks[0].pass);
@@ -534,7 +683,7 @@ mod tests {
         assert!(shim_on_path("cargo", &env, None));
         assert!(!shim_on_path("rustdoc", &env, None));
         // With no Rust tool behind the farm, C/C++ setup remains valid.
-        assert!(inspect_for(&env, false, None).is_empty());
+        assert!(inspect_for(&env, &[], None, toolchain::probes()).is_empty());
         let broken = InvocationEnv::from_parts(
             [
                 ("PATH", path.clone()),
@@ -551,7 +700,7 @@ mod tests {
             None,
             root.clone(),
         );
-        let checks = inspect_for(&broken, true, None);
+        let checks = inspect_for(&broken, &["rustdoc"], None, toolchain::probes());
         assert_eq!(checks.len(), 2);
         assert!(
             checks

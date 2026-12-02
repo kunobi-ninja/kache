@@ -8247,7 +8247,7 @@ pub fn doctor(
     checks.extend(
         crate::shim_diagnostics::inspect(
             &crate::invocation::InvocationEnv::capture(),
-            rustdoc_path_ok,
+            if rustdoc_path_ok { &["rustdoc"] } else { &[] },
         )
         .into_iter()
         .map(|check| Check {

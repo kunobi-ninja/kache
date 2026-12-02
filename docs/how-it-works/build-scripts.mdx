@@ -106,7 +106,9 @@ is restored only when all of these match:
   names one of those roots, or `KACHE_BASE_DIR`, ties the run to that root:
   objects that name registry sources restore wherever the Cargo home is the
   same, and a file that names its own `OUT_DIR` restores only under that
-  `OUT_DIR`;
+  `OUT_DIR`. Text under `OUT_DIR` that names a root beside other paths ties
+  the run to that root only once something reads it (see
+  [Leftovers](#leftovers));
 - the operating system and architecture, and the configured key salt.
 
 A script can embed a file's modification time even when its bytes have not
@@ -241,6 +243,62 @@ the package name. A restored run is a `local_hit` and a recorded one a `miss`.
 When Kache bypasses the cache or does not record a successful run, the event is
 a `passthrough` whose reason says `build-script cache bypassed` or
 `build-script run not recorded`, with the cause.
+
+## Leftovers
+
+A configure step leaves files such as `Makefile`, `config.status` and
+`config.log` in `OUT_DIR`. They name `OUT_DIR` next to paths like
+`/usr/bin/cc`. Kache cannot tell whether such a path follows the checkout, as
+a vendored directory beside it would, so it cannot promise the file reads the
+same in another target directory. Most of these files are never opened again.
+
+Kache calls such a file a leftover: UTF-8 text under `OUT_DIR` that names
+`OUT_DIR`, the package directory, the target directory or the Cargo home as a
+whole path, and also a path that starts at none of them and lies outside the
+directory that holds the target directory. A leftover is stored with those
+roots as placeholders and written back with the current paths. It does not tie
+the run to its `OUT_DIR` until something reads it. A binary file
+that names a root, and a file the script named outside `OUT_DIR`, tie the run
+as before.
+
+Kache watches the reads it already keys:
+
+- the files a Rust compile's key covers: the sources rustc reports, which
+  include `include!` targets, and the native archives the unit links;
+- the directories a `links` package hands to its dependents' build scripts in
+  `DEP_*` variables, as one path, a list of paths or flags such as
+  `-I<path>`. A script that prints `cargo:root=<OUT_DIR>` hands over
+  everything in it.
+
+The first read of a leftover marks its Cargo unit in the cache directory, under
+`out-dirs/read-leftovers/`. From then on every run of that unit is keyed on the
+roots its leftovers name, so another target directory runs the script. If the
+leftover being read is one Kache restored from a run that was not keyed on
+those roots, the reader stops with an error that names the file and asks for
+`cargo clean -p <package>`. After that the script runs in that directory.
+When Cargo reruns a script whose `OUT_DIR` holds such leftovers, Kache empties
+the `OUT_DIR` first, so the script does not read them either.
+
+Beside each `OUT_DIR` that holds leftovers, Kache keeps `.kache-leftovers`: the
+list of those files and whether they are what the script writes there.
+`cargo clean -p <package>` removes it with the unit.
+
+A leftover always ties the run where no reader could be noticed: when
+`OUT_DIR` is not in Cargo's layout, and when runs are
+[shared within an image](/docs/remote-cache/sync#share-build-script-runs-within-an-image).
+The marks are local to a cache directory. A run restored from a
+`cache.readonly_store` whose readers were only seen by the machine that wrote
+it stops the first such reader on this machine once.
+
+Kache does not see a read by a compile it passes through uncached, by a build
+script when `KACHE_BUILD_SCRIPT_CACHE=0`, by a proc macro, by a test or binary
+at run time, by a linker that finds a leftover through a search path (a linker
+script, a `.tbd` stub), or through a `DEP_*` value that names a path only inside
+other text. A restored leftover names the current `OUT_DIR`, so such a reader
+finds the paths under the roots where they are. A path outside the roots is the
+one the recording run wrote. A file that names a path in the checkout beside
+the roots, such as a vendored tree next to the package, is not a leftover, so
+such a path is never carried to another checkout.
 
 ## What is not cached
 
@@ -427,7 +485,8 @@ twice.
 
 Without hermetic runs, a result restores in another target directory when each
 recorded file that names a machine-local root is text Kache rewrote, or that
-root has the same value there, such as a Cargo home both checkouts share. A
+root has the same value there, such as a Cargo home both checkouts share.
+[Leftovers](#leftovers) nothing has read are rewritten too. A
 value the script derives from a root without spelling it, such as its length or
 a hash, is restored unchanged and can be wrong there.
 

@@ -11083,8 +11083,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
         path: format!("static-ar-v7\0{}", fingerprint.path),
         ..fingerprint.clone()
     };
-    let current_key = FileFingerprint {
+    let legacy_v8_key = FileFingerprint {
         path: format!("static-ar-v8\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let current_key = FileFingerprint {
+        path: format!("static-ar-v9\0{}", fingerprint.path),
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
@@ -11108,6 +11112,9 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     cache
         .put(&legacy_v7_key, "legacy-path-bound-bsd-elf-sentinel")
         .unwrap();
+    cache
+        .put(&legacy_v8_key, "legacy-path-bound-coff-sentinel")
+        .unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
     assert!(computed.starts_with("gnu-ar-v2:"));
@@ -11118,6 +11125,7 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     assert_ne!(computed, "legacy-path-bound-dwarf-sentinel");
     assert_ne!(computed, "legacy-path-bound-blank-longname-sentinel");
     assert_ne!(computed, "legacy-path-bound-bsd-elf-sentinel");
+    assert_ne!(computed, "legacy-path-bound-coff-sentinel");
     fh.flush_memo_as_if_settled();
     assert_eq!(cache.get(&current_key).unwrap(), Some(computed.clone()));
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), computed);
@@ -11197,6 +11205,42 @@ fn only_an_rlib_shares_identical_opaque_archive_bytes_across_checkouts() {
     assert!(fh.hash_static_lib_for(&right, StaticLibUse::Rlib).is_err());
     std::fs::write(&right, b"not a regular archive").unwrap();
     assert!(hash(&right, StaticLibUse::Rlib).starts_with("path-ar-v1:"));
+}
+
+/// A linking unit keys an MSVC library `cc` built in another build directory
+/// the same: the paths it wrote name the objects beside the archive. Its code
+/// stays keyed, and a unit that copies the members into its output (an rlib
+/// or a staticlib) still keys their exact bytes.
+#[test]
+fn a_linked_msvc_library_keys_by_content_across_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |tree: &str, code: &[u8]| {
+        let out = dir.path().join(tree).join("debug/build/ring/1eab/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let lib = out.join("ring_core.lib");
+        let archive =
+            crate::native_archive::cc_msvc_archive_for_tests(&out.display().to_string(), code);
+        std::fs::write(&lib, archive).unwrap();
+        lib
+    };
+    let left = write("build-a", b"\x48\x31\xc0\xc3");
+    let right = write("build-b", b"\x48\x31\xc0\xc3");
+    let changed = write("build-c", b"\x48\x31\xc0\x90");
+    assert_ne!(
+        std::fs::read(&left).unwrap(),
+        std::fs::read(&right).unwrap()
+    );
+    let hash = |p: &Path, usage| fh.hash_static_lib_for(p, usage).unwrap();
+    let linked = hash(&left, StaticLibUse::Linked);
+    assert!(linked.starts_with("coff-dir-v1:"), "{linked}");
+    assert_eq!(linked, hash(&right, StaticLibUse::Linked));
+    assert_ne!(linked, hash(&changed, StaticLibUse::Linked));
+    for usage in [StaticLibUse::Rlib, StaticLibUse::Bundled] {
+        let copied = hash(&left, usage);
+        assert!(!copied.starts_with("coff-dir-v1:"), "{usage:?}: {copied}");
+        assert_ne!(copied, hash(&right, usage), "{usage:?}");
+    }
 }
 
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
@@ -11375,7 +11419,7 @@ fn hash_static_lib_memo_rows_are_per_use() {
     let cache = fh.cache.as_ref().expect("persistent cache opens");
     for (namespace, expected) in [
         ("static-ar-v8-bundled", &bundled),
-        ("static-ar-v8", &linked),
+        ("static-ar-v9", &linked),
     ] {
         let key = FileFingerprint {
             path: format!("{namespace}\0{}", fingerprint.path),
@@ -11403,7 +11447,7 @@ fn hash_static_lib_memo_threshold_is_exclusive() {
         fh.flush_memo_as_if_settled();
         let fingerprint = FileFingerprint::from_path(&lib).unwrap();
         let key = FileFingerprint {
-            path: format!("static-ar-v8\0{}", fingerprint.path),
+            path: format!("static-ar-v9\0{}", fingerprint.path),
             ..fingerprint
         };
         let expected = memoized.then_some(hash);

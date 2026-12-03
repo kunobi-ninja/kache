@@ -5627,7 +5627,7 @@ impl StaticLibUse {
             Self::Rlib => "static-ar-v1-rlib",
             Self::LooseCoff => "static-ar-v1-loose-coff",
             Self::Bundled => "static-ar-v8-bundled",
-            Self::Linked => "static-ar-v8",
+            Self::Linked => "static-ar-v9",
         }
     }
 }
@@ -6321,8 +6321,10 @@ fn native_scan_dirs(
 /// The scan keys a linked output to every archive its scanned `-L` dirs
 /// hold, so an archive a build script rebuilds with different bytes each run
 /// (a build date, say) re-keys every linked unit downstream, as its output
-/// changes too. An archive whose members the portable digest does not admit
-/// (wasm or COFF objects, LTO bitcode) keys with its path, so a linked output
+/// changes too. A recognized MSVC library keys by its content with its own
+/// directory mapped out of its member and object names. An archive whose
+/// members no portable digest admits (wasm objects, LTO bitcode, a COFF
+/// library without linker indexes) keys with its path, so a linked output
 /// that finds one in a build-tree dir hits only in the checkout that stored
 /// it.
 ///
@@ -7704,7 +7706,10 @@ fn skip_ident_bytes(bytes: &[u8], mut i: usize) -> usize {
 
 /// Compute a linked `static=` archive's cache-key digest. A proven GNU/BSD
 /// archive gets the structural member-identity hash, unless the invocation
-/// links an archive with DWARF-bearing Mach-O members itself. The fallback
+/// links an archive with DWARF-bearing Mach-O members itself. A recognized
+/// MSVC archive that a linking unit links itself gets
+/// [`crate::native_archive::portable_coff_archive_digest`], with the
+/// archive's own directory mapped out of its member and object names. The fallback
 /// hashes the raw bytes and filename for a regular archive bundled by an
 /// rlib-only compile. Other uses retain the lexical absolute path because
 /// linkers can expose `archive-path(member)`. Thin archives have external
@@ -7730,6 +7735,30 @@ fn compute_static_lib_hash_for(
         && !(usage == StaticLibUse::Linked && identity.macho_dwarf_members)
     {
         return Ok(identity.digest);
+    }
+
+    // LINK reads the archive's members, not its path. The paths `cc` wrote
+    // into an MSVC library name the objects beside it, so the archive's own
+    // directory is mapped out of them and every other byte is keyed. Only a
+    // link: an rlib or staticlib copies those members, paths included, into
+    // its output, so it stays bound to them.
+    if usage == StaticLibUse::Linked
+        && let Some(dir) = path.parent()
+        && let Some(digest) = crate::native_archive::portable_coff_archive_digest(
+            &bytes,
+            dir.as_os_str().as_encoded_bytes(),
+        )
+    {
+        let mut hasher = blake3::Hasher::new();
+        fold_field(
+            &mut hasher,
+            b"coff-linked-members.v1",
+            path.file_name()
+                .context("missing archive filename")?
+                .as_encoded_bytes(),
+        );
+        hasher.update(digest.as_bytes());
+        return Ok(format!("coff-dir-v1:{}", hasher.finalize().to_hex()));
     }
 
     // The ordered search paths are already keyed. Preserve the basename too:
@@ -10849,13 +10878,15 @@ impl<'db> FileHasher<'db> {
         // things — `hash` stores plain blake3, this stores a structural or
         // path-bound archive digest). This restores the warm-build fast path the whole-file
         // hasher had: an unchanged large `static=` archive (e.g. rocksdb) is not
-        // re-read on every incremental build. `v8`: v1/v2 rows used older
+        // re-read on every incremental build. `v8`/`v9`: v1/v2 rows used older
         // identity definitions, v3 predates the fail-closed ELF gate, v4
         // predates the GCC Mach-O LTO gate, v5 predates admitting
         // DWARF-bearing Mach-O members, and v6 predates accepting the blank
         // `//` header GNU `ar` writes (a v5 or v6 row would keep serving the
         // path-bound digest of an unchanged archive). v7 predates accepting
-        // ELF members in BSD archives. None may be served
+        // ELF members in BSD archives. A linked use moved to v9 when it
+        // started keying an MSVC library by its content (a v8 row would keep
+        // serving its path-bound digest). None may be served
         // after the final archive hardening. Bundled and linked uses get
         // separate rows because a DWARF archive hashes differently for each.
         let key = FileFingerprint {

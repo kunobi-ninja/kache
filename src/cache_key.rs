@@ -10703,9 +10703,15 @@ impl<'db> FileHasher<'db> {
             Some(recent) => recent,
             None => self.hash_and_record(&path)?,
         };
-        if let Some(expected) = recent.fingerprint {
+        if let Some(mut expected) = recent.fingerprint {
             let current = FileFingerprint::from_path(&path)
                 .with_context(|| format!("revalidating {} before env-use scan", path.display()))?;
+            // The map compares paths by component, so one entry can serve two
+            // spellings of a file (`src\decode\x.rs` as a module and
+            // `src\decode/x.rs` from `include_str!` on Windows), and it keeps
+            // the spelling hashed last. Only the stamp says whether the file
+            // changed.
+            expected.path.clone_from(&current.path);
             if current != expected {
                 anyhow::bail!(
                     "source {} changed between content hashing and env-use scan",

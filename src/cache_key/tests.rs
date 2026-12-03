@@ -25055,3 +25055,37 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
         blake3::hash(b"firstloose-1bothloose-2trailer")
     );
 }
+
+/// One closure can name a file as `src\decode\x.rs` (a module) and as
+/// `src\decode/x.rs` (`include_str!("decode/x.rs")`) on Windows. Both are
+/// one entry of the recent-hash map, so the scan of either must accept its
+/// stamp. A doubled separator is the same case on Unix.
+#[test]
+fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("decode")).unwrap();
+    let module = dir.path().join("decode").join("x.rs");
+    std::fs::write(&module, r#"include!(concat!(env!("OUT_DIR"), "/g.rs"));"#).unwrap();
+    let spelling = if cfg!(windows) {
+        "decode/x.rs"
+    } else {
+        "decode//x.rs"
+    };
+    let included = dir.path().join(spelling);
+    assert_eq!(included, module);
+    assert_ne!(included.as_os_str(), module.as_os_str());
+    let hasher = FileHasher::new();
+    hasher.hash(&included).unwrap();
+    hasher.hash(&module).unwrap();
+    for path in [&included, &module] {
+        assert_eq!(
+            hasher.env_dep_use(path, "OUT_DIR").unwrap(),
+            SourceEnvDepUse::IncludeLocator
+        );
+    }
+    // A changed file is still refused under either spelling.
+    std::fs::write(&module, "pub const CHANGED: u32 = 1;").unwrap();
+    for path in [&included, &module] {
+        assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
+    }
+}

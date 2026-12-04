@@ -163,10 +163,8 @@ pub fn run(args: &[OsString]) -> i32 {
             return RUN_FAILED;
         }
     };
-    let scheduler_dir = config
-        .as_ref()
-        .filter(|config| config.scheduler)
-        .map(|config| config.cache_dir.as_path());
+    let scheduling = config.as_ref().filter(|config| config.scheduler);
+    let scheduler_dir = scheduling.map(|config| config.cache_dir.as_path());
     let prefix = match delegate::prefix() {
         Ok(prefix) => prefix,
         Err(error) => {
@@ -176,10 +174,18 @@ pub fn run(args: &[OsString]) -> i32 {
     };
     let marker = (!prefix.is_empty()).then(|| delegate::delegate_marker(&prefix));
     let command = [prefix, args.to_vec()].concat();
-    match (scheduler_dir, plan(args, &env, scheduler_dir)) {
-        (Some(cache_dir), Plan::Schedule { key, want }) => {
+    match (scheduling, plan(args, &env, scheduler_dir)) {
+        (Some(config), Plan::Schedule { key, want }) => {
             let _target_use = target_use;
-            run_scheduled(&command, marker, cache_dir, &env, &key, want)
+            // The lease wait follows the pressure ceiling only with the experiment on,
+            // and the pressure check applies to it as to a compile.
+            let _pressure = scheduler::pressure::InvocationPressureScope::enter(
+                config.scheduler_memory_pressure,
+            );
+            let _tests = scheduler::pressure::TestPressureScope::enter(
+                config.scheduler_test_memory_pressure,
+            );
+            run_scheduled(&command, marker, &config.cache_dir, &env, &key, want)
         }
         _ => match target_use {
             Some(lease) => run_protected(&command, marker, lease),

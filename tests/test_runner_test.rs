@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // Only the env plumbing is shared; this file drives the Cargo-built binary,
 // so the bootstrap helpers in `common` stay unused here.
@@ -650,6 +650,53 @@ fn only_a_scheduled_test_sees_the_lease() {
     assert_eq!(
         env_of(fixture.runner(&unhashed, "env")),
         "lease=unset threads=unset\n"
+    );
+}
+
+#[test]
+fn a_stored_pressure_ceiling_narrows_an_elastic_lease_only_when_opted_in() {
+    let pool = pool();
+    let threads = pool - (pool / 4).max(1);
+    if threads < 2 {
+        eprintln!("skipped: fewer than two test slots");
+        return;
+    }
+    let fixture = Fixture::new();
+    // A ceiling of one slot, lowered just now. Every live reading keeps it
+    // at one: a calm one only starts the 10 s calm run, an unknown one
+    // leaves it, and warning or critical never raise it.
+    let threads_with = |experiment: Option<&str>, check: &str| {
+        let root = fixture.cache().join("scheduler");
+        fs::create_dir_all(&root).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        fs::write(root.join("pressure"), format!("1 {now} -")).unwrap();
+        let mut command = fixture.runner(&fixture.probe(), "env");
+        command.env("KACHE_SCHEDULER_MEMORY_PRESSURE", check);
+        if let Some(value) = experiment {
+            command.env("KACHE_SCHEDULER_TEST_MEMORY_PRESSURE", value);
+        }
+        let output = run(command);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let off = threads_with(None, "1");
+    assert!(
+        off.ends_with(&format!(" threads={threads}\n")),
+        "off by default: {off}"
+    );
+    let on = threads_with(Some("1"), "1");
+    assert!(
+        on.ends_with(" threads=1\n"),
+        "the ceiling leaves the floor: {on}"
+    );
+    let unchecked = threads_with(Some("1"), "0");
+    assert!(
+        unchecked.ends_with(&format!(" threads={threads}\n")),
+        "with the check off the runner ignores the ceiling: {unchecked}"
     );
 }
 

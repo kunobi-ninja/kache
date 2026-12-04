@@ -666,6 +666,13 @@ pub struct Config {
     /// `KACHE_SCHEDULER_MEMORY_PRESSURE=0`/`=false` or `[cache]
     /// scheduler_memory_pressure = false` to disable.
     pub scheduler_memory_pressure: bool,
+    /// Experimental, off by default: test leases from `kache test-runner`
+    /// also keep within the memory-pressure ceiling of
+    /// [`Config::scheduler_memory_pressure`], which must be on too. Set via
+    /// `KACHE_SCHEDULER_TEST_MEMORY_PRESSURE=1`/`=true` or `[cache]
+    /// scheduler_test_memory_pressure = true`; unstable mode turns it on
+    /// unless it is set.
+    pub scheduler_test_memory_pressure: bool,
     /// Let the daemon remove, from target directories still in use, build
     /// units no build has read for this many days (default `30`; `0`
     /// disables it). Set via `KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS` or
@@ -1110,6 +1117,8 @@ pub struct CacheFileConfig {
     pub auto_recover_targets: Option<bool>,
     /// See [`Config::scheduler_memory_pressure`].
     pub scheduler_memory_pressure: Option<bool>,
+    /// See [`Config::scheduler_test_memory_pressure`].
+    pub scheduler_test_memory_pressure: Option<bool>,
     /// See [`Config::auto_clean_unused_units_days`].
     pub auto_clean_unused_units_days: Option<u64>,
     /// See [`Config::auto_clean_superseded_executables`].
@@ -1581,6 +1590,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_AUTO_RECOVER_MIN_FREE_BYTES",
     "KACHE_AUTO_RECOVER_TARGETS",
     "KACHE_SCHEDULER_MEMORY_PRESSURE",
+    "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
     "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
     "KACHE_AUTO_CLEAN_SUPERSEDED_EXECUTABLES",
     "KACHE_AUTO_CLEAN_OUTDATED_UNITS",
@@ -1744,6 +1754,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     (
         "KACHE_SCHEDULER_MEMORY_PRESSURE",
         "cache.scheduler_memory_pressure",
+    ),
+    (
+        "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
+        "cache.scheduler_test_memory_pressure",
     ),
     (
         "KACHE_AUTO_CLEAN_UNUSED_UNITS_DAYS",
@@ -2779,6 +2793,8 @@ impl Config {
                     .and_then(|cache| cache.unstable)
                     .unwrap_or(false)
             });
+        let scheduler_test_memory_pressure =
+            Self::scheduler_test_memory_pressure_enabled_for(invocation, &file_config, unstable);
 
         Ok(Config {
             cache_dir,
@@ -2819,6 +2835,7 @@ impl Config {
             auto_recover_min_free_bytes,
             auto_recover_targets,
             scheduler_memory_pressure,
+            scheduler_test_memory_pressure,
             auto_clean_unused_units_days,
             auto_clean_superseded_executables,
             auto_clean_outdated_units,
@@ -3946,6 +3963,30 @@ impl Config {
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.scheduler_memory_pressure)
             .unwrap_or(true)
+    }
+
+    /// Experimental test admission under memory pressure, off by default.
+    /// `KACHE_SCHEDULER_TEST_MEMORY_PRESSURE=1`/`=true` (env wins), else
+    /// `[cache] scheduler_test_memory_pressure`, else unstable mode.
+    fn scheduler_test_memory_pressure_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+        unstable: bool,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(
+            invocation,
+            "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
+            ignore_env,
+        ) {
+            return v == "1" || v.eq_ignore_ascii_case("true");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.scheduler_test_memory_pressure)
+            .unwrap_or(unstable)
     }
 
     /// Idle-target cleanup age in days, `0` (off) by default.

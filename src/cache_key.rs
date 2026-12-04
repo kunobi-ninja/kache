@@ -6639,11 +6639,18 @@ fn fold_apple_install_name<H: KeyFold>(
     index: usize,
     crate_name: &str,
 ) -> Result<()> {
-    let name = apple_install_name::read(path)?;
     let file = path.strip_prefix(dir).unwrap_or(path).to_string_lossy();
-    let entry = format!("{index}/{file}={name}");
-    fold_field(hasher, b"apple_install_name.v1:", entry.as_bytes());
-    tracing::trace!("[key:{}] apple_install_name:{}", crate_name, entry);
+    if let Some(name) = apple_install_name::read(path)? {
+        let entry = format!("{index}/{file}={name}");
+        fold_field(hasher, b"apple_install_name.v1:", entry.as_bytes());
+        tracing::trace!("[key:{}] apple_install_name:{}", crate_name, entry);
+    } else {
+        // ld64 can find a bundle before another dylib with the same name
+        // and reject the link. Key its presence so a hit cannot hide that.
+        let entry = format!("{index}/{file}");
+        fold_field(hasher, b"apple_bundle.v1:", entry.as_bytes());
+        tracing::trace!("[key:{}] apple_bundle:{}", crate_name, entry);
+    }
     Ok(())
 }
 

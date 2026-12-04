@@ -5,8 +5,11 @@ use std::io::Read;
 use std::path::Path;
 
 const MAX_HEADER: usize = 1 << 20;
+const MH_BUNDLE: u32 = 8;
 
-pub(super) fn read(path: &Path) -> Result<String> {
+/// A Mach-O bundle has no install name. Report its file type separately from
+/// an unreadable or unsupported library.
+pub(super) fn read(path: &Path) -> Result<Option<String>> {
     let mut file = std::fs::File::open(path)
         .with_context(|| format!("reading Apple install name from {}", path.display()))?;
     let name = if path.extension().is_some_and(|ext| ext == "tbd") {
@@ -16,7 +19,7 @@ pub(super) fn read(path: &Path) -> Result<String> {
             bytes.len() <= MAX_HEADER,
             "text stub exceeds install-name parser limit"
         );
-        stub(std::str::from_utf8(&bytes)?)
+        stub(std::str::from_utf8(&bytes)?).map(Some)
     } else {
         let mut bytes = vec![0; 32];
         file.read_exact(&mut bytes)?;
@@ -33,7 +36,11 @@ pub(super) fn read(path: &Path) -> Result<String> {
         );
         bytes.resize(length, 0);
         file.read_exact(&mut bytes[32..])?;
-        macho(&bytes)
+        if word(&bytes[12..16]) == MH_BUNDLE {
+            Ok(None)
+        } else {
+            macho(&bytes).map(Some)
+        }
     };
     name.with_context(|| format!("unmodeled Apple install name in {}", path.display()))
 }
@@ -272,12 +279,15 @@ pub(super) mod tests {
             .unwrap()
             .set_len(1 << 28)
             .unwrap();
-        assert_eq!(read(&library).unwrap(), "@rpath/libfoo.dylib");
+        assert_eq!(
+            read(&library).unwrap().as_deref(),
+            Some("@rpath/libfoo.dylib")
+        );
         let stub = dir.path().join("libfoo.tbd");
         let mut text = b"--- !tapi-tbd\ninstall-name: @rpath/libfoo.dylib\n".to_vec();
         text.resize(MAX_HEADER, b' ');
         std::fs::write(&stub, &text).unwrap();
-        assert_eq!(read(&stub).unwrap(), "@rpath/libfoo.dylib");
+        assert_eq!(read(&stub).unwrap().as_deref(), Some("@rpath/libfoo.dylib"));
         text.push(b' ');
         std::fs::write(&stub, text).unwrap();
         assert!(read(&stub).is_err());

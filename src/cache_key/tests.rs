@@ -11862,6 +11862,42 @@ fn apple_dynamic_scan_ignores_non_library_entries() {
 }
 
 #[test]
+fn apple_library_search_keys_bundles_without_an_install_name() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("aarch64-apple-darwin", &normalizer);
+    let argv = unit_args("bin", &tree.deps, &[]);
+    let dirs = [tree.out.clone(), tree.elsewhere.clone()];
+    let fold = || fold_inputs(&argv, &dirs, &[], &context).unwrap().0;
+    let library = tree.elsewhere.join("libfoo.dylib");
+    std::fs::write(
+        &library,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    let only_dylib = fold();
+
+    let bundle = tree.out.join("libfoo.dylib");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+    header[12..16].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&bundle, header).unwrap();
+    let (with_bundle, log) = with_key_trace(fold);
+    assert_ne!(only_dylib, with_bundle, "a bundle can shadow a later dylib");
+    assert!(
+        log.contains("[key:mylib] apple_bundle:0/libfoo.dylib"),
+        "{log}"
+    );
+
+    std::fs::write(
+        &bundle,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    assert_ne!(with_bundle, fold(), "a dylib can provide an install name");
+}
+
+#[test]
 fn apple_dynamic_scan_preserves_system_and_nonlinking_units() {
     let tree = native_tree();
     let normalizer = PathNormalizer::empty();

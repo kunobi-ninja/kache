@@ -7,11 +7,12 @@
 //!
 //! macOS sleeps in `kevent` until `NOTE_FUNLOCK` (a `flock` or the `close`
 //! of a dying holder) or the slice elapses. Linux publishes a counter when
-//! the admitting process drops its permit and waits on that; a killed
-//! holder never publishes, so the slice is the backstop. Everywhere else
-//! the slice itself is the sleep. The slice stays short of a second so a
-//! cancelled wait rechecks [`crate::invocation::process::check`] on the
-//! next pass.
+//! slots are released (a permit or test lease dropped, a lease shrunk or
+//! surplus slots handed back) or a waiter gives up its place in the queue,
+//! and waits on that; a killed holder never publishes, so the slice is the
+//! backstop. Everywhere else the slice itself is the sleep. The slice stays
+//! short of a second so a cancelled wait rechecks
+//! [`crate::invocation::process::check`] on the next pass.
 
 use std::path::Path;
 use std::time::Duration;
@@ -136,8 +137,9 @@ pub(super) fn park(root: &Path, armed: Option<Armed>, seen: u32, limit: Duration
     std::thread::sleep(limit);
 }
 
-/// Tell Linux waiters that a permit was dropped. Other systems hear the
-/// unlock from the kernel, or notice it on the next slice.
+/// Tell Linux waiters that slots were released or a waiter gave up its
+/// place in the queue. Other systems hear the unlock from the kernel, or
+/// notice it on the next slice.
 #[cfg(target_os = "linux")]
 pub(super) fn notify(root: &Path) {
     linux::bump(root);

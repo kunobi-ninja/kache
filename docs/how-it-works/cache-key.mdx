@@ -289,6 +289,20 @@ stays inside that `OUT_DIR`. Native links, test binaries, `staticlib` outputs,
 metadata-only outputs, and bare, `all=` or `framework=` search paths keep their existing path
 identity, as do coverage, trybuild and normalization opt-out builds.
 
+A linking unit, test binaries included, keys a Microsoft COFF library it can
+read (both linker indexes, recognized object machines) by its content instead
+of its path. The C compiler and librarian write each object's absolute path
+into the library, as the member name and in the object's `S_OBJNAME` debug
+record, so Kache maps the library's own directory out of those two places. It
+also leaves out the member dates, each object's `TimeDateStamp` and the
+`.chks64` entry of a section it mapped a path in, which are derived from that
+path or the clock. Every other byte stays keyed, including a path in a string
+the code can read, so a library rebuilt in another build directory with the
+same length hits and any other change misses. The restored output keeps the
+other build directory's object paths in its debug information. An rlib or
+`staticlib` copies the library's members into its output, so it keeps the
+library's path identity.
+
 ## Debugger source maps
 
 On macOS and Windows, map the stable workspace prefix back to your checkout:

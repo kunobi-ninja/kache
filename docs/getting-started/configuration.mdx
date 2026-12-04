@@ -171,8 +171,10 @@ local_max_size = "200GiB"
 | `KACHE_GITHUB_WRITES` | `cache.github_writes` | `[]` | Additional GitHub Actions events allowed to write the shared cache. Use a TOML array or a comma-separated environment value. See [CI write policy](/docs/remote-cache/ci#who-may-write) for branch and config-file requirements. |
 | `KACHE_GITHUB_SCHEDULE_WRITES` | none | `false` | Compatibility setting. Kache uses this flag for schedules when both forms of the event list are absent. |
 | `KACHE_DAEMON_EXECUTION_CONCURRENCY` | `cache.daemon_execution_concurrency` | automatic | Concurrent daemon pipeline requests: four per available CPU, at least 32. A positive integer overrides that default; `0` selects automatic sizing. On Unix, the daemon can lower the count to fit its open-file limit and logs the reduction. RPC and blocking-thread capacity grow with this setting. It does not change compiler scheduler permits. Restart the daemon after changing it; an installed service reads its own environment and config. |
-| `KACHE_SCHEDULER` | `cache.scheduler` | `true` | Pace real compiler processes across concurrent builds after a miss. Hits and passthroughs never wait. `0` or `false` turns it off. With the [test runner](#test-runner), it paces test binaries too. |
+| `KACHE_SCHEDULER` | `cache.scheduler` | `true` | Pace real compiler processes across concurrent builds after a miss. Hits never wait. A passthrough waits only when it runs a compile that takes a slot, such as the native runtime warmup. `0` or `false` turns it off. With the [test runner](#test-runner), it paces test binaries too. |
 | `KACHE_SCHEDULER_MEMORY_PRESSURE` | `cache.scheduler_memory_pressure` | `true` | Reduce ordinary compiler concurrency under memory pressure. See [Limits](/docs/how-it-works/limits) for the shared ceiling and recovery admission. |
+| `KACHE_SCHEDULER_WAIT_TIMEOUT_SECS` | `cache.scheduler_wait_timeout_secs` | `1800` | Seconds a compiler invocation may wait for the scheduler, and a test binary for slots, before it runs without them. `0` waits without a limit; read [Waiting without a limit](/docs/how-it-works/limits#waiting-without-a-limit) first. |
+| `KACHE_SCHEDULER_RECOVERY` | `cache.scheduler_recovery` | `true` | After a 30-second capacity wait, let one compile at a time run with up to two extra slots. `0` or `false` keeps every compile in the queue. It does not change the memory-pressure ceiling or how a waiting foreground compile passes background work. See [Limits](/docs/how-it-works/limits). |
 
 On macOS the default store is `~/Library/Caches/kache`; on Linux it is `$XDG_CACHE_HOME/kache` or `~/.cache/kache`; on Windows it is under `%LOCALAPPDATA%`.
 
@@ -248,14 +250,14 @@ What a scheduled test binary does:
 - With no thread count set, it takes every free test slot, at least one, and runs with `RUST_TEST_THREADS` set to that initial count. The reserve stays free even when nothing else runs, so a lone `cargo test` gets fewer threads than without the runner: 12 on 16 CPUs, 3 on 4, 1 on 2. With `--test-threads` or `RUST_TEST_THREADS`, it takes that many slots and the setting is left alone. Under nextest's process-per-test mode, each test takes one slot.
 - On Linux and macOS, the default runner can return spare slots after five seconds of low CPU use. It keeps enough slots for the recorded memory usage. The original thread count stays in effect if the binary gets busy again. Explicit thread counts and nextest reservations keep their slots until the process exits.
 - On Unix, Kache records the binary's peak memory. A binary that used more than 512 MiB takes at least one slot per 512 MiB on its next run. Under nextest's process-per-test mode it records each test's peak instead, so a heavy test does not raise the others.
-- After 10 seconds waiting for slots, the runner reports which test binaries hold them and how many slots compiles hold. It waits up to 30 minutes for slots, then runs without them. Under nextest the wait is 2 minutes, because nextest counts it toward the test's timeouts.
+- After 10 seconds waiting for slots, the runner reports which test binaries hold them and how many slots compiles hold. It waits for slots up to `cache.scheduler_wait_timeout_secs` (30 minutes by default), then runs without them. Under nextest it waits at most 2 minutes, because nextest counts the wait toward the test's timeouts. With `0` it waits until it gets slots, under nextest too.
 - Builds and test binaries started inside a test count against that test's slots and do not wait for slots of their own. A nested `cargo build` can therefore run more compiles at once than its test holds slots.
 - While tests hold slots, a compile that has waited asks for no more slots than the tests leave free, and never fewer than the reserve. A test that waits on a build therefore cannot block that build.
 - Exit codes, signals, stdin and Ctrl-C behave as if the binary ran directly. The runner writes nothing to stdout.
 
 The runner starts these directly, without waiting for slots: binaries Cargo does not name with a hash (`cargo run`, doctests), test listing (`--list`, which nextest uses), benchmarks (`--bench`), and every run when `KACHE_SCHEDULER=0` or `[cache] scheduler = false`.
 
-A nested build finds its test's slots through `KACHE_TEST_LEASE`. A build that runs with a cleared environment cannot see it, so it waits for slots of its own, up to the same limit.
+A nested build finds its test's slots through `KACHE_TEST_LEASE`. A build that runs with a cleared environment cannot see it, so it waits for slots of its own, up to the same `cache.scheduler_wait_timeout_secs` limit.
 
 ## GC and shared build outputs
 

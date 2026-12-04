@@ -163,10 +163,8 @@ pub fn run(args: &[OsString]) -> i32 {
             return RUN_FAILED;
         }
     };
-    let scheduler_dir = config
-        .as_ref()
-        .filter(|config| config.scheduler)
-        .map(|config| config.cache_dir.as_path());
+    let scheduling = config.as_ref().filter(|config| config.scheduler);
+    let scheduler_dir = scheduling.map(|config| config.cache_dir.as_path());
     let prefix = match delegate::prefix() {
         Ok(prefix) => prefix,
         Err(error) => {
@@ -176,10 +174,10 @@ pub fn run(args: &[OsString]) -> i32 {
     };
     let marker = (!prefix.is_empty()).then(|| delegate::delegate_marker(&prefix));
     let command = [prefix, args.to_vec()].concat();
-    match (scheduler_dir, plan(args, &env, scheduler_dir)) {
-        (Some(cache_dir), Plan::Schedule { key, want }) => {
+    match (scheduling, plan(args, &env, scheduler_dir)) {
+        (Some(config), Plan::Schedule { key, want }) => {
             let _target_use = target_use;
-            run_scheduled(&command, marker, cache_dir, &env, &key, want)
+            run_scheduled(&command, marker, config, &env, &key, want)
         }
         _ => match target_use {
             Some(lease) => run_protected(&command, marker, lease),
@@ -284,12 +282,14 @@ fn positive(value: &str) -> Option<u32> {
     value.parse().ok().filter(|threads| *threads > 0)
 }
 
-/// How long to wait for a lease before running without one.
-pub(crate) fn wait_budget(env: &TestEnv) -> Duration {
+/// How long to wait for a lease before running without one; `None` waits
+/// until granted. Under nextest a finite wait is capped at `NEXTEST_WAIT`.
+pub(crate) fn wait_budget(env: &TestEnv, config: &crate::config::Config) -> Option<Duration> {
+    let limit = config.scheduler_wait_limit();
     if env.nextest_mode.is_some() {
-        NEXTEST_WAIT
+        limit.map(|limit| limit.min(NEXTEST_WAIT))
     } else {
-        scheduler::WAIT_TIMEOUT
+        limit
     }
 }
 
@@ -375,16 +375,16 @@ fn exec(args: &[OsString], marker: Option<String>) -> i32 {
 fn run_scheduled(
     args: &[OsString],
     marker: Option<String>,
-    cache_dir: &Path,
+    config: &crate::config::Config,
     env: &TestEnv,
     key: &str,
     want: TestWant,
 ) -> i32 {
     let lease = scheduler::acquire_test_lease(
-        cache_dir,
+        &config.cache_dir,
         scheduler::default_pool_size(),
         want,
-        wait_budget(env),
+        wait_budget(env, config),
     );
     let mut command = test_command(args, marker);
     if let Some(lease) = &lease {
@@ -409,7 +409,7 @@ fn run_scheduled(
         }
         None => child.wait(),
     };
-    scheduler::record_test_rss(cache_dir, key);
+    scheduler::record_test_rss(&config.cache_dir, key);
     match status {
         Ok(status) => finish(exit_disposition(status.code(), signals::of(&status))),
         Err(error) => run_failed(&args[0], &error),
@@ -819,13 +819,24 @@ mod tests {
     }
 
     #[test]
-    fn wait_budget_is_shorter_under_nextest() {
-        assert_eq!(wait_budget(&env()), scheduler::WAIT_TIMEOUT);
+    fn wait_budget_follows_the_scheduler_limit_and_the_nextest_cap() {
         let nextest = TestEnv {
             nextest_mode: Some("process-per-test".into()),
             ..env()
         };
-        assert_eq!(wait_budget(&nextest), Duration::from_secs(120));
+        let dir = tempfile::tempdir().unwrap();
+        let with = |secs: u64| crate::config::Config {
+            scheduler_wait_timeout_secs: secs,
+            ..crate::test_support::test_config(dir.path().to_path_buf())
+        };
+        let secs = Duration::from_secs;
+        let defaults = crate::test_support::test_config(dir.path().to_path_buf());
+        assert_eq!(wait_budget(&env(), &defaults), Some(secs(1800)));
+        assert_eq!(wait_budget(&env(), &with(45)), Some(secs(45)));
+        assert_eq!(wait_budget(&env(), &with(0)), None);
+        assert_eq!(wait_budget(&nextest, &defaults), Some(secs(120)));
+        assert_eq!(wait_budget(&nextest, &with(45)), Some(secs(45)));
+        assert_eq!(wait_budget(&nextest, &with(0)), None);
     }
 
     #[test]

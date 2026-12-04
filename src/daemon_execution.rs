@@ -1833,6 +1833,45 @@ mod tests {
         assert_eq!(daemon.execution_workers.available_permits(), 1);
     }
 
+    #[test]
+    fn busy_workers_decline_to_local_execution() {
+        isolated_test("busy_workers_decline_to_local_execution");
+    }
+
+    #[tokio::test]
+    #[ignore = "bounded subprocess fixture"]
+    async fn fixture_busy_workers_decline_to_local_execution() {
+        if !native_execution_available() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let (socket, daemon, _, server) = server(root.path(), 1, 1).await;
+        let _busy = daemon
+            .execution_workers
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let (args, context) = fixture(root.path(), "saturated");
+        let path = context.env.cwd().unwrap().to_owned();
+        let request = request(&args, &context);
+        let stream = TokioStream::connect(crate::transport::socket_name(&socket).unwrap())
+            .await
+            .unwrap();
+        let mut frame = serde_json::to_vec(&Request::ExecuteV1(Box::new(request))).unwrap();
+        frame.push(b'\n');
+        (&stream).write_all(&frame).await.unwrap();
+        let line = read_bounded_line(&mut BufReader::new(&stream), &mut Vec::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str(&line).unwrap(),
+            ExecutionReply::Declined { reason } if reason == "compiler workers are busy"
+        ));
+        assert!(server.await.unwrap()[0].is_ok());
+        assert!(!path.join("record").exists());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "native sandbox client for execution_rejects_sandboxed_client_using_kernel_identity"]

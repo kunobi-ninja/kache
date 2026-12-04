@@ -1755,6 +1755,17 @@ fn run_compiler_invocation_with_config(
     result
 }
 
+/// The wait scope a compiler invocation runs in: the configured limit and
+/// recovery flag, or none when the scheduler is off.
+fn scheduler_wait_scope(config: &config::Config) -> Option<scheduler::InvocationWaitScope> {
+    config.scheduler.then(|| {
+        scheduler::InvocationWaitScope::enter(
+            config.scheduler_wait_limit(),
+            config.scheduler_recovery,
+        )
+    })
+}
+
 fn run_compiler_invocation_inner(
     args: &[String],
     context: invocation::InvocationContext,
@@ -1819,7 +1830,7 @@ fn run_compiler_invocation_inner(
     }
     let _pressure =
         scheduler::pressure::InvocationPressureScope::enter(config.scheduler_memory_pressure);
-    let _scheduler_wait = config.scheduler.then(scheduler::InvocationWaitScope::enter);
+    let _scheduler_wait = scheduler_wait_scope(&config);
     let _priority = scheduler::InvocationPriorityScope::enter(priority);
 
     if config.disabled {
@@ -2030,6 +2041,37 @@ fn daemon_restart_message(was_running: bool, ready: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scheduler_wait_scope_follows_the_config() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = crate::test_support::test_config(dir.path().to_path_buf());
+        {
+            let _scope = scheduler_wait_scope(&defaults).expect("the scheduler is on by default");
+            let wait = scheduler::BudgetWait::start(Duration::MAX);
+            assert_eq!(wait.timeout, Duration::from_secs(1800));
+            assert!(wait.may_overcommit());
+        }
+        let open = config::Config {
+            scheduler_wait_timeout_secs: 0,
+            scheduler_recovery: false,
+            ..defaults.clone()
+        };
+        {
+            let _scope = scheduler_wait_scope(&open).unwrap();
+            let wait = scheduler::BudgetWait::start(Duration::MAX);
+            assert_eq!(wait.timeout, Duration::MAX);
+            assert!(!wait.may_overcommit());
+        }
+        let off = config::Config {
+            scheduler: false,
+            ..defaults
+        };
+        assert!(scheduler_wait_scope(&off).is_none());
+        assert!(!scheduler::BudgetWait::start(Duration::MAX).scoped());
+    }
+
     #[cfg(any(unix, windows))]
     #[test]
     fn frontend_provenance_keeps_each_platforms_startup_policy() {

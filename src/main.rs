@@ -690,6 +690,11 @@ fn run_main() -> Result<()> {
         init_logging(LogMode::Cli);
         return cargo_proxy::run_shim(&raw_args[0], raw_args[1..].to_vec());
     }
+    // A test runner or a local compiler wrapper stops waiting, and starts
+    // nothing, once the build that started it exits. The cargo shim above is
+    // not watched: it is the top-level build, and its parent (a shell or IDE)
+    // may exit while the build is still wanted (`nohup cargo build &`).
+    invocation::process::watch_parent();
     if let Some(args) = test_runner_args(&raw_args) {
         init_logging(LogMode::Wrapper);
         std::process::exit(test_runner::run(args));
@@ -767,6 +772,10 @@ fn run_main() -> Result<()> {
             "compiler wrapper arguments contain non-UTF-8 bytes and cannot be cached safely"
         );
     }
+
+    // CLI commands, the daemon above all, may outlive the process that
+    // started them. Every route that returned above stays watched.
+    invocation::process::forget_parent();
 
     // CLI mode: parse subcommands
     let matches = match Cli::command().try_get_matches_from(&raw_args) {
@@ -1030,7 +1039,13 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         }) => service::status(json),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Run),
-        }) => daemon::run_server(&config, &config_provenance, readiness),
+        }) => {
+            debug_assert!(
+                !invocation::process::watching(),
+                "the daemon must not watch its parent: CLI mode calls forget_parent() before dispatching commands"
+            );
+            daemon::run_server(&config, &config_provenance, readiness)
+        }
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Start { if_idle }),
         }) => match if if_idle {

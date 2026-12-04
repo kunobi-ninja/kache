@@ -528,3 +528,116 @@ pub fn target_use_lock(cache_dir: &Path, dir: &Path) -> PathBuf {
         .join("target-use.d")
         .join(format!("u-{}.lock", &hash.as_str()[..32]))
 }
+
+/// Lock every permit slot file in `range` that is free, as a compile would.
+#[allow(dead_code)]
+pub fn lock_slots(cache: &Path, range: std::ops::Range<u32>) -> Vec<std::fs::File> {
+    let permits = cache.join("scheduler/permits");
+    std::fs::create_dir_all(&permits).unwrap();
+    range
+        .filter_map(|index| {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(permits.join(index.to_string()))
+                .unwrap();
+            file.try_lock().ok().map(|()| file)
+        })
+        .collect()
+}
+
+/// How many tickets wait in `cache`'s scheduler queue: entries shaped like
+/// queue tickets, four `-`-separated fields with a numeric first one (a looser
+/// check than the scheduler's own parser). 0 when the queue directory does not
+/// exist.
+#[allow(dead_code)]
+pub fn queue_tickets(cache: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache.join("scheduler/queue")) else {
+        return 0;
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            let fields: Vec<&str> = name.to_str().map_or(Vec::new(), |n| n.split('-').collect());
+            fields.len() == 4 && fields[0].parse::<u64>().is_ok()
+        })
+        .count()
+}
+
+/// `runner` as the background job of a shell that waits for it, in the
+/// shell's own process group. Killing the shell orphans the runner, which
+/// keeps the shell's stdout pipe open until it and its children exit.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn behind_a_shell(runner: &Command) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    let mut shell = Command::new("/bin/sh");
+    shell
+        .arg("-c")
+        .arg(r#""$0" "$@" & wait"#)
+        .arg(runner.get_program())
+        .args(runner.get_args());
+    for (name, value) in runner.get_envs() {
+        match value {
+            Some(value) => shell.env(name, value),
+            None => shell.env_remove(name),
+        };
+    }
+    shell
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap()
+}
+
+/// SIGKILL the process group `child` leads. Only meaningful for a child
+/// spawned with `process_group(0)`, as [`behind_a_shell`] does; otherwise
+/// there is no such group and nothing is signalled.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn kill_group(child: &std::process::Child) {
+    // SAFETY: signals the process group `child` leads, which holds only its
+    // own descendants.
+    unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+}
+
+/// Wait up to 30 s for a ticket to appear in `cache`'s scheduler queue. On the
+/// deadline, kill `shell`'s process group and panic with `message`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn wait_until_queued(shell: &std::process::Child, cache: &Path, message: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while queue_tickets(cache) == 0 {
+        if Instant::now() >= deadline {
+            kill_group(shell);
+            panic!("{message}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Kill `shell` and wait up to 30 s for its stdout pipe to close, which
+/// happens once the orphaned runner behind it has exited. On the deadline,
+/// kill the shell's process group and panic with `message`.
+#[cfg(unix)]
+#[allow(dead_code)]
+pub fn wait_for_orphan_exit(shell: &mut std::process::Child, message: &str) {
+    use std::io::Read;
+    shell.kill().unwrap();
+    shell.wait().unwrap();
+    let mut stdout = shell.stdout.take().unwrap();
+    let (closed, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = stdout.read_to_end(&mut Vec::new());
+        let _ = closed.send(());
+    });
+    if exited.recv_timeout(Duration::from_secs(30)).is_err() {
+        kill_group(shell);
+        panic!("{message}");
+    }
+}

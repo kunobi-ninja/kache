@@ -2330,3 +2330,102 @@ fn image_sync_supplies_a_build_scripts_first_run_only_for_matching_inputs_and_im
     sync(cache.path(), &config, &["--pull"]);
     build(cache.path(), &config, "changed-input", "miss", "second", "");
 }
+
+#[test]
+fn image_sync_shares_build_scripts_declaring_trailing_slash_directories() {
+    let fx = fixture_from(|root| {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("inputs")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='producer'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("inputs/data"), "first").unwrap();
+        std::fs::write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=inputs/");
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let value = std::fs::read_to_string("inputs/data").unwrap();
+    std::fs::write(out.join("result"), value).unwrap();
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            r#"fn main() { print!("{}", include_str!(concat!(env!("OUT_DIR"), "/result"))); }"#,
+        )
+        .unwrap();
+    });
+    let image = format!("sha256:{}", "c".repeat(64));
+    let remote = TempDir::new().unwrap();
+    let configure = |cache: &Path| {
+        let base = std::fs::read_to_string(write_config(cache))
+            .unwrap()
+            .replace("local_only = true", "local_only = false");
+        let path = cache.join("image.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "{base}build_script_image = {image:?}\n\n[cache.remote]\ntype='filesystem'\npath={}\nprefix='images'\n",
+                toml::Value::String(remote.path().display().to_string())
+            ),
+        )
+        .unwrap();
+        path
+    };
+    let sync = |cache: &Path, config: &Path, options: &[&str]| {
+        let mut cmd = hermetic_command(kache_binary(), cache, Some(config));
+        cmd.env_remove("GITHUB_ACTIONS")
+            .env_remove("GITLAB_CI")
+            .current_dir(&fx.workspace)
+            .arg("sync")
+            .args(options);
+        run(&mut cmd);
+    };
+    let build = |cache: &Path, config: &Path, name: &str, expected: &str, value: &str| {
+        let at = event_count(cache);
+        let out = run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            cache,
+            &target(&fx, name),
+            &[("KACHE_CONFIG", config.to_str().unwrap())],
+        ));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), value, "{name}");
+        assert_eq!(
+            results_for(&events_since(cache, at), "build_script_run"),
+            vec![expected],
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let config = configure(&fx.cache);
+    build(&fx.cache, &config, "producer", "miss", "first");
+    sync(&fx.cache, &config, &["--push"]);
+    let consumer = TempDir::new().unwrap();
+    let _stop = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), consumer.path());
+    let consumer_config = configure(consumer.path());
+    sync(consumer.path(), &consumer_config, &["--pull"]);
+    build(
+        consumer.path(),
+        &consumer_config,
+        "matching",
+        "local_hit",
+        "first",
+    );
+    std::fs::write(fx.workspace.join("inputs/data"), "second").unwrap();
+    let changed = TempDir::new().unwrap();
+    let _stop_changed = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), changed.path());
+    let changed_config = configure(changed.path());
+    sync(changed.path(), &changed_config, &["--pull"]);
+    build(
+        changed.path(),
+        &changed_config,
+        "changed-input",
+        "miss",
+        "second",
+    );
+}

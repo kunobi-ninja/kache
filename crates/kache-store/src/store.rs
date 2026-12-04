@@ -169,6 +169,40 @@ fn verify_durability_file(
     Ok(file)
 }
 
+/// What durability promotion keeps of a verified blob of a large entry, whose
+/// handles it cannot all keep open: the inode (or file id), the size, the
+/// modification time and, on Unix, the change time, taken before the blob's
+/// bytes are read. Under the writer lock a blob whose fingerprint moved is
+/// verified again; one that still matches is taken as the file verified. A
+/// blob replaced since is another inode or, when a freed inode number is
+/// reused, one changed later; one rewritten in place has a later modification
+/// time. Both only to the timestamp resolution: a write within the same tick
+/// as the fingerprint is not seen.
+#[derive(Debug, PartialEq, Eq)]
+struct BlobFingerprint {
+    identity: kache_fs::InodeId,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl BlobFingerprint {
+    fn of_path(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let identity = kache_fs::file_identity(path)?;
+        let metadata = fs::metadata(path)?;
+        Ok(Self {
+            identity,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
 #[cfg(unix)]
 fn shared_blob_mode(mode: u32) -> u32 {
     if mode & 0o111 == 0 { 0o444 } else { 0o555 }
@@ -5233,18 +5267,44 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
 
-        // Keep the common case's bulk IO outside the writer lock. Large
-        // entries verify sequentially under it rather than retaining enough
-        // handles to exhaust a normal process descriptor limit.
+        // Every blob is verified and flushed before the writer lock: a flush
+        // waits for the filesystem's journal, and every lookup and store
+        // waits on that lock. The common case keeps each verified handle
+        // open, so the identity check under the lock proves the flushed file
+        // is still the published one. A large entry cannot keep that many
+        // descriptors open: it keeps each blob's fingerprint from before its
+        // bytes were read instead. Under the lock, a blob whose fingerprint
+        // moved, or that could not be verified here, is verified there, as
+        // every blob of such an entry was before.
         let sequential = meta.files.len() > DURABILITY_MAX_VERIFIED_HANDLES;
         let mut verified = Vec::new();
-        if !sequential {
-            for cached in unique_files.values() {
-                let Some(blob) = self.verify_pending_blob(cache_key, cached, &mut sync_file, None)
+        let mut fingerprinted = Vec::new();
+        // After one blob fails its check here (a busy index on Windows, a
+        // damaged blob), the rest wait for the lock rather than each one
+        // trying again.
+        let mut checking = true;
+        for cached in unique_files.values() {
+            if sequential {
+                let blob = self.blob_path(&cached.hash);
+                let fingerprint = if checking {
+                    // Compared again under the lock, so a write while the
+                    // bytes are read or flushed moves it.
+                    let before = BlobFingerprint::of_path(&blob).ok();
+                    checking = self
+                        .verify_pending_blob(cache_key, cached, &mut sync_file, None)
+                        .is_some();
+                    before.filter(|_| checking)
+                } else {
+                    None
+                };
+                fingerprinted.push((cached, blob, fingerprint));
+            } else {
+                let Some(flushed) =
+                    self.verify_pending_blob(cache_key, cached, &mut sync_file, None)
                 else {
                     return Ok(false);
                 };
-                verified.push(blob);
+                verified.push(flushed);
             }
         }
         // The metadata and its directory are flushed before the writer lock
@@ -5276,22 +5336,27 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if current_hash.as_deref() != Some(content_hash.as_str()) {
             return Ok(false);
         }
-        if sequential {
-            for cached in unique_files.values() {
-                let Some((blob, file)) =
-                    self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx))
-                else {
-                    return Ok(false);
-                };
-                if kache_fs::file_identity(&blob).ok() != Some(kache_fs::handle_identity(&file)?) {
-                    return Ok(false);
-                }
+        for (blob, file) in &verified {
+            if kache_fs::file_identity(blob).ok() != Some(kache_fs::handle_identity(file)?) {
+                return Ok(false);
             }
-        } else {
-            for (blob, file) in &verified {
-                if kache_fs::file_identity(blob).ok() != Some(kache_fs::handle_identity(file)?) {
-                    return Ok(false);
-                }
+        }
+        for (cached, blob, fingerprint) in &fingerprinted {
+            if let Some(fingerprint) = fingerprint
+                && BlobFingerprint::of_path(blob).ok().as_ref() == Some(fingerprint)
+            {
+                continue;
+            }
+            // The blob may have been replaced or rewritten since its flush, or
+            // its check before the lock failed: verify and flush it under the
+            // lock, as the path names it now.
+            let Some((blob, file)) =
+                self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx))
+            else {
+                return Ok(false);
+            };
+            if kache_fs::file_identity(&blob).ok() != Some(kache_fs::handle_identity(&file)?) {
+                return Ok(false);
             }
         }
         if kache_fs::file_identity(&meta_path).ok()

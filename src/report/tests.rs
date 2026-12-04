@@ -2188,6 +2188,158 @@ fn write_phase_events(dir: &std::path::Path) -> Config {
     config
 }
 
+/// The phase fixture plus an adaptive-seed pass-through that waited and a
+/// probe that did not.
+fn write_phase_events_with_passthrough(dir: &std::path::Path) -> Config {
+    let config = write_phase_events(dir);
+    let mut seed = test_event("p", EventResult::Passthrough, 300, 0, 0, "");
+    seed.passthrough_reason = "adaptive seed".into();
+    seed.flight_wait_ms = 100;
+    seed.permit_wait_ms = 200;
+    let mut probe = test_event("q", EventResult::Passthrough, 7, 0, 0, "");
+    probe.passthrough_reason = "not-a-compile|query / probe (-vV)".into();
+    for e in [seed, probe] {
+        events::log_event(&config.event_log_path(), &e).unwrap();
+    }
+    config
+}
+
+#[test]
+fn report_totals_include_the_waits_of_passthrough_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_phase_events_with_passthrough(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    let t = &report.timing;
+    assert_eq!(t.total_wait_ms, 318);
+    assert_eq!(t.total_flight_wait_ms, 107);
+    assert_eq!(t.total_permit_wait_ms, 211);
+    // Per cacheable crate: 318 over the hit and the miss.
+    assert_eq!(t.avg_wait_ms, 159.0);
+    assert_eq!(t.waited_other_time_ms, 300);
+    // Cacheable phases are unchanged by the pass-throughs.
+    assert_eq!(t.hit_time_ms, 40);
+    assert_eq!(t.miss_time_ms, 500);
+    assert_eq!(t.total_unattributed_ms, 47);
+    assert_eq!(t.avg_startup_ms, 3.5);
+    let json: serde_json::Value = serde_json::from_str(&format_json(&report).unwrap()).unwrap();
+    assert_eq!(json["timing"]["waited_other_time_ms"], 300);
+    let schema: serde_json::Value = serde_json::from_str(REPORT_SCHEMA_JSON).unwrap();
+    validate_json_value(&json, &schema, &schema, "report");
+}
+
+#[test]
+fn timing_records_without_waited_other_time_still_deserialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_phase_events_with_passthrough(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    let mut timing = serde_json::to_value(&report.timing).unwrap();
+    assert_eq!(timing["waited_other_time_ms"], 300);
+    timing
+        .as_object_mut()
+        .unwrap()
+        .remove("waited_other_time_ms");
+    let old: TimingBreakdown = serde_json::from_value(timing).unwrap();
+    assert_eq!(old.waited_other_time_ms, 0);
+    assert_eq!(old.miss_time_ms, 500);
+}
+
+#[test]
+fn markdown_and_github_timing_shares_include_other_runs_that_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_phase_events_with_passthrough(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    // Tracked wrapper time: 40 + 500 + 300 = 840 ms; the probe did not wait.
+    let md = format_markdown(&report);
+    for row in [
+        "| Cache hits (wrapper overhead) | 40 ms | 4.8% |",
+        "| Compiles (wrapper total) | 500 ms | 59.5% |",
+        "| Other runs that waited (wrapper total) | 300 ms | 35.7% |",
+        "| Scheduler wait (flight 107 ms, permit 211 ms) | 318 ms | 37.9% |",
+    ] {
+        assert!(md.contains(row), "markdown is missing {row:?}:\n{md}");
+    }
+    let gh = format_github(&report);
+    for row in [
+        "| Cache hits (wrapper overhead) | 40 ms | 4.8% |",
+        "| Compiles (wrapper total) | 500 ms | 59.5% |",
+        "| Other runs that waited (wrapper total) | 300 ms | 35.7% |",
+        "| Scheduler wait | 318 ms aggregate (flight 107 ms, permit 211 ms) |",
+    ] {
+        assert!(gh.contains(row), "github is missing {row:?}:\n{gh}");
+    }
+}
+
+#[test]
+fn reports_of_only_passthrough_runs_show_their_time_and_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let log = config.event_log_path();
+    events::clear_events(&log).unwrap();
+    let mut seed = test_event("seed", EventResult::Passthrough, 50, 0, 0, "");
+    seed.passthrough_reason = "adaptive seed".into();
+    seed.permit_wait_ms = 20;
+    let mut probe = test_event("q", EventResult::Passthrough, 5, 0, 0, "");
+    probe.passthrough_reason = "not-a-compile|query / probe (-vV)".into();
+    for e in [seed, probe] {
+        events::log_event(&log, &e).unwrap();
+    }
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.summary.total_crates, 0);
+    assert_eq!(report.timing.avg_wait_ms, 0.0);
+    let other = "| Other runs that waited (wrapper total) | 50 ms | 100.0% |";
+
+    let text = format_text(&report);
+    assert_eq!(
+        text_row(&text, "Scheduler wait").as_deref(),
+        Some("Scheduler wait | 20 ms | 0 ms on a shared compile, 20 ms for a permit"),
+        "{text}"
+    );
+    assert_eq!(text_row(&text, "Startup"), None);
+    assert_eq!(text_row(&text, "Unattributed"), None);
+
+    let md = format_markdown(&report);
+    for row in [
+        other,
+        "| Scheduler wait (flight 0 ms, permit 20 ms) | 20 ms | 40.0% |",
+    ] {
+        assert!(md.contains(row), "markdown is missing {row:?}:\n{md}");
+    }
+    assert!(!md.contains("| Startup |"));
+
+    let gh = format_github(&report);
+    for row in [
+        other,
+        "| Scheduler wait | 20 ms aggregate (flight 0 ms, permit 20 ms) |",
+    ] {
+        assert!(gh.contains(row), "github is missing {row:?}:\n{gh}");
+    }
+    assert!(!gh.contains("| Startup |"));
+    assert!(!gh.contains("| Unattributed |"));
+}
+
+#[test]
+fn reports_with_crates_show_a_zero_scheduler_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let log = config.event_log_path();
+    events::clear_events(&log).unwrap();
+    events::log_event(
+        &log,
+        &test_event("h", EventResult::LocalHit, 40, 250, 10, "k-h"),
+    )
+    .unwrap();
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.timing.total_wait_ms, 0);
+    assert_eq!(
+        text_row(&format_text(&report), "Scheduler wait").as_deref(),
+        Some("Scheduler wait | 0 ms | 0 ms on a shared compile, 0 ms for a permit")
+    );
+    assert!(
+        format_github(&report)
+            .contains("| Scheduler wait | 0 ms aggregate (flight 0 ms, permit 0 ms) |")
+    );
+}
+
 #[test]
 fn a_report_says_when_rotation_cut_its_build_short() {
     let dir = tempfile::tempdir().unwrap();
@@ -2308,6 +2460,7 @@ fn text_markdown_and_github_reports_show_the_wrapper_phases() {
     ] {
         assert!(md.contains(row), "markdown is missing {row:?}:\n{md}");
     }
+    assert!(!md.contains("Other runs that waited"));
 
     let gh = format_github(&report);
     for row in [
@@ -2318,6 +2471,7 @@ fn text_markdown_and_github_reports_show_the_wrapper_phases() {
     ] {
         assert!(gh.contains(row), "github is missing {row:?}:\n{gh}");
     }
+    assert!(!gh.contains("Other runs that waited"));
 }
 
 #[test]
@@ -2330,6 +2484,11 @@ fn reports_without_crates_show_no_phase_lines() {
     assert_eq!(text_row(&format_text(&report), "Startup"), None);
     assert!(!format_markdown(&report).contains("| Startup |"));
     assert!(!format_github(&report).contains("| Startup |"));
+    assert_eq!(text_row(&format_text(&report), "Unattributed"), None);
+    assert_eq!(text_row(&format_text(&report), "Scheduler wait"), None);
+    assert!(!format_markdown(&report).contains("Scheduler wait"));
+    assert!(!format_github(&report).contains("Scheduler wait"));
+    assert!(!format_github(&report).contains("Timing & Prefetch"));
 }
 
 #[test]

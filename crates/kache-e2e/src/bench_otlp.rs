@@ -127,7 +127,8 @@ pub struct WrapperBreakdown {
     /// `(stage, ms)` summed over every invocation in the phase, so parallel
     /// invocations add up past the wall clock. The stages partition the
     /// wrapper's time: `key` excludes the dep-info pre-pass, which is its own
-    /// stage.
+    /// stage. `wait` also holds the waits of pass-through, skipped and failed
+    /// runs.
     pub stages_ms: Vec<(&'static str, u64)>,
     /// Dep-info pre-passes spawned. Input predictions exist to avoid them.
     pub dep_info_runs: u64,

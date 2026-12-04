@@ -188,8 +188,9 @@ pub struct BuildEvent {
     /// the wait. Schema 17.
     #[serde(default)]
     pub flight_wait_ms: u64,
-    /// Time blocked acquiring scheduler permit slots (ms). Misses only.
-    /// Schema 17.
+    /// Time blocked acquiring scheduler permit slots (ms), on any invocation
+    /// that asked for a permit, pass-through compiles such as an adaptive seed
+    /// included. Schema 17.
     #[serde(default)]
     pub permit_wait_ms: u64,
     /// Completed coordination attempts; absent in events before schema 27.

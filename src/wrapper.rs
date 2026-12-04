@@ -9040,9 +9040,15 @@ fn worktree_donor_profiles(
                 && kache_store::filesystem::directory_identity(&entry.path) == Some(entry.identity)
         })
         .map(|entry| entry.path.join(suffix))
-        .take(8)
+        .take(MAX_SEED_DONOR_TARGETS)
         .collect()
 }
+
+/// Build directories one compile looks through for a donor, most recent
+/// first. A donor is chosen by its published seed key, which each unit's
+/// marker states, so an older build directory serves as well as a newer one;
+/// this only bounds the walk of an unusually large registry.
+const MAX_SEED_DONOR_TARGETS: usize = 128;
 
 /// Compile under the private lease; no result enters the artifact cache.
 #[allow(clippy::too_many_arguments)]

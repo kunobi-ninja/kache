@@ -3233,7 +3233,7 @@ fn adaptive_policy_guard_tracks_kache_semantic_inputs() {
 }
 
 #[test]
-fn automatic_donors_require_built_live_targets_and_keep_the_recent_limit() {
+fn automatic_donors_are_every_other_live_built_target_most_recent_first() {
     let temp = tempfile::tempdir().unwrap();
     let current = temp.path().join("current");
     std::fs::create_dir(&current).unwrap();
@@ -3262,13 +3262,200 @@ fn automatic_donors_require_built_live_targets_and_keep_the_recent_limit() {
     targets.push(stale);
     targets.push(entry(current.clone(), false));
     targets.push(entry(current.join("."), false));
+    assert_eq!(MAX_SEED_DONOR_TARGETS, 128);
     let chosen = worktree_donor_profiles(&current, Path::new("debug"), targets.clone());
-    assert_eq!(chosen.len(), 8);
-    assert_eq!(chosen[0], temp.path().join("target-9/debug"));
-    assert_eq!(chosen[7], temp.path().join("target-2/debug"));
+    let expected: Vec<PathBuf> = (0..10)
+        .rev()
+        .map(|index| temp.path().join(format!("target-{index}")).join("debug"))
+        .collect();
+    assert_eq!(chosen, expected);
     assert!(
         worktree_donor_profiles(&temp.path().join("missing"), Path::new("debug"), targets)
             .is_empty()
+    );
+}
+
+/// A checkout whose Cargo build directory lies outside it, one per workspace,
+/// as `build.build-dir` can place it.
+struct SeedCheckout {
+    profile: PathBuf,
+    args: RustcArgs,
+}
+
+impl SeedCheckout {
+    /// `outside` puts the build directory beside the checkouts, under one
+    /// name per checkout; `{deps}` in `extra` names its `debug/deps`.
+    fn new(root: &Path, name: &str, extra: &[&str], outside: bool) -> Self {
+        let checkout = root.join("work").join(name);
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::write(checkout.join("Cargo.toml"), "[workspace]\n").unwrap();
+        std::fs::write(checkout.join("src/lib.rs"), "").unwrap();
+        let target = if outside {
+            root.join("build").join(name)
+        } else {
+            checkout.join("target")
+        };
+        let profile = target.join("debug");
+        std::fs::create_dir_all(profile.join("deps")).unwrap();
+        std::fs::write(
+            target.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        // The real rustc on PATH, and nothing of the suite's Cargo or Kache.
+        let vars = std::env::vars_os().filter(|(name, _)| {
+            let name = name.to_string_lossy().to_uppercase();
+            !["KACHE_", "CARGO_", "RUSTC"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+        });
+        let env = crate::invocation::InvocationEnv::from_parts(
+            vars.chain(
+                [
+                    ("KACHE_CACHE_DIR", root.join("cache").into_os_string()),
+                    ("CARGO_PRIMARY_PACKAGE", "1".into()),
+                ]
+                .map(|(name, value)| (name.into(), value)),
+            ),
+            Some(checkout),
+            None,
+            root.to_path_buf(),
+        );
+        let deps = profile.join("deps");
+        let deps_text = deps.display().to_string();
+        let mut argv: Vec<String> = vec![
+            "rustc".into(),
+            "--crate-name".into(),
+            "sample".into(),
+            "src/lib.rs".into(),
+            "--out-dir".into(),
+            deps.display().to_string(),
+            "--extern".into(),
+            format!("dep={}", deps.join("libdep.rlib").display()),
+            "-L".into(),
+            format!("dependency={}", deps.display()),
+            "-Cincremental=".to_owned() + profile.join("incremental").to_str().unwrap(),
+            "-Cextra-filename=-1234abcd".into(),
+        ];
+        argv.extend(extra.iter().map(|flag| flag.replace("{deps}", &deps_text)));
+        Self {
+            args: RustcArgs::parse_for(&argv, &env).unwrap(),
+            profile,
+        }
+    }
+
+    /// A managed compile that succeeds: how it looked for a seed, the donor
+    /// it imported, and the state rustc would have started from.
+    fn compile(&self, config: &Config) -> (SeedAttempt, Option<PathBuf>, Option<String>) {
+        let unit = AdaptiveUnit::eligible(&self.args, b"guard").unwrap();
+        let mut lease = unit.try_immediate().unwrap();
+        let (argv, attempt) = prepare_worktree_compiler_args(config, &self.args, &mut lease);
+        let donor = lease.worktree_seed_donor().map(Path::to_path_buf);
+        let graph = argv
+            .iter()
+            .find_map(|arg| arg.strip_prefix("-Cincremental="))
+            .map(|state| Path::new(state).join("graph"))
+            .unwrap();
+        let found = std::fs::read_to_string(&graph).ok();
+        std::fs::write(&graph, self.profile.display().to_string()).unwrap();
+        assert!(lease.finish(CompileOutcome::Success));
+        (attempt, donor, found)
+    }
+}
+
+fn seed_scenario() -> (tempfile::TempDir, PathBuf, Config) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let root =
+        PathBuf::from(kache_fs::paths::strip_verbatim_prefix(root.to_str().unwrap()).into_owned());
+    let config = test_config(root.join("cache"));
+    (temp, root, config)
+}
+
+/// The donor is the least recent of ten build directories. The others hold
+/// finished state too, but for other flags.
+#[test]
+fn a_fresh_checkout_seeds_from_the_one_matching_build_directory_of_many() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let (_temp, root, config) = seed_scenario();
+    let donor = SeedCheckout::new(&root, "a-donor", &[], false);
+    assert_eq!(donor.compile(&config), (SeedAttempt::NoDonor, None, None));
+    for index in 0..9 {
+        let other = SeedCheckout::new(&root, &format!("b{index}"), &["-Copt-level=1"], false);
+        other.compile(&config);
+    }
+    let receiver = SeedCheckout::new(&root, "c-receiver", &[], false);
+    let donor_state = donor.profile.display().to_string();
+    assert_eq!(
+        receiver.compile(&config),
+        (
+            SeedAttempt::Imported,
+            Some(donor.profile.clone()),
+            Some(donor_state)
+        )
+    );
+    // The receiver now has state of its own, and is the more recent donor.
+    let (attempt, seed, _) = receiver.compile(&config);
+    assert_eq!((attempt, seed), (SeedAttempt::NotTried, None));
+
+    let optimized = SeedCheckout::new(&root, "d-other-flags", &["-Copt-level=2"], false);
+    assert_eq!(
+        optimized.compile(&config),
+        (SeedAttempt::NoDonor, None, None),
+        "no build directory holds state for these flags"
+    );
+}
+
+#[test]
+fn an_attached_lint_flag_seeds_only_from_state_built_with_it() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let (_temp, root, config) = seed_scenario();
+    let flag = "-Adead_code_pub_in_binary";
+    let donor = SeedCheckout::new(&root, "a-donor", &[flag], false);
+    assert_eq!(donor.compile(&config), (SeedAttempt::NoDonor, None, None));
+    let plain = SeedCheckout::new(&root, "b-plain", &[], false);
+    assert_eq!(plain.compile(&config), (SeedAttempt::NoDonor, None, None));
+    let receiver = SeedCheckout::new(&root, "c-receiver", &[flag], false);
+    let (attempt, seed, _) = receiver.compile(&config);
+    assert_eq!(
+        (attempt, seed),
+        (SeedAttempt::Imported, Some(donor.profile))
+    );
+}
+
+/// Each checkout's build directory lies outside it, at its own path: the
+/// state still matches by what the operands name under it.
+#[test]
+fn a_build_directory_outside_the_checkout_seeds_like_one_inside_it() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let (_temp, root, config) = seed_scenario();
+    let dep = "--extern=extra={deps}/libextra-1111.rlib";
+    let donor = SeedCheckout::new(&root, "a-donor", &[dep], true);
+    assert_eq!(donor.compile(&config), (SeedAttempt::NoDonor, None, None));
+    let receiver = SeedCheckout::new(&root, "b-receiver", &[dep], true);
+    let (attempt, seed, found) = receiver.compile(&config);
+    assert_eq!(
+        (attempt, seed, found),
+        (
+            SeedAttempt::Imported,
+            Some(donor.profile.clone()),
+            Some(donor.profile.display().to_string())
+        )
+    );
+
+    let other_dep = "--extern=extra={deps}/libextra-2222.rlib";
+    let changed = SeedCheckout::new(&root, "c-other-dependency", &[other_dep], true);
+    assert_eq!(
+        changed.compile(&config),
+        (SeedAttempt::NoDonor, None, None),
+        "another dependency file under the build directory is another key"
+    );
+    let inside = SeedCheckout::new(&root, "d-inside", &[dep], false);
+    let (attempt, seed, _) = inside.compile(&config);
+    assert_eq!(
+        (attempt, seed),
+        (SeedAttempt::NoDonor, None),
+        "a build directory inside the checkout keys its operands as relative paths"
     );
 }
 

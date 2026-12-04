@@ -10,7 +10,16 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 const REMAP_PREFIX: &str = if cfg!(windows) { r"C:\src" } else { "/src" };
 const MAX_DONORS: usize = 256;
 const MAX_COPY_FILES: usize = 65_536;
+/// Bytes an import may write as independent copies, where the filesystem
+/// cannot clone a file.
 const MAX_COPY_BYTES: u64 = 1 << 30;
+/// Bytes an import may take in all, copy-on-write clones included. A clone
+/// shares the donor's blocks until either side writes, so it costs neither
+/// the disk nor the time a copy does; this only bounds the walk.
+const MAX_CLONE_BYTES: u64 = 16 << 30;
+/// A key prefix for a path operand under the unit's target directory. No
+/// argument can hold a NUL byte, so no literal operand spells it.
+const TARGET_TOKEN: &str = "\0kache-target";
 
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
@@ -55,8 +64,20 @@ impl Lease {
             candidate.push(format!("-Zremap-cwd-prefix={REMAP_PREFIX}"));
         }
         let prefix = prefix.unwrap_or(REMAP_PREFIX);
-        let Some(mut normalized) = portable_args(&candidate, args.source_file.as_deref(), &cwd)
+        let Some(mut normalized) =
+            portable_args(&candidate, args.source_file.as_deref(), &cwd, None)
         else {
+            return isolated;
+        };
+        // A build directory outside the checkout (`build.build-dir`) is a
+        // different absolute path in every checkout. Key its operands
+        // relative to it; rustc still receives them as they are.
+        let Some(mut keyed) = portable_args(
+            &candidate,
+            args.source_file.as_deref(),
+            &cwd,
+            seed_target_anchor(args.target_dir().as_deref(), &cwd),
+        ) else {
             return isolated;
         };
         // A mismatched invocation had incremental stripped by compiler_args.
@@ -94,6 +115,7 @@ impl Lease {
         if inject_bootstrap {
             // Bootstrap permits cwd remapping, not unstable source features.
             normalized.push("-Zallow-features=".into());
+            keyed.push("-Zallow-features=".into());
         }
         let Some(identity) =
             crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
@@ -101,13 +123,7 @@ impl Lease {
         else {
             return isolated;
         };
-        let key = portable_key(
-            args,
-            &normalized,
-            &self.unit.policy_guard,
-            bootstrap,
-            &identity,
-        );
+        let key = portable_key(args, &keyed, &self.unit.policy_guard, bootstrap, &identity);
         if empty_directory(&self.unit.rustc_dir) {
             for donor_profile in donor_profiles {
                 if import(&self.unit, donor_profile, &key) {
@@ -222,30 +238,64 @@ fn portable_key(
     hasher.finalize().to_hex().to_string()
 }
 
-fn relative(value: &str, cwd: &Path) -> Option<String> {
+/// The target directory whose operands a seed key may name relative to it:
+/// one outside `cwd` and never an ancestor of it, so never a filesystem root.
+/// Inside `cwd`, its operands are already relative.
+fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Path> {
+    target.filter(|target| {
+        target.is_absolute() && !target.starts_with(cwd) && !cwd.starts_with(target)
+    })
+}
+
+fn relative(value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     let path = Path::new(value);
     match path.strip_prefix(cwd) {
         Ok(tail) if !tail.as_os_str().is_empty() => Some(tail.to_str()?.to_owned()),
         Ok(_) => Some(".".into()),
-        Err(_) => Some(value.to_owned()),
+        Err(_) => match target.map(|target| path.strip_prefix(target)) {
+            Some(Ok(tail)) => Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?)),
+            _ => Some(value.to_owned()),
+        },
     }
 }
 
-fn path_operand(flag: &str, value: &str, cwd: &Path) -> Option<String> {
+fn path_operand(flag: &str, value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     if matches!(flag, "--extern" | "-L") {
         if let Some((name, path)) = value.split_once('=') {
-            return Some(format!("{name}={}", relative(path, cwd)?));
+            return Some(format!("{name}={}", relative(path, cwd, target)?));
         }
         if flag == "--extern" {
             return Some(value.into());
         }
     }
-    relative(value, cwd)
+    relative(value, cwd, target)
+}
+
+/// A lint attached to its short flag, `-Adead_code` or `-Wclippy::all`.
+/// Only a lint name: a value that could be a path or another option is left
+/// to decline the seed.
+fn attached_lint(arg: &str) -> bool {
+    let Some(lint) = ["-A", "-W", "-D", "-F"]
+        .into_iter()
+        .find_map(|flag| arg.strip_prefix(flag))
+    else {
+        return false;
+    };
+    !lint.is_empty()
+        && lint
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b':'))
 }
 
 /// An allowlist prevents treating a cfg string or an unknown flag's operand
-/// as a filesystem path. Unmodeled flags decline portable seeding.
-fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<Vec<String>> {
+/// as a filesystem path. Unmodeled flags decline portable seeding. With
+/// `target`, a path operand under it is spelled relative to it, for the key.
+fn portable_args(
+    args: &[String],
+    source: Option<&Path>,
+    cwd: &Path,
+    target: Option<&Path>,
+) -> Option<Vec<String>> {
     let source = source?;
     // Absolute and relative source operands produce different file!() values
     // even with remap-cwd-prefix. Keep that caller-visible choice intact.
@@ -263,7 +313,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
             .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
         if matches!(flag, "--out-dir" | "-o" | "--extern" | "-L") {
             let value = attached.or_else(|| iter.next().map(String::as_str))?;
-            let rewritten = path_operand(flag, value, cwd)?;
+            let rewritten = path_operand(flag, value, cwd, target)?;
             if attached.is_some() {
                 result.push(format!("{flag}={rewritten}"));
             } else {
@@ -293,7 +343,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
         } else if arg.starts_with("-C") || arg.starts_with("--codegen=") {
             result.push(arg.clone());
         } else if let Some(value) = arg.strip_prefix("-L").filter(|value| !value.is_empty()) {
-            result.push(format!("-L{}", path_operand("-L", value, cwd)?));
+            result.push(format!("-L{}", path_operand("-L", value, cwd, target)?));
         } else if matches!(
             flag,
             "--crate-name"
@@ -324,7 +374,7 @@ fn portable_args(args: &[String], source: Option<&Path>, cwd: &Path) -> Option<V
             if attached.is_none() {
                 result.push(iter.next()?.clone());
             }
-        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") {
+        } else if matches!(arg.as_str(), "--test" | "-O" | "-g") || attached_lint(arg) {
             result.push(arg.clone());
         } else if !arg.starts_with('-') && arg == source && !saw_source {
             result.push(arg.clone());
@@ -380,6 +430,11 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
         {
             continue;
         }
+        // Match the key before touching the donor's lock: most units in a
+        // build directory belong to other crates or flags.
+        if !holds_seed_key(&entry.path(), key) {
+            continue;
+        }
         let donor = AdaptiveUnit {
             source_file: None,
             dep_info: None,
@@ -408,9 +463,8 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
             continue;
         }
         let _lock = UnitLock(file);
-        let marker = donor.unit_dir.join(MARKER);
-        if !fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
-            || fs::read_to_string(marker).ok().as_deref() != Some(key)
+        // Again under the lock: the owner may have replaced it since.
+        if !holds_seed_key(&donor.unit_dir, key)
             || !matches!(
                 donor.load_state(),
                 LoadedState::Missing
@@ -432,6 +486,7 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
         let mut budget = CopyBudget {
             files: MAX_COPY_FILES,
             bytes: MAX_COPY_BYTES,
+            cloned: MAX_CLONE_BYTES,
         };
         if copy_tree(&donor.rustc_dir, stage.path(), &mut budget, 0).is_err()
             || empty_directory(stage.path())
@@ -447,9 +502,19 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
     false
 }
 
+/// Whether a unit directory published `key` as its seed marker.
+fn holds_seed_key(unit_dir: &Path, key: &str) -> bool {
+    let marker = unit_dir.join(MARKER);
+    fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
+        && fs::read_to_string(marker).ok().as_deref() == Some(key)
+}
+
 struct CopyBudget {
     files: usize,
+    /// Bytes still allowed as independent copies.
     bytes: u64,
+    /// Bytes still allowed in all, clones included.
+    cloned: u64,
 }
 
 fn finalized_session(path: &Path, depth: usize) -> bool {
@@ -491,6 +556,18 @@ fn newest_session(entries: &[fs::DirEntry], depth: usize) -> Option<u64> {
 }
 
 fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) -> io::Result<()> {
+    copy_tree_with(source, dest, budget, depth, &kache_fs::try_reflink)
+}
+
+/// [`copy_tree`] with the filesystem's clone call supplied, so a test can
+/// answer for a filesystem it does not run on.
+fn copy_tree_with(
+    source: &Path,
+    dest: &Path,
+    budget: &mut CopyBudget,
+    depth: usize,
+    clone: &dyn Fn(&Path, &Path) -> io::Result<()>,
+) -> io::Result<()> {
     if depth > 8 {
         return Err(io::Error::other("incremental tree too deep"));
     }
@@ -517,16 +594,20 @@ fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) 
                 continue;
             }
             fs::create_dir(&target)?;
-            copy_tree(&entry.path(), &target, budget, depth + 1)?;
+            copy_tree_with(&entry.path(), &target, budget, depth + 1, clone)?;
         } else if meta.is_file() {
-            budget.bytes = budget
-                .bytes
+            budget.cloned = budget
+                .cloned
                 .checked_sub(meta.len())
                 .ok_or_else(|| io::Error::other("incremental state too large"))?;
             let path = entry.path();
             // Codegen can rewrite inherited ThinLTO bitcode in place. Share
             // filesystem blocks where possible, never the donor's inode.
-            if kache_fs::try_reflink(&path, &target).is_err() {
+            if clone(&path, &target).is_err() {
+                budget.bytes = budget
+                    .bytes
+                    .checked_sub(meta.len())
+                    .ok_or_else(|| io::Error::other("incremental state too large to copy"))?;
                 // Never overwrite a stage file that might already link to a donor.
                 let mut input = File::open(path)?;
                 let mut output = OpenOptions::new()
@@ -638,6 +719,7 @@ mod tests {
         let mut budget = CopyBudget {
             files: 16,
             bytes: 1024,
+            cloned: 1024,
         };
         copy_tree(&source, &dest, &mut budget, 0).unwrap();
         assert!(!dest.join("crate/s-z-abc-old").exists());
@@ -673,6 +755,7 @@ mod tests {
             let mut budget = CopyBudget {
                 files: 16,
                 bytes: 1024,
+                cloned: 1024,
             };
             let result = copy_tree(&source, &dest, &mut budget, 0);
             if unknown.ends_with("-working") {
@@ -690,6 +773,75 @@ mod tests {
     }
 
     #[test]
+    fn the_import_limits_are_one_gib_copied_and_sixteen_gib_in_all() {
+        assert_eq!(MAX_COPY_BYTES, 1_073_741_824);
+        assert_eq!(MAX_CLONE_BYTES, 17_179_869_184);
+    }
+
+    fn clone_by_copy(source: &Path, dest: &Path) -> io::Result<()> {
+        fs::copy(source, dest).map(drop)
+    }
+
+    fn clone_unsupported(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// State larger than the copy limit imports where the filesystem clones
+    /// it, and still declines where every byte would be copied.
+    #[test]
+    fn cloned_bytes_do_not_count_against_the_copy_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("s-123-456-abcdef");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("dep-graph.bin"), b"0123456789").unwrap();
+        fs::write(source.join("query-cache.bin"), b"01234").unwrap();
+
+        let cloned = temp.path().join("cloned");
+        fs::create_dir(&cloned).unwrap();
+        let mut budget = CopyBudget {
+            files: 2,
+            bytes: 4,
+            cloned: 15,
+        };
+        copy_tree_with(&source, &cloned, &mut budget, 2, &clone_by_copy).unwrap();
+        assert_eq!(
+            fs::read(cloned.join("dep-graph.bin")).unwrap(),
+            b"0123456789"
+        );
+        assert_eq!((budget.bytes, budget.cloned), (4, 0));
+
+        let copied = temp.path().join("copied");
+        fs::create_dir(&copied).unwrap();
+        let mut budget = CopyBudget {
+            files: 2,
+            bytes: 4,
+            cloned: 15,
+        };
+        let error = copy_tree_with(&source, &copied, &mut budget, 2, &clone_unsupported);
+        assert!(error.is_err());
+
+        let copied = temp.path().join("copied-within");
+        fs::create_dir(&copied).unwrap();
+        let mut budget = CopyBudget {
+            files: 2,
+            bytes: 15,
+            cloned: 15,
+        };
+        copy_tree_with(&source, &copied, &mut budget, 2, &clone_unsupported).unwrap();
+        assert_eq!(fs::read(copied.join("query-cache.bin")).unwrap(), b"01234");
+        assert_eq!((budget.bytes, budget.cloned), (0, 0));
+
+        let over = temp.path().join("over");
+        fs::create_dir(&over).unwrap();
+        let mut budget = CopyBudget {
+            files: 2,
+            bytes: 15,
+            cloned: 14,
+        };
+        assert!(copy_tree_with(&source, &over, &mut budget, 2, &clone_by_copy).is_err());
+    }
+
+    #[test]
     fn entry_budget_cannot_silently_truncate_a_wide_directory() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -699,7 +851,11 @@ mod tests {
         for files in [0, 1] {
             let dest = temp.path().join(format!("dest-{files}"));
             fs::create_dir(&dest).unwrap();
-            let mut budget = CopyBudget { files, bytes: 8 };
+            let mut budget = CopyBudget {
+                files,
+                bytes: 8,
+                cloned: 8,
+            };
             assert!(copy_tree(&source, &dest, &mut budget, 0).is_err());
         }
     }
@@ -744,7 +900,7 @@ mod tests {
             linker.clone(),
             remap.clone(),
         ];
-        let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd).unwrap();
+        let normalized = portable_args(&args, Some(Path::new("src/lib.rs")), &cwd, None).unwrap();
         let relative = PathBuf::from("target").join("debug").join("deps");
         assert_eq!(
             normalized,
@@ -767,15 +923,15 @@ mod tests {
             "--future-path-option={}",
             cwd.join("input").display()
         ));
-        assert!(portable_args(&unsupported, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(&unsupported, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
         let without_remap = &args[..args.len() - 1];
-        assert!(portable_args(without_remap, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(without_remap, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
         let mut twice = args.to_vec();
         twice.extend([
             "-Z".into(),
             format!("remap-cwd-prefix={}", cwd.join("other").display()),
         ]);
-        assert!(portable_args(&twice, Some(Path::new("src/lib.rs")), &cwd).is_none());
+        assert!(portable_args(&twice, Some(Path::new("src/lib.rs")), &cwd, None).is_none());
     }
 
     #[test]
@@ -784,7 +940,7 @@ mod tests {
         let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
         let args = vec!["src/lib.rs".into(), remap.clone()];
         assert_eq!(
-            portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path()),
+            portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None),
             Some(args.clone())
         );
         for invalid in [
@@ -793,7 +949,7 @@ mod tests {
             vec![remap.clone()],
         ] {
             assert!(
-                portable_args(&invalid, Some(Path::new("src/lib.rs")), cwd.path()).is_none(),
+                portable_args(&invalid, Some(Path::new("src/lib.rs")), cwd.path(), None).is_none(),
                 "{invalid:?}"
             );
         }
@@ -801,7 +957,8 @@ mod tests {
             portable_args(
                 &["-source.rs".into(), remap],
                 Some(Path::new("-source.rs")),
-                cwd.path()
+                cwd.path(),
+                None
             )
             .is_none()
         );
@@ -823,17 +980,110 @@ mod tests {
                 args.extend(lint);
                 args.push(remap.clone());
                 assert_eq!(
-                    portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path()),
+                    portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None),
                     Some(args.clone()),
                     "{args:?}"
                 );
             }
             let dangling = vec!["src/lib.rs".into(), remap.clone(), flag.to_string()];
             assert!(
-                portable_args(&dangling, Some(Path::new("src/lib.rs")), cwd.path()).is_none(),
+                portable_args(&dangling, Some(Path::new("src/lib.rs")), cwd.path(), None).is_none(),
                 "{dangling:?}"
             );
         }
+    }
+
+    /// Cargo can attach a lint to its short flag (`-Adead_code_pub_in_binary`).
+    #[test]
+    fn short_lint_flags_seed_attached_and_only_with_a_lint_name() {
+        let cwd = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let portable = |flag: &str| {
+            let args: Vec<String> = vec!["src/lib.rs".into(), flag.into(), remap.clone()];
+            let result = portable_args(&args, Some(Path::new("src/lib.rs")), cwd.path(), None);
+            assert!(result.as_ref().is_none_or(|result| *result == args));
+            result.is_some()
+        };
+        for flag in ["-A", "-W", "-D", "-F"] {
+            for lint in ["dead_code", "rust-2018-idioms", "clippy::all", "Warnings"] {
+                assert!(portable(&format!("{flag}{lint}")), "{flag}{lint}");
+            }
+            for other in ["/work/lints.toml", "a=b", "a,b", "a.b", "C:\\lints", "a b"] {
+                assert!(!portable(&format!("{flag}{other}")), "{flag}{other}");
+            }
+        }
+        assert!(!portable("-Xdead_code"));
+        assert!(!portable("-dead_code"));
+    }
+
+    #[test]
+    fn only_a_target_outside_the_checkout_anchors_a_seed_key() {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        let work = Path::new(root).join("work").join("one");
+        let outside = Path::new(root).join("build").join("one");
+        assert_eq!(
+            seed_target_anchor(Some(&outside), &work),
+            Some(outside.as_path())
+        );
+        for refused in [
+            work.join("target"),
+            work.clone(),
+            Path::new(root).join("work"),
+            PathBuf::from(root),
+            PathBuf::from("build/one"),
+        ] {
+            assert_eq!(
+                seed_target_anchor(Some(&refused), &work),
+                None,
+                "{refused:?}"
+            );
+        }
+        assert_eq!(seed_target_anchor(None, &work), None);
+    }
+
+    /// A build directory outside the checkout keys as the same operands in
+    /// every checkout; what rustc receives keeps the real paths.
+    #[test]
+    fn operands_under_an_outside_target_key_relative_to_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let keyed = |checkout: &str, build: &str, rlib: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = temp.path().join(build);
+            let deps = target.join("debug").join("deps");
+            let elsewhere = temp.path().join("elsewhere").join(rlib);
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", deps.display()),
+                "--extern".into(),
+                format!("dep={}", deps.join(rlib).display()),
+                format!("-Ldependency={}", deps.display()),
+                "-L".into(),
+                format!("native={}", target.display()),
+                "--extern".into(),
+                format!("other={}", elsewhere.display()),
+                remap.clone(),
+            ];
+            let source = Some(Path::new("src/lib.rs"));
+            let plain = portable_args(&args, source, &cwd, None).unwrap();
+            assert_eq!(plain, args, "rustc receives the real operands");
+            portable_args(&args, source, &cwd, Some(&target)).unwrap()
+        };
+        let one = keyed("one", "build-one", "libdep.rlib");
+        let deps = Path::new(TARGET_TOKEN).join("debug").join("deps");
+        assert_eq!(
+            one[1],
+            format!(
+                "--out-dir={TARGET_TOKEN}/{}",
+                Path::new("debug").join("deps").display()
+            )
+        );
+        assert!(one[3].starts_with("dep=\0kache-target/"), "{}", one[3]);
+        assert_eq!(one[6], format!("native={TARGET_TOKEN}/"));
+        assert!(!one[8].contains(TARGET_TOKEN), "{}", one[8]);
+        assert!(!deps.as_os_str().is_empty());
+        assert_eq!(one, keyed("two/deeper", "x/build-two", "libdep.rlib"));
+        assert_ne!(one, keyed("two", "build-two", "libdep-other.rlib"));
     }
 
     #[test]
@@ -854,7 +1104,7 @@ mod tests {
         let mut expected = args.clone();
         expected[2] = ".".into();
         assert_eq!(
-            portable_args(&args, Some(Path::new("src/lib.rs")), cwd),
+            portable_args(&args, Some(Path::new("src/lib.rs")), cwd, None),
             Some(expected)
         );
     }
@@ -868,12 +1118,14 @@ mod tests {
             &args_a.all_args,
             args_a.source_file.as_deref(),
             &temp.path().join("one"),
+            None,
         )
         .unwrap();
         let b = portable_args(
             &args_b.all_args,
             args_b.source_file.as_deref(),
             &temp.path().join("two/deeper"),
+            None,
         )
         .unwrap();
         let key = portable_key(&args_a, &a, b"guard", None, "compiler-v1");
@@ -1254,11 +1506,15 @@ mod tests {
         fs::create_dir_all(&leaf).unwrap();
         fs::create_dir(&dest).unwrap();
         fs::write(leaf.join("graph"), b"complete").unwrap();
-        let mut budget = CopyBudget { files: 9, bytes: 8 };
+        let mut budget = CopyBudget {
+            files: 9,
+            bytes: 8,
+            cloned: 8,
+        };
         copy_tree(&source, &dest, &mut budget, 0).unwrap();
         assert_eq!(fs::read(copied.join("graph")).unwrap(), b"complete");
         assert_eq!(budget.files, 0);
-        assert_eq!(budget.bytes, 0);
+        assert_eq!(budget.cloned, 0);
 
         fs::create_dir(leaf.join("ninth")).unwrap();
         let refused = temp.path().join("refused");
@@ -1266,6 +1522,7 @@ mod tests {
         let mut budget = CopyBudget {
             files: 32,
             bytes: 32,
+            cloned: 32,
         };
         assert!(copy_tree(&source, &refused, &mut budget, 0).is_err());
     }
@@ -1302,6 +1559,7 @@ mod tests {
         let mut budget = CopyBudget {
             files: 128,
             bytes: 4096,
+            cloned: 4096,
         };
         copy_tree(&source, &dest, &mut budget, 0).unwrap();
         for name in cases {
@@ -1339,7 +1597,11 @@ mod tests {
         let source = temp.path().join("s-123-456-abcdef");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("dep-graph.bin"), b"original").unwrap();
-        let mut budget = CopyBudget { files: 1, bytes: 8 };
+        let mut budget = CopyBudget {
+            files: 1,
+            bytes: 8,
+            cloned: 8,
+        };
         copy_tree(&source, other.path(), &mut budget, 2).unwrap();
         fs::write(other.path().join("dep-graph.bin"), b"receiver").unwrap();
         assert_eq!(fs::read(source.join("dep-graph.bin")).unwrap(), b"original");
@@ -1358,7 +1620,11 @@ mod tests {
         let input = source.join("session.lock");
         fs::write(&input, b"private").unwrap();
         fs::set_permissions(&input, fs::Permissions::from_mode(0o400)).unwrap();
-        let mut budget = CopyBudget { files: 1, bytes: 7 };
+        let mut budget = CopyBudget {
+            files: 1,
+            bytes: 7,
+            cloned: 7,
+        };
         copy_tree(&source, &dest, &mut budget, 0).unwrap();
         let output = dest.join("session.lock");
         assert_eq!(fs::read(&output).unwrap(), b"private");
@@ -1379,7 +1645,11 @@ mod tests {
         let donor = temp.path().join("donor.bin");
         fs::write(&donor, b"original").unwrap();
         fs::hard_link(&donor, dest.join("dep-graph.bin")).unwrap();
-        let mut budget = CopyBudget { files: 1, bytes: 8 };
+        let mut budget = CopyBudget {
+            files: 1,
+            bytes: 8,
+            cloned: 8,
+        };
         assert_eq!(
             copy_tree(&source, &dest, &mut budget, 2)
                 .unwrap_err()
@@ -1398,7 +1668,11 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::create_dir(&dest).unwrap();
         fs::write(source.join("graph"), b"1234").unwrap();
-        let mut budget = CopyBudget { files: 5, bytes: 3 };
+        let mut budget = CopyBudget {
+            files: 5,
+            bytes: 3,
+            cloned: 3,
+        };
         assert!(copy_tree(&source, &dest, &mut budget, 0).is_err());
         assert!(empty_directory(&dest));
         fs::remove_file(source.join("graph")).unwrap();
@@ -1406,6 +1680,7 @@ mod tests {
         let mut budget = CopyBudget {
             files: 5,
             bytes: 100,
+            cloned: 100,
         };
         assert!(copy_tree(&source, &dest, &mut budget, 0).is_err());
         assert!(empty_directory(&dest));

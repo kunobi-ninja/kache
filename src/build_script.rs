@@ -57,6 +57,7 @@ mod git;
 mod hermetic;
 pub(crate) mod image;
 pub(crate) mod inputs;
+pub(crate) mod leftovers;
 pub(crate) mod macro_deps;
 mod outside;
 #[cfg(unix)]
@@ -661,6 +662,19 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
         start,
     };
 
+    // What an earlier run noted about this OUT_DIR ends with this one, and
+    // the trees this script is handed are about to be read.
+    let noted = leftovers::forget(&run.environment.out_dir)?;
+    let handed: Vec<PathBuf> = leftovers::handed_paths(std::env::vars_os())
+        .into_iter()
+        .flat_map(|path| outside::path_aliases(&path).into_iter().chain([path]))
+        .collect();
+    if let Err(error) =
+        leftovers::observe(&run.config.cache_dir, handed.iter().map(PathBuf::as_path))
+    {
+        eprintln!("kache: {error:#}");
+        return Ok(1);
+    }
     let local_prediction = readable_prediction(&run, &run.store);
     if let Some(prediction) = &local_prediction
         && run.config.build_script_hermetic
@@ -681,6 +695,15 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
     );
     // Everything below writes into `OUT_DIR` itself.
     detach_out_dir(&run.environment.out_dir)?;
+    // A script that runs over its OUT_DIR reads what it left there. Leftovers
+    // relocated from another directory are not what it left: it starts over,
+    // as after `cargo clean -p`.
+    if noted == Some(leftovers::Origin::Relocated) {
+        clear_directory(&run.environment.out_dir)?;
+    }
+    // Read before any key: a mark made meanwhile leaves a restore labelled
+    // as relocated, never the other way round.
+    let leftover_readers = run.leftover_readers();
     for prediction in &predictions {
         let key_start = std::time::Instant::now();
         // A stored run Cargo would now rerun is a miss, so running the script
@@ -694,7 +717,7 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
         let lookup_ms = lookup_start.elapsed().as_millis() as u64;
         if let Some((blobs, meta)) = found {
             let restore_start = std::time::Instant::now();
-            match run.restore_from(blobs, &meta) {
+            match run.restore_from(blobs, &meta, leftover_readers) {
                 Ok(size) => {
                     let restore_ms = restore_start.elapsed().as_millis() as u64;
                     run.log(
@@ -978,6 +1001,10 @@ struct Prediction {
     /// and are written back with this run's roots.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     rewrites_text: bool,
+    /// The roots, as placeholders, that only leftovers spell (see
+    /// [`leftovers`]). They bind the result once something reads them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leftover_roots: Vec<String>,
 }
 
 impl Prediction {
@@ -1011,6 +1038,7 @@ fn recorded_prediction(
         portable_out_dir: embedded.is_empty() && !rewrites_text,
         embedded_roots: Some(embedded),
         rewrites_text,
+        leftover_roots: Vec::new(),
     }
 }
 
@@ -1023,6 +1051,20 @@ struct OutputRoots {
     rewritten: Vec<String>,
     /// Placeholders of the roots left in stored files, sorted.
     embedded: Vec<String>,
+    /// Names of the rewritten files that are leftovers.
+    leftovers: Vec<String>,
+    /// Placeholders of the roots the leftovers spelled, sorted.
+    leftover_roots: Vec<String>,
+}
+
+/// Text with the roots it spells as placeholders.
+#[derive(Debug, PartialEq, Eq)]
+enum RootedText {
+    /// Every path in it starts at a root: it reads the same wherever those
+    /// roots are written back.
+    Exact(Vec<u8>),
+    /// It names other paths too, which may or may not follow the checkout.
+    Mixed(Vec<u8>),
 }
 
 /// Roots that appear in paths and outputs and differ between checkouts.
@@ -1213,16 +1255,16 @@ impl Environment {
     }
 
     /// `contents` with the roots as placeholders, when it is text that spells
-    /// one of them and names no other path. Binary formats hold offsets and
-    /// lengths a rewrite would break, so only UTF-8 without NUL qualifies.
-    /// Text that already holds a placeholder is left alone: writing it back
-    /// would change it. A root is replaced only as a whole path (`/t/out` is
-    /// not replaced inside `/t/out2`), and only as Cargo spelled it. Any path
-    /// left that does not start at a placeholder (`/usr/include`, a sibling
-    /// of the checkout) would come back unchanged in another checkout, so
-    /// such text is not rewritten and stays bound to its roots. A web or Git
-    /// URL is not such a path (see [`only_placeholder_paths`]).
-    fn rewrite_text(&self, contents: &[u8]) -> Option<Vec<u8>> {
+    /// one of them. Binary formats hold offsets and lengths a rewrite would
+    /// break, so only UTF-8 without NUL qualifies. Text that already holds a
+    /// placeholder is left alone: writing it back would change it. A root is
+    /// replaced only as a whole path (`/t/out` is not replaced inside
+    /// `/t/out2`), and only as Cargo spelled it. Any path left that does not
+    /// start at a placeholder (`/usr/include`, a sibling of the checkout)
+    /// would come back unchanged in another checkout, so such text is
+    /// [`RootedText::Mixed`]. A web or Git URL is not such a path (see
+    /// [`only_placeholder_paths`]).
+    fn rooted_text(&self, contents: &[u8]) -> Option<RootedText> {
         if contents.contains(&0)
             || std::str::from_utf8(contents).is_err()
             || find_bytes(contents, PLACEHOLDER_PREFIX).is_some()
@@ -1250,14 +1292,45 @@ impl Environment {
         let unreplaced = self.spellings.iter().any(|(root, _)| {
             find_bytes(&normalized, root.as_os_str().as_encoded_bytes()).is_some()
         });
-        (normalized != contents && !unreplaced && only_placeholder_paths(&normalized))
-            .then_some(normalized)
+        if normalized == contents || unreplaced {
+            return None;
+        }
+        Some(if only_placeholder_paths(&normalized) {
+            RootedText::Exact(normalized)
+        } else {
+            RootedText::Mixed(normalized)
+        })
+    }
+
+    /// Whether `normalized` text, its roots already placeholders, still
+    /// names the directory that holds the target directory, the checkout in
+    /// Cargo's default layout: a sibling of the package such as a vendored
+    /// tree, which another checkout has elsewhere.
+    fn names_checkout(&self, normalized: &[u8]) -> bool {
+        self.spellings
+            .iter()
+            .filter(|(_, placeholder)| *placeholder == TARGET_DIR_PLACEHOLDER)
+            .filter_map(|(target, _)| target.parent())
+            .any(|checkout| {
+                find_bytes(normalized, checkout.as_os_str().as_encoded_bytes()).is_some()
+            })
+    }
+
+    /// [`Self::rooted_text`] when the text names no path outside the roots,
+    /// so it can be written back under any of them.
+    fn rewrite_text(&self, contents: &[u8]) -> Option<Vec<u8>> {
+        match self.rooted_text(contents)? {
+            RootedText::Exact(normalized) => Some(normalized),
+            RootedText::Mixed(_) => None,
+        }
     }
 
     /// Sort the recorded files by how they name machine-local roots. A text
     /// file that names one (a pkg-config file's `prefix=`) is stored with
-    /// placeholders and written back with the restoring run's roots. Any
-    /// other file keeps its bytes, and the roots it spells are recorded: a
+    /// placeholders and written back with the restoring run's roots. So is
+    /// one under `OUT_DIR` that names other paths too, a leftover, and the
+    /// roots it spelled are recorded apart (see [`leftovers`]). Any other
+    /// file keeps its bytes, and the roots it spells are recorded: a
     /// result whose objects name `~/.cargo/registry` sources restores in any
     /// checkout that shares that Cargo home, and one that names its own
     /// `OUT_DIR` only where the `OUT_DIR` is the same.
@@ -1269,6 +1342,8 @@ impl Environment {
         let mut stored = Vec::with_capacity(files.len());
         let mut rewritten = Vec::new();
         let mut embedded = BTreeSet::new();
+        let mut leftovers = Vec::new();
+        let mut leftover_roots = BTreeSet::new();
         for (index, (path, name)) in files.into_iter().enumerate() {
             let contents = std::fs::read(&path)?;
             let spelled = self.spelled_roots(&contents);
@@ -1276,24 +1351,46 @@ impl Environment {
                 stored.push((path, name));
                 continue;
             }
-            if let Some(normalized) = self.rewrite_text(&contents) {
-                // What the mappings do not cover (a base dir outside them)
-                // still binds the result.
-                embedded.extend(self.spelled_roots(&normalized));
-                let copy = staging.join(format!("rewritten-{index}"));
-                std::fs::write(&copy, &normalized)?;
-                std::fs::set_permissions(&copy, std::fs::metadata(&path)?.permissions())?;
-                rewritten.push(name.clone());
-                stored.push((copy, name));
-            } else {
-                embedded.extend(spelled);
-                stored.push((path, name));
-            }
+            let normalized = match self.rooted_text(&contents) {
+                Some(RootedText::Exact(normalized)) => normalized,
+                // A file named outside OUT_DIR is a link input: it is read.
+                // A path left in the checkout would name the recording one
+                // to a reader kache does not see.
+                Some(RootedText::Mixed(normalized))
+                    if name.starts_with(OUT_PREFIX) && !self.names_checkout(&normalized) =>
+                {
+                    leftovers.push(name.clone());
+                    leftover_roots.extend(&spelled);
+                    normalized
+                }
+                _ => {
+                    embedded.extend(spelled);
+                    stored.push((path, name));
+                    continue;
+                }
+            };
+            // What the mappings do not cover (a base dir outside them)
+            // still binds the result.
+            embedded.extend(self.spelled_roots(&normalized));
+            let copy = staging.join(format!("rewritten-{index}"));
+            std::fs::write(&copy, &normalized)?;
+            std::fs::set_permissions(&copy, std::fs::metadata(&path)?.permissions())?;
+            rewritten.push(name.clone());
+            stored.push((copy, name));
         }
+        let placeholders =
+            |roots: BTreeSet<&str>| roots.into_iter().map(str::to_string).collect::<Vec<_>>();
         Ok(OutputRoots {
             files: stored,
             rewritten,
-            embedded: embedded.into_iter().map(str::to_string).collect(),
+            leftover_roots: placeholders(
+                leftover_roots
+                    .into_iter()
+                    .filter(|root| !embedded.contains(root))
+                    .collect(),
+            ),
+            embedded: placeholders(embedded),
+            leftovers,
         })
     }
 
@@ -1722,6 +1819,45 @@ impl Run {
         }
     }
 
+    /// Cargo's name for the unit this run fills, when `OUT_DIR` is Cargo's.
+    fn unit_name(&self) -> Option<String> {
+        crate::cargo_layout::out_dir_unit_name(&self.environment.out_dir, &package_name())
+    }
+
+    /// Whether this unit's leftovers bind its runs. They do where no reader
+    /// could be noticed: a unit Cargo's layout does not name has no mark, and
+    /// a run shared within a build image is restored by workers whose marks
+    /// this one cannot see.
+    fn leftover_readers(&self) -> leftovers::Readers {
+        match self.unit_name() {
+            Some(unit) if self.config.build_script_image.is_none() => {
+                leftovers::readers(&self.config.cache_dir, &unit)
+            }
+            _ => leftovers::Readers::Seen,
+        }
+    }
+
+    /// Note the leftovers `manifest` holds as this `OUT_DIR`'s, for the
+    /// readers [`leftovers::observe`] watches.
+    fn note_leftovers(&self, manifest: &Manifest, origin: leftovers::Origin) -> Result<()> {
+        let files: Vec<String> = manifest
+            .leftovers
+            .iter()
+            .filter_map(|name| name.strip_prefix(OUT_PREFIX))
+            .map(str::to_string)
+            .collect();
+        match self.unit_name() {
+            Some(unit) => leftovers::note(
+                &self.environment.out_dir,
+                &unit,
+                &package_name(),
+                origin,
+                files,
+            ),
+            None => Ok(()),
+        }
+    }
+
     /// The key a recorded run is stored under: everything Cargo would compare
     /// before deciding the script need not rerun, plus the host it ran on.
     fn action_key(&self, prediction: &Prediction) -> Result<String> {
@@ -1870,6 +2006,17 @@ impl Run {
                 }
             }
         }
+        // Kache versions that restore a leftover without watching for its
+        // readers never compute this key.
+        let readers = self.leftover_readers();
+        for placeholder in &prediction.leftover_roots {
+            fold(&mut hasher, "leftover_root", placeholder.as_bytes());
+            if readers == leftovers::Readers::Seen {
+                for value in self.environment.root_values(placeholder) {
+                    fold(&mut hasher, "leftover_root_value", value);
+                }
+            }
+        }
         if let Some(salt) = &self.config.key_salt {
             fold(&mut hasher, "salt", salt.as_bytes());
         }
@@ -1878,12 +2025,18 @@ impl Run {
 
     #[cfg(test)]
     fn restore(&self, meta: &EntryMeta) -> Result<u64> {
-        self.restore_from(&self.store, meta)
+        self.restore_from(&self.store, meta, self.leftover_readers())
     }
 
     /// Restore `meta` using blobs from `blobs`. Hash memos are written to this
-    /// run's own store, so a read-only source is left unchanged.
-    fn restore_from(&self, blobs: &Store, meta: &EntryMeta) -> Result<u64> {
+    /// run's own store, so a read-only source is left unchanged. `readers` is
+    /// what the key that found `meta` was computed with.
+    fn restore_from(
+        &self,
+        blobs: &Store,
+        meta: &EntryMeta,
+        readers: leftovers::Readers,
+    ) -> Result<u64> {
         let logical;
         let (manifest, meta) = if image::reserved(&meta.crate_name) {
             let (manifest, translated) = image::restore(self, blobs, meta)?;
@@ -1912,9 +2065,13 @@ impl Run {
         // The recorded run started from an empty OUT_DIR (see `record`), so
         // the restored state is exact only if this one does too.
         clear_directory(&self.environment.out_dir)?;
-        finish_restore(self.restore_outputs(blobs, meta, &manifest), || {
-            clear_directory(&self.environment.out_dir)
-        })
+        let restored = self
+            .restore_outputs(blobs, meta, &manifest)
+            .and_then(|size| {
+                self.note_leftovers(&manifest, leftovers::Origin::restored(readers))?;
+                Ok(size)
+            });
+        finish_restore(restored, || clear_directory(&self.environment.out_dir))
     }
 
     fn restore_outputs(&self, blobs: &Store, meta: &EntryMeta, manifest: &Manifest) -> Result<u64> {
@@ -2135,6 +2292,8 @@ impl Run {
             files,
             rewritten,
             embedded,
+            leftovers,
+            leftover_roots,
         } = self.environment.classify_outputs(files, staging.path())?;
         let mut prediction = recorded_prediction(
             inputs,
@@ -2144,6 +2303,7 @@ impl Run {
             !rewritten.is_empty(),
         );
         prediction.external_link_inputs = external::paths(stdout_text, &self.environment);
+        prediction.leftover_roots = leftover_roots;
         let key_start = std::time::Instant::now();
         // Use the pre-execution tool bytes for the key. Recheck after output
         // staging so an edit or link retarget cannot label old outputs with a
@@ -2169,12 +2329,16 @@ impl Run {
             stdout: String::from_utf8_lossy(&self.environment.normalize(stdout)).into_owned(),
             stderr: String::from_utf8_lossy(&self.environment.normalize(stderr)).into_owned(),
             rewritten,
+            leftovers,
             outside_directories: outside_outputs.directories,
             outside_empty_files: outside_outputs.empty_files,
             outside_symlinks: outside_outputs.symlinks,
         };
         let manifest_path = staging.path().join(MANIFEST_NAME);
         std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        // Before the run can be found: a reader of this OUT_DIR must already
+        // be watched when another checkout restores it.
+        self.note_leftovers(&manifest, leftovers::Origin::Own)?;
         let mut output_files = files;
         let image_namespace = image::encode(
             self,
@@ -2292,6 +2456,10 @@ struct Manifest {
     /// Files stored with their roots as placeholders (version 2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rewritten: Vec<String>,
+    /// The rewritten files that are leftovers (see [`leftovers`]). Only a
+    /// key that older readers never compute leads to a manifest with any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leftovers: Vec<String>,
     /// Symlinks that stay inside `OUT_DIR` (version 3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     symlinks: Vec<Symlink>,
@@ -4254,6 +4422,7 @@ mod tests {
             portable_out_dir: true,
             embedded_roots: None,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         };
         run.store
             .file_hash_cache()
@@ -4511,7 +4680,12 @@ mod tests {
     /// A run's roots in one target directory: `<target>/debug/build/x/out`,
     /// a registry package under `cargo_home`.
     fn checkout_environment(target: &Path, cargo_home: &Path) -> Environment {
-        let out_dir = target.join("debug/build/x-1/out");
+        unit_environment(target, cargo_home, "x-1")
+    }
+
+    /// [`checkout_environment`] for the build unit `unit` of package `x`.
+    fn unit_environment(target: &Path, cargo_home: &Path, unit: &str) -> Environment {
+        let out_dir = target.join("debug/build").join(unit).join("out");
         let manifest_dir = cargo_home.join("registry/src/x-1.0.0");
         std::fs::create_dir_all(&out_dir).unwrap();
         // Cargo creates source roots before the run captures their aliases.
@@ -4555,6 +4729,7 @@ mod tests {
             portable_out_dir,
             embedded_roots,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         }
     }
 
@@ -6792,6 +6967,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             rewritten: Vec::new(),
+            leftovers: Vec::new(),
             symlinks: vec![link("d/a", ".."), link("d/a/c", "../x")],
             rooted_symlinks: Vec::new(),
             outside_directories: Vec::new(),
@@ -6955,6 +7131,7 @@ mod tests {
             portable_out_dir: true,
             embedded_roots: None,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         };
         const NAME: &str = "DEP_KT_CORE:WINDOW__CORE_PLUGIN___PERMISSION_FILES_PATH";
         // SAFETY: the process-state lock serialises environment edits.
@@ -6994,6 +7171,7 @@ mod tests {
             portable_out_dir: true,
             embedded_roots: None,
             rewrites_text: false,
+            leftover_roots: Vec::new(),
         };
         values.map(|value| {
             run.action_key_with(
@@ -7081,6 +7259,374 @@ mod tests {
             parse_declarations("cargo:rerun-if-changed=/t/build/pkg-1/out/gen.rs\n", &env)
                 .is_none()
         );
+    }
+
+    /// The unit name Cargo gives package `x`, which a leftover mark needs.
+    const LEFTOVER_UNIT: &str = "x-0123456789abcdef";
+
+    /// A run of package `x` in Cargo's unit [`LEFTOVER_UNIT`] under `target`.
+    fn leftover_run(dir: &Path, config: &Config, target: &str) -> Run {
+        let environment = unit_environment(&dir.join(target), &dir.join("cargo"), LEFTOVER_UNIT);
+        std::fs::write(environment.manifest_dir.join("build.rs"), "fn main() {}").unwrap();
+        filetime::set_file_mtime(
+            environment.manifest_dir.join("build.rs"),
+            filetime::FileTime::from_unix_time(1_700_000_000, 0),
+        )
+        .unwrap();
+        Run {
+            store: Store::open(config).unwrap(),
+            config: config.clone(),
+            binary_hash: "aaaa".to_string(),
+            environment,
+            start: std::time::Instant::now(),
+        }
+    }
+
+    /// What a configure step leaves: its own directory beside a system tool.
+    fn makefile(out: &Path) -> String {
+        format!(
+            "abs_objroot := {}/build\nCC := /usr/bin/cc\n",
+            out.display()
+        )
+    }
+
+    /// Record the run of a script that left a `Makefile` in `run`'s OUT_DIR.
+    fn record_with_makefile(run: &Run) {
+        let out = &run.environment.out_dir;
+        std::fs::create_dir_all(out.join("build")).unwrap();
+        std::fs::write(out.join("build/Makefile"), makefile(out)).unwrap();
+        std::fs::write(out.join("build/libx.a"), b"!<arch>\n\0object").unwrap();
+        let after_the_run = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        run.record(b"cargo:rerun-if-changed=build.rs\n", b"", 9, after_the_run)
+            .unwrap();
+    }
+
+    #[test]
+    fn text_that_names_other_paths_is_rooted_but_not_exact() {
+        let env = environment(Path::new("/t/build/pkg-1/out"), Path::new("/src/pkg"));
+        assert_eq!(
+            env.rooted_text(b"prefix=/t/build/pkg-1/out\n"),
+            Some(RootedText::Exact(b"prefix=${KACHE_OUT_DIR}\n".to_vec()))
+        );
+        let mixed = b"prefix=/t/build/pkg-1/out\nCC=/usr/bin/cc\n";
+        assert_eq!(
+            env.rooted_text(mixed),
+            Some(RootedText::Mixed(
+                b"prefix=${KACHE_OUT_DIR}\nCC=/usr/bin/cc\n".to_vec()
+            ))
+        );
+        assert_eq!(env.rewrite_text(mixed), None);
+        // No root, a root that is not a whole path, binary, and text that
+        // already holds a placeholder: none of them can be written back.
+        for unrooted in [
+            b"CC=/usr/bin/cc\n".as_slice(),
+            b"see /t/build/pkg-1/out2 and /usr/bin/cc\n",
+            b"prefix=/t/build/pkg-1/out\0/usr/bin/cc",
+            b"prefix=/t/build/pkg-1/out ${KACHE_OUT_DIR} /usr/bin/cc\n",
+        ] {
+            assert_eq!(env.rooted_text(unrooted), None);
+        }
+    }
+
+    /// A leftover is stored rewritten and its roots are kept apart from the
+    /// ones that bind the result. Outside `OUT_DIR`, where every recorded
+    /// file is a link input, the same text binds.
+    #[test]
+    fn a_leftover_is_rewritten_and_its_roots_are_recorded_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = unit_environment(
+            &dir.path().join("target"),
+            &dir.path().join("cargo"),
+            LEFTOVER_UNIT,
+        );
+        let out = env.out_dir.clone();
+        let classify = |name: &str, contents: &[u8]| {
+            let file = out.join("file");
+            std::fs::write(&file, contents).unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let roots = env
+                .classify_outputs(vec![(file, name.into())], staging.path())
+                .unwrap();
+            let stored = std::fs::read(&roots.files[0].0).unwrap();
+            (roots, stored)
+        };
+
+        let (roots, stored) = classify("out/build/Makefile", makefile(&out).as_bytes());
+        assert_eq!(
+            String::from_utf8(stored).unwrap(),
+            "abs_objroot := ${KACHE_OUT_DIR}/build\nCC := /usr/bin/cc\n"
+        );
+        assert_eq!(roots.rewritten, ["out/build/Makefile"]);
+        assert_eq!(roots.leftovers, ["out/build/Makefile"]);
+        assert_eq!(
+            roots.leftover_roots,
+            ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]
+        );
+        assert!(roots.embedded.is_empty());
+
+        let (roots, stored) = classify("debug/gn_out/Makefile", makefile(&out).as_bytes());
+        assert_eq!(String::from_utf8(stored).unwrap(), makefile(&out));
+        assert!(roots.rewritten.is_empty() && roots.leftovers.is_empty());
+        assert!(roots.leftover_roots.is_empty());
+        assert_eq!(roots.embedded, ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]);
+
+        // A path in the checkout beside the target directory binds the run.
+        let checkout = dir.path().join("vendor/x.c");
+        let sibling = format!("{}CFLAGS := -I{}\n", makefile(&out), checkout.display());
+        let (roots, stored) = classify("out/build/Makefile", sibling.as_bytes());
+        assert_eq!(String::from_utf8(stored).unwrap(), sibling);
+        assert!(roots.leftovers.is_empty() && roots.rewritten.is_empty());
+        assert_eq!(roots.embedded, ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]);
+
+        // Text every path of which starts at a root is no leftover.
+        let exact = format!("prefix={}\n", out.display());
+        let (roots, _) = classify("out/x.pc", exact.as_bytes());
+        assert_eq!(roots.rewritten, ["out/x.pc"]);
+        assert!(roots.leftovers.is_empty() && roots.leftover_roots.is_empty());
+    }
+
+    /// A root that another recorded file binds the result to is not listed
+    /// again for the leftovers.
+    #[test]
+    fn a_root_a_bound_file_spells_is_not_a_leftover_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = unit_environment(
+            &dir.path().join("target"),
+            &dir.path().join("cargo"),
+            LEFTOVER_UNIT,
+        );
+        let out = env.out_dir.clone();
+        std::fs::write(out.join("Makefile"), makefile(&out)).unwrap();
+        let object = [b"\x7fELF\0".as_slice(), out.as_os_str().as_encoded_bytes()].concat();
+        std::fs::write(out.join("x.o"), object).unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let roots = env
+            .classify_outputs(
+                vec![
+                    (out.join("Makefile"), "out/Makefile".into()),
+                    (out.join("x.o"), "out/x.o".into()),
+                ],
+                staging.path(),
+            )
+            .unwrap();
+        assert_eq!(roots.leftovers, ["out/Makefile"]);
+        assert_eq!(roots.embedded, ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]);
+        assert!(roots.leftover_roots.is_empty());
+    }
+
+    /// The case the leftovers exist for: a configure step's `Makefile` does
+    /// not keep a run from restoring in another target directory, where it
+    /// names that directory.
+    #[test]
+    fn a_run_with_an_unread_leftover_restores_under_another_out_dir() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let a = leftover_run(dir.as_path(), &config, "a/target");
+        record_with_makefile(&a);
+        let noted = |run: &Run| {
+            let note = run
+                .environment
+                .out_dir
+                .parent()
+                .unwrap()
+                .join(".kache-leftovers");
+            std::fs::read_to_string(note).unwrap()
+        };
+        assert!(noted(&a).contains("\"origin\":\"own\""), "{}", noted(&a));
+        assert!(noted(&a).contains("\"files\":[\"build/Makefile\"]"));
+        assert!(noted(&a).contains(&format!("\"unit\":\"{LEFTOVER_UNIT}\"")));
+
+        let b = leftover_run(dir.as_path(), &config, "b/target");
+        let prediction = b.prediction().unwrap().expect("recorded declarations");
+        assert_eq!(prediction.embedded_roots, Some(Vec::new()));
+        assert_eq!(
+            prediction.leftover_roots,
+            ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]
+        );
+        assert!(!prediction.portable_out_dir && prediction.rewrites_text);
+        let meta = b
+            .store
+            .get(&b.action_key(&prediction).unwrap())
+            .unwrap()
+            .expect("the same key in another target directory");
+        assert_eq!(stored_manifest(&b, &meta).leftovers, ["out/build/Makefile"]);
+        b.restore(&meta).unwrap();
+        let out = &b.environment.out_dir;
+        assert_eq!(
+            std::fs::read_to_string(out.join("build/Makefile")).unwrap(),
+            makefile(out)
+        );
+        assert!(
+            noted(&b).contains("\"origin\":\"relocated\""),
+            "{}",
+            noted(&b)
+        );
+
+        // A kache that does not know leftovers computes another key.
+        let mut older = prediction.clone();
+        older.leftover_roots.clear();
+        assert_ne!(
+            b.action_key(&older).unwrap(),
+            b.action_key(&prediction).unwrap()
+        );
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    /// Once a later unit reads the leftover, the run is bound to its
+    /// `OUT_DIR` again: another target directory misses and runs the script.
+    /// A reader of the copy restored before that is stopped.
+    #[test]
+    fn a_leftover_something_reads_binds_the_run_to_its_out_dir() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let a = leftover_run(dir.as_path(), &config, "a/target");
+        record_with_makefile(&a);
+        let b = leftover_run(dir.as_path(), &config, "b/target");
+        let prediction = b.prediction().unwrap().expect("recorded declarations");
+        let unread = b.action_key(&prediction).unwrap();
+        assert_eq!(a.action_key(&prediction).unwrap(), unread);
+        b.restore(&b.store.get(&unread).unwrap().unwrap()).unwrap();
+
+        // A dependent's build script is handed the restored tree.
+        let error =
+            leftovers::observe(&config.cache_dir, [b.environment.out_dir.as_path()]).unwrap_err();
+        assert!(error.is::<leftovers::RelocatedLeftoverRead>());
+        // One that reads the script's own leftover goes on.
+        leftovers::observe(
+            &config.cache_dir,
+            [a.environment.out_dir.join("build/Makefile").as_path()],
+        )
+        .unwrap();
+
+        let (key_a, key_b) = (
+            a.action_key(&prediction).unwrap(),
+            b.action_key(&prediction).unwrap(),
+        );
+        assert_ne!(key_a, key_b, "each OUT_DIR has its own key");
+        for key in [&key_a, &key_b] {
+            assert_ne!(*key, unread);
+            assert!(b.store.get(key).unwrap().is_none(), "the script runs");
+        }
+        // The run recorded now restores where it was recorded, and only
+        // there. Its leftovers are the script's own, so their reader goes on.
+        std::fs::remove_dir_all(&b.environment.out_dir).unwrap();
+        std::fs::create_dir_all(&b.environment.out_dir).unwrap();
+        record_with_makefile(&b);
+        let prediction = b.prediction().unwrap().unwrap();
+        let bound = b
+            .store
+            .get(&b.action_key(&prediction).unwrap())
+            .unwrap()
+            .expect("the run restores under its own OUT_DIR");
+        b.restore(&bound).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(b.environment.out_dir.join("build/Makefile")).unwrap(),
+            makefile(&b.environment.out_dir)
+        );
+        leftovers::observe(&config.cache_dir, [b.environment.out_dir.as_path()]).unwrap();
+        assert!(
+            a.store
+                .get(&a.action_key(&prediction).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    /// Where no reader could be noticed, a leftover binds from the start: an
+    /// `OUT_DIR` outside Cargo's layout has no mark, and a build image shares
+    /// runs with workers whose marks this one cannot see.
+    #[test]
+    fn a_leftover_binds_where_its_readers_cannot_be_watched() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let mut config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let mut prediction = prediction_with(Some(Vec::new()), false);
+        prediction.leftover_roots = vec!["${KACHE_OUT_DIR}".to_string()];
+        let keys = |config: &Config, unit: &str| {
+            ["a/target", "b/target"].map(|target| {
+                Run {
+                    store: Store::open(config).unwrap(),
+                    config: config.clone(),
+                    binary_hash: "aaaa".to_string(),
+                    environment: unit_environment(
+                        &dir.as_path().join(target),
+                        &dir.as_path().join("cargo"),
+                        unit,
+                    ),
+                    start: std::time::Instant::now(),
+                }
+                .action_key(&prediction)
+                .unwrap()
+            })
+        };
+        let [a, b] = keys(&config, LEFTOVER_UNIT);
+        assert_eq!(a, b, "a unit Cargo names shares its unread leftovers");
+        let [a, b] = keys(&config, "x-1");
+        assert_ne!(a, b, "no unit name, no mark");
+        // Another package's unit is not this run's.
+        let [a, b] = keys(&config, "y-0123456789abcdef");
+        assert_ne!(a, b);
+        config.build_script_image = Some("image".to_string());
+        let [a, b] = keys(&config, LEFTOVER_UNIT);
+        assert_ne!(a, b, "a shared image");
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    /// A run that leaves no leftover removes the note of one that did, and a
+    /// note that cannot be written fails the restore it belongs to.
+    #[test]
+    fn a_note_follows_the_run_that_filled_the_out_dir() {
+        let mut lock = crate::test_support::process_state_test_lock();
+        let dir = lock.enter();
+        let config = crate::test_support::test_config(dir.as_path().join("cache"));
+        // SAFETY: the process-state lock serialises environment edits.
+        unsafe { std::env::set_var("CARGO_PKG_NAME", "x") };
+        let a = leftover_run(dir.as_path(), &config, "a/target");
+        record_with_makefile(&a);
+        let note = |run: &Run| {
+            run.environment
+                .out_dir
+                .parent()
+                .unwrap()
+                .join(".kache-leftovers")
+        };
+        assert!(note(&a).is_file());
+
+        let b = leftover_run(dir.as_path(), &config, "b/target");
+        let prediction = b.prediction().unwrap().unwrap();
+        let meta = b
+            .store
+            .get(&b.action_key(&prediction).unwrap())
+            .unwrap()
+            .unwrap();
+        // The note's place is taken by a directory: it cannot be written.
+        std::fs::create_dir_all(note(&b).join("taken")).unwrap();
+        assert!(b.restore(&meta).is_err());
+        assert!(
+            directory_is_empty(&b.environment.out_dir),
+            "a restore without its note is undone"
+        );
+        std::fs::remove_dir_all(note(&b)).unwrap();
+        b.restore(&meta).unwrap();
+        assert!(note(&b).is_file());
+
+        // The next run in A leaves nothing behind.
+        std::fs::remove_file(a.environment.out_dir.join("build/Makefile")).unwrap();
+        std::fs::write(a.environment.manifest_dir.join("build.rs"), "fn main() { }").unwrap();
+        let after_the_run = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        a.record(b"cargo:rerun-if-changed=build.rs\n", b"", 9, after_the_run)
+            .unwrap();
+        assert!(!note(&a).exists());
+        unsafe { std::env::remove_var("CARGO_PKG_NAME") };
     }
 
     #[test]

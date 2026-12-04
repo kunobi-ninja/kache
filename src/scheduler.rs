@@ -786,7 +786,8 @@ impl Scheduler {
         if let Collect::Ready(slots) = self.admit(request, ordinary, ticket, allowance)? {
             return Ok(Some(self.keep(slots, weight)));
         }
-        let Some(gate) = StoreLock::try_acquire(&permits_dir(&self.root).join("recovery-0"))?
+        let Some(gate) =
+            StoreLock::try_acquire_unmarked(&permits_dir(&self.root).join("recovery-0"))?
         else {
             return Ok(None);
         };
@@ -810,8 +811,9 @@ impl Scheduler {
         };
         let mut recovery = vec![gate];
         for index in 1..extra {
-            let Some(lock) =
-                StoreLock::try_acquire(&permits_dir(&self.root).join(format!("recovery-{index}")))?
+            let Some(lock) = StoreLock::try_acquire_unmarked(
+                &permits_dir(&self.root).join(format!("recovery-{index}")),
+            )?
             else {
                 return Ok(None);
             };
@@ -1064,7 +1066,7 @@ impl Scheduler {
     fn take_free_slots(&self, range: Range<u32>) -> Vec<(u32, StoreLock)> {
         range
             .filter_map(
-                |index| match StoreLock::try_acquire(&self.permit_path(index)) {
+                |index| match StoreLock::try_acquire_unmarked(&self.permit_path(index)) {
                     Ok(Some(lock)) => Some((index, lock)),
                     Ok(None) | Err(_) => None,
                 },
@@ -1639,7 +1641,7 @@ impl Scheduler {
         let mut free = Vec::new();
         let mut busy = Vec::new();
         for index in 0..self.pool_size {
-            match StoreLock::try_acquire(&self.permit_path(index))? {
+            match StoreLock::try_acquire_unmarked(&self.permit_path(index))? {
                 Some(lock) => free.push((index, lock)),
                 None => busy.push(index),
             }
@@ -1682,7 +1684,7 @@ fn try_collect_slots(scheduler: &Scheduler, range: Range<u32>, need: usize) -> R
     let mut slots = Vec::with_capacity(need);
     let mut busy = Vec::new();
     for index in range {
-        match StoreLock::try_acquire(&scheduler.permit_path(index))? {
+        match StoreLock::try_acquire_unmarked(&scheduler.permit_path(index))? {
             Some(lock) => {
                 slots.push((index, lock));
                 if slots.len() == need {
@@ -5045,6 +5047,34 @@ mod tests {
             Some(8),
             "one test slot and seven compile slots, not just the reserve"
         );
+    }
+
+    #[test]
+    fn a_free_pool_admits_on_the_first_scan_without_writing_its_slots() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 4);
+        reset_permit_scans();
+        let permit = scheduler.acquire_permit(2).unwrap();
+        assert_eq!(permit_scans(), 1, "a free pool admits on the first scan");
+        assert_eq!(
+            PERMIT_POLL_MAX.with(|max| max.get()),
+            Duration::ZERO,
+            "a free pool never sleeps or parks"
+        );
+        for (index, _) in &permit._slots {
+            let slot = scheduler.permit_path(*index);
+            // Writing the holder's pid truncates and rewrites the file, a
+            // filesystem transaction that costs more than the lock itself.
+            assert_eq!(
+                fs::metadata(&slot).unwrap().len(),
+                0,
+                "slot {index} was written"
+            );
+            assert!(
+                StoreLock::try_acquire(&slot).unwrap().is_none(),
+                "slot {index} is held"
+            );
+        }
     }
 
     #[test]

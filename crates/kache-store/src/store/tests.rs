@@ -13432,13 +13432,18 @@ fn acquire_reopens_when_the_lock_file_was_replaced_between_open_and_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut opens = 0;
-    let lock = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        if opens == 1 {
-            std::fs::remove_file(&path).unwrap();
-            std::fs::write(&path, b"another claimant").unwrap();
-        }
-    })
+    let lock = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            if opens == 1 {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::write(&path, b"another claimant").unwrap();
+            }
+        },
+        true,
+    )
     .unwrap()
     .expect("lock acquired");
     assert_eq!(opens, 2);
@@ -13462,12 +13467,17 @@ fn acquire_reopens_when_the_lock_file_was_unlinked_between_open_and_lock() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut opens = 0;
-    let lock = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        if opens == 1 {
-            std::fs::remove_file(&path).unwrap();
-        }
-    })
+    let lock = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            if opens == 1 {
+                std::fs::remove_file(&path).unwrap();
+            }
+        },
+        true,
+    )
     .unwrap()
     .expect("lock acquired");
     assert_eq!(opens, 2);
@@ -13477,18 +13487,38 @@ fn acquire_reopens_when_the_lock_file_was_unlinked_between_open_and_lock() {
 }
 
 #[test]
+fn an_unmarked_lock_excludes_without_writing_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot");
+    std::fs::write(&path, b"").unwrap();
+    let lock = StoreLock::try_acquire_unmarked(&path)
+        .unwrap()
+        .expect("lock acquired");
+    assert!(StoreLock::try_acquire(&path).unwrap().is_none());
+    drop(lock);
+    // Read after release: Windows refuses reads of a locked range.
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+    assert!(StoreLock::try_acquire_unmarked(&path).unwrap().is_some());
+}
+
+#[test]
 fn acquire_yields_to_the_claimant_holding_the_replacement_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut winner = None;
     let mut opens = 0;
-    let lock = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        if opens == 1 {
-            std::fs::remove_file(&path).unwrap();
-            winner = StoreLock::try_acquire(&path).unwrap();
-        }
-    })
+    let lock = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            if opens == 1 {
+                std::fs::remove_file(&path).unwrap();
+                winner = StoreLock::try_acquire(&path).unwrap();
+            }
+        },
+        true,
+    )
     .unwrap();
     assert!(winner.is_some());
     assert!(lock.is_none(), "only one claimant may hold the key");
@@ -13500,10 +13530,15 @@ fn acquire_gives_up_after_a_bounded_number_of_replacements() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("key.lock");
     let mut opens = 0u32;
-    let result = StoreLock::acquire_current(&path, StoreLock::try_lock_file, || {
-        opens += 1;
-        std::fs::remove_file(&path).unwrap();
-    });
+    let result = StoreLock::acquire_current(
+        &path,
+        StoreLock::try_lock_file,
+        || {
+            opens += 1;
+            std::fs::remove_file(&path).unwrap();
+        },
+        true,
+    );
     assert!(result.is_err());
     assert_eq!(opens, LOCK_OPEN_ATTEMPTS);
 }

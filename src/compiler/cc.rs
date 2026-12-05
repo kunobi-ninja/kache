@@ -6231,7 +6231,8 @@ struct CcParsedScans {
 /// 7: repeated uses without a probe, and repeated conditionals, are kept once.
 /// 8: macro definitions are stored apart, by name.
 /// 9: include operands and the includes the search order can redirect.
-const CC_HEADER_SCAN_VERSION: i64 = 9;
+/// 10: `#include_next` operands are kept apart from `__has_include_next`.
+const CC_HEADER_SCAN_VERSION: i64 = 10;
 const CC_PARSED_SCANS_WEIGHT: usize = 64 << 20;
 static CC_PARSED_SCANS: std::sync::LazyLock<std::sync::Mutex<CcParsedScans>> =
     std::sync::LazyLock::new(Default::default);
@@ -6356,6 +6357,8 @@ fn cc_stored_header_scan(
         paste_forwarders: &scan.paste_forwarders,
         includes: &scan.includes,
         searches_next: scan.searches_next,
+        next_includes: &scan.next_includes,
+        probes_next: scan.probes_next,
         unplaced_include: scan.unplaced_include,
     };
     Ok((serde_json::to_string(&Some(core))?, macros))
@@ -6393,6 +6396,8 @@ struct CcHeaderProbeScanCore<'a> {
     paste_forwarders: &'a [CcHeaderPasteForwarder],
     includes: &'a [(String, bool)],
     searches_next: bool,
+    next_includes: &'a [String],
+    probes_next: bool,
     unplaced_include: bool,
 }
 
@@ -6465,6 +6470,12 @@ struct CcHeaderProbeScan {
     /// the directory the header was found in.
     #[serde(default)]
     searches_next: bool,
+    /// Literal `#include_next`/`#import_next` operands.
+    #[serde(default)]
+    next_includes: Vec<String>,
+    /// `__has_include_next`, whose uses the operands above do not cover.
+    #[serde(default)]
+    probes_next: bool,
     /// An include whose name the scan cannot place: a computed operand, or
     /// one with a `..` component.
     #[serde(default)]
@@ -6964,6 +6975,8 @@ fn cc_header_probe_scan(text: &[u8]) -> Option<CcHeaderProbeScan> {
     scan.conditionals.dedup();
     scan.includes.sort();
     scan.includes.dedup();
+    scan.next_includes.sort();
+    scan.next_includes.dedup();
     Some(scan)
 }
 
@@ -7002,7 +7015,9 @@ fn cc_scan_header_probe_line(
     };
     let directive = &tokens[offset..];
     // Wherever it appears, an alias or a probe may use it.
-    scan.searches_next |= tokens.contains(&b"__has_include_next".as_slice());
+    let probes_next = tokens.contains(&b"__has_include_next".as_slice());
+    scan.probes_next |= probes_next;
+    scan.searches_next |= probes_next;
     if offset != 0
         && let Some(kind) = directive.first()
         && matches!(
@@ -7019,6 +7034,9 @@ fn cc_scan_header_probe_line(
             // `#include_next "x.h"` continues the search path; it never
             // looks beside its includer first.
             Some((name, quoted)) if !cc_path_has_parent_component(&name) => {
+                if next {
+                    scan.next_includes.push(name.clone());
+                }
                 scan.includes.push((name, quoted && !next))
             }
             _ => scan.unplaced_include = true,
@@ -7849,10 +7867,11 @@ fn cc_include_order(parsed: &CcArgs, prefix_maps: &[CcPrefixMap]) -> Option<CcIn
     })
 }
 
-/// How many run directories provide `name`. `listings` positions are the
-/// run directories' own.
+/// How many run directories other than the one at `except` provide `name`.
+/// `listings` positions are the run directories' own.
 fn cc_run_providers(
     run_dirs: &[PathBuf],
+    except: Option<usize>,
     name: &Path,
     listings: &mut CcDirectoryListings,
 ) -> Result<usize> {
@@ -7867,6 +7886,9 @@ fn cc_run_providers(
     let first = name.components().next().map(|first| first.as_os_str());
     let mut providers = 0;
     for (position, dir) in run_dirs.iter().enumerate() {
+        if except == Some(position) {
+            continue;
+        }
         let provided = match (parent, first) {
             // Most nested names do not start at a run directory's top level;
             // its listing answers that without joining a path.
@@ -7904,21 +7926,15 @@ fn cc_include_order_free(
             _ => return Ok(false),
         }
     }
-    // `#include_next` continues after the directory its header was found
-    // in, which the order moves when that directory is in a run. From
-    // anywhere else it is an ordinary lookup of a read file.
     if names.definitions_search_next
-        || names
-            .searches_next
-            .iter()
-            .any(|input| order.run_dirs.iter().any(|dir| input.starts_with(dir)))
+        || !cc_include_next_free(parsed, order, names, listings, file_hasher)?
     {
         return Ok(false);
     }
     if !names.unplaced {
         let mut unique = true;
         for name in names.names.iter().chain(&names.reached_as) {
-            if cc_run_providers(&order.run_dirs, name, listings)? > 1 {
+            if cc_run_providers(&order.run_dirs, None, name, listings)? > 1 {
                 unique = false;
                 break;
             }
@@ -7930,16 +7946,62 @@ fn cc_include_order_free(
     cc_include_operands_free(parsed, order, names, listings, file_hasher)
 }
 
-/// The operand check: every include a read header makes through the search
-/// path names something at most one run directory provides. A quoted include
-/// whose file beside the includer was read never reached the search path.
-fn cc_include_operands_free(
+/// Whether the order leaves every `#include_next` of a run directory's header
+/// alone. The search continues after the directory the header was found in,
+/// so the order decides which other run directories are still ahead. That
+/// cannot matter when none of them provides the name. A header outside every
+/// run directory makes an ordinary lookup of a read file.
+fn cc_include_next_free(
     parsed: &CcArgs,
     order: &CcIncludeOrder,
     names: &CcShadowingNames,
     listings: &mut CcDirectoryListings,
     file_hasher: Option<&crate::cache_key::FileHasher<'_>>,
 ) -> Result<bool> {
+    let mut inside = Vec::new();
+    let mut homes = Vec::new();
+    for input in &names.searches_next {
+        let mut dirs = order
+            .run_dirs
+            .iter()
+            .enumerate()
+            .filter(|(_, dir)| input.starts_with(dir));
+        let Some((home, _)) = dirs.next() else {
+            continue;
+        };
+        // Below two run directories, either may be the one it was found in.
+        if dirs.next().is_some() {
+            return Ok(false);
+        }
+        inside.push(input.clone());
+        homes.push(home);
+    }
+    if inside.is_empty() {
+        return Ok(true);
+    }
+    let scans = cc_order_header_scans(parsed, &inside, file_hasher)?;
+    for (home, (_, scan)) in homes.into_iter().zip(&scans) {
+        let Some(scan) = scan.as_ref().as_ref() else {
+            return Ok(false);
+        };
+        if scan.probes_next || scan.unplaced_include {
+            return Ok(false);
+        }
+        for operand in &scan.next_includes {
+            if cc_run_providers(&order.run_dirs, Some(home), Path::new(operand), listings)? > 0 {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The scans of `inputs`, for the `-I` order checks.
+fn cc_order_header_scans(
+    parsed: &CcArgs,
+    inputs: &[PathBuf],
+    file_hasher: Option<&crate::cache_key::FileHasher<'_>>,
+) -> Result<Vec<(String, CcParsedScan)>> {
     let cwd = parsed
         .invocation_env
         .cwd()
@@ -7953,7 +8015,20 @@ fn cc_include_operands_free(
             &fallback
         }
     };
-    let scans = cc_parsed_header_scans(&names.read_inputs, &sources, file_hasher)?;
+    cc_parsed_header_scans(inputs, &sources, file_hasher)
+}
+
+/// The operand check: every include a read header makes through the search
+/// path names something at most one run directory provides. A quoted include
+/// whose file beside the includer was read never reached the search path.
+fn cc_include_operands_free(
+    parsed: &CcArgs,
+    order: &CcIncludeOrder,
+    names: &CcShadowingNames,
+    listings: &mut CcDirectoryListings,
+    file_hasher: Option<&crate::cache_key::FileHasher<'_>>,
+) -> Result<bool> {
+    let scans = cc_order_header_scans(parsed, &names.read_inputs, file_hasher)?;
     let read = names
         .read_inputs
         .iter()
@@ -7978,7 +8053,7 @@ fn cc_include_operands_free(
             {
                 continue;
             }
-            if cc_run_providers(&order.run_dirs, operand, listings)? > 1 {
+            if cc_run_providers(&order.run_dirs, None, operand, listings)? > 1 {
                 return Ok(false);
             }
         }

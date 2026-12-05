@@ -11626,6 +11626,60 @@ fn reordered_include_dirs_share_a_key_only_when_order_cannot_matter() {
             true,
         ),
         (
+            "#include_next only its own run directory provides",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/m.h", "#include_next <m.h>\n"),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            false,
+        ),
+        (
+            "#include_next another run directory provides too",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/m.h", "#include_next <m.h>\n"),
+                ("c/m.h", "int c;\n"),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            true,
+        ),
+        (
+            "a computed #include_next in a run directory",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/m.h", "#define H <m.h>\n#include_next H\n"),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            true,
+        ),
+        (
+            "#include_next below two run directories",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("a/sub/m.h", "#include_next <m.h>\n"),
+            ],
+            &["unit.c", "a/sub/m.h"],
+            &["-Ia/sub"],
+            true,
+        ),
+        (
+            "__has_include_next beside an #include_next of its own name",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                (
+                    "a/m.h",
+                    "#if __has_include_next(<m.h>)\n#include_next <m.h>\n#endif\n",
+                ),
+            ],
+            &["unit.c", "a/m.h"],
+            &[],
+            true,
+        ),
+        (
             "__has_include_next in a run directory",
             &[
                 ("unit.c", "#include <a.h>\n"),
@@ -11858,7 +11912,10 @@ fn include_operands_are_read_from_the_directive() {
     );
     assert!(!plain.searches_next && !plain.unplaced_include);
     // Twice, so a toggled flag would read as unset.
-    assert!(scan("#include_next <a.h>\n#include_next <b.h>\n").searches_next);
+    let next = scan("#include_next <b.h>\n#include_next <a.h>\n#include_next <b.h>\n");
+    assert!(next.searches_next && !next.probes_next);
+    assert_eq!(next.next_includes, ["a.h", "b.h"]);
+    assert!(scan("#if __has_include_next(<a.h>)\n#endif\n").probes_next);
     assert!(
         scan("#define N __has_include_next\n#if __has_include_next(<a.h>)\n#endif\n").searches_next
     );

@@ -54,7 +54,8 @@ and uses independent copies otherwise. No imported file shares an inode with
 the donor, including ThinLTO bitcode that rustc can rewrite in place.
 A busy donor, incompatible flags, unsupported arguments or unfinished
 state leaves the receiver compiling without an imported seed. Each candidate
-import is limited to 1 GiB, 65,536 entries and 256 donor units.
+import is limited to `cache.incremental_seed_max_size` (4 GiB by default),
+65,536 entries and 256 donor units.
 
 For recognized rustc layouts, the import keeps the newest finalized session
 per crate, using the timestamp in its name. Tied timestamps and unfamiliar

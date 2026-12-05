@@ -10,7 +10,6 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 const REMAP_PREFIX: &str = if cfg!(windows) { r"C:\src" } else { "/src" };
 const MAX_DONORS: usize = 256;
 const MAX_COPY_FILES: usize = 65_536;
-const MAX_COPY_BYTES: u64 = 1 << 30;
 
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
@@ -21,9 +20,10 @@ impl Lease {
         args: &RustcArgs,
         donor_profile: Option<&Path>,
         enabled: bool,
+        max_bytes: u64,
     ) -> Vec<String> {
         let donors: Vec<_> = donor_profile.into_iter().map(Path::to_path_buf).collect();
-        self.worktree_compiler_args_from(args, &donors, enabled)
+        self.worktree_compiler_args_from(args, &donors, enabled, max_bytes)
     }
 
     pub(crate) fn worktree_compiler_args_from(
@@ -31,6 +31,7 @@ impl Lease {
         args: &RustcArgs,
         donor_profiles: &[PathBuf],
         enabled: bool,
+        max_bytes: u64,
     ) -> Vec<String> {
         self.worktree_seed_key = None;
         // An import stays this lease's, through a later preparation that
@@ -110,7 +111,7 @@ impl Lease {
         );
         if empty_directory(&self.unit.rustc_dir) {
             for donor_profile in donor_profiles {
-                if import(&self.unit, donor_profile, &key) {
+                if import(&self.unit, donor_profile, &key, max_bytes) {
                     tracing::debug!(donor = %donor_profile.display(), "imported worktree incremental seed");
                     self.worktree_seed_donor = Some(donor_profile.clone());
                     break;
@@ -357,7 +358,7 @@ pub(super) fn empty_directory(path: &Path) -> bool {
     real_directory(path) && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
+fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) -> bool {
     // Require canonical input to exclude symlinked ancestors in a supplied
     // donor path. No directories or locks are created in the donor tree.
     if !safe_absolute_path(profile) || !canonical_spelling(profile) {
@@ -431,7 +432,7 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
         };
         let mut budget = CopyBudget {
             files: MAX_COPY_FILES,
-            bytes: MAX_COPY_BYTES,
+            bytes: max_bytes,
         };
         if copy_tree(&donor.rustc_dir, stage.path(), &mut budget, 0).is_err()
             || empty_directory(stage.path())
@@ -552,6 +553,7 @@ mod tests {
     use super::*;
 
     const VIRTUAL_PREFIX: &str = REMAP_PREFIX;
+    const SEED_BUDGET: u64 = 1 << 30;
 
     /// The remap target names an absolute path on the host, or no Windows
     /// invocation qualifies for a seed (`/src` has no drive there).
@@ -934,26 +936,58 @@ mod tests {
         publish(&donor, Some(&key));
         let profile = root.join("donor/target/debug");
         assert!(
-            !import(&receiver, &profile, &key),
+            !import(&receiver, &profile, &key, SEED_BUDGET),
             "busy donor must not be copied"
         );
         assert!(donor_lease.finish(CompileOutcome::Success));
         let alias = root.join("donor-profile-alias");
         std::os::unix::fs::symlink(&profile, &alias).unwrap();
-        assert!(!import(&receiver, &alias, &key));
+        assert!(!import(&receiver, &alias, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
-        assert!(!import(&receiver, &profile, &"b".repeat(64)));
+        assert!(!import(&receiver, &profile, &"b".repeat(64), SEED_BUDGET));
         fs::create_dir(donor.rustc_dir.join("s-123-working")).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
         fs::remove_dir(donor.rustc_dir.join("s-123-working")).unwrap();
-        assert!(import(&receiver, &profile, &key));
+        assert!(import(&receiver, &profile, &key, SEED_BUDGET));
         let copied = receiver
             .rustc_dir
             .join("crate/s-123-finished/dep-graph.bin");
         assert_eq!(fs::read(&copied).unwrap(), b"complete");
         fs::write(&copied, b"changed").unwrap();
         assert_eq!(fs::read(graph.join("dep-graph.bin")).unwrap(), b"complete");
+    }
+
+    /// A session larger than the configured budget is not imported, and a
+    /// budget that covers it is.
+    #[cfg(unix)]
+    #[test]
+    fn donor_import_honours_the_configured_size_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (_, donor) = fixture(&root.join("donor"));
+        let (_, receiver) = fixture(&root.join("receiver"));
+        let donor_lease = donor.try_immediate().unwrap();
+        let _receiver_lease = receiver.try_immediate().unwrap();
+        let graph = donor.rustc_dir.join("crate/s-123-finished");
+        fs::create_dir_all(&graph).unwrap();
+        fs::write(graph.join("dep-graph.bin"), b"12345678").unwrap();
+        let key = "a".repeat(64);
+        publish(&donor, Some(&key));
+        assert!(donor_lease.finish(CompileOutcome::Success));
+        let profile = root.join("donor/target/debug");
+        assert!(!import(&receiver, &profile, &key, 7));
+        assert!(empty_directory(&receiver.rustc_dir));
+        assert!(import(&receiver, &profile, &key, 8));
+        assert_eq!(
+            fs::read(
+                receiver
+                    .rustc_dir
+                    .join("crate/s-123-finished/dep-graph.bin")
+            )
+            .unwrap(),
+            b"12345678"
+        );
     }
 
     #[test]
@@ -974,7 +1008,7 @@ mod tests {
         assert_eq!(donor.unit_dir.parent(), Some(current.as_path()));
         let legacy = profile.join("incremental.kache-auto/v1");
         fs::rename(&current, &legacy).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
 
         let fresh = AdaptiveUnit::eligible(&args, b"guard").unwrap();
@@ -1011,17 +1045,17 @@ mod tests {
         fs::create_dir(&linked_profile).unwrap();
         std::os::unix::fs::symlink(profile.join(AUTO_ROOT), linked_profile.join(AUTO_ROOT))
             .unwrap();
-        assert!(!import(&receiver, &linked_profile, &key));
+        assert!(!import(&receiver, &linked_profile, &key, SEED_BUDGET));
 
         let invalid = donor.unit_dir.with_file_name("not-a-unit-digest");
         fs::rename(&donor.unit_dir, &invalid).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::rename(&invalid, &donor.unit_dir).unwrap();
 
         let saved_unit = root.join("saved-unit");
         fs::rename(&donor.unit_dir, &saved_unit).unwrap();
         std::os::unix::fs::symlink(&saved_unit, &donor.unit_dir).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&donor.unit_dir).unwrap();
         fs::rename(&saved_unit, &donor.unit_dir).unwrap();
 
@@ -1031,23 +1065,23 @@ mod tests {
         fs::rename(&marker, &saved_marker).unwrap();
         std::os::unix::fs::symlink(&target_name, &marker).unwrap();
         assert_eq!(fs::symlink_metadata(&marker).unwrap().len(), 64);
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&marker).unwrap();
         fs::rename(&saved_marker, &marker).unwrap();
 
         let abandoned = donor.try_immediate().unwrap();
         publish(&donor, Some(&key));
         drop(abandoned);
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         crate::atomic::atomic_replace_deferrable(&donor.state_path, b"invalid state", false)
             .unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&donor.state_path).unwrap();
 
         let saved_graph = donor.unit_dir.join("saved-graph");
         fs::rename(&donor.rustc_dir, &saved_graph).unwrap();
         std::os::unix::fs::symlink(&saved_graph, &donor.rustc_dir).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::remove_file(&donor.rustc_dir).unwrap();
         fs::rename(&saved_graph, &donor.rustc_dir).unwrap();
 
@@ -1055,17 +1089,17 @@ mod tests {
         fs::create_dir(&broken).unwrap();
         std::os::unix::fs::symlink(donor.rustc_dir.join("graph"), broken.join("linked-graph"))
             .unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
         fs::remove_dir_all(&broken).unwrap();
 
         let saved_file = donor.unit_dir.join("saved-file");
         fs::rename(donor.rustc_dir.join("graph"), &saved_file).unwrap();
-        assert!(!import(&receiver, &profile, &key));
+        assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         fs::rename(&saved_file, donor.rustc_dir.join("graph")).unwrap();
 
         assert!(empty_directory(&receiver.rustc_dir));
-        assert!(import(&receiver, &profile, &key));
+        assert!(import(&receiver, &profile, &key, SEED_BUDGET));
         assert_eq!(
             fs::read(receiver.rustc_dir.join("graph")).unwrap(),
             b"complete"
@@ -1113,7 +1147,7 @@ mod tests {
         let mut lease = unit.try_immediate().unwrap();
         args.all_args.push("-Copt-level=2".into());
         let profile = temp.path().join("target/debug");
-        let rewritten = lease.worktree_compiler_args(&args, Some(&profile), true);
+        let rewritten = lease.worktree_compiler_args(&args, Some(&profile), true, SEED_BUDGET);
         assert_eq!(rewritten, strip_incremental(&args.all_args));
         assert!(lease.worktree_seed_key.is_none());
         assert!(!lease.worktree_bootstrap());
@@ -1146,7 +1180,7 @@ mod tests {
             let mut lease = unit.try_immediate().unwrap();
             lease.kind = kind;
             let isolated = lease.compiler_args(&args);
-            let portable = lease.worktree_compiler_args(&args, None, true);
+            let portable = lease.worktree_compiler_args(&args, None, true, SEED_BUDGET);
             if kind == LeaseKind::Immediate {
                 assert_eq!(portable, isolated);
                 assert!(!lease.worktree_portable());
@@ -1176,7 +1210,7 @@ mod tests {
         let receiver = AdaptiveUnit::eligible(&args, b"guard").unwrap();
         let mut lease = receiver.try_immediate().unwrap();
         lease.kind = LeaseKind::Seed;
-        lease.worktree_compiler_args_from(&args, &[], true);
+        lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
         let key = lease
             .worktree_seed_key
             .clone()
@@ -1192,11 +1226,11 @@ mod tests {
         assert!(donor_lease.finish(CompileOutcome::Success));
         let profile = root.join("donor/target/debug");
         let missing = root.join("gone/target/debug");
-        lease.worktree_compiler_args_from(&args, &[missing, profile.clone()], true);
+        lease.worktree_compiler_args_from(&args, &[missing, profile.clone()], true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), Some(profile.as_path()));
 
         // Preparing the lease again imports nothing and keeps its donor.
-        lease.worktree_compiler_args_from(&args, &[], true);
+        lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), Some(profile.as_path()));
     }
 
@@ -1236,7 +1270,10 @@ mod tests {
         assert!(!lease.worktree_portable());
         assert!(!lease.needs_worktree_donor());
         let isolated = lease.compiler_args(&args);
-        assert_eq!(lease.worktree_compiler_args(&args, None, true), isolated);
+        assert_eq!(
+            lease.worktree_compiler_args(&args, None, true, SEED_BUDGET),
+            isolated
+        );
         assert!(lease.bootstrap_env_marker().is_file());
     }
 

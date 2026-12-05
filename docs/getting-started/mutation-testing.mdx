@@ -56,6 +56,18 @@ A busy donor, incompatible flags, unsupported arguments or unfinished
 state leaves the receiver compiling without an imported seed. Each candidate
 import is limited to 1 GiB, 65,536 entries and 256 donor units.
 
+A donor checkout is found by its recorded path, which misses a checkout in
+another container or mount namespace that builds at the same path, and one
+that has been deleted. So after a successful seeded compile Kache also keeps
+the newest finalized session under the cache directory, in
+`incremental-seeds/`, and a receiver that finds no donor checkout imports from
+there through the same checks. Kache keeps a session there only when it holds
+at least 32 MiB, replaces a crate's session at most every 30 minutes, and
+keeps at most 128 sessions in 8 GiB, dropping the least recently kept first. A
+session an import is copying is never replaced or removed. `kache explain --all`
+names that directory as the donor. `kache clean --cache` removes it too, and
+`seed_incremental = false` turns it off with the rest of seeding.
+
 For recognized rustc layouts, the import keeps the newest finalized session
 per crate, using the timestamp in its name. Tied timestamps and unfamiliar
 layouts retain their existing copying behavior.

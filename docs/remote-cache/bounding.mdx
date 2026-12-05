@@ -44,6 +44,8 @@ Replace `artifacts/` with your `cache.remote.prefix`. Add an `AbortIncompleteMul
 
 On a versioned bucket, also add a `NoncurrentVersionExpiration` rule. There, `Expiration` only hides the current version behind a delete marker, and every rewrite of a build manifest, shard or prediction row keeps the old version, so no space is freed until noncurrent versions expire.
 
+AWS S3 Express One Zone directory buckets support the same prefix-scoped `Expiration` (`Days`) and `AbortIncompleteMultipartUpload` rules; they do not support versioning, object tags, or storage-class transitions.
+
 **Cloudflare R2**
 
 R2 supports object lifecycle rules per prefix with the same expiry-by-age semantics. Create one rule per prefix above from the bucket's settings in the dashboard, or with Wrangler.

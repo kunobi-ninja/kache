@@ -30,9 +30,9 @@ pub(crate) fn shard_gc_configs(
     config: &Config,
     filesystem_bytes: impl Fn(&Path) -> Option<u64>,
 ) -> Vec<Config> {
-    let (sweepable, absent): (Vec<_>, Vec<_>) = config
-        .volume_stores
-        .iter()
+    let shards = config.configured_shards();
+    let (sweepable, absent): (Vec<_>, Vec<_>) = shards
+        .into_iter()
         .partition(|shard| shard_has_index(&shard.store));
     for shard in absent {
         tracing::info!(
@@ -43,7 +43,7 @@ pub(crate) fn shard_gc_configs(
     }
     sweepable
         .into_iter()
-        .map(|shard| config.for_volume_store(shard, &filesystem_bytes))
+        .map(|shard| config.for_volume_store(&shard, &filesystem_bytes))
         .collect()
 }
 

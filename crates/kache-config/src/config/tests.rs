@@ -3610,6 +3610,7 @@ fn test_file_config_roundtrip() {
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,
             local_max_share: None,
+            local_stores: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,
@@ -4263,6 +4264,7 @@ fn test_config_store_dir() {
         input_predictions: false,
         record_sessions: false,
         volume_stores: Vec::new(),
+        local_stores: Vec::new(),
         windows_hardlink: false,
         shared_hardlink_restores: false,
         deferred_discovery: true,
@@ -4369,6 +4371,7 @@ fn test_config_index_db_path() {
         input_predictions: false,
         record_sessions: false,
         volume_stores: Vec::new(),
+        local_stores: Vec::new(),
         windows_hardlink: false,
         shared_hardlink_restores: false,
         deferred_discovery: true,
@@ -4471,6 +4474,7 @@ fn test_config_event_log_path() {
         input_predictions: false,
         record_sessions: false,
         volume_stores: Vec::new(),
+        local_stores: Vec::new(),
         windows_hardlink: false,
         shared_hardlink_restores: false,
         deferred_discovery: true,
@@ -4640,6 +4644,7 @@ fn test_config_socket_path() {
         input_predictions: false,
         record_sessions: false,
         volume_stores: Vec::new(),
+        local_stores: Vec::new(),
         windows_hardlink: false,
         shared_hardlink_restores: false,
         deferred_discovery: true,
@@ -5509,6 +5514,7 @@ fn test_save_and_load_file_config() {
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,
             local_max_share: None,
+            local_stores: None,
             seed_new_targets: None,
             build_script_hermetic: None,
             build_script_image: None,
@@ -7527,4 +7533,176 @@ fn check_targets_default_on_with_file_and_environment_opt_out() {
     std::fs::write(&path, "[cache]\nseparate_check_targets=true\n").unwrap();
     assert!(load(&[]));
     assert!(!load(&[("KACHE_SEPARATE_CHECK_TARGETS", "false")]));
+}
+
+#[test]
+fn load_local_stores_dedupes_preserves_order_and_skips_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg_path = root.path().join("config.toml");
+    let store_a = root.path().join("store-a");
+    let store_b = root.path().join("store-b");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[cache]\nlocal_stores = [\"\", \"   \", \"{}\", \"{}\", \"{}\"]\n",
+            store_b.display().to_string().replace('\\', "/"),
+            store_a.display().to_string().replace('\\', "/"),
+            store_b.display().to_string().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    let env = InvocationEnv::from_parts(
+        vec![
+            (
+                "KACHE_CONFIG".to_owned(),
+                cfg_path.to_string_lossy().into_owned(),
+            ),
+            ("KACHE_HOST_CONFIG".into(), String::new()),
+        ],
+        Some(root.path().into()),
+        Some(root.path().into()),
+        root.path().into(),
+    );
+    let loaded = Config::load_for(&env).unwrap();
+    assert_eq!(loaded.local_stores, vec![store_b, store_a]);
+}
+
+fn minimal_test_config(cache_dir: PathBuf) -> Config {
+    let env = InvocationEnv::from_parts(
+        vec![
+            ("KACHE_CONFIG".to_owned(), String::new()),
+            ("KACHE_HOST_CONFIG".to_owned(), String::new()),
+        ],
+        Some(PathBuf::from("/tmp")),
+        Some(PathBuf::from("/tmp")),
+        PathBuf::from("/tmp"),
+    );
+    let mut cfg = Config::load_for(&env).unwrap();
+    cfg.cache_dir = cache_dir;
+    cfg.volume_stores.clear();
+    cfg.local_stores.clear();
+    cfg
+}
+
+#[test]
+fn select_store_for_path_matches_by_device_and_guards_against_unmounted_shards() {
+    let mut cfg = minimal_test_config(PathBuf::from("/var/cache/kache"));
+    cfg.volume_stores = vec![
+        VolumeStore {
+            volume: "/mnt/nvme/".into(),
+            store: PathBuf::from("/mnt/nvme/.kache"),
+            max_size: None,
+        },
+        VolumeStore {
+            volume: "/Volumes/Unmounted/".into(),
+            store: PathBuf::from("/Volumes/Unmounted/.kache"),
+            max_size: None,
+        },
+    ];
+    cfg.local_stores = vec![
+        PathBuf::from("/mnt/ssd/kache-pool"),
+        PathBuf::from("/mnt/offline/kache-pool"),
+    ];
+
+    // Simulated device topology:
+    // dev 1 = root (/var/cache/kache, /home/user, unmounted /Volumes/Unmounted, /mnt/offline)
+    // dev 2 = /mnt/nvme (and symlinked path /home/user/nvme-link)
+    // dev 3 = /mnt/ssd
+    // dev 4 = /mnt/unknown-disk (no store configured)
+    let device_of = |p: &Path| -> Option<u64> {
+        let s = p.to_string_lossy();
+        if s.starts_with("/mnt/nvme") || s.starts_with("/home/user/nvme-link") {
+            Some(2)
+        } else if s.starts_with("/mnt/ssd") {
+            Some(3)
+        } else if s.starts_with("/mnt/unknown-disk") {
+            Some(4)
+        } else if s.starts_with("/mnt/unprobeable") {
+            None
+        } else {
+            Some(1)
+        }
+    };
+
+    // 1. Direct prefix match on same device selects the [cache.volumes] shard.
+    assert_eq!(
+        cfg.select_store_for_path_with(Path::new("/mnt/nvme/proj/target"), device_of),
+        Some(Path::new("/mnt/nvme/.kache"))
+    );
+
+    // 2. Symlink / bind mount outside the prefix still hits the shard via st_dev!
+    assert_eq!(
+        cfg.select_store_for_path_with(Path::new("/home/user/nvme-link/proj/target"), device_of),
+        Some(Path::new("/mnt/nvme/.kache"))
+    );
+
+    // 3. Build on main store's device returns None (uses main store, not a shard).
+    assert_eq!(
+        cfg.select_store_for_path_with(Path::new("/home/user/proj/target"), device_of),
+        None
+    );
+
+    // 4. Build on /mnt/ssd (not in [cache.volumes]) hits local_stores pool via st_dev.
+    assert_eq!(
+        cfg.select_store_for_path_with(Path::new("/mnt/ssd/work/target"), device_of),
+        Some(Path::new("/mnt/ssd/kache-pool"))
+    );
+
+    // 5. Build on unmapped disk with no store on dev 4 returns None (never picks /mnt/offline on dev 1).
+    assert_eq!(
+        cfg.select_store_for_path_with(Path::new("/mnt/unknown-disk/work/target"), device_of),
+        None
+    );
+
+    // 6. Misconfigured/unmounted [cache.volumes] shard whose store resolves to a different
+    // device than the build path is rejected instead of writing onto the wrong disk.
+    let mut mismatched = cfg.clone();
+    mismatched.volume_stores = vec![VolumeStore {
+        volume: "/mnt/nvme/".into(),
+        store: PathBuf::from("/var/cache/wrong-disk-shard"),
+        max_size: None,
+    }];
+    assert_eq!(
+        mismatched.select_store_for_path_with(Path::new("/mnt/nvme/proj/target"), device_of),
+        None
+    );
+
+    // 7. When device_of returns None, explicit prefix match still works (graceful degradation).
+    let mut unprobeable = cfg.clone();
+    unprobeable.volume_stores = vec![VolumeStore {
+        volume: "/mnt/unprobeable/".into(),
+        store: PathBuf::from("/mnt/unprobeable/.kache"),
+        max_size: None,
+    }];
+    assert_eq!(
+        unprobeable.select_store_for_path_with(Path::new("/mnt/unprobeable/proj"), device_of),
+        Some(Path::new("/mnt/unprobeable/.kache"))
+    );
+}
+
+#[test]
+fn configured_shards_and_for_store_dir_include_local_stores_and_dedupe_main() {
+    let mut cfg = minimal_test_config(PathBuf::from("/main"));
+    cfg.volume_stores = vec![VolumeStore {
+        volume: "/mnt/a/".into(),
+        store: PathBuf::from("/mnt/a/kache"),
+        max_size: None,
+    }];
+    cfg.local_stores = vec![
+        PathBuf::from("/main"),        // duplicate of main -> excluded
+        PathBuf::from("/mnt/a/kache"), // duplicate of volume_stores -> excluded
+        PathBuf::from("/mnt/b/kache"), // new pool store -> included
+    ];
+
+    let shards = cfg.configured_shards();
+    let dirs: Vec<_> = shards.iter().map(|s| s.store.clone()).collect();
+    assert_eq!(
+        dirs,
+        vec![PathBuf::from("/mnt/a/kache"), PathBuf::from("/mnt/b/kache")]
+    );
+
+    const GIB: u64 = 1 << 30;
+    let pool_cfg = cfg.for_store_dir(Path::new("/mnt/b/kache"), |_| Some(200 * GIB));
+    assert_eq!(pool_cfg.cache_dir, PathBuf::from("/mnt/b/kache"));
+    assert_eq!(pool_cfg.max_size, 10 * GIB);
 }

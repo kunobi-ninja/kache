@@ -137,7 +137,8 @@ local_max_size = "200GiB"
 | `KACHE_TRUST_DOMAIN` | none | unset | Isolate the local store under `<cache dir>/<label>/`; a runtime dir left at its default moves with it. The label is one path component of up to 64 characters from `[A-Za-z0-9._-]`, and not `.` or `..`. Invalid labels are ignored with a warning. Do not set this on public or fork jobs. |
 | `KACHE_RUNTIME_DIR` | `cache.runtime_dir` | local store | Socket, locks, logs, state, and session markers |
 | `KACHE_READONLY_STORE` | `cache.readonly_store` | unset | Another store on this machine to read after the local one, never written. See [Read-only store](#read-only-store). |
-| none | `cache.volumes` | unset | Volume-local store shards, e.g. `[cache.volumes] "D:" = "D:/kache-store"`. Builds on a mapped volume share inodes there instead of copying across mounts. Unmapped volumes use the main store. GC sweeps each shard with its own budget; see [Volume shards](#volume-shards). |
+| none | `cache.volumes` | unset | Volume-local store shards, e.g. `[cache.volumes] "D:" = "D:/kache-store"`. Builds on a mapped volume share inodes there instead of copying across mounts. Matched by prefix and verified by device identity; see [Volume shards](#volume-shards). |
+| none | `cache.local_stores` | `[]` | Candidate volume-local store directories matched automatically by filesystem device identity (`st_dev` on Unix, volume serial on Windows), e.g. `local_stores = ["/mnt/nvme/kache", "/Volumes/Work/kache"]`. Works across symlinks, bind mounts, and macOS firmlinks without static mount-prefix mappings; unmounted stores are skipped. |
 | `KACHE_SOCKET_PATH` | none | inferred from the runtime directory | Absolute daemon endpoint in a private directory |
 | `KACHE_MAX_SIZE` | `cache.local_max_size` | 5% of the cache disk, rounded to the nearest GiB, floored at 5GiB and capped at 100GiB; 50GiB when the disk size cannot be read | Registered blob bytes allowed before GC. An explicit size always wins. `none` is not allowed. |
 | `KACHE_MAX_SHARE` | `cache.local_max_share` | unset | Percent of the cache volume the store may use when no `local_max_size` is set, from `1` to `90` (`10` or `"10%"`). Keeps the 5 GiB floor but not the 100 GiB cap. Each `[cache.volumes]` shard takes the same share of its own volume. |
@@ -308,7 +309,20 @@ This is a budget target. Retained outputs and other protected entries can keep t
 
 ### Volume shards
 
-Every GC driver sweeps each `[cache.volumes]` shard as well as the main store: `kache gc`, the daemon's 6-hour sweep, its sweep after an upload or a build's hint, and the detached auto-GC worker. Each shard is swept like the main store, with the same age, duplicate, and size passes.
+Kache supports two ways to configure volume-local shards so builds share inodes via hardlinks or copy-on-write clones instead of copying across mounts:
+
+1. **Device-matched store pool (`cache.local_stores`)**: list candidate store directories across your disks and let Kache pick the one sharing the build output's filesystem device ID (`st_dev` on Unix, volume serial on Windows):
+
+   ```toml title="~/.config/kache/config.toml"
+   [cache]
+   local_stores = ["/mnt/nvme/kache-store", "/Volumes/Work/kache-store"]
+   ```
+
+   Because matching uses device identity rather than path prefixes, builds reached through symlinks, Linux bind mounts, or macOS APFS firmlinks still route to the right disk. Unmounted volumes whose path resolves to another device (such as `/`) are skipped rather than creating a stub store on the wrong disk.
+
+2. **Explicit volume mappings (`[cache.volumes]`)**: map a mount prefix to a specific shard directory (for example `"/mnt/biglake" = "/mnt/biglake/kache-store"` or `"D:" = "D:/kache-store"`). Explicit mappings are verified against the build output's device identity so a misconfigured or unmounted mapping will not write onto `/`, and they also participate in device-ID matching for symlinked paths.
+
+Every GC driver sweeps each configured shard as well as the main store: `kache gc`, the daemon's 6-hour sweep, its sweep after an upload or a build's hint, and the detached auto-GC worker. Each shard is swept like the main store, with the same age, duplicate, and size passes.
 
 Each shard has its own budget. An explicit `local_max_size` or `KACHE_MAX_SIZE` applies to each shard as it is. Without one, a shard's budget is 5% of the filesystem that holds it, floored at 5GiB and capped at 100GiB, the same rule as the main store.
 

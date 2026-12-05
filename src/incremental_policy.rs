@@ -28,8 +28,10 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod cleanup;
+mod seed_store;
 mod worktree_seed;
 pub(crate) use cleanup::{preview_stale, prune_stale};
+pub(crate) use seed_store::{clear_seed_store, seed_store_profile};
 pub(crate) use worktree_seed::compiler_supports_automatic_seed;
 
 /// Sibling of Cargo's `<profile>/incremental` that holds every managed unit.
@@ -89,6 +91,9 @@ pub(crate) struct Lease {
     /// The donor profile whose state this lease imported.
     worktree_seed_donor: Option<PathBuf>,
     worktree_bootstrap: bool,
+    /// Where a successful portable compile keeps its session for checkouts
+    /// with no donor of their own.
+    seed_store: Option<seed_store::SeedStore>,
     /// A deferred seed compiling into scratch while its marker flushes.
     deferred_graph: Option<DeferredGraph>,
     _lock: UnitLock,
@@ -373,6 +378,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -502,6 +508,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph,
             _lock: lock,
         })
@@ -582,6 +589,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -626,6 +634,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -685,6 +694,7 @@ impl AdaptiveUnit {
             worktree_seed_key: None,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
+            seed_store: None,
             deferred_graph: None,
             _lock: lock,
         })
@@ -1097,6 +1107,11 @@ impl Lease {
         };
         if kept && outcome == CompileOutcome::Success {
             worktree_seed::publish(&self.unit, self.worktree_seed_key.as_deref());
+            seed_store::publish(
+                &self.unit,
+                self.worktree_seed_key.as_deref(),
+                self.seed_store.as_ref(),
+            );
         }
         kept
     }

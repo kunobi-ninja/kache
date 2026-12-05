@@ -9,7 +9,7 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 /// `/src` has no drive, so no invocation would ever qualify there.
 const REMAP_PREFIX: &str = if cfg!(windows) { r"C:\src" } else { "/src" };
 const MAX_DONORS: usize = 256;
-const MAX_COPY_FILES: usize = 65_536;
+pub(super) const MAX_COPY_FILES: usize = 65_536;
 /// A key prefix for a path operand under the unit's target directory. No
 /// argument can hold a NUL byte, so no literal operand spells it.
 const TARGET_TOKEN: &str = "\0kache-target";
@@ -434,7 +434,7 @@ pub(super) fn empty_directory(path: &Path) -> bool {
 }
 
 #[cfg(test)]
-fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) -> bool {
+pub(super) fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) -> bool {
     import_with_budget(receiver, profile, key, max_bytes, &mut (0..MAX_DONORS))
 }
 
@@ -548,9 +548,9 @@ fn holds_seed_key(unit_dir: &Path, key: &str) -> bool {
         && fs::read_to_string(marker).ok().as_deref() == Some(key)
 }
 
-struct CopyBudget {
-    files: usize,
-    bytes: u64,
+pub(super) struct CopyBudget {
+    pub(super) files: usize,
+    pub(super) bytes: u64,
 }
 
 fn finalized_session(path: &Path, depth: usize) -> bool {
@@ -591,7 +591,12 @@ fn newest_session(entries: &[fs::DirEntry], depth: usize) -> Option<u64> {
     newest
 }
 
-fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) -> io::Result<()> {
+pub(super) fn copy_tree(
+    source: &Path,
+    dest: &Path,
+    budget: &mut CopyBudget,
+    depth: usize,
+) -> io::Result<()> {
     if depth > 8 {
         return Err(io::Error::other("incremental tree too deep"));
     }

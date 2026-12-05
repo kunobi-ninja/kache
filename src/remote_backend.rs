@@ -250,13 +250,15 @@ impl OpenDalBackend {
     ///
     /// Without `s3:ListBucket`, S3 answers `403` instead of `404` for a key
     /// that does not exist, so a reader granted only `s3:GetObject` sees every
-    /// miss as a refusal. Credentials S3 rejected outright stay errors. A
-    /// filesystem permission error is a real error.
+    /// miss as a refusal. Credentials S3 rejected outright and signing failures
+    /// (such as a denied S3 Express `CreateSession`) stay errors. A filesystem
+    /// permission error is a real error.
     fn refusal_means_absent(&self, error: &opendal::Error) -> bool {
         if self.is_filesystem()
             || !self.refusal_may_be_absence
             || error.kind() != ErrorKind::PermissionDenied
             || credentials_rejected(error)
+            || signing_failed(error)
         {
             return false;
         }
@@ -829,6 +831,40 @@ pub(crate) fn credentials_rejected(error: &opendal::Error) -> bool {
         .any(|code| message.contains(&format!("\"{code}\"")))
 }
 
+/// Whether `bucket` and `endpoint` target an AWS S3 Express One Zone directory
+/// bucket.
+///
+/// Mirrors OpenDAL's S3 Express detection so Kache sends `CRC32C` whenever
+/// OpenDAL switches to the zonal endpoint (which rejects `Content-MD5`) and
+/// keeps `Content-MD5` for standard S3 and S3-compatible custom endpoints.
+fn is_s3_express_bucket(bucket: &str, endpoint: Option<&str>) -> bool {
+    if !bucket.ends_with("--x-s3") {
+        return false;
+    }
+    let Some(endpoint) = endpoint else {
+        return true;
+    };
+    let url = if endpoint.starts_with("http") {
+        reqwest::Url::parse(endpoint)
+    } else {
+        reqwest::Url::parse(&format!("https://{endpoint}"))
+    };
+    let Ok(url) = url else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let host = host.strip_prefix(&format!("{bucket}.")).unwrap_or(host);
+    host.ends_with(".amazonaws.com") || host.ends_with(".amazonaws.com.cn")
+}
+
+fn s3_checksum_algorithm(bucket: &str, endpoint: Option<&str>) -> &'static str {
+    if is_s3_express_bucket(bucket, endpoint) {
+        "crc32c"
+    } else {
+        "md5"
+    }
+}
+
 /// The S3 endpoint in use: the configured one, else `AWS_ENDPOINT_URL_S3`.
 pub(crate) fn s3_endpoint(config: &S3RemoteConfig) -> Option<String> {
     config
@@ -895,6 +931,16 @@ fn explain_opendal_failure(error: &opendal::Error, region: Option<&str>) -> Opti
         return Some(format!(
             "the bucket is in {actual}{configured}; set cache.remote.region = \"{actual}\""
         ));
+    }
+    if error.kind() == ErrorKind::PermissionDenied
+        && signing_failed(error)
+        && text.contains("S3 Express")
+    {
+        return Some(
+            "S3 Express One Zone rejected CreateSession; grant s3express:CreateSession for this \
+             directory bucket and check the credentials"
+                .into(),
+        );
     }
     if code("NoSuchBucket") {
         return Some("the bucket does not exist; check cache.remote.bucket".into());
@@ -1177,14 +1223,15 @@ fn create_s3_operator(
 ) -> Result<Operator> {
     let context = s3_http_context(config, pool_idle_secs, READ_INACTIVITY_TIMEOUT)?;
 
+    let endpoint = s3_endpoint(config);
     let mut builder = S3::default()
         .bucket(&config.bucket)
         .region(&config.region)
-        // Keep transport integrity without requiring a provider to implement
-        // the newer full-object x-amz-checksum-* headers. Content-MD5 is
-        // supported by AWS S3 and common S3-compatible PutObject endpoints.
-        .checksum_algorithm("md5");
-    if let Some(endpoint) = s3_endpoint(config) {
+        // Standard S3 and S3-compatible endpoints broadly accept Content-MD5,
+        // while AWS S3 Express One Zone directory buckets reject Content-MD5
+        // and require a supported checksum header such as CRC32C.
+        .checksum_algorithm(s3_checksum_algorithm(&config.bucket, endpoint.as_deref()));
+    if let Some(endpoint) = endpoint {
         if plain_http_remote_endpoint(&endpoint) {
             tracing::warn!("{endpoint}: {PLAIN_HTTP_ENDPOINT}");
         }
@@ -3667,5 +3714,286 @@ mod tests {
         );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn s3_express_directory_bucket_detection_and_checksum_selection() {
+        let bucket = "kache-cache--use1-az4--x-s3";
+        for endpoint in [
+            None,
+            Some("https://s3.amazonaws.com"),
+            Some("https://s3.us-east-1.amazonaws.com"),
+            Some("s3.us-east-1.amazonaws.com"),
+            Some("https://kache-cache--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com"),
+            Some("https://s3.cn-north-1.amazonaws.com.cn"),
+        ] {
+            assert!(is_s3_express_bucket(bucket, endpoint), "{endpoint:?}");
+            assert_eq!(s3_checksum_algorithm(bucket, endpoint), "crc32c");
+        }
+        for (candidate, endpoint) in [
+            ("my-build-cache", None),
+            ("my-build-cache", Some("https://s3.us-east-1.amazonaws.com")),
+            (bucket, Some("http://127.0.0.1:9000")),
+            (bucket, Some("https://s3.internal.example.com")),
+            (bucket, Some("https://acct.r2.cloudflarestorage.com")),
+            (
+                bucket,
+                Some("https://kache-cache--use1-az4--x-s3.amazonaws.com"),
+            ),
+            (bucket, Some("http://[::1")),
+        ] {
+            assert!(
+                !is_s3_express_bucket(candidate, endpoint),
+                "{candidate} @ {endpoint:?}"
+            );
+            assert_eq!(s3_checksum_algorithm(candidate, endpoint), "md5");
+        }
+    }
+
+    #[test]
+    fn s3_express_create_session_denial_is_not_a_miss_and_is_explained() {
+        let s3 = anonymous_s3_backend("http://127.0.0.1:1");
+        let denied = opendal::Error::new(
+            ErrorKind::PermissionDenied,
+            "failed to sign S3 Express request",
+        )
+        .set_source(reqsign_core::Error::permission_denied(
+            "S3 Express CreateSession was not authorized for the source AWS credential",
+        ));
+        assert!(!s3.refusal_means_absent(&denied));
+        assert!(
+            explain_opendal_failure(&denied, Some("us-east-1"))
+                .expect("CreateSession denial should produce a fix")
+                .contains("s3express:CreateSession")
+        );
+
+        let unexpected =
+            opendal::Error::new(ErrorKind::Unexpected, "failed to sign S3 Express request")
+                .set_source(reqsign_core::Error::unexpected(
+                    "S3 Express CreateSession request failed",
+                ));
+        assert_eq!(explain_opendal_failure(&unexpected, None), None);
+
+        let without_signing = opendal::Error::new(
+            ErrorKind::PermissionDenied,
+            "S3 Express object access denied",
+        );
+        assert_eq!(explain_opendal_failure(&without_signing, None), None);
+
+        let other_signing = opendal::Error::new(ErrorKind::PermissionDenied, "signing failed")
+            .set_source(reqsign_core::Error::permission_denied("denied"));
+        assert!(!s3.refusal_means_absent(&other_signing));
+        assert_eq!(explain_opendal_failure(&other_signing, None), None);
+    }
+
+    #[test]
+    fn s3_express_operator_rejects_mismatched_region() {
+        let config = S3RemoteConfig {
+            pull_request_bucket: None,
+            bucket: "kache-cache--use1-az4--x-s3".to_string(),
+            endpoint: None,
+            region: "eu-west-1".to_string(),
+            profile: None,
+            user_agent: None,
+        };
+        let error = s3_backend(&config, 30, None)
+            .err()
+            .expect("directory bucket zone ID must match configured region");
+        assert!(
+            format!("{error:#}").contains("Zone ID does not match"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_express_operator_uses_crc32c_zonal_session_and_delimited_list() {
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct RecordedRequest {
+            method: String,
+            uri: String,
+            headers: Vec<(String, String)>,
+        }
+
+        struct ScriptedTransport {
+            responses: Mutex<VecDeque<(u16, String)>>,
+            requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        }
+
+        impl opendal::HttpTransport for ScriptedTransport {
+            async fn fetch(
+                &self,
+                req: axum::http::Request<opendal::Buffer>,
+            ) -> opendal::Result<axum::http::Response<opendal::HttpBody>> {
+                let headers = req
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().to_ascii_lowercase(),
+                            v.to_str().unwrap_or_default().to_string(),
+                        )
+                    })
+                    .collect();
+                self.requests.lock().unwrap().push(RecordedRequest {
+                    method: req.method().as_str().to_string(),
+                    uri: req.uri().to_string(),
+                    headers,
+                });
+                let (status, body) = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted response");
+                let bytes = Bytes::from(body);
+                let len = bytes.len();
+                let resp = axum::http::Response::builder()
+                    .status(status)
+                    .header("content-length", len.to_string())
+                    .body(opendal::HttpBody::new(
+                        futures::stream::iter([Ok(opendal::Buffer::from(bytes))]),
+                        Some(len as u64),
+                    ))
+                    .unwrap();
+                Ok(resp)
+            }
+        }
+
+        let create_session_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <CreateSessionResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Credentials>\
+            <AccessKeyId>ASIAEXPRESSKEY</AccessKeyId>\
+            <SecretAccessKey>express-secret</SecretAccessKey>\
+            <SessionToken>express-session-token</SessionToken>\
+            <Expiration>2099-01-01T00:00:00Z</Expiration>\
+            </Credentials>\
+            </CreateSessionResult>";
+        let list_root_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Name>kache-cache--use1-az4--x-s3</Name><Prefix>artifacts/</Prefix>\
+            <Delimiter>/</Delimiter><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>\
+            <IsTruncated>false</IsTruncated>\
+            <CommonPrefixes><Prefix>artifacts/v3/</Prefix></CommonPrefixes>\
+            </ListBucketResult>";
+        let list_leaf_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+            <Name>kache-cache--use1-az4--x-s3</Name><Prefix>artifacts/v3/</Prefix>\
+            <Delimiter>/</Delimiter><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys>\
+            <IsTruncated>false</IsTruncated>\
+            <Contents><Key>artifacts/v3/entry.json</Key><Size>2</Size>\
+            <LastModified>2026-07-24T00:00:00.000Z</LastModified></Contents>\
+            </ListBucketResult>";
+
+        let config = S3RemoteConfig {
+            pull_request_bucket: None,
+            bucket: "kache-cache--use1-az4--x-s3".to_string(),
+            endpoint: None,
+            region: "us-east-1".to_string(),
+            profile: None,
+            user_agent: None,
+        };
+        let static_creds = || {
+            Some(Credential {
+                access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+                secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+                session_token: None,
+                expires_in: None,
+            })
+        };
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([
+                (200, create_session_xml.to_string()),
+                (200, String::new()),
+                (200, list_root_xml.to_string()),
+                (200, list_leaf_xml.to_string()),
+            ])),
+            requests: Arc::clone(&requests),
+        };
+        let mut backend = s3_backend(&config, 30, static_creds()).unwrap();
+        let ctx = OperationContext::new().with_http_transport(HttpTransporter::new(transport));
+        backend.operator = backend.operator.clone().with_context(ctx.clone());
+        backend.write_operator = Some(backend.operator.clone().with_context(ctx));
+
+        backend
+            .put("artifacts/v3/entry.json", Bytes::from_static(b"{}"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.list("artifacts/").await.unwrap(),
+            ["artifacts/v3/entry.json"]
+        );
+
+        {
+            let recorded = requests.lock().unwrap();
+            assert_eq!(recorded.len(), 4);
+            assert_eq!(recorded[0].method, "GET");
+            assert_eq!(
+                recorded[0].uri,
+                "https://kache-cache--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/?session"
+            );
+            assert_eq!(recorded[1].method, "PUT");
+            assert_eq!(
+                recorded[1].uri,
+                "https://kache-cache--use1-az4--x-s3.s3express-use1-az4.us-east-1.amazonaws.com/artifacts/v3/entry.json"
+            );
+            assert!(
+                recorded[1]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "x-amz-s3session-token" && v == "express-session-token"),
+                "{:?}",
+                recorded[1].headers
+            );
+            assert!(
+                recorded[1]
+                    .headers
+                    .iter()
+                    .any(|(k, _)| k == "x-amz-checksum-crc32c"),
+                "{:?}",
+                recorded[1].headers
+            );
+            assert!(
+                !recorded[1].headers.iter().any(|(k, _)| k == "content-md5"),
+                "S3 Express rejects Content-MD5: {:?}",
+                recorded[1].headers
+            );
+            assert!(
+                recorded[2].uri.contains("delimiter=/"),
+                "{}",
+                recorded[2].uri
+            );
+            assert!(
+                recorded[3].uri.contains("prefix=artifacts/v3/"),
+                "{}",
+                recorded[3].uri
+            );
+        }
+
+        // A CreateSession 403 must surface as an error rather than a cache miss.
+        let denied_transport = ScriptedTransport {
+            responses: Mutex::new(VecDeque::from([(403, String::new())])),
+            requests: Arc::new(Mutex::new(Vec::new())),
+        };
+        let mut denied_backend = s3_backend(&config, 30, static_creds()).unwrap();
+        let denied_ctx =
+            OperationContext::new().with_http_transport(HttpTransporter::new(denied_transport));
+        denied_backend.operator = denied_backend.operator.clone().with_context(denied_ctx);
+        let err = denied_backend
+            .get("artifacts/kache-doctor-probe", Some(1024))
+            .await
+            .expect_err("denied CreateSession must not look like a cache miss");
+        assert!(
+            explain_remote_failure(&err, Some("us-east-1"))
+                .expect("CreateSession failure should have a fix")
+                .contains("s3express:CreateSession"),
+            "{err:#}"
+        );
     }
 }

@@ -139,7 +139,7 @@ kache clean --cache --dry-run
 kache clean --cache
 ```
 
-`--cache` empties the main store instead of removing target directories; volume shards keep their entries. It asks first, and without a terminal it removes nothing unless `--yes` is set. It also deletes the index files kept after index corruption, and says how many before it asks. It removes hermetic build-script runs that no target directory links to. Tracked target directories stay tracked.
+`--cache` empties the main store instead of removing target directories; volume shards keep their entries. It asks first, and without a terminal it removes nothing unless `--yes` is set. It also deletes the index files kept after index corruption, and says how many before it asks. It removes hermetic build-script runs that no target directory links to, and the incremental sessions kept for seeding (`incremental-seeds/`). Tracked target directories stay tracked.
 
 You rarely need `--cache`: the daemon evicts entries on its own to keep the cache under `cache.local_max_size`, starting with entries of dependency versions no tracked checkout's `Cargo.lock` lists, then stale, rarely hit entries that free the most space. For scripts, `--cache --stale 30d` evicts entries older than that and `--cache --stale-schema` removes entries created with old or unrecorded key schemas, both without asking; `--crate serde` removes one crate's entries after asking.
 

@@ -9,8 +9,8 @@ pub(super) const MARKER: &str = "worktree-seed-v1";
 /// `/src` has no drive, so no invocation would ever qualify there.
 const REMAP_PREFIX: &str = if cfg!(windows) { r"C:\src" } else { "/src" };
 const MAX_DONORS: usize = 256;
-const MAX_COPY_FILES: usize = 65_536;
-const MAX_COPY_BYTES: u64 = 1 << 30;
+pub(super) const MAX_COPY_FILES: usize = 65_536;
+pub(super) const MAX_COPY_BYTES: u64 = 1 << 30;
 
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
@@ -357,7 +357,7 @@ pub(super) fn empty_directory(path: &Path) -> bool {
     real_directory(path) && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
+pub(super) fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
     // Require canonical input to exclude symlinked ancestors in a supplied
     // donor path. No directories or locks are created in the donor tree.
     if !safe_absolute_path(profile) || !canonical_spelling(profile) {
@@ -447,9 +447,9 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str) -> bool {
     false
 }
 
-struct CopyBudget {
-    files: usize,
-    bytes: u64,
+pub(super) struct CopyBudget {
+    pub(super) files: usize,
+    pub(super) bytes: u64,
 }
 
 fn finalized_session(path: &Path, depth: usize) -> bool {
@@ -490,7 +490,12 @@ fn newest_session(entries: &[fs::DirEntry], depth: usize) -> Option<u64> {
     newest
 }
 
-fn copy_tree(source: &Path, dest: &Path, budget: &mut CopyBudget, depth: usize) -> io::Result<()> {
+pub(super) fn copy_tree(
+    source: &Path,
+    dest: &Path,
+    budget: &mut CopyBudget,
+    depth: usize,
+) -> io::Result<()> {
     if depth > 8 {
         return Err(io::Error::other("incremental tree too deep"));
     }

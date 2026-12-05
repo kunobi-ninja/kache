@@ -4896,6 +4896,8 @@ pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
     } else {
         store.clear()?;
         println!("Cleared entire local store.");
+        crate::incremental_policy::clear_seed_store(&config.cache_dir)
+            .context("removing incremental seeds")?;
         // Runs a target directory still links to stay: removing them would
         // break its next build.
         let sweep = crate::build_script::sweep_hermetic_out_dirs(

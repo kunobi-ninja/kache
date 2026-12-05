@@ -3946,6 +3946,7 @@ fn save_manifest_config(
         input_predictions: false,
         record_sessions: false,
         volume_stores: Vec::new(),
+        local_stores: Vec::new(),
         windows_hardlink: false,
         shared_hardlink_restores: false,
         deferred_discovery: true,

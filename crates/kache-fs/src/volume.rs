@@ -348,10 +348,9 @@ fn statfs_of(path: &Path) -> Option<libc::statfs> {
     (rc == 0).then_some(stat)
 }
 
-/// `path` if it exists, else its nearest existing ancestor. Used so the probe
-/// works before `Store::open` has created the cache directory.
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn nearest_existing(path: &Path) -> Option<std::path::PathBuf> {
+/// `path` if it exists, else its nearest existing ancestor. Used so probes
+/// work before `Store::open` has created the cache directory.
+pub fn nearest_existing(path: &Path) -> Option<std::path::PathBuf> {
     let mut current = path;
     loop {
         if current.exists() {
@@ -476,6 +475,127 @@ fn is_unc_path(path: &Path) -> bool {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn probe_unsupported(_path: &Path) -> FsProbe {
     FsProbe::unknown()
+}
+
+// ── Device identity, persistence, and mount-point discovery ─────────────────
+
+/// Filesystem device identifier (`st_dev` on Unix, volume serial number on
+/// Windows) for `path`, following symlinks and walking up to the nearest
+/// existing ancestor when `path` does not exist yet.
+///
+/// Two paths with the same `device_id` reside on the same filesystem volume
+/// and can share inodes via hardlinks or copy-on-write clones without `EXDEV`.
+pub fn device_id(path: &Path) -> Option<u64> {
+    let target = nearest_existing(path)?;
+    crate::identity::file_identity(&target)
+        .ok()
+        .map(|id| id.dev)
+}
+
+/// Whether `probe` describes a host-local, persistent filesystem suitable for
+/// hosting a cache shard. Rejects network/virtual mounts, unknown filesystems,
+/// and ephemeral memory-backed mounts (`tmpfs`, `ramfs`, `devtmpfs`).
+pub fn is_persistent_local(probe: &FsProbe) -> bool {
+    probe.is_local == Some(true)
+        && !matches!(probe.name.as_deref(), Some("tmpfs" | "ramfs" | "devtmpfs"))
+}
+
+/// Unescape octal escape sequences used in Linux `/proc/self/mountinfo` paths
+/// (`\040` for space, `\011` for tab, `\012` for newline, `\134` for `\`).
+#[cfg(any(target_os = "linux", test))]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let oct = &raw[i + 1..i + 4];
+            if oct.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                && let Ok(val) = u8::from_str_radix(oct, 8)
+            {
+                out.push(val as char);
+                i += 4;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Return the longest mount point in Linux `/proc/self/mountinfo` content that
+/// is a path-component ancestor of (or equal to) `target`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_mountinfo(contents: &str, target: &Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<std::path::PathBuf> = None;
+    let mut best_len = 0usize;
+    for line in contents.lines() {
+        let Some(raw_mount) = line.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mount = std::path::PathBuf::from(unescape_mountinfo_path(raw_mount));
+        if target.starts_with(&mount) {
+            let len = mount.as_os_str().len();
+            if best.is_none() || len > best_len {
+                best_len = len;
+                best = Some(mount);
+            }
+        }
+    }
+    best
+}
+
+/// Mount point (volume root) containing `path`, following symlinks via the
+/// nearest existing ancestor. Returns `None` when the OS cannot report it.
+pub fn mount_point_for(path: &Path) -> Option<std::path::PathBuf> {
+    let existing = nearest_existing(path)?;
+    let canonical = std::fs::canonicalize(&existing).unwrap_or(existing);
+
+    #[cfg(target_os = "macos")]
+    {
+        let stat = statfs_of(&canonical)?;
+        c_str_field_to_string(&stat.f_mntonname).map(std::path::PathBuf::from)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let contents = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+        parse_linux_mountinfo(&contents, &canonical)
+    }
+    #[cfg(windows)]
+    {
+        volume_root(&canonical).map(std::path::PathBuf::from)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = canonical;
+        None
+    }
+}
+
+/// Whether `dir` is an existing directory that the current process can create
+/// entries inside.
+pub fn is_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
+        unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(dir)
+            .map(|m| !m.permissions().readonly())
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]
@@ -782,5 +902,148 @@ mod tests {
             probe.is_local.is_some(),
             "a missing cache dir must still resolve through its parent: {probe:?}"
         );
+    }
+
+    #[test]
+    fn device_id_matches_for_siblings_and_missing_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+
+        let dev_a = device_id(&a);
+        let dev_b = device_id(&b);
+        let dev_missing = device_id(&a.join("does/not/exist/yet"));
+
+        assert!(dev_a.is_some());
+        assert_eq!(dev_a, dev_b);
+        assert_eq!(dev_a, dev_missing);
+    }
+
+    #[test]
+    fn is_persistent_local_accepts_disk_fs_and_rejects_network_unknown_and_ephemeral() {
+        let local_ext = FsProbe {
+            name: Some("ext2/3/4".to_string()),
+            is_local: Some(true),
+            total_bytes: None,
+        };
+        let local_unnamed = FsProbe {
+            name: None,
+            is_local: Some(true),
+            total_bytes: None,
+        };
+        let local_tmpfs = FsProbe {
+            name: Some("tmpfs".to_string()),
+            is_local: Some(true),
+            total_bytes: None,
+        };
+        let local_ramfs = FsProbe {
+            name: Some("ramfs".to_string()),
+            is_local: Some(true),
+            total_bytes: None,
+        };
+        let local_devtmpfs = FsProbe {
+            name: Some("devtmpfs".to_string()),
+            is_local: Some(true),
+            total_bytes: None,
+        };
+        let remote_nfs = FsProbe {
+            name: Some("nfs".to_string()),
+            is_local: Some(false),
+            total_bytes: None,
+        };
+        let unknown = FsProbe::unknown();
+
+        assert!(is_persistent_local(&local_ext));
+        assert!(is_persistent_local(&local_unnamed));
+        assert!(!is_persistent_local(&local_tmpfs));
+        assert!(!is_persistent_local(&local_ramfs));
+        assert!(!is_persistent_local(&local_devtmpfs));
+        assert!(!is_persistent_local(&remote_nfs));
+        assert!(!is_persistent_local(&unknown));
+    }
+
+    #[test]
+    fn unescape_mountinfo_path_decodes_octal_and_keeps_literal_backslashes() {
+        assert_eq!(
+            unescape_mountinfo_path(r"/mnt/My\040Disk\011A\134B"),
+            "/mnt/My Disk\tA\\B"
+        );
+        // Non-octal or short trailing backslash is preserved literally.
+        assert_eq!(
+            unescape_mountinfo_path(r"/mnt/\999/end\"),
+            r"/mnt/\999/end\"
+        );
+    }
+
+    #[test]
+    fn parse_linux_mountinfo_picks_longest_component_prefix_and_handles_spaces() {
+        let sample = "\
+22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw
+23 22 8:2 / /mnt/data rw,relatime - xfs /dev/sdb1 rw
+24 23 8:3 / /mnt/data/nvme rw,relatime - btrfs /dev/nvme0n1 rw
+25 22 8:4 / /mnt/My\\040Drive rw,relatime - ext4 /dev/sdc1 rw
+malformed short line
+";
+        // Exact mount root
+        assert_eq!(
+            parse_linux_mountinfo(sample, Path::new("/")),
+            Some(std::path::PathBuf::from("/"))
+        );
+        // Component boundary: /mnt/database must NOT match /mnt/data
+        assert_eq!(
+            parse_linux_mountinfo(sample, Path::new("/mnt/database/project")),
+            Some(std::path::PathBuf::from("/"))
+        );
+        // Nested mount wins over parent mount
+        assert_eq!(
+            parse_linux_mountinfo(sample, Path::new("/mnt/data/nvme/repo/target")),
+            Some(std::path::PathBuf::from("/mnt/data/nvme"))
+        );
+        // Escaped space in mount point
+        assert_eq!(
+            parse_linux_mountinfo(sample, Path::new("/mnt/My Drive/work")),
+            Some(std::path::PathBuf::from("/mnt/My Drive"))
+        );
+        // No match
+        assert_eq!(parse_linux_mountinfo("", Path::new("/anywhere")), None);
+    }
+
+    #[test]
+    fn mount_point_for_resolves_real_temp_dir_and_missing_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = mount_point_for(dir.path());
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            let m = mount.expect("temp dir must have a mount point");
+            let canonical = std::fs::canonicalize(dir.path()).unwrap();
+            assert!(canonical.starts_with(&m), "{canonical:?} not under {m:?}");
+            assert_eq!(mount_point_for(&dir.path().join("uncreated/sub")), Some(m));
+        }
+    }
+
+    #[test]
+    fn is_dir_writable_distinguishes_writable_missing_file_and_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_dir_writable(dir.path()));
+        assert!(!is_dir_writable(&dir.path().join("missing")));
+
+        let file = dir.path().join("not_a_dir");
+        std::fs::write(&file, b"hi").unwrap();
+        assert!(!is_dir_writable(&file));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir.path().join("readonly");
+            std::fs::create_dir(&ro).unwrap();
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let is_root = unsafe { libc::geteuid() == 0 };
+            if !is_root {
+                assert!(!is_dir_writable(&ro));
+            }
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 }

@@ -31,10 +31,10 @@ fn identity(path: &Path) -> PathBuf {
 pub(crate) fn shard_configs(config: &Config) -> Vec<Config> {
     let mut seen = BTreeSet::from([identity(&config.cache_dir)]);
     config
-        .volume_stores
-        .iter()
+        .configured_shards()
+        .into_iter()
         .filter(|shard| seen.insert(identity(&shard.store)))
-        .map(|shard| config.for_volume_store(shard, crate::volume_gc::filesystem_bytes))
+        .map(|shard| config.for_volume_store(&shard, crate::volume_gc::filesystem_bytes))
         .collect()
 }
 

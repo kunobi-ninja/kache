@@ -2687,6 +2687,34 @@ fn coordinator_cleanup_removes_only_this_process_and_build() {
 }
 
 #[test]
+fn coordinator_heartbeat_refreshes_only_its_own_ready_record() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let coord = DaemonCoordFile::for_socket(&socket);
+    let mut ready = coord.state(DaemonPhase::Ready);
+    ready.updated_at_ms = 1;
+    write_json_atomically(&coord.path, &ready).unwrap();
+    coord.refresh_ready().unwrap();
+    assert!(read_daemon_state(&socket).unwrap().updated_at_ms > 1);
+
+    let mut other_pid = ready.clone();
+    other_pid.pid = ready.pid.wrapping_add(1);
+    let mut other_build = ready.clone();
+    other_build.build_epoch = ready.build_epoch.wrapping_add(1);
+    let mut starting = ready;
+    starting.phase = DaemonPhase::Starting;
+    for record in [other_pid, other_build, starting] {
+        write_json_atomically(&coord.path, &record).unwrap();
+        coord.refresh_ready().unwrap();
+        assert_eq!(read_daemon_state(&socket).unwrap(), record);
+    }
+
+    drop(DaemonCoordGuard::new(coord.path.clone()));
+    coord.refresh_ready().unwrap();
+    assert!(!coord.path.exists());
+}
+
+#[test]
 fn test_daemon_coord_state_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("daemon.sock");

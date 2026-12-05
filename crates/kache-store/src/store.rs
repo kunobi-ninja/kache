@@ -2946,25 +2946,39 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         config: impl Into<Config>,
         options: StoreOptions,
     ) -> Result<Self> {
-        let config = config.into();
+        Self::open_read_only_index(config.into(), options, false)
+    }
+
+    /// Open an additional reader alongside this process's live WAL store.
+    /// Require the WAL files before opening and leave all access to the
+    /// index itself to SQLite, which manages the process's POSIX locks.
+    pub fn open_live_read_only(config: impl Into<Config>) -> Result<Self> {
+        Self::open_read_only_index(
+            config.into(),
+            StoreOptions::from_env(|name| std::env::var(name).ok()),
+            true,
+        )
+    }
+
+    fn open_read_only_index(config: Config, options: StoreOptions, live_wal: bool) -> Result<Self> {
         let db_path = config.index_db_path();
-        let sides = ["-wal", "-shm"].map(|suffix| {
-            let mut side = db_path.clone().into_os_string();
-            side.push(suffix);
-            PathBuf::from(side)
+        let missing_side = ["-wal", "-shm"].into_iter().find_map(|suffix| {
+            let side = index_sidecar_path(&db_path, suffix);
+            (!side.is_file()).then_some(side)
         });
-        // With both side files present the open creates nothing, whatever the
-        // journal mode, so the header is read only when one is missing. The
-        // daemon opens this store too (a status read while the shared store is
-        // busy), and closing any descriptor of a file drops every POSIX lock
-        // the process holds on it: a header read there would drop the shared
-        // lock of the daemon's own connections, which SQLite never takes
-        // again, so another process could take the exclusive lock SQLite
-        // reserves for the last connection while the daemon still uses the
-        // index.
-        if !sides.iter().all(|side| side.is_file()) {
-            let mut header = [0u8; 20];
-            {
+        anyhow::ensure!(
+            db_path.is_file(),
+            "read-only store: no index at {}",
+            db_path.display()
+        );
+        if let Some(side) = missing_side {
+            // Closing even a read-only descriptor outside SQLite can drop
+            // this process's locks. Only an external store can be probed to
+            // see whether it uses rollback journaling.
+            let needs_side_files = if live_wal {
+                true
+            } else {
+                let mut header = [0u8; 20];
                 use std::io::Read;
                 let mut file = fs::File::open(&db_path).with_context(|| {
                     format!("read-only store: no index at {}", db_path.display())
@@ -2975,11 +2989,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         db_path.display()
                     )
                 })?;
-            }
-            // Byte 18 of the SQLite header is the file format write version: 2 is WAL.
-            if header[18] == 2
-                && let Some(side) = sides.iter().find(|side| !side.is_file())
-            {
+                // Byte 18 of the SQLite header is the write version: 2 is WAL.
+                header[18] == 2
+            };
+            if needs_side_files {
                 anyhow::bail!(
                     "read-only store: {} is in WAL mode and {} is missing (removed, or last \
                      closed by a Kache that did not keep it); a read-only open would create \
@@ -2988,8 +3001,6 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                     side.display()
                 );
             }
-        } else if !db_path.is_file() {
-            anyhow::bail!("read-only store: no index at {}", db_path.display());
         }
         let db = open_index_db_readonly(&db_path)?;
         db.busy_timeout(Duration::from_secs(2))?;

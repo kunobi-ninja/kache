@@ -16547,6 +16547,90 @@ fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
         locks() > 0,
         "a read-only open in the owner's process must not drop the owner's lock"
     );
+
+    for name in ["index.db-wal", "index.db-shm"] {
+        let side = dir.path().join(name);
+        let saved = dir.path().join("saved-side-file");
+        fs::rename(&side, &saved).unwrap();
+        let result = Store::open_live_read_only(&config);
+        fs::rename(&saved, &side).unwrap();
+        let err = result.err().expect("a live index needs both side files");
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(locks() > 0, "a missing {name} must not drop the lock");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_read_only_open_preserves_a_snapshot_across_a_writer_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    owner
+        .db
+        .execute_batch("CREATE TABLE lock_test (id INTEGER); INSERT INTO lock_test VALUES (1);")
+        .unwrap();
+    let snapshot = owner.db.unchecked_transaction().unwrap();
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM lock_test", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(&snapshot), 1);
+    let reader = Store::open_live_read_only(&config).unwrap();
+    assert_eq!(count(&reader.db), 1);
+    drop(reader);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "store::tests::live_read_only_snapshot_writer_fixture",
+        ])
+        .env("KACHE_TEST_LIVE_INDEX", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "writer failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(count(&snapshot), 1, "the reader keeps its snapshot");
+    snapshot.commit().unwrap();
+    assert_eq!(count(&owner.db), 2, "the writer's commit is visible");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture for live_read_only_open_preserves_a_snapshot_across_a_writer_exit"]
+fn live_read_only_snapshot_writer_fixture() {
+    let root = PathBuf::from(std::env::var_os("KACHE_TEST_LIVE_INDEX").expect("fixture root"));
+    let writer = Store::open(test_config(&root)).unwrap();
+    writer
+        .db
+        .execute("INSERT INTO lock_test VALUES (2)", [])
+        .unwrap();
+}
+
+#[test]
+fn external_read_only_open_still_accepts_a_rollback_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    {
+        let owner = Store::open(&config).unwrap();
+        ro_put(&owner, src.path(), "k", b"bytes");
+        let mode: String = owner
+            .db
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    }
+    assert!(Store::open_live_read_only(&config).is_err());
+    let external = Store::open_read_only(&config).unwrap();
+    assert!(external.contains("k"));
 }
 
 #[test]

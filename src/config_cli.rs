@@ -231,7 +231,8 @@ fn size_key(key: &str) -> Option<bool> {
         | "cache.auto_recover_min_free_bytes" => Some(true),
         "cache.restore_max_size"
         | "cache.remote_upload_memory_bytes"
-        | "cache.build_script_out_dir_max_size" => Some(false),
+        | "cache.build_script_out_dir_max_size"
+        | "cache.incremental_seed_max_size" => Some(false),
         _ => None,
     }
 }
@@ -378,6 +379,7 @@ mod tests {
             "restore_max_size",
             "remote_upload_memory_bytes",
             "build_script_out_dir_max_size",
+            "incremental_seed_max_size",
         ] {
             let dotted = format!("cache.{key}");
             for raw in ["1.5 GiB", "500MB", "4096"] {
@@ -408,7 +410,10 @@ mod tests {
             }
             if matches!(
                 key,
-                "restore_max_size" | "remote_upload_memory_bytes" | "build_script_out_dir_max_size"
+                "restore_max_size"
+                    | "remote_upload_memory_bytes"
+                    | "build_script_out_dir_max_size"
+                    | "incremental_seed_max_size"
             ) {
                 assert!(edit(&path, &dotted, Some("0B")).is_err());
                 assert_eq!(fs::read_to_string(&path).unwrap(), original);

@@ -19517,3 +19517,56 @@ mod hash_warmup_tests {
         stop(&daemon);
     }
 }
+
+/// The heartbeat's state write (a temporary file that is fsynced, then
+/// renamed) runs on the blocking pool: on a runtime of one worker, a beat
+/// stuck for 1.5 s must not delay another task's 50 ms timer. Inline, the
+/// stuck beat held the only worker and the timer woke 1.5 s late. A stop
+/// waits for the beat in progress, so the state write cannot land after the
+/// heartbeat has returned.
+#[test]
+fn heartbeat_file_work_never_holds_a_runtime_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let stop = Arc::new(Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (beat_started, beat_finished) = (Arc::clone(&started), Arc::clone(&finished));
+        let heartbeat = tokio::spawn(run_heartbeat(
+            Duration::from_millis(20),
+            Arc::clone(&stop),
+            move || {
+                beat_started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1500));
+                beat_finished.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the heartbeat never beat");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let late = asked.elapsed();
+        stop.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), heartbeat)
+            .await
+            .expect("a stop ends the heartbeat")
+            .expect("the heartbeat does not panic");
+        assert!(
+            late < Duration::from_millis(1000),
+            "a stuck beat held the runtime's only worker: a 50 ms sleep took {late:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            finished.load(Ordering::SeqCst),
+            "the heartbeat returned while a beat's state write was still running"
+        );
+    });
+}

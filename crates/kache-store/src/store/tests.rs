@@ -16507,6 +16507,48 @@ fn read_only_store_hits_after_the_last_writer_closed() {
     assert!(ro.get("kept").unwrap().is_some());
 }
 
+/// The daemon opens a read-only store beside its own connections when the
+/// shared one is busy. Closing any descriptor of index.db drops every POSIX
+/// lock this process holds on it, so the open must not touch the file
+/// outside SQLite: the owner's shared lock has to survive it.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    ro_put(&owner, src.path(), "k", b"bytes");
+    let inode = format!(
+        ":{}",
+        fs::metadata(dir.path().join("index.db")).unwrap().ino()
+    );
+    let pid = std::process::id().to_string();
+    let locks = || {
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields.get(4) == Some(&pid.as_str())
+                    && fields.get(5).is_some_and(|file| file.ends_with(&inode))
+            })
+            .count()
+    };
+    assert!(
+        locks() > 0,
+        "the owner's WAL connection holds a shared lock"
+    );
+    let ro = Store::open_read_only(&config).unwrap();
+    assert!(ro.contains("k"));
+    drop(ro);
+    assert!(
+        locks() > 0,
+        "a read-only open in the owner's process must not drop the owner's lock"
+    );
+}
+
 #[test]
 fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -16534,6 +16576,21 @@ fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
         ro_tree_snapshot(dir.path()),
         before,
         "the refusal created nothing"
+    );
+
+    // Side files without an index: refused by name, and no index created.
+    let orphan = tempfile::tempdir().unwrap();
+    for side in ["index.db-wal", "index.db-shm"] {
+        fs::write(orphan.path().join(side), b"").unwrap();
+    }
+    let err = Store::open_read_only(test_config(orphan.path()))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("no index at"), "{err}");
+    assert!(
+        !orphan.path().join("index.db").exists(),
+        "no index is created"
     );
 }
 

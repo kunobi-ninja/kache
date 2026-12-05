@@ -2948,34 +2948,48 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     ) -> Result<Self> {
         let config = config.into();
         let db_path = config.index_db_path();
-        let mut header = [0u8; 20];
-        {
-            use std::io::Read;
-            let mut file = fs::File::open(&db_path)
-                .with_context(|| format!("read-only store: no index at {}", db_path.display()))?;
-            file.read_exact(&mut header).with_context(|| {
-                format!(
-                    "read-only store: reading the header of {}",
-                    db_path.display()
-                )
-            })?;
-        }
-        // Byte 18 of the SQLite header is the file format write version: 2 is WAL.
-        if header[18] == 2 {
-            for suffix in ["-wal", "-shm"] {
-                let mut side = db_path.clone().into_os_string();
-                side.push(suffix);
-                let side = PathBuf::from(side);
-                if !side.is_file() {
-                    anyhow::bail!(
-                        "read-only store: {} is in WAL mode and {} is missing (removed, or last \
-                         closed by a Kache that did not keep it); a read-only open would create \
-                         it",
-                        db_path.display(),
-                        side.display()
-                    );
-                }
+        let sides = ["-wal", "-shm"].map(|suffix| {
+            let mut side = db_path.clone().into_os_string();
+            side.push(suffix);
+            PathBuf::from(side)
+        });
+        // With both side files present the open creates nothing, whatever the
+        // journal mode, so the header is read only when one is missing. The
+        // daemon opens this store too (a status read while the shared store is
+        // busy), and closing any descriptor of a file drops every POSIX lock
+        // the process holds on it: a header read there would drop the shared
+        // lock of the daemon's own connections, which SQLite never takes
+        // again, so another process could take the exclusive lock SQLite
+        // reserves for the last connection while the daemon still uses the
+        // index.
+        if !sides.iter().all(|side| side.is_file()) {
+            let mut header = [0u8; 20];
+            {
+                use std::io::Read;
+                let mut file = fs::File::open(&db_path).with_context(|| {
+                    format!("read-only store: no index at {}", db_path.display())
+                })?;
+                file.read_exact(&mut header).with_context(|| {
+                    format!(
+                        "read-only store: reading the header of {}",
+                        db_path.display()
+                    )
+                })?;
             }
+            // Byte 18 of the SQLite header is the file format write version: 2 is WAL.
+            if header[18] == 2
+                && let Some(side) = sides.iter().find(|side| !side.is_file())
+            {
+                anyhow::bail!(
+                    "read-only store: {} is in WAL mode and {} is missing (removed, or last \
+                     closed by a Kache that did not keep it); a read-only open would create \
+                     it",
+                    db_path.display(),
+                    side.display()
+                );
+            }
+        } else if !db_path.is_file() {
+            anyhow::bail!("read-only store: no index at {}", db_path.display());
         }
         let db = open_index_db_readonly(&db_path)?;
         db.busy_timeout(Duration::from_secs(2))?;

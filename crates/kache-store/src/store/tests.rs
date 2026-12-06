@@ -16628,6 +16628,13 @@ fn external_read_only_open_still_accepts_a_rollback_index() {
             .unwrap();
         assert_eq!(mode, "delete");
     }
+    // The writer can leave side files behind after switching journal modes.
+    for suffix in ["-wal", "-shm"] {
+        let side = index_sidecar_path(&config.index_db_path(), suffix);
+        if side.is_file() {
+            fs::remove_file(side).unwrap();
+        }
+    }
     assert!(Store::open_live_read_only(&config).is_err());
     let external = Store::open_read_only(&config).unwrap();
     assert!(external.contains("k"));

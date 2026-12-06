@@ -256,6 +256,9 @@ const STATS_STORE_WAIT: Duration = Duration::from_millis(500);
 /// answer here means something is wrong rather than busy.
 const STATS_REFETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const DAEMON_COORD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
+/// How long shutdown waits for a heartbeat beat in progress (its state write
+/// can wait on a saturated disk) before it goes on without it.
+const HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the daemon re-checks its config file for changes. On a change it
 /// schedules a graceful restart so the new config (e.g. `local_max_size`) takes
@@ -304,6 +307,12 @@ struct DaemonCoordState {
     control_version: Option<u32>,
 }
 
+impl DaemonCoordState {
+    fn belongs_to(&self, pid: u32, build_epoch: u64) -> bool {
+        self.pid == pid && self.build_epoch == build_epoch
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DaemonCoordFile {
     control_version: Option<u32>,
@@ -322,15 +331,33 @@ impl DaemonCoordFile {
         }
     }
 
-    fn write_phase(&self, phase: DaemonPhase) -> Result<()> {
-        let state = DaemonCoordState {
+    fn state(&self, phase: DaemonPhase) -> DaemonCoordState {
+        DaemonCoordState {
             pid: self.pid,
             build_epoch: self.build_epoch,
             phase,
             updated_at_ms: unix_time_ms(),
             control_version: self.control_version,
-        };
-        write_json_atomically(&self.path, &state)
+        }
+    }
+
+    fn write_phase(&self, phase: DaemonPhase) -> Result<()> {
+        write_json_atomically(&self.path, &self.state(phase))
+    }
+
+    fn refresh_ready(&self) -> Result<()> {
+        let bytes = serde_json::to_vec(&self.state(DaemonPhase::Ready))?;
+        // A blocking beat can start after the shutdown wait expires. Check
+        // ownership under the same lock as cleanup and successor publication.
+        kunobi_daemon::RecordSlot::new(&self.path).replace_if(&bytes, |current| {
+            current
+                .and_then(|record| serde_json::from_slice::<DaemonCoordState>(record).ok())
+                .is_some_and(|state| {
+                    state.belongs_to(self.pid, self.build_epoch)
+                        && state.phase == DaemonPhase::Ready
+                })
+        })?;
+        Ok(())
     }
 }
 
@@ -367,13 +394,10 @@ impl DaemonCoordGuard {
 
 impl Drop for DaemonCoordGuard {
     fn drop(&mut self) {
-        if let Ok(bytes) = std::fs::read(&self.path)
-            && serde_json::from_slice::<DaemonCoordState>(&bytes).is_ok_and(|state| {
-                state.pid == std::process::id() && state.build_epoch == build_epoch()
-            })
-        {
-            let _ = kunobi_daemon::RecordSlot::new(&self.path).remove_if_matches(&bytes);
-        }
+        let _ = kunobi_daemon::RecordSlot::new(&self.path).remove_if(|bytes| {
+            serde_json::from_slice::<DaemonCoordState>(bytes)
+                .is_ok_and(|state| state.belongs_to(std::process::id(), build_epoch()))
+        });
     }
 }
 
@@ -441,6 +465,36 @@ fn write_json_atomically<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     }
     kunobi_daemon::RecordSlot::new(path).replace(&serde_json::to_vec(value)?)?;
     Ok(())
+}
+
+/// The daemon's heartbeat: every `period`, runs `beat` until `stop` is
+/// notified. A beat in progress finishes before a stop takes effect.
+///
+/// `beat` runs on the blocking pool, never on a runtime worker. The state
+/// write fsyncs its temporary file, and on a saturated disk an fsync can wait
+/// seconds for the filesystem's journal. A worker held that long, when it is
+/// the one polling the I/O and timer driver, holds up every task of the
+/// daemon (accepts, replies, timers) until the fsync returns.
+async fn run_heartbeat(
+    period: Duration,
+    stop: Arc<Notify>,
+    beat: impl Fn() -> Result<()> + Clone + Send + 'static,
+) {
+    let mut interval = tokio::time::interval(period);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.notified() => return,
+            _ = interval.tick() => {}
+        }
+        match tokio::task::spawn_blocking(beat.clone()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("daemon coordinator heartbeat failed: {e}"),
+            Err(e) => tracing::warn!("daemon coordinator heartbeat beat failed: {e}"),
+        }
+    }
 }
 
 fn read_daemon_state(socket_path: &Path) -> Option<DaemonCoordState> {
@@ -7730,17 +7784,14 @@ async fn server_main(
         let _ = notifier.ready();
     }
     let heartbeat_coord = coord.clone();
-    let heartbeat_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(DAEMON_COORD_HEARTBEAT_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            if let Err(e) = heartbeat_coord.write_phase(DaemonPhase::Ready) {
-                tracing::debug!("daemon coordinator heartbeat failed: {e}");
-            }
-        }
-    });
+    // Stop issuing beats and allow an in-flight beat to finish. If it outlives
+    // the stop timeout, it can only refresh a Ready record this daemon owns.
+    let heartbeat_stop = Arc::new(Notify::new());
+    let heartbeat_handle = tokio::spawn(run_heartbeat(
+        DAEMON_COORD_HEARTBEAT_INTERVAL,
+        Arc::clone(&heartbeat_stop),
+        move || heartbeat_coord.refresh_ready(),
+    ));
 
     // Config watchdog: the daemon loads its config once at startup, so an edit
     // to the config file (e.g. `local_max_size`) would otherwise require a
@@ -7793,7 +7844,13 @@ async fn server_main(
             "prefetch drain incomplete; async tasks joined, blocking imports may still finish"
         );
     }
-    heartbeat_handle.abort();
+    heartbeat_stop.notify_one();
+    if tokio::time::timeout(HEARTBEAT_STOP_TIMEOUT, heartbeat_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("the heartbeat's state write did not finish in time; shutting down anyway");
+    }
     config_watch_handle.abort();
 
     drain_publications_then_close_uploads(&daemon, publish_done).await;

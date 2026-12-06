@@ -9487,13 +9487,15 @@ impl CcCompiler {
             );
         }
         hasher.update(b"pic:");
-        hasher.update(parsed.pic.unwrap_or("").as_bytes());
+        // Preserve the existing key for commands without an explicit PIC/PIE
+        // flag. The old nonzero byte grouped -fPIC and -fpic together.
+        hasher.update(parsed.pic.map_or(b"\0".as_slice(), str::as_bytes));
         hasher.update(b"\n");
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] pic={}",
             trace_name,
-            parsed.pic.unwrap_or("")
+            parsed.pic.unwrap_or("false")
         );
 
         // Built-in raw-keyed flags have object effects the resolved compiler

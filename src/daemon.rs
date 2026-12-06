@@ -2631,7 +2631,7 @@ impl Daemon {
             }
         }
         tracing::debug!("shared store busy for {wait:?}; reading through a private connection");
-        f(&Store::open_read_only(&self.config)?)
+        f(&Store::open_live_read_only(&self.config)?)
     }
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {

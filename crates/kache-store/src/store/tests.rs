@@ -16507,6 +16507,139 @@ fn read_only_store_hits_after_the_last_writer_closed() {
     assert!(ro.get("kept").unwrap().is_some());
 }
 
+/// The daemon opens a read-only store beside its own connections when the
+/// shared one is busy. Closing any descriptor of index.db drops every POSIX
+/// lock this process holds on it, so the open must not touch the file
+/// outside SQLite: the owner's shared lock has to survive it.
+#[cfg(target_os = "linux")]
+#[test]
+fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    ro_put(&owner, src.path(), "k", b"bytes");
+    let inode = format!(
+        ":{}",
+        fs::metadata(dir.path().join("index.db")).unwrap().ino()
+    );
+    let pid = std::process::id().to_string();
+    let locks = || {
+        fs::read_to_string("/proc/locks")
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields.get(4) == Some(&pid.as_str())
+                    && fields.get(5).is_some_and(|file| file.ends_with(&inode))
+            })
+            .count()
+    };
+    assert!(
+        locks() > 0,
+        "the owner's WAL connection holds a shared lock"
+    );
+    let ro = Store::open_read_only(&config).unwrap();
+    assert!(ro.contains("k"));
+    drop(ro);
+    assert!(
+        locks() > 0,
+        "a read-only open in the owner's process must not drop the owner's lock"
+    );
+
+    for name in ["index.db-wal", "index.db-shm"] {
+        let side = dir.path().join(name);
+        let saved = dir.path().join("saved-side-file");
+        fs::rename(&side, &saved).unwrap();
+        let result = Store::open_live_read_only(&config);
+        fs::rename(&saved, &side).unwrap();
+        let err = result.err().expect("a live index needs both side files");
+        assert!(err.to_string().contains(name), "{err}");
+        assert!(locks() > 0, "a missing {name} must not drop the lock");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_read_only_open_preserves_a_snapshot_across_a_writer_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    owner
+        .db
+        .execute_batch("CREATE TABLE lock_test (id INTEGER); INSERT INTO lock_test VALUES (1);")
+        .unwrap();
+    let snapshot = owner.db.unchecked_transaction().unwrap();
+    let count = |db: &Connection| {
+        db.query_row("SELECT count(*) FROM lock_test", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(&snapshot), 1);
+    let reader = Store::open_live_read_only(&config).unwrap();
+    assert_eq!(count(&reader.db), 1);
+    drop(reader);
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "store::tests::live_read_only_snapshot_writer_fixture",
+        ])
+        .env("KACHE_TEST_LIVE_INDEX", dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "writer failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(count(&snapshot), 1, "the reader keeps its snapshot");
+    snapshot.commit().unwrap();
+    assert_eq!(count(&owner.db), 2, "the writer's commit is visible");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture for live_read_only_open_preserves_a_snapshot_across_a_writer_exit"]
+fn live_read_only_snapshot_writer_fixture() {
+    let root = PathBuf::from(std::env::var_os("KACHE_TEST_LIVE_INDEX").expect("fixture root"));
+    let writer = Store::open(test_config(&root)).unwrap();
+    writer
+        .db
+        .execute("INSERT INTO lock_test VALUES (2)", [])
+        .unwrap();
+}
+
+#[test]
+fn external_read_only_open_still_accepts_a_rollback_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    {
+        let owner = Store::open(&config).unwrap();
+        ro_put(&owner, src.path(), "k", b"bytes");
+        let mode: String = owner
+            .db
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+    }
+    // The writer can leave side files behind after switching journal modes.
+    for suffix in ["-wal", "-shm"] {
+        let side = index_sidecar_path(&config.index_db_path(), suffix);
+        if side.is_file() {
+            fs::remove_file(side).unwrap();
+        }
+    }
+    assert!(Store::open_live_read_only(&config).is_err());
+    let external = Store::open_read_only(&config).unwrap();
+    assert!(external.contains("k"));
+}
+
 #[test]
 fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -16534,6 +16667,21 @@ fn read_only_store_refuses_without_a_live_index_and_creates_nothing() {
         ro_tree_snapshot(dir.path()),
         before,
         "the refusal created nothing"
+    );
+
+    // Side files without an index: refused by name, and no index created.
+    let orphan = tempfile::tempdir().unwrap();
+    for side in ["index.db-wal", "index.db-shm"] {
+        fs::write(orphan.path().join(side), b"").unwrap();
+    }
+    let err = Store::open_read_only(test_config(orphan.path()))
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("no index at"), "{err}");
+    assert!(
+        !orphan.path().join("index.db").exists(),
+        "no index is created"
     );
 }
 

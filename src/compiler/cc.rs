@@ -245,8 +245,11 @@ pub struct CcArgs {
     /// Language standard from `-std=c11` / `-std=c++17` etc.
     /// Stored without the `-std=` prefix.
     pub std: Option<String>,
-    /// Position-independent code (`-fPIC` / `-fpic`).
-    pub pic: bool,
+    /// Position-independent code: the last of `-fPIC` / `-fpic` / `-fPIE` /
+    /// `-fpie`, as spelled. Each emits different code (`-fpic` uses a small
+    /// GOT on aarch64, ppc and sparc; PIE assumes the main executable), so
+    /// the spelling is keyed, not a yes/no.
+    pub pic: Option<&'static str>,
     /// Dependency-info generation flags. `None` = no dep-info.
     pub depinfo: Option<DepInfoSpec>,
     /// Language override from `-x c` / `-x c++` / `-x objective-c`.
@@ -297,7 +300,7 @@ enum CcArgValueForm {
 enum CcArgAction {
     SetMode(CompileMode),
     SetOutput,
-    SetPic,
+    SetPic(&'static str),
     SetDebugLevel(u8),
     SetOptimization(OptLevel),
     SetStd,
@@ -402,7 +405,7 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
     CcArgSpec {
         matcher: Matcher::Exact("-fPIC"),
         value_form: CcArgValueForm::Flag,
-        action: CcArgAction::SetPic,
+        action: CcArgAction::SetPic("-fPIC"),
         bucket: CcArgBucket::ModeledInKey,
         source: "position-independent code",
         dialect: None,
@@ -410,9 +413,25 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
     CcArgSpec {
         matcher: Matcher::Exact("-fpic"),
         value_form: CcArgValueForm::Flag,
-        action: CcArgAction::SetPic,
+        action: CcArgAction::SetPic("-fpic"),
         bucket: CcArgBucket::ModeledInKey,
         source: "position-independent code",
+        dialect: None,
+    },
+    CcArgSpec {
+        matcher: Matcher::Exact("-fPIE"),
+        value_form: CcArgValueForm::Flag,
+        action: CcArgAction::SetPic("-fPIE"),
+        bucket: CcArgBucket::ModeledInKey,
+        source: "position-independent executable",
+        dialect: None,
+    },
+    CcArgSpec {
+        matcher: Matcher::Exact("-fpie"),
+        value_form: CcArgValueForm::Flag,
+        action: CcArgAction::SetPic("-fpie"),
+        bucket: CcArgBucket::ModeledInKey,
+        source: "position-independent executable",
         dialect: None,
     },
     CcArgSpec {
@@ -695,7 +714,7 @@ impl CcArgs {
             optimization: None,
             debug_level: None,
             std: None,
-            pic: false,
+            pic: None,
             depinfo: None,
             language_override: None,
             family,
@@ -1353,7 +1372,7 @@ fn apply_cc_arg(parsed: &mut CcArgs, depinfo: &mut Option<DepInfoSpec>, arg: &Pa
                 parsed.output = Some(PathBuf::from(value));
             }
         }
-        CcArgAction::SetPic => parsed.pic = true,
+        CcArgAction::SetPic(flag) => parsed.pic = Some(flag),
         CcArgAction::SetDebugLevel(level) => parsed.debug_level = Some(level),
         CcArgAction::SetOptimization(level) => parsed.optimization = Some(level),
         CcArgAction::SetStd => {
@@ -2480,6 +2499,18 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         matcher: Matcher::Exact("-fpic"),
         class: FlagClass::ModeledInKey,
         source: "PR #94",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-fPIE"),
+        class: FlagClass::ModeledInKey,
+        source: "position-independent executable",
+        dialect: None,
+    },
+    FlagSpec {
+        matcher: Matcher::Exact("-fpie"),
+        class: FlagClass::ModeledInKey,
+        source: "position-independent executable",
         dialect: None,
     },
     FlagSpec {
@@ -9456,13 +9487,13 @@ impl CcCompiler {
             );
         }
         hasher.update(b"pic:");
-        hasher.update(&[parsed.pic as u8]);
+        hasher.update(parsed.pic.unwrap_or("").as_bytes());
         hasher.update(b"\n");
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] pic={}",
             trace_name,
-            parsed.pic
+            parsed.pic.unwrap_or("")
         );
 
         // Built-in raw-keyed flags have object effects the resolved compiler

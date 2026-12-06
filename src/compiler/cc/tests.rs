@@ -476,6 +476,56 @@ fn source_suffix_marker_keeps_only_the_file_extension() {
     assert_eq!(source_suffix_marker("x.y/unit"), "\0source-suffix=");
 }
 
+/// Each PIC/PIE spelling emits different code, so each gets its own key.
+/// Unix only: the key runs a shell fixture.
+#[cfg(unix)]
+#[test]
+fn each_pic_spelling_has_its_own_cc_key() {
+    // The key reads the current directory and env through the prefix maps.
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("unit.c");
+    fs::write(&source, "int x;\n").unwrap();
+    let fake_cc =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mock_cc_diagnostics.sh");
+    let compiler = CcCompiler::new();
+    let file_hasher = crate::cache_key::FileHasher::new();
+    let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = dir.path().join("cache");
+    let key = |flags: &[&str]| {
+        let mut args = vec![
+            fake_cc.to_string_lossy().into_owned(),
+            "-c".into(),
+            source.to_string_lossy().into_owned(),
+        ];
+        args.extend(flags.iter().map(|flag| flag.to_string()));
+        compiler
+            .cache_key(
+                &compiler.parse(&args).unwrap(),
+                &KeyCtx {
+                    invocation_env: &crate::invocation::InvocationEnv::capture(),
+                    file_hasher: &file_hasher,
+                    path_normalizer: &path_normalizer,
+                    cache_dir: &cache,
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+            )
+            .unwrap()
+    };
+    let keys: Vec<_> = [&[][..], &["-fPIC"], &["-fpic"], &["-fPIE"], &["-fpie"]]
+        .iter()
+        .map(|flags| key(flags))
+        .collect();
+    for (i, a) in keys.iter().enumerate() {
+        for b in &keys[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn terminal_formatting_shares_cc_keys_with_cold_and_warm_probes() {
@@ -1407,12 +1457,15 @@ fn parse_std_strips_prefix() {
 
 #[test]
 fn parse_pic_flags() {
-    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fPIC"])).unwrap();
-    assert!(parsed.pic);
-    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fpic"])).unwrap();
-    assert!(parsed.pic);
+    for flag in ["-fPIC", "-fpic", "-fPIE", "-fpie"] {
+        let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", flag])).unwrap();
+        assert_eq!(parsed.pic, Some(flag));
+    }
     let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c"])).unwrap();
-    assert!(!parsed.pic);
+    assert_eq!(parsed.pic, None);
+    // The last spelling wins, as it does for the compiler.
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-fPIC", "-fpie"])).unwrap();
+    assert_eq!(parsed.pic, Some("-fpie"));
 }
 
 // ── parser: depinfo ─────────────────────────────────────────
@@ -2008,6 +2061,8 @@ fn cc_flags_table_classifies_known_cache_safe_flags() {
         "-std=c11",
         "-fPIC",
         "-fpic", // modeled codegen
+        "-fPIE",
+        "-fpie",
         "-DFOO=1",
         "-Iinclude",
         "-isystem",
@@ -10557,7 +10612,6 @@ mod properties {
 
     /// Modeled flags outside the families `modeled_value_change` varies.
     const NEUTRAL_UNITS: &[&[&str]] = &[
-        &["-fPIC"],
         &["-Iinclude"],
         &["-Wall"],
         &["-MD"],
@@ -10615,7 +10669,13 @@ mod properties {
     /// flags; `-D` reaches the key through the preprocessor argv instead.
     fn keyed_fields(
         parsed: &CcArgs,
-    ) -> (Option<OptLevel>, Option<u8>, Option<String>, bool, String) {
+    ) -> (
+        Option<OptLevel>,
+        Option<u8>,
+        Option<String>,
+        Option<&'static str>,
+        String,
+    ) {
         (
             parsed.optimization,
             parsed.debug_level,
@@ -10642,6 +10702,11 @@ mod properties {
                 false
             )),
             distinct(&["-g0", "-g1", "-g2", "-g3"]).prop_map(move |(a, b)| (one(a), one(b), false)),
+            distinct(&["-fPIC", "-fpic", "-fPIE", "-fpie"]).prop_map(move |(a, b)| (
+                one(a),
+                one(b),
+                false
+            )),
             distinct(&[
                 "-std=c99",
                 "-std=c11",

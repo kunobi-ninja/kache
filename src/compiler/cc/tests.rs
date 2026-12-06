@@ -10612,7 +10612,6 @@ mod properties {
 
     /// Modeled flags outside the families `modeled_value_change` varies.
     const NEUTRAL_UNITS: &[&[&str]] = &[
-        &["-fPIC"],
         &["-Iinclude"],
         &["-Wall"],
         &["-MD"],

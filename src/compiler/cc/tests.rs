@@ -515,16 +515,10 @@ fn each_pic_spelling_has_its_own_cc_key() {
             )
             .unwrap()
     };
-    let keys: Vec<_> = [
-        &[][..],
-        &["-fPIC"],
-        &["-fpic"],
-        &["-fPIE"],
-        &["-fpie"],
-    ]
-    .iter()
-    .map(|flags| key(flags))
-    .collect();
+    let keys: Vec<_> = [&[][..], &["-fPIC"], &["-fpic"], &["-fPIE"], &["-fpie"]]
+        .iter()
+        .map(|flags| key(flags))
+        .collect();
     for (i, a) in keys.iter().enumerate() {
         for b in &keys[i + 1..] {
             assert_ne!(a, b);
@@ -10676,7 +10670,13 @@ mod properties {
     /// flags; `-D` reaches the key through the preprocessor argv instead.
     fn keyed_fields(
         parsed: &CcArgs,
-    ) -> (Option<OptLevel>, Option<u8>, Option<String>, Option<&'static str>, String) {
+    ) -> (
+        Option<OptLevel>,
+        Option<u8>,
+        Option<String>,
+        Option<&'static str>,
+        String,
+    ) {
         (
             parsed.optimization,
             parsed.debug_level,
@@ -10703,8 +10703,11 @@ mod properties {
                 false
             )),
             distinct(&["-g0", "-g1", "-g2", "-g3"]).prop_map(move |(a, b)| (one(a), one(b), false)),
-            distinct(&["-fPIC", "-fpic", "-fPIE", "-fpie"])
-                .prop_map(move |(a, b)| (one(a), one(b), false)),
+            distinct(&["-fPIC", "-fpic", "-fPIE", "-fpie"]).prop_map(move |(a, b)| (
+                one(a),
+                one(b),
+                false
+            )),
             distinct(&[
                 "-std=c99",
                 "-std=c11",

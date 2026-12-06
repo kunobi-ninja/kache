@@ -697,7 +697,7 @@ fn volume_route_path_cc_uses_output_parent() {
         optimization: None,
         debug_level: None,
         std: None,
-        pic: false,
+        pic: None,
         depinfo: None,
         language_override: None,
         family: crate::compiler::cc::ToolFamily::Gnu,

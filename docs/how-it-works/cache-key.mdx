@@ -261,6 +261,8 @@ Common mappings include the workspace, Cargo home, Rustup home, temporary direct
 
 Source files under Cargo's profile directory, such as the code a build script generates in `OUT_DIR`, appear as `/kache/profile/...` in compiled output, and their key identity leaves out the profile name. A custom profile that inherits `dev` and changes nothing compiles the same crates as `dev`, so it reuses their entries, including crates that `include!` generated code.
 
+The current directory, the workspace, the target and profile directories, and `KACHE_BASE_DIR` are matched in the spelling they were given as well as in their normal absolute form. On Windows, Cargo joins a `build.build-dir` written with `/` to its own `\` layout, so a generated source can spell its root with both separators, as in `D:/build\debug\build\<pkg>-<hash>\out/gen.rs`. Such a source maps to the profile directory in the key, in compiled output and in stored dep-info alike. Crates that include one miss once after upgrading. Sources under a root given in its normal form keep their keys.
+
 Do not choose an overly broad base directory. Normalization merges path identities, so two different inputs must not map to the same sentinel.
 
 Disable Rust path normalization for a local profiling or debugging session:

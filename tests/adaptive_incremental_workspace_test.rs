@@ -28,6 +28,12 @@ fn crate_events(cache_dir: &Path, crate_name: &str) -> Vec<Value> {
         .collect()
 }
 
+/// An adaptive lane compiled the unit once and stored what it produced.
+fn assert_stored_lane(event: &Value) {
+    assert_eq!(event["result"], "miss", "event: {event:#}");
+    assert_eq!(event["compiler_runs"], 1, "event: {event:#}");
+}
+
 fn assert_passthrough(event: &Value, reason: &str) {
     assert_eq!(event["result"], "passthrough", "event: {event:#}");
     assert!(
@@ -250,14 +256,18 @@ fn unselected_workspace_crates_seed_then_stay_active() {
     assert_eq!(mid["result"], "miss", "event: {mid:#}");
 
     // Future, increasing mtimes make Cargo rebuild without sleeping.
+    // A seed and the active edit after it are stored.
     let (lib, mid) = build(Some(future), 2);
-    assert_passthrough(&lib, "adaptive seed");
-    assert_passthrough(&mid, "adaptive seed");
+    assert_stored_lane(&lib);
+    assert_stored_lane(&mid);
 
     let (lib, mid) = build(Some(future + 1), 3);
-    assert_passthrough(&lib, "adaptive active");
-    assert_eq!(lib["key_ms"], 0, "event: {lib:#}");
-    assert_passthrough(&mid, "adaptive active");
+    assert_stored_lane(&lib);
+    assert_eq!(
+        lib["dep_info_runs"], 0,
+        "the active lane compiles before its key: {lib:#}"
+    );
+    assert_stored_lane(&mid);
 
     // With the policy state gone, the unit cannot seed. Its record from the
     // first build no longer applies, because the workspace changed since, so
@@ -314,10 +324,10 @@ fn an_unselected_cdylib_crate_seeds_then_stays_active() {
     assert_eq!(mid["result"], "miss", "event: {mid:#}");
 
     let (_lib, mid) = build(Some(future), 2);
-    assert_passthrough(&mid, "adaptive seed");
+    assert_stored_lane(&mid);
 
     let (_lib, mid) = build(Some(future + 1), 3);
-    assert_passthrough(&mid, "adaptive active");
+    assert_stored_lane(&mid);
 }
 
 /// A rustc that writes `$RACE_NEXT` over `$RACE_SOURCE` once, just before

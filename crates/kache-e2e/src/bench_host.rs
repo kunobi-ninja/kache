@@ -415,8 +415,15 @@ mod macos {
         non_empty(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// `sysctl` formats numbers in the caller's locale (decimal commas, say), so pin it to C.
+    pub(super) fn sysctl_command(name: &str) -> Command {
+        let mut command = Command::new("sysctl");
+        command.args(["-n", name]).env("LC_ALL", "C");
+        command
+    }
+
     fn sysctl(name: &str) -> Option<String> {
-        stdout_of(Command::new("sysctl").args(["-n", name]))
+        stdout_of(&mut sysctl_command(name))
     }
 
     pub(super) fn host_facts(work_dir: &Path) -> HostInfo {
@@ -650,6 +657,23 @@ mod tests {
         });
         assert_eq!(sample.loadavg, Some([1.93, 2.05, 2.14]));
         assert_eq!(bsd_load_sample(|_: &str| None).loadavg, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sysctl_reads_numbers_in_the_c_locale() {
+        // A decimal-comma locale in the environment; LC_ALL must still win.
+        let out = macos::sysctl_command("vm.loadavg")
+            .env("LANG", "de_DE.UTF-8")
+            .env("LC_NUMERIC", "de_DE.UTF-8")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "sysctl failed: {out:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            parse_loadavg(&text).is_some(),
+            "load average not parsed from {text:?}"
+        );
     }
 
     #[test]

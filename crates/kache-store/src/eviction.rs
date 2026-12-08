@@ -117,6 +117,11 @@ pub trait EvictionPolicy {
 /// tiny, i.e. last among equally stale candidates.
 ///
 /// Note this score has no notion of what an entry costs to *rebuild*; see #594.
+///
+/// The score falls in proportion to size, so on its own it ranks a large
+/// entry stored minutes ago below a small one idle for a week.
+/// [`SizePressurePolicy`] therefore ranks entries stored or hit in the last
+/// two hours after stale ones; its docs give the full order.
 pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     let idle = e.idle_hours.max(0.01);
     let bytes = e.reclaimable_bytes.unwrap_or(e.size);
@@ -124,7 +129,31 @@ pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     (e.hit_count as f64 + 1.0) / (idle * size_mb)
 }
 
-/// Size-pressure eviction: rank every entry by [`size_pressure_score`].
+/// How long after its last store or hit an entry counts as fresh.
+///
+/// Another checkout of the same revision usually asks for an output within
+/// this window: worktrees of one branch build in turn, and a test run
+/// follows its build. Two hours covers that wait. It is still short enough
+/// that the stale part of a store at its cap holds what one sweep frees.
+const FRESH_ENTRY_HOURS: f64 = 2.0;
+
+/// Whether `e` was stored or hit within [`FRESH_ENTRY_HOURS`]. A clock
+/// skewed into the future reads as fresh.
+pub(crate) fn is_fresh(e: &EntryFeatures) -> bool {
+    e.idle_hours < FRESH_ENTRY_HOURS
+}
+
+/// The size-pressure order of `e`; **lower is evicted first**: outdated
+/// entries, then stale ones before [fresh](is_fresh) ones, ordered within
+/// each tier by [`size_pressure_score`]. Fresh entries can still be evicted,
+/// so a store full of them still frees bytes.
+fn size_pressure_rank(e: &EntryFeatures) -> (bool, bool, f64) {
+    (!e.outdated, is_fresh(e), size_pressure_score(e))
+}
+
+/// Size-pressure eviction: outdated entries first, then entries idle for two
+/// hours or more, then entries stored or hit in the last two hours.
+/// [`size_pressure_score`] orders the entries within each group.
 pub struct SizePressurePolicy;
 
 impl EvictionPolicy for SizePressurePolicy {
@@ -135,15 +164,13 @@ impl EvictionPolicy for SizePressurePolicy {
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
         let mut ranked: Vec<&EntryFeatures> = candidates.iter().collect();
         // Outdated entries first: no checkout can ask for them until an old
-        // lockfile comes back. Then by score. NaN cannot arise from the
-        // clamped score, but sort_by demands a total comparator, so fall back
-        // to Equal rather than panic.
+        // lockfile comes back. Then stale before fresh, then by score. NaN
+        // cannot arise from the clamped score, but sort_by demands a total
+        // comparator, so fall back to Equal rather than panic.
         ranked.sort_by(|a, b| {
-            b.outdated.cmp(&a.outdated).then_with(|| {
-                size_pressure_score(a)
-                    .partial_cmp(&size_pressure_score(b))
-                    .unwrap_or(Ordering::Equal)
-            })
+            size_pressure_rank(a)
+                .partial_cmp(&size_pressure_rank(b))
+                .unwrap_or(Ordering::Equal)
         });
         ranked.into_iter().map(|e| e.key.clone()).collect()
     }
@@ -395,6 +422,29 @@ mod tests {
             order,
             vec!["hot-outdated", "small-outdated", "stale-current"]
         );
+    }
+
+    /// A large output stored minutes ago goes after every stale entry,
+    /// however small: another checkout is about to ask for it. Among fresh
+    /// entries the score still decides.
+    #[test]
+    fn size_pressure_takes_stale_entries_before_fresh_large_ones() {
+        let fresh_big = feat("fresh-big", 700 << 20, 0, 0.3);
+        let stale_small = feat("stale-small", 1 << 20, 0, 150.0);
+        let fresh_small = feat("fresh-small", 1 << 20, 0, 0.3);
+        assert!(size_pressure_score(&fresh_big) < size_pressure_score(&stale_small));
+        let order = SizePressurePolicy.select(&[fresh_small, fresh_big, stale_small]);
+        assert_eq!(order, vec!["stale-small", "fresh-big", "fresh-small"]);
+    }
+
+    /// Freshness ends at exactly two hours idle. An entry with a negative
+    /// idle time, from a clock skewed into the future, counts as fresh.
+    #[test]
+    fn is_fresh_ends_at_fresh_entry_hours() {
+        assert!(is_fresh(&feat("just-below", 1 << 20, 0, 1.99)));
+        assert!(!is_fresh(&feat("exactly", 1 << 20, 0, 2.0)));
+        assert!(!is_fresh(&feat("just-above", 1 << 20, 0, 2.01)));
+        assert!(is_fresh(&feat("future-clock", 1 << 20, 0, -3.0)));
     }
 
     #[test]
@@ -661,16 +711,16 @@ mod tests {
                 (list, shuffled) in candidates().prop_flat_map(|c| (Just(c.clone()), Just(c).prop_shuffle())),
             ) {
                 let score = |key: &String| {
-                    size_pressure_score(list.iter().find(|e| &e.key == key).unwrap())
+                    size_pressure_rank(list.iter().find(|e| &e.key == key).unwrap())
                 };
                 let ranked = SizePressurePolicy.select(&list);
                 prop_assert_eq!(&ranked, &SizePressurePolicy.select(&list));
                 let mut keys = ranked.clone();
                 keys.sort();
                 prop_assert_eq!(keys, list.iter().map(|e| e.key.clone()).collect::<Vec<_>>());
-                let scores: Vec<f64> = ranked.iter().map(score).collect();
+                let scores: Vec<_> = ranked.iter().map(score).collect();
                 prop_assert!(scores.is_sorted(), "{scores:?}");
-                let reordered: Vec<f64> = SizePressurePolicy.select(&shuffled).iter().map(score).collect();
+                let reordered: Vec<_> = SizePressurePolicy.select(&shuffled).iter().map(score).collect();
                 prop_assert_eq!(scores, reordered);
 
                 let duplicates = DuplicatePolicy.select(&list);

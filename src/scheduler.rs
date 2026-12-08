@@ -1123,8 +1123,8 @@ pub enum TestWant {
 /// Slots held by a running test binary.
 ///
 /// `_markers` holds one marker per slot, in the order of `_slots`. Its
-/// children find the lowest one through [`TEST_LEASE_ENV`]. They are
-/// declared first so they are released before the slots: whoever takes a
+/// children find the lowest one through [`TEST_LEASE_ENV`]. `shrink_to`
+/// and `Drop` release the markers before the slots, so whoever takes a
 /// slot next can always lock its marker.
 pub struct TestLease {
     root: PathBuf,
@@ -1194,6 +1194,11 @@ impl Drop for TestLease {
         if let Some((path, _)) = self.holder.take() {
             let _ = fs::remove_file(path);
         }
+        // Unlock before publishing, so a waiter that wakes can take the
+        // slots. Markers first; see the struct doc.
+        self._markers.clear();
+        self._slots.clear();
+        permit_wait::notify(&self.root);
     }
 }
 
@@ -5381,6 +5386,21 @@ mod tests {
         drop(lease);
         let lease = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
         assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("2"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ending_a_test_lease_wakes_waiters() {
+        let dir = temp_cache();
+        let scheduler = test_scheduler(dir.path(), 4);
+        let lease = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        drop(lease);
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen.wrapping_add(1),
+            "dropping the lease must publish a wake"
+        );
     }
 
     #[test]

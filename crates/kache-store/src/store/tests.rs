@@ -6597,10 +6597,12 @@ fn backfill_compile_times_recovers_cost_inside_the_first_batch() {
 }
 
 /// #595 equivalence guard: the Rust `SizePressurePolicy` ranking must match
-/// the SQL `ORDER BY` it replaced, entry for entry. This is the property
-/// that makes the refactor a no-op — if someone later changes the scoring
-/// formula, this test is what tells them they changed behavior, not just
-/// structure. Deliberately uses awkward inputs (zero size, zero idle,
+/// the SQL `ORDER BY` it replaced, entry for entry, within each freshness
+/// tier. The policy ranks entries stored or hit in the last two hours after
+/// stale ones, which the SQL did not, so the test moves those entries to the
+/// end of the SQL order and keeps the SQL's order inside each tier. If
+/// someone later changes the scoring formula, this test is what tells them
+/// they changed behavior, not just structure. Deliberately uses awkward inputs (zero size, zero idle,
 /// equal scores) since those are where the SQL's MAX() clamps mattered.
 #[test]
 fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
@@ -6652,6 +6654,24 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     let candidates = store.eviction_candidates().unwrap();
     let policy_order = crate::eviction::SizePressurePolicy.select(&candidates);
 
+    // Move the fresh entries to the end of the SQL order, keeping the SQL's
+    // order inside each tier.
+    let fresh: std::collections::HashSet<&str> = candidates
+        .iter()
+        .filter(|e| crate::eviction::is_fresh(e))
+        .map(|e| e.key.as_str())
+        .collect();
+    assert_eq!(
+        fresh,
+        ["small_hot", "just_touched"].into_iter().collect(),
+        "the seed must fill both tiers"
+    );
+    let (stale_sql, fresh_sql): (Vec<String>, Vec<String>) = sql_order
+        .iter()
+        .cloned()
+        .partition(|k| !fresh.contains(k.as_str()));
+    let expected = [stale_sql, fresh_sql].concat();
+
     // Compare by score rather than raw position: SQLite and Rust may break
     // exact ties (twin_a/twin_b) in either order, and that is not a
     // behavior difference. Any genuine ranking divergence still fails.
@@ -6662,7 +6682,7 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     let seq =
         |order: &[String]| -> Vec<f64> { order.iter().map(|k| score_of[k.as_str()]).collect() };
     assert_eq!(
-        seq(&sql_order),
+        seq(&expected),
         seq(&policy_order),
         "policy ranking diverged from the SQL it replaced\n  sql:    {sql_order:?}\n  policy: {policy_order:?}"
     );

@@ -1238,6 +1238,52 @@ fn memory_pressure_admission_is_on_by_default_and_obeys_env_precedence() {
 }
 
 #[test]
+fn test_memory_pressure_is_an_opt_in_experiment() {
+    let root = tempfile::tempdir().unwrap();
+    let invocation = |env: Option<&str>| {
+        let vars = env
+            .map(|value| vec![("KACHE_SCHEDULER_TEST_MEMORY_PRESSURE", value)])
+            .unwrap_or_default();
+        InvocationEnv::from_parts(
+            vars,
+            Some(root.path().to_owned()),
+            None,
+            root.path().to_owned(),
+        )
+    };
+    let resolved = |env: Option<&str>, value: Option<bool>, unstable: Option<bool>, ignore_env| {
+        let file = Ok(FileConfig {
+            cache: Some(CacheFileConfig {
+                scheduler_test_memory_pressure: value,
+                unstable,
+                ignore_env: Some(ignore_env),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        Config::load_resolved_for(&invocation(env), file)
+            .unwrap()
+            .scheduler_test_memory_pressure
+    };
+    assert!(!resolved(None, None, None, false));
+    assert!(resolved(None, Some(true), None, false));
+    assert!(resolved(Some("1"), None, None, false));
+    assert!(resolved(Some("TRUE"), Some(false), None, false));
+    for off in ["0", "false", "yes", ""] {
+        assert!(!resolved(Some(off), Some(true), None, false), "{off}");
+    }
+    assert!(resolved(None, None, Some(true), false));
+    assert!(!resolved(None, Some(false), Some(true), false));
+    assert!(!resolved(Some("0"), None, Some(true), false));
+    assert!(!resolved(Some("1"), None, None, true));
+    assert!(IGNORE_ENV_GATED_VARS.contains(&"KACHE_SCHEDULER_TEST_MEMORY_PRESSURE"));
+    assert!(ENV_FILE_KEYS.contains(&(
+        "KACHE_SCHEDULER_TEST_MEMORY_PRESSURE",
+        "cache.scheduler_test_memory_pressure"
+    )));
+}
+
+#[test]
 fn min_store_compile_is_opt_in_and_obeys_env_precedence() {
     let _lock = config_path_lock();
     let dir = tempfile::tempdir().unwrap();
@@ -3606,6 +3652,7 @@ fn test_file_config_roundtrip() {
             restore_max_size: None,
             auto_recover_targets: None,
             scheduler_memory_pressure: None,
+            scheduler_test_memory_pressure: None,
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,
@@ -4284,6 +4331,7 @@ fn test_config_store_dir() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -4390,6 +4438,7 @@ fn test_config_index_db_path() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -4492,6 +4541,7 @@ fn test_config_event_log_path() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -4661,6 +4711,7 @@ fn test_config_socket_path() {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
         auto_recover_targets: false,
         scheduler_memory_pressure: true,
+        scheduler_test_memory_pressure: false,
         auto_clean_unused_units_days: 0,
         auto_clean_superseded_executables: 0,
         auto_clean_outdated_units: false,
@@ -5505,6 +5556,7 @@ fn test_save_and_load_file_config() {
             restore_max_size: None,
             auto_recover_targets: None,
             scheduler_memory_pressure: None,
+            scheduler_test_memory_pressure: None,
             auto_clean_unused_units_days: None,
             auto_clean_superseded_executables: None,
             auto_clean_outdated_units: None,

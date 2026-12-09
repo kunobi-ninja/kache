@@ -39,7 +39,9 @@
 //! `scheduler/tests/` and passes the path of its lowest one to its children
 //! in [`TEST_LEASE_ENV`]. A compile or test runner started under that marker
 //! is covered by the test's slots and takes none of its own; see
-//! [`lease_covers`].
+//! [`lease_covers`]. With the experimental `[cache] scheduler_test_memory_pressure`
+//! on, a test lease under memory pressure also keeps the slots held within
+//! the shared ceiling ([`test_excess`], [`test_ask`], [`test_keep`]).
 
 mod budget;
 mod permit_wait;
@@ -884,18 +886,45 @@ impl Scheduler {
         )
     }
 
-    /// A permit holding the lowest `weight` of `slots`. The rest were the
-    /// free slots the pressure ceiling asks for, which are released at once.
-    fn keep(&self, mut slots: Vec<(u32, StoreLock)>, weight: u32) -> Permit {
-        let keep = weight.max(1) as usize;
+    /// Free slots a test of `want` waits for. With the experiment off this is
+    /// [`test_need`] and nothing is read; with it on, it also asks for the
+    /// [`test_excess`] under the memory pressure ceiling, which is left in
+    /// `excess` for [`test_keep`].
+    fn observed_test_need(&self, want: u32, excess: &std::cell::Cell<u32>) -> u32 {
+        if !pressure::tests_follow_pressure() {
+            return test_need(want, self.pool_size);
+        }
+        let ceiling = pressure::ceiling(&self.root, self.pool_size);
+        excess.set(test_excess(self.pool_size, ceiling, || self.idle_reserve()));
+        test_ask(want, self.pool_size, excess.get())
+    }
+
+    /// The compile reserve slots no one holds. A slot that cannot be probed
+    /// counts as held, so a test errs toward the larger ask.
+    fn idle_reserve(&self) -> u32 {
+        (0..reserve_for(self.pool_size))
+            .filter(|index| slot_is_held(&self.permit_path(*index)) == Some(false))
+            .count() as u32
+    }
+
+    /// Keeps the lowest `keep` (at least one) of `slots` and releases the
+    /// rest, waking waiters only when it released any.
+    fn release_beyond(&self, mut slots: Vec<(u32, StoreLock)>, keep: u32) -> Vec<(u32, StoreLock)> {
+        let keep = keep.max(1) as usize;
         if slots.len() > keep {
             slots.truncate(keep);
             // A test may be waiting for exactly these slots.
             permit_wait::notify(&self.root);
         }
+        slots
+    }
+
+    /// A permit holding the lowest `weight` of `slots`. The rest were the
+    /// free slots the pressure ceiling asks for, which are released at once.
+    fn keep(&self, slots: Vec<(u32, StoreLock)>, weight: u32) -> Permit {
         Permit {
             root: self.root.clone(),
-            _slots: slots,
+            _slots: self.release_beyond(slots, weight),
             _recovery: Vec::new(),
         }
     }
@@ -1017,6 +1046,12 @@ impl Scheduler {
     /// Blocks up to the wait timeout for the fixed count or the elastic
     /// floor, then an elastic want also takes every other free test slot
     /// without waiting. `None` means run without a lease.
+    ///
+    /// With the experiment on, under memory pressure each scan also asks for
+    /// the slots above the shared ceiling that the idle compile reserve does
+    /// not cover (see [`test_excess`]), and the lease hands them back before
+    /// it locks markers (see [`test_keep`]). The queue ticket carries that
+    /// larger ask, as a compile's carries [`pressure::ask`].
     fn acquire_test_lease(&self, want: TestWant) -> Option<TestLease> {
         let (floor, elastic) = match want {
             TestWant::Fixed(slots) => (slots, false),
@@ -1027,9 +1062,18 @@ impl Scheduler {
             tracing::debug!("no test slots above the compile reserve; running without a lease");
             return None;
         }
-        let mut slots = self.wait_for_permit(queue::Kind::Test, |_, _| need, elastic)?;
+        let excess = std::cell::Cell::new(0);
+        let mut slots = self.wait_for_permit(
+            queue::Kind::Test,
+            |_, _| self.observed_test_need(floor, &excess),
+            elastic,
+        )?;
         // A slot can become free between the floor scan and the spare scan.
         slots.sort_unstable_by_key(|(index, _)| *index);
+        // The closure ran before the scan that admitted the lease, so `excess`
+        // is that scan's.
+        let keep = test_keep(need, slots.len() as u32, excess.get());
+        let slots = self.release_beyond(slots, keep);
         // One marker per slot, so a compile can count the slots tests hold.
         let markers = slots
             .iter()
@@ -1085,6 +1129,32 @@ pub(crate) fn reserve_for(pool: u32) -> u32 {
 /// Zero when the pool has nothing above the reserve.
 pub(crate) fn test_need(want: u32, pool: u32) -> u32 {
     want.min(pool.saturating_sub(reserve_for(pool)))
+}
+
+/// The free slots a test must leave beyond its own so the slots held stay
+/// within the memory pressure ceiling: those above the ceiling, less the idle
+/// compile reserve slots, which count as free as they do for a compile (see
+/// [`pressure::ask`]). `idle_reserve` is called only when the ceiling is
+/// below the pool.
+pub(crate) fn test_excess(pool: u32, ceiling: u32, idle_reserve: impl FnOnce() -> u32) -> u32 {
+    let above = pool.saturating_sub(ceiling);
+    if above == 0 {
+        0
+    } else {
+        above.saturating_sub(idle_reserve())
+    }
+}
+
+/// The free test slots a test of `want` waits for: its own and the
+/// [`test_excess`], clamped like [`test_need`].
+pub(crate) fn test_ask(want: u32, pool: u32, excess: u32) -> u32 {
+    test_need(want.saturating_add(excess), pool)
+}
+
+/// The slots a lease that took `taken` keeps: it hands back the excess, never
+/// going below `need`.
+pub(crate) fn test_keep(need: u32, taken: u32, excess: u32) -> u32 {
+    taken.saturating_sub(excess).max(need)
 }
 
 /// Slots a compile of `weight` asks for.
@@ -4581,6 +4651,55 @@ mod tests {
     }
 
     #[test]
+    fn test_excess_counts_the_slots_above_the_ceiling_the_idle_reserve_leaves() {
+        fn unprobed() -> u32 {
+            panic!("an open ceiling probes no reserve slot")
+        }
+        assert_eq!(test_excess(8, 8, unprobed), 0, "an open ceiling");
+        assert_eq!(
+            test_excess(8, 4, || 2),
+            2,
+            "4 above the ceiling, 2 of them idle reserve"
+        );
+        assert_eq!(test_excess(8, 4, || 0), 4, "compiles hold the reserve");
+        assert_eq!(test_excess(8, 2, || 2), 4, "the warning floor");
+        assert_eq!(
+            test_excess(8, 7, || 2),
+            0,
+            "the idle reserve covers the slot above"
+        );
+        assert_eq!(test_excess(4, 1, || 1), 2, "critical on a pool of 4");
+    }
+
+    #[test]
+    fn test_ask_adds_the_excess_within_the_test_slots() {
+        // A pool of 8 keeps 2 for compiles, leaving slots 2..8 for tests.
+        assert_eq!(test_ask(1, 8, 0), 1, "no excess asks for the want");
+        assert_eq!(test_ask(7, 8, 0), 6, "clamped to the test slots, as before");
+        assert_eq!(test_ask(1, 8, 2), 3, "the want and an excess of 2");
+        assert_eq!(test_ask(2, 8, 3), 5);
+        assert_eq!(test_ask(1, 8, 6), 6, "never more than the test slots");
+        assert_eq!(test_ask(1, 1, 0), 0, "a pool of one has no test slots");
+    }
+
+    #[test]
+    fn test_keep_hands_back_the_excess() {
+        assert_eq!(test_keep(1, 6, 0), 6, "no excess keeps every slot taken");
+        assert_eq!(test_keep(1, 6, 2), 4, "an excess of 2 is handed back");
+        assert_eq!(
+            test_keep(2, 4, 2),
+            2,
+            "a fixed want keeps exactly its slots"
+        );
+        assert_eq!(test_keep(3, 6, 4), 3, "never below the floor");
+        assert_eq!(
+            test_keep(1, 3, 5),
+            1,
+            "an excess above the slots taken keeps the floor"
+        );
+    }
+
+    #[test]
     fn critical_pressure_runs_one_compile_and_grows_back_only_after_settling() {
         let dir = temp_cache();
         let scheduler = budget_scheduler(dir.path(), 4);
@@ -5400,6 +5519,286 @@ mod tests {
             super::permit_wait::snapshot(&scheduler.root),
             seen.wrapping_add(1),
             "dropping the lease must publish a wake"
+        );
+    }
+
+    #[test]
+    fn test_leases_ignore_the_ceiling_unless_the_experiment_is_on() {
+        let dir = temp_cache();
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        let record = scheduler.root.join("pressure");
+        fs::write(&record, format!("1 {now} -")).unwrap();
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            6,
+            "off by default: every free test slot, as before"
+        );
+        assert_eq!(
+            fs::read_to_string(&record).unwrap(),
+            format!("1 {now} -"),
+            "and no reading is taken"
+        );
+        drop(lease);
+        {
+            let _tests = pressure::TestPressureScope::enter(true);
+            let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+            assert_eq!(lease.held(), 1, "on: within the stored ceiling of 1");
+        }
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(lease.held(), 6, "leaving the scope turns it off again");
+    }
+
+    #[test]
+    fn a_test_lease_under_a_lowered_ceiling_keeps_within_it() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            4,
+            "the halved ceiling of 4, with the reserve idle"
+        );
+        assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("2"));
+        assert_eq!(permits_in_use(dir.path()), Some(4));
+        assert_eq!(tests_held(&scheduler.root), 4, "a marker per kept slot");
+        drop(lease);
+        let _compile = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            3,
+            "a compile in the reserve leaves 3 within the ceiling"
+        );
+        assert_eq!(permits_in_use(dir.path()), Some(4));
+    }
+
+    #[test]
+    fn a_fixed_test_lease_waits_until_it_fits_under_the_ceiling() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let busy: Vec<_> = (2..6)
+            .map(|index| {
+                StoreLock::try_acquire(&scheduler.permit_path(index))
+                    .unwrap()
+                    .unwrap()
+            })
+            .collect();
+        let open = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        assert_eq!(
+            open.held(),
+            1,
+            "an open ceiling admits it beside the busy slots"
+        );
+        drop(open);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let started = std::time::Instant::now();
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "4 slots held already fill a ceiling of 4"
+        );
+        assert!(started.elapsed() >= BUDGET, "it waited the whole budget");
+        drop(busy);
+        let lease = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        assert_eq!(lease.held(), 1, "a fixed want keeps exactly its slots");
+        assert_eq!(permits_in_use(dir.path()), Some(1));
+    }
+
+    #[test]
+    fn at_the_warning_floor_tests_share_the_ceiling_with_the_idle_reserve() {
+        // Pool 8 keeps 2 for compiles; a persisting warning stops at that reserve.
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("pressure"), format!("2 {now} -")).unwrap();
+        let _warning = PinnedPressure::new(Level::Warning);
+        // Shaped like nextest's process-per-test leases.
+        let first = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        let second = scheduler
+            .acquire_test_lease(TestWant::Fixed(1))
+            .expect("the idle reserve leaves room for two");
+        assert_eq!((first.held(), second.held()), (1, 1));
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "a third would pass the ceiling of 2: it waits its budget, then runs without a lease"
+        );
+        drop(first);
+        drop(second);
+        let _compile = StoreLock::try_acquire(&scheduler.permit_path(0))
+            .unwrap()
+            .unwrap();
+        let only = scheduler.acquire_test_lease(TestWant::Fixed(1)).unwrap();
+        assert_eq!(only.held(), 1);
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "a compile in the reserve leaves room for one"
+        );
+    }
+
+    #[test]
+    fn under_critical_pressure_a_test_runs_with_its_floor() {
+        // Pool 4: slot 0 is the compile reserve, slots 1..4 are test slots.
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 4);
+        let _critical = PinnedPressure::new(Level::Critical);
+        let heavy = scheduler.acquire_test_lease(TestWant::Fixed(2)).unwrap();
+        assert_eq!(
+            heavy.held(),
+            2,
+            "a floor above the ceiling of 1 keeps its floor"
+        );
+        drop(heavy);
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            1,
+            "every test slot was free; a ceiling of 1 leaves the floor"
+        );
+        assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("1"));
+        assert!(
+            scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none(),
+            "a second test would pass the ceiling of 1"
+        );
+        // The compile parks before its waited rescan, so it gets the 5 s wait.
+        let compiles = test_scheduler(dir.path(), 4);
+        let _critical_again = PinnedPressure::new(Level::Critical);
+        let permit = compiles
+            .acquire_permit(1)
+            .expect("a compile still fits beside the test");
+        assert_eq!(permit._slots[0].0, 0, "the compile reserve");
+    }
+
+    #[test]
+    fn an_unknown_reading_keeps_test_leases_within_a_stored_ceiling() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("pressure"), format!("4 {now} -")).unwrap();
+        let _unknown = PinnedPressure::new(Level::Unknown);
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            4,
+            "6 taken, 2 handed back to keep within a stored ceiling of 4"
+        );
+    }
+
+    #[test]
+    fn a_test_lease_ignores_the_ceiling_with_the_check_off() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        let record = scheduler.root.join("pressure");
+        fs::write(&record, format!("1 {now} -")).unwrap();
+        {
+            let _off = pressure::InvocationPressureScope::enter(false);
+            let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+            assert_eq!(lease.held(), 6, "the check is off: every free test slot");
+            assert_eq!(
+                fs::read_to_string(&record).unwrap(),
+                format!("1 {now} -"),
+                "a switched-off lease stores nothing"
+            );
+        }
+        let lease = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            lease.held(),
+            1,
+            "a calm reading does not raise a stored ceiling of 1 at once"
+        );
+    }
+
+    #[test]
+    fn a_test_started_while_the_ceiling_recovers_keeps_its_narrowed_width() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = budget_scheduler(dir.path(), 8);
+        let record = scheduler.root.join("pressure");
+        // Lowered long ago, and no wrapper has read calm since.
+        fs::write(&record, "1 0 -").unwrap();
+        let stale = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            stale.held(),
+            1,
+            "the first calm reading only starts the calm run"
+        );
+        drop(stale);
+        let since = queue::millis(SystemTime::now()) - 10_000;
+        fs::write(&record, format!("1 0 {since}")).unwrap();
+        let grown = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            grown.held(),
+            3,
+            "one calm period grew the ceiling by the reserve, to 3"
+        );
+    }
+
+    #[test]
+    fn a_waiting_test_lease_sees_the_ceiling_rise() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = test_scheduler(dir.path(), 8);
+        let now = queue::millis(SystemTime::now());
+        fs::write(scheduler.root.join("pressure"), format!("1 {now} -")).unwrap();
+        let _busy = StoreLock::try_acquire(&scheduler.permit_path(3))
+            .unwrap()
+            .unwrap();
+        let cache = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            // The experiment is per thread, as the pressure pin is.
+            let _tests = pressure::TestPressureScope::enter(true);
+            test_scheduler(&cache, 8)
+                .acquire_test_lease(TestWant::Fixed(1))
+                .map(|lease| lease.held())
+        });
+        // The waiter stores its calm reading before it queues, so the write
+        // below is not overwritten.
+        wait_until("the lease to queue", || !queued(dir.path()).is_empty());
+        assert_eq!(
+            queued(dir.path())[0].need,
+            6,
+            "the ticket asks for the want and the excess of 5, as a compile's asks for the slots above the ceiling"
+        );
+        fs::write(scheduler.root.join("pressure"), "8 0 -").unwrap();
+        assert_eq!(
+            waiter.join().unwrap(),
+            Some(1),
+            "the next scan reads the open ceiling"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handing_back_test_slots_above_the_ceiling_wakes_waiters() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let scheduler = test_scheduler(dir.path(), 8);
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        let open = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen,
+            "nothing was handed back"
+        );
+        drop(open);
+        let seen = super::permit_wait::snapshot(&scheduler.root);
+        let _warning = PinnedPressure::new(Level::Warning);
+        let narrowed = scheduler.acquire_test_lease(TestWant::Elastic(1)).unwrap();
+        assert_eq!(narrowed.held(), 4);
+        assert_eq!(
+            super::permit_wait::snapshot(&scheduler.root),
+            seen.wrapping_add(1),
+            "the two slots of excess were released"
         );
     }
 

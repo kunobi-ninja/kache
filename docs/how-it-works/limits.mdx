@@ -22,6 +22,8 @@ The memory estimate cannot see what else is running: builds outside Kache, an ed
 
 Slots held by running tests still count against the ordinary request, so a test waiting on a compile cannot stall it: that compile fits in the compile reserve whatever the ceiling. On macOS, warning and critical are the kernel's pressure levels. On Linux, warning is memory PSI with some task stalled on memory for at least 10% of the last ten seconds, and critical is every task stalled for that long. The reading comes from the process's cgroup when it has its own `memory.pressure`, and from the host otherwise. Other systems have no reading, so their ceiling stays at the whole pool. Set `cache.scheduler_memory_pressure = false` or `KACHE_SCHEDULER_MEMORY_PRESSURE=0` to turn the check off; that build then ignores the ceiling and does not move it. Kache releases before the ceiling ask for the whole pool under pressure instead.
 
+Experimental, off by default: with `cache.scheduler_test_memory_pressure = true` or `KACHE_SCHEDULER_TEST_MEMORY_PRESSURE=1`, test binaries run through `kache test-runner` stay within the same ceiling. A test waits until the slots held, its own included, fit under the ceiling, counting idle compile reserve slots as free, as a compile does. Once admitted it hands the slots above the ceiling back: a fixed thread count keeps exactly its slots, and the default runner keeps spare test slots only up to the ceiling. A test heavier than the ceiling waits until every slot above the compile reserve is free, then runs with its own slots. When warning pressure has lowered the ceiling to the compile reserve, tests together get as many slots as the compile reserve has idle, and one test can always run. A test binary keeps the thread count it started with, so one that starts while the ceiling is still growing back keeps that lower count for its whole run. With the setting on, the message the runner prints after 10 seconds of waiting (see [Test runner](/docs/getting-started/configuration#test-runner)) also counts the slots above the ceiling. With `cache.scheduler_memory_pressure` off, tests ignore the ceiling and do not move it.
+
 Compiles and test binaries queue for regular slots across builds that share the
 cache directory, including worktrees and separate target directories. Requests
 are ordered by arrival, with foreground requests placed 10 seconds ahead of
@@ -85,7 +87,7 @@ above.
 
 ## Several test runs at once
 
-Test binaries can wait for the same pool. Set `kache test-runner` as Cargo's target runner and each test binary takes slots until it exits. A quarter of the pool, at least one slot, stays reserved for compiles. Builds started inside a running test use that test's slots. See [Test runner](/docs/getting-started/configuration#test-runner) to turn it on.
+Test binaries can wait for the same pool. Set `kache test-runner` as Cargo's target runner and each test binary takes slots until it exits. With the experimental `cache.scheduler_test_memory_pressure` on, they stay within the memory-pressure ceiling above. A quarter of the pool, at least one slot, stays reserved for compiles. Builds started inside a running test use that test's slots. See [Test runner](/docs/getting-started/configuration#test-runner) to turn it on.
 
 ## Restoring large cache entries
 

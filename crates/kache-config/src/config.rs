@@ -4693,8 +4693,15 @@ const PROJECT_CONFIG_NAME: &str = ".kache.toml";
 /// Machine-wide config, read underneath whichever single file
 /// [`resolve_config_path`] picks. It lets a host owner set a key for every
 /// build on the machine, including CI jobs whose `KACHE_CONFIG` points at a
-/// file the job writes itself.
+/// file the job writes itself. Windows reads
+/// `%ProgramData%\kache\config.toml` instead.
 pub const HOST_CONFIG_PATH: &str = "/etc/kache/config.toml";
+
+/// The host file under `%ProgramData%` on Windows. [`HOST_CONFIG_PATH`]
+/// has no drive there, so it names a file on whichever drive the working
+/// directory is on.
+#[cfg(any(test, windows))]
+const WINDOWS_HOST_CONFIG_FILE: &str = r"kache\config.toml";
 
 /// Tables a higher layer replaces whole instead of merging key by key. A
 /// remote or a planner is one coherent description: laying a project's
@@ -4743,7 +4750,82 @@ pub fn host_config_path_for(invocation: &InvocationEnv) -> Option<PathBuf> {
         #[cfg(test)]
         Err(_) => None,
         #[cfg(not(test))]
-        Err(_) => Some(PathBuf::from(HOST_CONFIG_PATH)),
+        Err(_) => default_host_config_path_for(invocation),
+    }
+}
+
+/// The host file read when `KACHE_HOST_CONFIG` is unset: [`HOST_CONFIG_PATH`],
+/// or on Windows `%ProgramData%\kache\config.toml`.
+pub fn default_host_config_path() -> Option<PathBuf> {
+    default_host_config_path_for(&InvocationEnv::capture())
+}
+
+fn default_host_config_path_for(invocation: &InvocationEnv) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows_default_host_config_path(invocation)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = invocation;
+        Some(PathBuf::from(HOST_CONFIG_PATH))
+    }
+}
+
+/// The Windows host file read when `KACHE_HOST_CONFIG` is unset. See
+/// [`windows_host_config_location`].
+#[cfg(windows)]
+fn windows_default_host_config_path(invocation: &InvocationEnv) -> Option<PathBuf> {
+    let program_data = program_data_host_config_path(invocation);
+    let chosen = windows_host_config_location(
+        program_data.clone(),
+        invocation.resolve(Path::new(HOST_CONFIG_PATH)),
+    )?;
+    if let Some(replacement) = program_data.filter(|replacement| *replacement != chosen) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "host config read from {}; move it to {} (the legacy path stops being read once that file exists)",
+                chosen.display(),
+                replacement.display(),
+            );
+        });
+    }
+    Some(chosen)
+}
+
+/// `%ProgramData%\kache\config.toml`, or `None` when `ProgramData` is unset
+/// or not absolute.
+#[cfg(any(test, windows))]
+fn program_data_host_config_path(invocation: &InvocationEnv) -> Option<PathBuf> {
+    invocation
+        .var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join(WINDOWS_HOST_CONFIG_FILE))
+}
+
+/// Which Windows host file to read: `program_data`, the `%ProgramData%`
+/// file, unless only `legacy` exists. Earlier releases read
+/// [`HOST_CONFIG_PATH`] on Windows too, which names a file on the working
+/// directory's drive, and the docs named that path for every platform. A
+/// host owner who put the file there keeps it working, with a warning,
+/// until the `%ProgramData%` file exists. A `%ProgramData%` file whose
+/// existence cannot be checked, say behind an admin-only ACL, counts as
+/// present, so its read error is reported instead of the legacy file being
+/// read in its place.
+#[cfg(any(test, windows))]
+fn windows_host_config_location(
+    program_data: Option<PathBuf>,
+    legacy: Option<PathBuf>,
+) -> Option<PathBuf> {
+    match (program_data, legacy) {
+        (Some(current), Some(legacy))
+            if !current.try_exists().unwrap_or(true) && legacy.is_file() =>
+        {
+            Some(legacy)
+        }
+        (program_data, legacy) => program_data.or(legacy),
     }
 }
 

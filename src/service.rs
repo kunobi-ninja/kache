@@ -645,7 +645,8 @@ pub(crate) fn manages_instance_until(
         configured_instance_matches(
             &requested_socket,
             crate::config::default_cache_dir(),
-            std::iter::once(PathBuf::from(crate::config::HOST_CONFIG_PATH))
+            crate::config::default_host_config_path()
+                .into_iter()
                 .chain(std::iter::once(crate::config::config_file_path())),
         )
     }

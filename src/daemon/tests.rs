@@ -4927,6 +4927,7 @@ fn stats_carry_the_daemon_write_mode() {
     let provenance = crate::config::ConfigFileProvenance {
         path: dir.path().join("config.toml"),
         fingerprint: "fingerprint".to_string(),
+        host_path: None,
     };
     let mut config = test_config(dir.path());
     for readonly in [true, false] {

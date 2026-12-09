@@ -190,6 +190,7 @@ mod tests {
             namespace: Some("ns".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -220,6 +221,7 @@ mod tests {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -249,6 +251,7 @@ mod tests {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 

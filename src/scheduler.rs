@@ -2,8 +2,9 @@
 //!
 //! After a local and remote miss, the wrapper joins a flight for the
 //! invocation's cache key, then takes a memory-weighted permit, then the
-//! per-key [`crate::store::Store::claim_build`] lock. Hits and passthroughs
-//! never consult this module.
+//! per-key [`crate::store::Store::claim_build`] lock. Hits never consult
+//! this module; a passthrough does only when it runs a compile that takes a
+//! slot, such as the native runtime warmup.
 //!
 //! Lease files live under `<cache>/scheduler/`. Each admitted compile holds
 //! an OS file lock; the kernel releases it if the wrapper dies — the same
@@ -21,8 +22,9 @@
 //! Under memory pressure (see [`pressure`]) ordinary admission keeps the
 //! slots compiles hold within a shared ceiling that falls while pressure
 //! lasts and grows back once it has cleared. After a capacity wait reaches
-//! its limit, recovery admits at most one extra compile and two extra
-//! weighted slots. Linux cgroup-v2 limits are logged for diagnostics.
+//! its limit, and while `[cache] scheduler_recovery` is on (the default),
+//! recovery admits at most one extra compile and two extra weighted slots.
+//! Linux cgroup-v2 limits are logged for diagnostics.
 //!
 //! Waiters take free slots in [`queue`] order: by arrival, foreground builds
 //! ahead of background ones (see [`priority`]), and a large request is passed
@@ -30,7 +32,8 @@
 //! authority for capacity; the queue only orders who may lock them next.
 //!
 //! If the scheduler directory cannot be used or the shared coordination
-//! allowance is spent, compilation continues without a permit.
+//! allowance (`[cache] scheduler_wait_timeout_secs`, where `0` waits without
+//! a limit) is spent, compilation continues without a permit.
 //! [`Config::scheduler`] / `KACHE_SCHEDULER=0` turns the module off.
 //!
 //! Test binaries run through `kache test-runner` take slots too, but only
@@ -94,12 +97,27 @@ pub const RSS_BYTES_PER_SLOT: u64 = 512 * 1024 * 1024;
 /// children. Its value is the marker's absolute path.
 pub use kache_config::TEST_LEASE_ENV;
 
-pub(crate) const WAIT_TIMEOUT: Duration = Duration::from_secs(1800);
+/// The coordination allowance outside a scope, and the default of
+/// `[cache] scheduler_wait_timeout_secs`.
+pub(crate) const WAIT_TIMEOUT: Duration =
+    Duration::from_secs(crate::config::DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS);
 /// How long a test waits for slots before it names who holds them.
 const TEST_WAIT_NOTICE: Duration = Duration::from_secs(10);
 /// How long a test lease waits for its marker, never longer than its wait
 /// for slots.
 const MARKER_WAIT: Duration = Duration::from_secs(1);
+
+/// How long one attempt at a test marker waits under a lease that waits
+/// `wait_timeout`. A busy marker is a compile counting markers, which lets
+/// go at once, so a lease with no wait limit (`Duration::MAX`) retries it,
+/// cancellably, instead of running unleased.
+fn marker_wait(wait_timeout: Duration) -> Duration {
+    if wait_timeout == Duration::MAX {
+        Duration::MAX
+    } else {
+        MARKER_WAIT.min(wait_timeout)
+    }
+}
 /// How soon a discovery flight or an empty permit scan retries. A permit
 /// scan that found a held slot sleeps in [`permit_wait`] instead.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -166,7 +184,7 @@ pub(crate) fn join_discovery_flight_of_tree(
         .join("scheduler/discovery")
         .join(blake3::hash(identity.as_bytes()).to_hex().as_str());
     let started = Instant::now();
-    let wait = BudgetWait::start(WAIT_TIMEOUT);
+    let wait = BudgetWait::coordination();
     let (result, outcome) =
         match acquire_discovery(&path, tree, wait.timeout, OTHER_TREE_GRACE, POLL_INTERVAL) {
             Ok(Discovery::Held(mut lock, waited)) => {
@@ -553,7 +571,12 @@ enum FlightJoin {
 
 impl Scheduler {
     fn open(cache_dir: &Path) -> Result<Self> {
-        Self::open_with(cache_dir, default_pool_size(), WAIT_TIMEOUT, POLL_INTERVAL)
+        Self::open_with(
+            cache_dir,
+            default_pool_size(),
+            budget::limit(),
+            POLL_INTERVAL,
+        )
     }
 
     fn open_with(
@@ -699,7 +722,7 @@ impl Scheduler {
             |waited, saved_for_tests| self.observed_need(&request, weight, waited, saved_for_tests),
             &mut ticket,
         );
-        let recover = wait.scoped();
+        let recover = wait.may_overcommit();
         drop(wait);
         let permit = match slots {
             Some(slots) => Some(self.keep(slots, weight)),
@@ -726,7 +749,7 @@ impl Scheduler {
         request: &Request,
         ticket: &mut Option<queue::Ticket>,
     ) -> Option<Permit> {
-        let wait = BudgetWait::start(WAIT_TIMEOUT);
+        let wait = BudgetWait::coordination();
         let started = std::time::Instant::now();
         loop {
             if crate::invocation::process::check().is_err() {
@@ -1051,12 +1074,12 @@ impl Scheduler {
     /// go at once.
     fn lock_marker(&self, index: u32) -> Option<StoreLock> {
         let path = tests_dir(&self.root).join(index.to_string());
-        let wait = MARKER_WAIT.min(self.wait_timeout);
+        let wait = marker_wait(self.wait_timeout);
         let marker = acquire_within(&path, wait, self.poll_interval)
             .ok()
             .flatten();
         if marker.is_none() {
-            tracing::debug!("test lease marker busy; running without a lease");
+            tracing::debug!("test lease marker not acquired; running without a lease");
         }
         marker
     }
@@ -1309,7 +1332,8 @@ pub(crate) fn test_wait_notice(
 }
 
 /// Take test slots for a test binary from a pool of `pool` slots, waiting at
-/// most `wait`. The runner passes [`default_pool_size`].
+/// most `wait`, or until granted when it is `None`. The runner passes
+/// [`default_pool_size`].
 ///
 /// `None` means run without a lease: the scheduler directory is unusable,
 /// the pool has no slots above the reserve, the wait timed out, or a
@@ -1318,9 +1342,14 @@ pub fn acquire_test_lease(
     cache_dir: &Path,
     pool: u32,
     want: TestWant,
-    wait: Duration,
+    wait: Option<Duration>,
 ) -> Option<TestLease> {
-    match Scheduler::open_with(cache_dir, pool, wait, POLL_INTERVAL) {
+    match Scheduler::open_with(
+        cache_dir,
+        pool,
+        wait.unwrap_or(Duration::MAX),
+        POLL_INTERVAL,
+    ) {
         Ok(scheduler) => scheduler.acquire_test_lease(want),
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); running without a lease");
@@ -2546,13 +2575,17 @@ mod tests {
     }
 
     fn bounded_test_wait<T>(work: impl FnOnce() -> T) -> T {
+        bounded_wait(Duration::from_secs(2), work)
+    }
+
+    fn bounded_wait<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
         let token = crate::invocation::process::Cancellation::default();
         let _scope = crate::invocation::process::CancellationScope::enter(Some(token.clone()));
         std::thread::scope(|threads| {
             let (stop, receive) = std::sync::mpsc::channel();
             threads.spawn(move || {
                 if matches!(
-                    receive.recv_timeout(Duration::from_secs(2)),
+                    receive.recv_timeout(limit),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ) {
                     token.cancel();
@@ -2840,7 +2873,7 @@ mod tests {
         }
         fs::create_dir(&lock).unwrap();
         assert!(store.contains(&key));
-        let _scope = InvocationWaitScope::enter();
+        let _scope = InvocationWaitScope::enter(Some(Duration::from_secs(1800)), true);
         assert!(crate::invocation::wait_for_committed(&store, &key, None).unwrap());
         assert!(crate::invocation::wait_for_committed(&store, &key, Some(Duration::ZERO)).is_err());
         let missing = blake3::hash(b"still-missing").to_hex().to_string();
@@ -2910,6 +2943,97 @@ mod tests {
         let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
         let scheduler = test_scheduler(&root, 1);
         let _scope = InvocationWaitScope::with_budget(Duration::ZERO);
+        let _permit = scheduler.acquire_permit(1).unwrap();
+        fs::write(root.join("lock-ready"), b"ready").unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    #[test]
+    fn opened_schedulers_take_the_invocation_limit() {
+        let dir = temp_cache();
+        assert_eq!(
+            Scheduler::open(dir.path()).unwrap().wait_timeout,
+            Duration::from_secs(1800)
+        );
+        {
+            let _scope = InvocationWaitScope::enter(Some(Duration::from_secs(45)), true);
+            assert_eq!(
+                Scheduler::open(dir.path()).unwrap().wait_timeout,
+                Duration::from_secs(45)
+            );
+        }
+        let _scope = InvocationWaitScope::enter(None, false);
+        assert_eq!(
+            Scheduler::open(dir.path()).unwrap().wait_timeout,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn an_unlimited_compile_waits_for_the_holder_without_recovery() {
+        let dir = temp_cache();
+        let mut child = spawn_fixture(
+            dir.path(),
+            "scheduler::tests::unlimited_permit_owner_child_fixture",
+        );
+        wait_ready(dir.path(), &mut child);
+        {
+            pressure::force(Some(Level::Calm));
+            let _scope = InvocationWaitScope::enter(Some(Duration::from_millis(300)), false);
+            let scheduler =
+                Scheduler::open_with(dir.path(), 1, budget::limit(), Duration::from_millis(10))
+                    .unwrap();
+            assert!(bounded_test_wait(|| scheduler.acquire_permit(1)).is_none());
+            assert_eq!(
+                permits_in_use(dir.path()),
+                Some(1),
+                "recovery off takes no recovery slot"
+            );
+        }
+
+        let token = crate::invocation::process::Cancellation::default();
+        let (send_timeout, receive_timeout) = std::sync::mpsc::channel();
+        let (send, receive) = std::sync::mpsc::channel();
+        let waiter_token = token.clone();
+        let root = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || {
+            let _cancel = crate::invocation::process::CancellationScope::enter(Some(waiter_token));
+            pressure::force(Some(Level::Calm));
+            let _scope = InvocationWaitScope::enter(None, false);
+            let scheduler =
+                Scheduler::open_with(&root, 1, budget::limit(), Duration::from_millis(10)).unwrap();
+            send_timeout.send(scheduler.wait_timeout).unwrap();
+            send.send(
+                scheduler
+                    .acquire_permit(1)
+                    .map(|permit| permit._recovery.len()),
+            )
+            .unwrap();
+        });
+        // Collect first and assert last, so a failure cannot park the waiter.
+        let timeout = receive_timeout.recv_timeout(Duration::from_secs(2));
+        let still_waiting = receive.recv_timeout(Duration::from_millis(600));
+        let in_use = permits_in_use(dir.path());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let granted = receive.recv_timeout(Duration::from_secs(5));
+        token.cancel();
+        waiter.join().unwrap();
+        assert_eq!(timeout.unwrap(), Duration::MAX);
+        assert!(still_waiting.is_err(), "an unlimited compile keeps waiting");
+        assert_eq!(in_use, Some(1), "and takes no recovery slot");
+        assert_eq!(
+            granted.unwrap(),
+            Some(0),
+            "it gets the slot the holder released"
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for an_unlimited_compile_waits_for_the_holder_without_recovery"]
+    fn unlimited_permit_owner_child_fixture() {
+        let root = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
+        let scheduler = test_scheduler(&root, 1);
         let _permit = scheduler.acquire_permit(1).unwrap();
         fs::write(root.join("lock-ready"), b"ready").unwrap();
         std::thread::sleep(Duration::from_secs(30));
@@ -5410,10 +5534,75 @@ mod tests {
         let stuck = StoreLock::try_acquire(&tests_dir(&scheduler.root).join("1"))
             .unwrap()
             .unwrap();
-        assert!(scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none());
+        assert!(bounded_test_wait(|| scheduler.acquire_test_lease(TestWant::Fixed(1))).is_none());
         assert_eq!(permits_in_use(dir.path()), Some(0), "the slot was released");
         drop(stuck);
         assert!(scheduler.acquire_test_lease(TestWant::Fixed(1)).is_some());
+    }
+
+    #[test]
+    fn marker_wait_is_capped_by_the_lease_wait_and_unbounded_without_one() {
+        assert_eq!(
+            marker_wait(Duration::from_secs(1800)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            marker_wait(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(marker_wait(Duration::MAX), Duration::MAX);
+    }
+
+    #[test]
+    fn an_unlimited_lease_retries_a_busy_marker() {
+        let dir = temp_cache();
+        // The pin is per thread; it keeps lease size independent of host pressure.
+        pressure::force(Some(Level::Calm));
+        let scheduler =
+            Scheduler::open_with(dir.path(), 4, Duration::MAX, Duration::from_millis(5)).unwrap();
+        let stuck = StoreLock::try_acquire(&tests_dir(&scheduler.root).join("1"))
+            .unwrap()
+            .unwrap();
+        let started = Instant::now();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            drop(stuck);
+        });
+        let lease = bounded_wait(Duration::from_secs(5), || {
+            scheduler.acquire_test_lease(TestWant::Fixed(1))
+        });
+        release.join().unwrap();
+        let lease = lease.expect("the marker is retried");
+        assert!(
+            started.elapsed() >= Duration::from_secs(1),
+            "it waited past the marker wait"
+        );
+        assert_eq!(lease.marker_path(), tests_dir(&scheduler.root).join("1"));
+    }
+
+    #[test]
+    fn an_unlimited_test_lease_waits_past_a_finite_budget() {
+        let dir = temp_cache();
+        let holder = budget_scheduler(dir.path(), 4)
+            .acquire_test_lease(TestWant::Fixed(3))
+            .unwrap();
+        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), Some(BUDGET)).is_none());
+        let started = Instant::now();
+        let (granted, waited) = std::thread::scope(|threads| {
+            let waiter = threads.spawn(|| {
+                // The pin is per thread; it keeps lease size independent of host pressure.
+                pressure::force(Some(Level::Calm));
+                let lease = bounded_test_wait(|| {
+                    acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), None)
+                });
+                (lease.is_some(), started.elapsed())
+            });
+            std::thread::sleep(2 * BUDGET);
+            drop(holder);
+            waiter.join().unwrap()
+        });
+        assert!(granted);
+        assert!(waited >= 2 * BUDGET);
     }
 
     #[test]
@@ -5440,11 +5629,11 @@ mod tests {
     fn acquire_test_lease_fails_open_and_uses_the_given_pool() {
         let dir = temp_cache();
         fs::write(dir.path().join("scheduler"), b"not a directory").unwrap();
-        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), BUDGET).is_none());
+        assert!(acquire_test_lease(dir.path(), 4, TestWant::Fixed(1), Some(BUDGET)).is_none());
 
         // A fixed pool, so this holds on a one-CPU host too.
         let dir = temp_cache();
-        let lease = acquire_test_lease(dir.path(), 4, TestWant::Elastic(1), BUDGET)
+        let lease = acquire_test_lease(dir.path(), 4, TestWant::Elastic(1), Some(BUDGET))
             .expect("a pool of 4 has three test slots");
         assert_eq!(lease.held(), 3);
         assert!(lease.marker_path().is_absolute());

@@ -113,6 +113,16 @@ pub fn checked_demand_timeout_secs(seconds: u64) -> Option<u64> {
     (seconds != 0).then_some(u64::from(seconds))
 }
 
+/// Default seconds a compiler invocation may spend in coordination waits, and a
+/// test binary may wait for slots, before it runs without them.
+pub const DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS: u64 = 1800;
+
+/// A scheduler wait limit is whole seconds in a finite, portable range. Unlike
+/// the demand wait, `0` is valid and means no limit.
+pub fn checked_scheduler_wait_timeout_secs(seconds: u64) -> Option<u64> {
+    u32::try_from(seconds).ok().map(u64::from)
+}
+
 pub const DEFAULT_REMOTE_NEGATIVE_TTL_SECS: u64 = 60;
 /// Hard bound on durable upload intents. Shared by spool persistence/replay and
 /// GC protection so an overfull directory fails closed instead of leaving an
@@ -745,10 +755,21 @@ pub struct Config {
     pub explain_miss: bool,
     /// Machine-wide miss-path scheduler (default on). After a local and remote
     /// miss, the wrapper joins a flight and takes a memory-weighted permit
-    /// before the per-key build lock. Hits and passthroughs never wait. Set
-    /// `KACHE_SCHEDULER=0`/`false` or `[cache] scheduler = false` to disable.
-    /// An unusable scheduler directory fails open and compiles without a permit.
+    /// before the per-key build lock. Hits never wait. A passthrough waits only
+    /// when it runs a compile that takes a slot, such as the native runtime
+    /// warmup. Set `KACHE_SCHEDULER=0`/`false` or `[cache] scheduler = false`
+    /// to disable. An unusable scheduler directory fails open and compiles
+    /// without a permit.
     pub scheduler: bool,
+    /// Seconds a compiler invocation may spend in coordination waits, and a
+    /// test binary may wait for slots, before it runs without them. `0` waits
+    /// without a limit. Set via `KACHE_SCHEDULER_WAIT_TIMEOUT_SECS` or
+    /// `[cache] scheduler_wait_timeout_secs`; default 1800.
+    pub scheduler_wait_timeout_secs: u64,
+    /// After a 30 s ordinary capacity wait, admit one compile at a time with up
+    /// to two extra slots. `KACHE_SCHEDULER_RECOVERY=0`/`false` or
+    /// `[cache] scheduler_recovery = false` keeps every compile in the queue.
+    pub scheduler_recovery: bool,
     /// Lease marker of the `kache test-runner` test this process runs under,
     /// from `KACHE_TEST_LEASE`. A miss under a covering lease joins the
     /// flight but takes no permit: the test holds slots already. Operational,
@@ -1205,6 +1226,10 @@ pub struct CacheFileConfig {
     pub key_env_vars: Option<Vec<String>>,
     /// Machine-wide miss-path scheduler. See [`Config::scheduler`].
     pub scheduler: Option<bool>,
+    /// Scheduler wait limit. See [`Config::scheduler_wait_timeout_secs`].
+    pub scheduler_wait_timeout_secs: Option<u64>,
+    /// Scheduler recovery admission. See [`Config::scheduler_recovery`].
+    pub scheduler_recovery: Option<bool>,
 }
 
 /// Deliberately NOT `deny_unknown_fields`.
@@ -1595,6 +1620,8 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_BLAZE",
     "KACHE_SEPARATE_CHECK_TARGETS",
     "KACHE_SCHEDULER",
+    "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS",
+    "KACHE_SCHEDULER_RECOVERY",
     "KACHE_PLANNER_ENDPOINT",
     "KACHE_PLANNER_TIMEOUT_MS",
     "KACHE_PLANNER_TOKEN",
@@ -1777,6 +1804,11 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "cache.separate_check_targets",
     ),
     ("KACHE_SCHEDULER", "cache.scheduler"),
+    (
+        "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS",
+        "cache.scheduler_wait_timeout_secs",
+    ),
+    ("KACHE_SCHEDULER_RECOVERY", "cache.scheduler_recovery"),
     ("KACHE_PLANNER_ENDPOINT", "cache.planner.endpoint"),
     ("KACHE_PLANNER_TIMEOUT_MS", "cache.planner.timeout_ms"),
     ("KACHE_PLANNER_TOKEN", "cache.planner.token"),
@@ -2696,6 +2728,9 @@ impl Config {
             .unwrap_or(DEFAULT_HEARTBEAT_SECS);
         let explain_miss = Self::explain_miss_enabled_for(invocation, &file_config);
         let scheduler = Self::scheduler_enabled_for(invocation, &file_config);
+        let scheduler_wait_timeout_secs =
+            Self::scheduler_wait_timeout_secs_for(invocation, &file_config);
+        let scheduler_recovery = Self::scheduler_recovery_enabled_for(invocation, &file_config);
         let test_lease = invocation
             .var_os(crate::TEST_LEASE_ENV)
             .map(PathBuf::from)
@@ -2835,6 +2870,8 @@ impl Config {
             heartbeat_secs,
             explain_miss,
             scheduler,
+            scheduler_wait_timeout_secs,
+            scheduler_recovery,
             test_lease,
             cache_executables,
             cache_cc_links,
@@ -4106,6 +4143,71 @@ impl Config {
             .and_then(|c| c.cache.as_ref())
             .and_then(|c| c.scheduler)
             .unwrap_or(true)
+    }
+
+    /// Seconds before a scheduler wait gives up: `KACHE_SCHEDULER_WAIT_TIMEOUT_SECS`
+    /// (env wins), else `[cache] scheduler_wait_timeout_secs`, else 1800. `0` is
+    /// valid (no limit); an invalid value is ignored with a warning.
+    fn scheduler_wait_timeout_secs_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, "KACHE_SCHEDULER_WAIT_TIMEOUT_SECS", ignore_env)
+            .ok()
+            .and_then(|value| {
+                let parsed = value
+                    .parse()
+                    .ok()
+                    .and_then(checked_scheduler_wait_timeout_secs);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        "ignoring invalid KACHE_SCHEDULER_WAIT_TIMEOUT_SECS; expected whole seconds, 0 for no limit, at most 4294967295"
+                    );
+                }
+                parsed
+            })
+            .or_else(|| {
+                let value = file_config
+                    .as_ref()
+                    .ok()?
+                    .cache
+                    .as_ref()?
+                    .scheduler_wait_timeout_secs?;
+                let parsed = checked_scheduler_wait_timeout_secs(value);
+                if parsed.is_none() {
+                    tracing::warn!(
+                        "ignoring invalid cache.scheduler_wait_timeout_secs; expected whole seconds, 0 for no limit, at most 4294967295"
+                    );
+                }
+                parsed
+            })
+            .unwrap_or(DEFAULT_SCHEDULER_WAIT_TIMEOUT_SECS)
+    }
+
+    /// Scheduler recovery admission: on by default.
+    /// `KACHE_SCHEDULER_RECOVERY=0`/`=false` (env wins), else
+    /// `[cache] scheduler_recovery`, else on.
+    fn scheduler_recovery_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(v) = env_or_ignored_for(invocation, "KACHE_SCHEDULER_RECOVERY", ignore_env) {
+            return v != "0" && !v.eq_ignore_ascii_case("false");
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.scheduler_recovery)
+            .unwrap_or(true)
+    }
+
+    /// The scheduler wait limit as a duration; `None` means no limit.
+    pub fn scheduler_wait_limit(&self) -> Option<std::time::Duration> {
+        (self.scheduler_wait_timeout_secs != 0)
+            .then(|| std::time::Duration::from_secs(self.scheduler_wait_timeout_secs))
     }
 
     pub fn load_planner_config() -> Option<PlannerConfig> {

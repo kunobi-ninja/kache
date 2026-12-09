@@ -65,7 +65,8 @@ mod tests {
     #[test]
     fn shared_budget_preserves_store_defaults_and_explicit_wait_limits() {
         assert_eq!(store_wait_budget(None).1, None);
-        let _scope = crate::scheduler::InvocationWaitScope::enter();
+        let _scope =
+            crate::scheduler::InvocationWaitScope::enter(Some(Duration::from_secs(1800)), true);
         assert_eq!(store_wait_budget(None).1, Some(Duration::from_secs(600)));
         assert_eq!(
             store_wait_budget(Some(Duration::from_secs(7))).1,

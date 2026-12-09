@@ -127,6 +127,8 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
         heartbeat_secs: 30,
         explain_miss: false,
         scheduler: true,
+        scheduler_wait_timeout_secs: 1800,
+        scheduler_recovery: true,
         test_lease: None,
         path_only_env_vars: Vec::new(),
         incremental_crates: Vec::new(),

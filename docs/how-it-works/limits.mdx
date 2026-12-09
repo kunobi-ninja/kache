@@ -47,21 +47,30 @@ try free slots without queue ordering.
 
 Kache releases before this queue take free slots without queuing. Their running compiles still count against the pool, but while releases are mixed on one machine an older wrapper can take slots a queued request was saving up.
 
-Compiler invocations share a 30-minute allowance for ordinary coordination waits,
+Compiler invocations share an allowance for ordinary coordination waits,
 including dependency discovery, a peer compiling the same key and permit
-acquisition. Each phase spends the allowance left by earlier phases. Each
-ordinary capacity wait is also capped at 30 seconds. Compiler runtime and key
-computation do not spend the allowance. A compile-first result is stored without
-asking for another compiler permit.
+acquisition. The allowance is `cache.scheduler_wait_timeout_secs` or
+`KACHE_SCHEDULER_WAIT_TIMEOUT_SECS`, 1800 seconds (30 minutes) by default.
+Set it to `0` to remove the limit; see [Waiting without a limit](#waiting-without-a-limit).
+Each phase spends the allowance left by earlier phases. Compiler runtime and key
+computation do not spend it. A compile-first result is stored without asking for
+another compiler permit.
 
-When ordinary capacity admission reaches its limit, one compile at a time can use
-recovery capacity. Recovery adds at most two weighted slots to the regular pool,
-or one on a single-slot pool. A heavier compile still needs regular slots for
-the rest of its weight. Recovery uses the measured or default compile weight
-and ignores the memory pressure ceiling. Other waiters
-continue checking ordinary capacity and wait for the recovery holder to finish.
-That additional wait can exceed the ordinary wait limit and remains cancellable. A
-holder exiting releases its locks, including after a crash.
+While `cache.scheduler_recovery` or `KACHE_SCHEDULER_RECOVERY` is on (the
+default), each ordinary capacity wait is capped at 30 seconds, and one compile at a
+time can then use recovery capacity. Recovery adds at most two weighted slots to the
+regular pool, or one on a single-slot pool. A heavier compile still needs regular
+slots for the rest of its weight. Recovery uses the measured or default compile
+weight and ignores the memory pressure ceiling. Other waiters continue checking
+ordinary capacity and wait for the recovery holder to finish. That
+additional wait can exceed the 30-second cap. It stays within the allowance and
+remains cancellable. A holder
+exiting releases its locks, including after a crash.
+
+With recovery off there is no 30-second cap and no extra slots: the compile keeps
+its place in the queue for the rest of the allowance. With the allowance set to `0`,
+no wait has a limit. The memory pressure ceiling and the foreground pass during
+memory recovery described above are unchanged.
 
 Recovery keeps the request's queue position when it needs regular slots. Its
 extra slots have a separate single-compiler gate and do not follow queue order.
@@ -70,7 +79,10 @@ If neither ordinary nor recovery admission can obtain capacity before the shared
 coordination allowance expires, compilation continues without a permit. The same
 fallback applies when the scheduler directory cannot be used. Set
 `KACHE_SCHEDULER=0` or `[cache] scheduler = false` to turn the
-scheduler off. Test-runner lease waits keep their own limits.
+scheduler off.
+
+Test binaries wait for slots for the same allowance; see the
+[test runner](/docs/getting-started/configuration#test-runner) for the nextest cap.
 
 Two cargo processes that miss the same crate still share one real compile when the first stores an entry the second can restore. Distinct target directories remain required.
 
@@ -82,6 +94,47 @@ CPU count and, on Unix, descriptor headroom by default. It does not set the
 number of compilers allowed to run. Change it in the daemon's startup settings
 and restart the daemon. Compiler permits remain memory-weighted as described
 above.
+
+## Waiting without a limit
+
+To make every compile and test wait for its slots however long that takes, remove the allowance and turn recovery off:
+
+```toml
+[cache]
+scheduler_wait_timeout_secs = 0
+scheduler_recovery = false
+```
+
+Nothing then runs with extra slots or without a permit because it waited.
+
+### Stopped or hung holders
+
+A permit or lease is a file lock held by a live process. The kernel drops the lock when the process exits for any reason, `kill -9` included. A holder that is alive but makes no progress stalls every waiter on the machine until it resumes or exits. Typical holders:
+
+- a job suspended with Ctrl-Z, which keeps its slots until `fg` or a kill (usually one forgotten in another terminal or tmux pane)
+- a compiler or test binary paused in a debugger
+- a deadlocked test run without a timeout
+- a hung compiler, or a hung holder of a same-key flight
+
+A background-priority holder keeps its slots while it runs slowly, so waiters behind it wait longer. Waiting requests also occupy daemon workers. When all workers are busy, the daemon declines new requests and they compile in the calling process, so they still complete.
+
+With the defaults the damage from any stalled holder is bounded: after 30 minutes a waiter runs without a permit.
+
+An orphaned waiter is a hazard of `0` too. When only the top-level `cargo` (or another build driver) is killed with SIGKILL, its queued compiler invocations keep running and keep waiting, since nothing tells them that their parent is gone. With `0` they wait until admitted and then still compile for a build that is gone. Meanwhile one can hold its key's flight lock, so other builds of that key wait behind it.
+
+### Finding holders
+
+The test runner's wait notice names test holders with their pid and running time. On Linux and macOS, `lsof +D <store>/scheduler` lists the processes that have a scheduler file open, where `<store>` is the local store (see the [defaults](/docs/getting-started/configuration)). The subdirectory says what each process holds:
+
+- `permits`: compile slots and the slots test leases hold
+- `flights` and `discovery`: same-key holders
+- `tests`: test lease markers
+
+On macOS the list also includes waiters watching a lock. `ps -o pid,stat,etime,command -p <pid>` shows `T` in the state column for a stopped process. Kache has no holder listing on Windows.
+
+### Mitigations
+
+Resume or kill the holder. Stop a build by interrupting the whole job (Ctrl-C in its terminal, or a signal to its process group) instead of sending SIGKILL to `cargo` alone, so no queued waiter outlives it. Keep test timeouts on in agent and CI runs. A finite allowance such as `3600` is the middle ground.
 
 ## Several test runs at once
 

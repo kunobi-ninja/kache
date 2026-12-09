@@ -80,6 +80,7 @@ mod tests {
         let provenance = ConfigFileProvenance {
             path: dir.path().join("config.toml"),
             fingerprint: "snapshot-a".into(),
+            host_path: None,
         };
         let mut daemon: EffectiveConfig = serde_json::from_value(serde_json::json!({
             "max_size": config.max_size,

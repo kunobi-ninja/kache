@@ -16,7 +16,7 @@ region = "eu-west-1"
 
 The region defaults to `us-east-1`. Kache does not read `AWS_REGION` or `AWS_DEFAULT_REGION`, so set the bucket's region in `region` or `KACHE_S3_REGION`. With a wrong region, `kache doctor` fails the remote check and, when S3 reports it, names the bucket's actual region.
 
-<Tabs items={["AWS S3", "Cloudflare R2", "Ceph or MinIO"]}>
+<Tabs items={["AWS S3", "AWS S3 Express One Zone", "Cloudflare R2", "Ceph or MinIO"]}>
   <Tab value="AWS S3">
     ```toml
     [cache.remote]
@@ -25,6 +25,16 @@ The region defaults to `us-east-1`. Kache does not read `AWS_REGION` or `AWS_DEF
     region = "eu-west-1"
     profile = "build-cache"
     ```
+  </Tab>
+  <Tab value="AWS S3 Express One Zone">
+    ```toml
+    [cache.remote]
+    type = "s3"
+    bucket = "my-build-cache--use1-az4--x-s3"
+    region = "us-east-1"
+    ```
+
+    Omit `endpoint` so Kache resolves the zonal endpoint from the bucket name and switches automatically to S3 Express sessions and `CRC32C` checksums.
   </Tab>
   <Tab value="Cloudflare R2">
     ```toml
@@ -131,6 +141,16 @@ Each v3 entry download is limited to 8 GiB of compressed data and 8 GiB of extra
 Buffered downloads also share a 512 MiB memory budget per Kache process, including space for temporary copying. Larger requests run alone under the existing per-entry limits. Decoders and parsed metadata use memory outside this budget.
 
 Kache never deletes remote objects. Bound the bucket with a lifecycle rule; [Bound a remote](/docs/remote-cache/bounding) lists the prefixes and ages.
+
+### S3 Express One Zone
+
+When `bucket` ends with `--x-s3` and `endpoint` is unset (or points to an AWS S3 host), Kache targets the bucket's zonal endpoint, authenticates through `CreateSession`, and sends `CRC32C` checksums instead of `Content-MD5` (which directory buckets reject).
+
+Standard `s3:GetObject` and `s3:PutObject` policies alone do not authorize directory buckets: grant `s3express:CreateSession` on the directory bucket ARN (`arn:aws:s3express:<region>:<account>:bucket/<bucket>`). To restrict readers, scope the policy with the `s3express:SessionMode` condition (`ReadOnly` for readers, `ReadWrite` for writers). Because directory buckets authorize data-plane access through `CreateSession`, a denied session is reported as an error rather than treated as a cache miss.
+
+Directory buckets do not support non-delimited `ListObjectsV2`, so recursive listing (`kache sync` or `cache.remote_key_listing = true`) issues one listing request per prefix segment instead of a single flat listing. Keep `cache.remote_key_listing = false` (the default) and rely on manifest prefetch or `cache.prefetch_catalog_head = true` with direct `GET`s.
+
+S3 Express One Zone stores objects in a single Availability Zone (suitable for a rebuildable cache, not cross-AZ durability) and primarily benefits same-AZ EC2 or EKS CI runners on high-concurrency or small-object workloads rather than developer laptops over WAN. Co-locate build agents in the same Availability Zone as the bucket's Zone ID (for example `use1-az4`) and attach an `s3express` Gateway VPC endpoint to the subnet route table for lowest latency and to avoid NAT gateway data charges.
 
 ## Read published prefetch packs with GET access
 

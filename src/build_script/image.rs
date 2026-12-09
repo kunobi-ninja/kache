@@ -86,6 +86,10 @@ fn portable_path(path: &str) -> bool {
         })
 }
 
+fn portable_declared_path(path: &str) -> bool {
+    portable_path(path.strip_suffix('/').unwrap_or(path))
+}
+
 fn valid_prediction(p: &Prediction) -> bool {
     p.version == PREDICTION_SCHEMA
         && p.embedded_roots.as_deref() == Some(&[])
@@ -97,7 +101,7 @@ fn valid_prediction(p: &Prediction) -> bool {
             path == "${KACHE_MANIFEST_DIR}"
                 || path
                     .strip_prefix("${KACHE_MANIFEST_DIR}/")
-                    .is_some_and(portable_path)
+                    .is_some_and(portable_declared_path)
         })
         && p.env.iter().all(|name| {
             !name.is_empty()
@@ -142,7 +146,7 @@ fn matches_declarations(p: &Prediction, m: &Manifest) -> bool {
     for path in declared.paths {
         if path == "${KACHE_MANIFEST_DIR}" || path.starts_with("${KACHE_MANIFEST_DIR}/") {
             inputs.insert(path);
-        } else if portable_path(&path) {
+        } else if portable_declared_path(&path) {
             inputs.insert(format!("${{KACHE_MANIFEST_DIR}}/{path}"));
         } else {
             return false;
@@ -496,19 +500,21 @@ mod tests {
 
     #[test]
     fn declaration_validation_accepts_package_roots_and_relative_paths() {
-        for spelling in ["${KACHE_MANIFEST_DIR}", "${KACHE_MANIFEST_DIR}/src", "src"] {
-            let input = if spelling == "src" {
-                "${KACHE_MANIFEST_DIR}/src"
+        for spelling in [
+            "${KACHE_MANIFEST_DIR}",
+            "${KACHE_MANIFEST_DIR}/src",
+            "${KACHE_MANIFEST_DIR}/builder/",
+            "src",
+            "builder/",
+            "aws-lc/crypto/",
+        ] {
+            let input = if spelling.starts_with("${KACHE_MANIFEST_DIR}") {
+                spelling.to_string()
             } else {
-                spelling
+                format!("${{KACHE_MANIFEST_DIR}}/{spelling}")
             };
-            let prediction = recorded_prediction(
-                vec![input.into()],
-                vec!["FLAG".into()],
-                false,
-                vec![],
-                false,
-            );
+            let prediction =
+                recorded_prediction(vec![input], vec!["FLAG".into()], false, vec![], false);
             let mut manifest: Manifest = serde_json::from_value(serde_json::json!({
                 "version":1, "directories":[], "empty_files":[], "stderr":"",
                 "stdout":format!("cargo:rerun-if-changed={spelling}\ncargo:rerun-if-env-changed=FLAG\n")
@@ -518,6 +524,21 @@ mod tests {
                 .stdout
                 .push_str("cargo:rerun-if-env-changed=EXTRA\n");
             assert!(!matches_declarations(&prediction, &manifest));
+        }
+        for bad in ["../outside", "builder//", "/", "/abs/path"] {
+            let prediction = recorded_prediction(
+                vec![format!("${{KACHE_MANIFEST_DIR}}/{bad}")],
+                vec![],
+                false,
+                vec![],
+                false,
+            );
+            let manifest: Manifest = serde_json::from_value(serde_json::json!({
+                "version":1, "directories":[], "empty_files":[], "stderr":"",
+                "stdout":format!("cargo:rerun-if-changed={bad}\n")
+            }))
+            .unwrap();
+            assert!(!matches_declarations(&prediction, &manifest), "{bad}");
         }
     }
 
@@ -548,6 +569,8 @@ mod tests {
             vec![
                 "${KACHE_MANIFEST_DIR}".into(),
                 "${KACHE_MANIFEST_DIR}/src".into(),
+                "${KACHE_MANIFEST_DIR}/builder/".into(),
+                "${KACHE_MANIFEST_DIR}/aws-lc/crypto/".into(),
             ],
             vec!["MY_FLAG-2".into()],
             false,
@@ -586,6 +609,18 @@ mod tests {
             },
             Prediction {
                 inputs: vec!["${KACHE_MANIFEST_DIR}/../src".into()],
+                ..base.clone()
+            },
+            Prediction {
+                inputs: vec!["${KACHE_MANIFEST_DIR}/".into()],
+                ..base.clone()
+            },
+            Prediction {
+                inputs: vec!["${KACHE_MANIFEST_DIR}/builder//".into()],
+                ..base.clone()
+            },
+            Prediction {
+                inputs: vec!["${KACHE_MANIFEST_DIR}/../builder/".into()],
                 ..base.clone()
             },
             Prediction {
@@ -691,7 +726,8 @@ mod tests {
     fn image_output_paths_have_one_portable_spelling() {
         for path in [
             "../other", "x/../y", "/tmp/a", "x\\y", "x:y", "a\nlog", "a./b", "a /b", "prn.txt",
-            "A/COM3.o", "CON .txt", "lpt9", "CONIN$", "x~1", "name*", "x//y", "x/./y", "é",
+            "A/COM3.o", "CON .txt", "lpt9", "CONIN$", "x~1", "name*", "x//y", "x/./y", "builder/",
+            "é",
         ] {
             assert!(!portable_path(path), "{path:?}");
         }

@@ -27,10 +27,16 @@
 //! selects an explicit `-o` output even without an `.exe` suffix; an unknown
 //! or ambiguous output cannot be cached. Other executable formats
 //! keep their existing handling, including ELF binaries named with `.exe`.
+//!
+//! [`link_stamps`] locates what every MSVC link writes into an image
+//! whatever the code (the COFF and debug directory time stamps, the
+//! `CheckSum`, and the PDB GUID and age), for [`crate::extern_digest`] to
+//! key a `.dll` that a crate depends on.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::Path;
 
 /// `IMAGE_DEBUG_TYPE_CODEVIEW`.
@@ -297,9 +303,31 @@ impl PdbIdentity {
 /// A file starting with MZ must have valid PE/debug headers; malformed or
 /// ambiguous CodeView records make the unit uncacheable.
 pub(crate) fn read_codeview(path: &Path) -> Result<ExecutableDebug> {
-    let mut file = Reader::open(path)?;
+    Ok(match debug_layout(&mut Reader::open(path)?)? {
+        None => ExecutableDebug::OtherFormat,
+        Some(layout) => layout
+            .codeview
+            .map_or(ExecutableDebug::NoCodeView, |(_, record)| {
+                ExecutableDebug::CodeView(record)
+            }),
+    })
+}
+
+/// Where a PE image keeps the fields [`link_stamps`] zeroes.
+struct DebugLayout {
+    /// File offset of the PE signature.
+    pe: u64,
+    /// File offset of each debug directory entry.
+    entries: Vec<u64>,
+    /// File offset of the one CodeView record, and the record.
+    codeview: Option<(u64, CodeViewRecord)>,
+}
+
+/// Walk the PE headers to the debug directory and its CodeView record.
+/// `None` when `file` does not start with MZ.
+fn debug_layout<R: Read + Seek>(file: &mut Reader<R>) -> Result<Option<DebugLayout>> {
     if file.read_at(0, 2)?.as_slice() != b"MZ" {
-        return Ok(ExecutableDebug::OtherFormat);
+        return Ok(None);
     }
     let dos = file.read_at(0, 64)?;
     let pe = u64::from(u32_at(&dos, 0x3c));
@@ -318,8 +346,13 @@ pub(crate) fn read_codeview(path: &Path) -> Result<ExecutableDebug> {
         optional.len() >= count_at + 4,
         "PE optional header is truncated"
     );
+    let mut layout = DebugLayout {
+        pe,
+        entries: Vec::new(),
+        codeview: None,
+    };
     if u32_at(&optional, count_at) <= DEBUG_DATA_DIRECTORY {
-        return Ok(ExecutableDebug::NoCodeView);
+        return Ok(Some(layout));
     }
     let entry = dirs_at + 8 * DEBUG_DATA_DIRECTORY as usize;
     ensure!(
@@ -328,7 +361,7 @@ pub(crate) fn read_codeview(path: &Path) -> Result<ExecutableDebug> {
     );
     let (debug_rva, debug_size) = (u32_at(&optional, entry), u32_at(&optional, entry + 4));
     if debug_rva == 0 && debug_size == 0 {
-        return Ok(ExecutableDebug::NoCodeView);
+        return Ok(Some(layout));
     }
     ensure!(
         debug_rva != 0 && debug_size != 0,
@@ -346,16 +379,17 @@ pub(crate) fn read_codeview(path: &Path) -> Result<ExecutableDebug> {
     let headers = u32_at(&optional, 60);
     let debug_offset = file_offset_for_rva(debug_rva, debug_size, headers, &table)?;
     file.check_range(debug_offset, u64::from(debug_size))?;
-    let mut found = None;
     for index in 0..debug_size / DEBUG_ENTRY_SIZE as u32 {
-        let entry = file.read_at(
-            debug_offset + u64::from(index) * DEBUG_ENTRY_SIZE as u64,
-            DEBUG_ENTRY_SIZE,
-        )?;
+        let entry_at = debug_offset + u64::from(index) * DEBUG_ENTRY_SIZE as u64;
+        let entry = file.read_at(entry_at, DEBUG_ENTRY_SIZE)?;
+        layout.entries.push(entry_at);
         if u32_at(&entry, 12) != DEBUG_TYPE_CODEVIEW {
             continue;
         }
-        ensure!(found.is_none(), "PE has multiple CodeView records");
+        ensure!(
+            layout.codeview.is_none(),
+            "PE has multiple CodeView records"
+        );
         let size = u32_at(&entry, 16);
         ensure!(
             (25..=MAX_CODEVIEW_BYTES).contains(&size),
@@ -380,13 +414,38 @@ pub(crate) fn read_codeview(path: &Path) -> Result<ExecutableDebug> {
         let pdb_path = std::str::from_utf8(&name[..end])
             .context("CodeView .pdb path is not UTF-8")?
             .to_string();
-        found = Some(CodeViewRecord {
+        let record = CodeViewRecord {
             guid,
             age: u32_at(&record, 20),
             pdb_path,
-        });
+        };
+        layout.codeview = Some((record_offset, record));
     }
-    Ok(found.map_or(ExecutableDebug::NoCodeView, ExecutableDebug::CodeView))
+    Ok(Some(layout))
+}
+
+/// The bytes of a PE image that a link rewrites each time it runs, whatever
+/// the code: the COFF header's `TimeDateStamp`, the optional header's
+/// `CheckSum` (it covers the stamp), each debug directory entry's
+/// `TimeDateStamp`, and the GUID and age of a CodeView `RSDS` record.
+/// Without `/Brepro`, link.exe takes the time, and draws a new GUID for a
+/// new `.pdb` or, when the last link's `.pdb` is still there, keeps its GUID
+/// and adds one to its age. Nothing a program or rustc reads from a loaded
+/// library depends on them. The record's `.pdb` name stays keyed. `None`
+/// when `image` is not a PE file; an error unless its headers pass every
+/// check [`read_codeview`] makes.
+pub(crate) fn link_stamps(image: &[u8]) -> Result<Option<Vec<Range<usize>>>> {
+    let Some(layout) = debug_layout(&mut Reader::from_bytes(image))? else {
+        return Ok(None);
+    };
+    let span = |at: u64, len: u64| at as usize..(at + len) as usize;
+    // CheckSum sits at the same offset in PE32 and PE32+ headers.
+    let mut stamps = vec![span(layout.pe + 8, 4), span(layout.pe + 24 + 64, 4)];
+    stamps.extend(layout.entries.iter().map(|&entry| span(entry + 4, 4)));
+    if let Some((record, _)) = layout.codeview {
+        stamps.push(span(record + 4, 20));
+    }
+    Ok(Some(stamps))
 }
 
 /// Map a complete debug-data extent through exactly one declared file-backed
@@ -620,10 +679,11 @@ fn check_pdb_info_features(info: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// A bounded file reader shared by the PE and MSF headers. Bounds are checked
-/// before allocation, including when an offset points into an absent block.
-struct Reader {
-    file: File,
+/// A bounded reader shared by the PE and MSF headers, over a file or an image
+/// in memory. Bounds are checked before allocation, including when an offset
+/// points into an absent block.
+struct Reader<R = File> {
+    file: R,
     len: u64,
 }
 
@@ -633,7 +693,18 @@ impl Reader {
         let len = file.metadata()?.len();
         Ok(Self { file, len })
     }
+}
 
+impl<'a> Reader<Cursor<&'a [u8]>> {
+    fn from_bytes(image: &'a [u8]) -> Self {
+        Self {
+            file: Cursor::new(image),
+            len: image.len() as u64,
+        }
+    }
+}
+
+impl<R: Read + Seek> Reader<R> {
     fn check_range(&self, offset: u64, len: u64) -> Result<()> {
         ensure!(
             offset <= self.len && len <= self.len - offset,
@@ -663,6 +734,6 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
 }
 
 #[cfg(test)]
-pub(crate) use tests::fixture_pair;
+pub(crate) use tests::{fixture_dll, fixture_pair};
 #[cfg(test)]
 mod tests;

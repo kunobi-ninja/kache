@@ -1,4 +1,5 @@
 use super::*;
+use crate::extern_digest::unstamped_digest;
 use std::path::PathBuf;
 
 const GUID: [u8; 16] = [
@@ -485,6 +486,153 @@ fn a_real_executable_pairs_with_its_pdb() {
 /// Shared only with wrapper restore tests; no native executable is run here.
 pub(crate) fn fixture_pair() -> (Vec<u8>, Vec<u8>) {
     (pe(0x20b, rsds("app.pdb")), pdb(GUID, 1, Some(1)))
+}
+
+/// A proc-macro `.dll` as one MSVC link writes it: `link` stands for the
+/// time, GUID and age that link wrote, `code` for a byte of the code it
+/// linked.
+/// Shared with the cache-key tests.
+pub(crate) fn fixture_dll(link: u8, code: u8) -> Vec<u8> {
+    let mut bytes = pe(
+        0x20b,
+        Debug::Rsds {
+            guid: [link; 16],
+            age: u32::from(link),
+            path: "pm.pdb",
+        },
+    );
+    for stamp in [0x88, 0xd8, 0x404, 0x420] {
+        put_u32(&mut bytes, stamp, u32::from_le_bytes([link; 4]));
+    }
+    bytes[0x500] = code;
+    bytes
+}
+
+#[test]
+fn link_stamps_are_the_fields_a_link_rewrites() {
+    // COFF TimeDateStamp, CheckSum, the POGO and CodeView entries' stamps,
+    // then the RSDS GUID and age; the name after them is not one.
+    let all = vec![
+        0x88..0x8c,
+        0xd8..0xdc,
+        0x404..0x408,
+        0x420..0x424,
+        0x444..0x458,
+    ];
+    for magic in [0x20b, 0x10b] {
+        let bytes = pe(magic, rsds("pm.pdb"));
+        assert_eq!(
+            link_stamps(&bytes).unwrap(),
+            Some(all.clone()),
+            "{magic:#x}"
+        );
+    }
+    let headers_only = Some(vec![0x88..0x8c, 0xd8..0xdc]);
+    assert_eq!(link_stamps(&pe(0x20b, Debug::None)).unwrap(), headers_only);
+    // Six data directories end before the debug directory's.
+    let mut bytes = pe(0x20b, rsds("pm.pdb"));
+    put_u32(&mut bytes, 0x98 + 108, 6);
+    assert_eq!(link_stamps(&bytes).unwrap(), headers_only);
+    put_u32(&mut bytes, 0x98 + 108, 7);
+    assert_eq!(link_stamps(&bytes).unwrap(), Some(all.clone()));
+    // No debug directory at all.
+    put_u32(&mut bytes, 0x138, 0);
+    put_u32(&mut bytes, 0x13c, 0);
+    assert_eq!(link_stamps(&bytes).unwrap(), headers_only);
+    assert_eq!(link_stamps(b"\x7fELF").unwrap(), None);
+}
+
+#[test]
+fn link_stamps_refuse_headers_that_do_not_hold_together() {
+    type Case = (&'static str, fn(&mut Vec<u8>));
+    // The CodeView entry sits at 0x41c and its RSDS record at 0x440.
+    let cases: [Case; 15] = [
+        ("PE header beyond the image", |bytes| {
+            put_u32(bytes, 0x3c, 0x5fc);
+        }),
+        ("no PE signature", |bytes| bytes[0x80] = b'X'),
+        ("unknown magic", |bytes| put_u16(bytes, 0x98, 0x107)),
+        ("optional header too short", |bytes| {
+            put_u16(bytes, 0x80 + 20, 100)
+        }),
+        ("data directories too short", |bytes| {
+            put_u16(bytes, 0x80 + 20, 112 + 8 * 6 + 4);
+        }),
+        ("partial debug entry", |bytes| put_u32(bytes, 0x13c, 27)),
+        ("CodeView record beyond the image", |bytes| {
+            put_u32(bytes, 0x400 + 28 + 24, 0x5f0);
+        }),
+        ("debug directory size without an RVA", |bytes| {
+            put_u32(bytes, 0x138, 0)
+        }),
+        ("debug directory RVA without a size", |bytes| {
+            put_u32(bytes, 0x13c, 0)
+        }),
+        ("CodeView record shorter than RSDS", |bytes| {
+            put_u32(bytes, 0x41c + 16, 24)
+        }),
+        ("CodeView record over the limit", |bytes| {
+            put_u32(bytes, 0x41c + 16, 4097)
+        }),
+        ("raw pointer on another RSDS than the RVA", |bytes| {
+            bytes.copy_within(0x440..0x460, 0x480);
+            put_u32(bytes, 0x41c + 24, 0x480);
+        }),
+        ("two CodeView records", |bytes| {
+            bytes.copy_within(0x41c..0x438, 0x400)
+        }),
+        ("an NB10 record", |bytes| {
+            bytes[0x440..0x444].copy_from_slice(b"NB10")
+        }),
+        ("a .pdb name without its NUL", |bytes| bytes[0x45e] = b'x'),
+    ];
+    for (case, break_it) in cases {
+        let mut bytes = pe(0x20b, rsds("pm.pdb"));
+        break_it(&mut bytes);
+        assert!(link_stamps(&bytes).is_err(), "{case}");
+        assert_eq!(unstamped_digest(&mut bytes), None, "{case}");
+    }
+    let mut bytes = pe(0x20b, rsds("pm.pdb"));
+    bytes.truncate(0x3f);
+    assert!(link_stamps(&bytes).is_err(), "a DOS header cut short");
+    // The most entries a debug directory may hold, then one more.
+    let mut bytes = pe(0x20b, Debug::None);
+    bytes.resize(0x400 + 4097 * 28, 0);
+    put_u32(&mut bytes, 0x138, 0x1000);
+    put_u32(&mut bytes, 0x188 + 8, 4097 * 28);
+    put_u32(&mut bytes, 0x188 + 16, 4097 * 28);
+    put_u32(&mut bytes, 0x13c, 4096 * 28);
+    let stamps = link_stamps(&bytes).unwrap().unwrap();
+    assert_eq!(stamps.len(), 2 + 4096);
+    assert_eq!(
+        stamps[2 + 4095],
+        0x400 + 4095 * 28 + 4..0x400 + 4095 * 28 + 8
+    );
+    put_u32(&mut bytes, 0x13c, 4097 * 28);
+    assert!(link_stamps(&bytes).is_err(), "too many debug entries");
+}
+
+#[test]
+fn unstamped_digest_ignores_a_relink_but_not_the_code() {
+    let digest = |mut bytes: Vec<u8>| unstamped_digest(&mut bytes).unwrap();
+    assert_ne!(fixture_dll(1, 0), fixture_dll(2, 0));
+    assert_eq!(digest(fixture_dll(1, 0)), digest(fixture_dll(2, 0)));
+    assert_ne!(digest(fixture_dll(1, 0)), digest(fixture_dll(1, 1)));
+    // The bytes right after each stamp are still keyed.
+    for kept in [0x8c, 0xdc, 0x408, 0x424, 0x458] {
+        let mut bytes = fixture_dll(1, 0);
+        bytes[kept] ^= 1;
+        assert_ne!(digest(fixture_dll(1, 0)), digest(bytes), "{kept:#x}");
+    }
+    // The zeroed image is not keyed as the same bytes would be raw.
+    let mut zeroed = fixture_dll(0, 0);
+    assert_ne!(
+        unstamped_digest(&mut zeroed.clone()).unwrap(),
+        blake3::hash(&zeroed).to_hex().to_string()
+    );
+    assert_eq!(unstamped_digest(&mut zeroed[..2].to_vec()), None);
+    zeroed[0] = b'N';
+    assert_eq!(unstamped_digest(&mut zeroed), None, "not a PE image");
 }
 
 fn inspect(bytes: Vec<u8>) -> Result<ExecutableDebug> {

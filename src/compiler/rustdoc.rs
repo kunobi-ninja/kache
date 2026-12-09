@@ -282,7 +282,7 @@ pub(crate) fn cache_key_with(
         hasher.update(name.as_bytes());
         hasher.update(b"\0");
         if let Some(path) = path {
-            hash_file_bytes(&mut hasher, path)?;
+            hash_extern_file(&mut hasher, path)?;
         }
     }
     for path in &parsed.html_files {
@@ -316,6 +316,30 @@ fn hash_file_bytes(hasher: &mut blake3::Hasher, path: &Path) -> Result<()> {
     let bytes = std::fs::read(path)
         .with_context(|| format!("reading {} for the rustdoc cache key", path.display()))?;
     hasher.update(&bytes);
+    hasher.update(b"\0");
+    Ok(())
+}
+
+/// An extern's bytes, or for a `.dll` or `.dylib` (a proc macro) its
+/// [`crate::extern_digest::unstamped_digest`], so relinking the macro keeps
+/// the key of every crate documented with it. A library's two forms carry
+/// different tags, so no file's raw bytes can stand for a digest.
+fn hash_extern_file(hasher: &mut blake3::Hasher, path: &Path) -> Result<()> {
+    if !crate::extern_digest::may_have_link_stamps(path) {
+        return hash_file_bytes(hasher, path);
+    }
+    let mut bytes = std::fs::read(path)
+        .with_context(|| format!("reading {} for the rustdoc cache key", path.display()))?;
+    match crate::extern_digest::unstamped_digest(&mut bytes) {
+        Some(digest) => {
+            hasher.update(b"unstamped\0");
+            hasher.update(digest.as_bytes());
+        }
+        None => {
+            hasher.update(b"raw\0");
+            hasher.update(&bytes);
+        }
+    }
     hasher.update(b"\0");
     Ok(())
 }
@@ -3389,6 +3413,45 @@ mod tests {
             refusal(&parse(&["rustdoc", "--version"])),
             Some(RefuseReason::NotPrimary)
         ));
+    }
+
+    /// A proc macro relinked from the same code keeps the documented
+    /// crate's key; a change to its code does not.
+    #[test]
+    fn relinked_proc_macro_keeps_the_rustdoc_key() {
+        use crate::extern_digest::{fixture_dylib, unstamped_digest};
+        use crate::pe_pdb::fixture_dll;
+        for (name, fixture) in [
+            (
+                "pm-0123456789abcdef.dll",
+                fixture_dll as fn(u8, u8) -> Vec<u8>,
+            ),
+            ("libpm-0123456789abcdef.dylib", fixture_dylib),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("lib.rs");
+            std::fs::write(&source, b"pub fn demo() {}\n").unwrap();
+            let library = dir.path().join(name);
+            let mut parsed = parse_args(&crate_argv("/out", "/parts", &source.to_string_lossy()));
+            parsed.externs.push(("pm".into(), Some(library.clone())));
+            let key_with = |bytes: Vec<u8>| {
+                std::fs::write(&library, bytes).unwrap();
+                cache_key_with(&parsed, "rustdoc 1.98.0", None).unwrap()
+            };
+            let first_link = key_with(fixture(1, 0));
+            assert_eq!(first_link, key_with(fixture(2, 0)), "{name} relinked");
+            assert_ne!(first_link, key_with(fixture(1, 1)), "{name} code changed");
+            // Bytes that do not parse are keyed as they are.
+            let text = key_with(b"not an image".to_vec());
+            assert_ne!(text, key_with(b"not an image!".to_vec()), "{name}");
+            // Nor do they collide with an image's digest.
+            let digest = unstamped_digest(&mut fixture(1, 0)).unwrap();
+            assert_ne!(
+                first_link,
+                key_with(digest.into_bytes()),
+                "{name} tagged apart"
+            );
+        }
     }
 
     #[test]

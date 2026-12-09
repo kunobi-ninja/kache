@@ -386,6 +386,9 @@ fn run_scheduled(
         want,
         wait_budget(env),
     );
+    if let Err(error) = crate::invocation::process::check() {
+        return run_failed(&args[0], &error);
+    }
     let mut command = test_command(args, marker);
     if let Some(lease) = &lease {
         command.envs(lease_env(want, lease.marker_path(), lease.held()));

@@ -13,7 +13,7 @@ fn fields_of(updates: &[(&'static str, &[u8])]) -> BTreeMap<String, Vec<String>>
     for (field, bytes) in updates {
         scan.scan(field, bytes);
     }
-    scan.into_fields()
+    scan.into_taints().tainted
 }
 
 fn named(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
@@ -104,7 +104,7 @@ fn a_windows_root_matches_after_a_verbatim_prefix() {
     scan.scan("link", br"//?/C:\w\app");
     scan.scan("sources", br"D:\C:\w\app");
     assert_eq!(
-        scan.into_fields(),
+        scan.into_taints().tainted,
         named(&[("args", &["cwd"]), ("link", &["cwd"])])
     );
 }
@@ -119,7 +119,7 @@ fn a_root_that_ends_in_a_separator_matches_the_paths_below_it() {
     scan.scan("link", br"-LD:\src\lib");
     scan.scan("crate", b"/v/w/app");
     assert_eq!(
-        scan.into_fields(),
+        scan.into_taints().tainted,
         named(&[("args", &["base_dir"]), ("link", &["cwd"])])
     );
 }
@@ -153,14 +153,14 @@ fn identical_spellings_keep_the_first_name_and_empty_ones_are_dropped() {
     ]);
     scan.scan("args", b"/w/app");
     scan.scan("crate", b"");
-    assert_eq!(scan.into_fields(), named(&[("args", &["cwd"])]));
+    assert_eq!(scan.into_taints().tainted, named(&[("args", &["cwd"])]));
 }
 
 #[test]
 fn no_roots_find_nothing() {
     let mut scan = TaintScan::new(Vec::new());
     scan.scan("args", b"/w/app");
-    assert!(scan.into_fields().is_empty());
+    assert!(scan.into_taints().tainted.is_empty());
 }
 
 #[test]
@@ -170,5 +170,23 @@ fn an_update_shorter_than_every_root_is_skipped() {
     scan.scan("args", b"/w/ap");
     assert!(scan.found.is_empty());
     scan.scan("args", b"/w/app");
-    assert_eq!(scan.into_fields(), named(&[("args", &["cwd"])]));
+    assert_eq!(scan.into_taints().tainted, named(&[("args", &["cwd"])]));
+}
+
+#[test]
+fn a_value_kept_on_purpose_is_named_by_its_variable_and_a_skipped_one_not_at_all() {
+    let mut scan = TaintScan::new(roots());
+    scan.scan_as(ScanAs::Kept("CARGO_MANIFEST_DIR".to_string()));
+    scan.scan("env_deps", b"/w/app/crates/x");
+    scan.scan_as(ScanAs::Skipped);
+    scan.scan("env_deps", b"/w/app/target/debug/build/gen-1/out");
+    scan.scan_as(ScanAs::Tainted);
+    scan.scan("env_deps", b"/w/app/target/y");
+    assert_eq!(
+        scan.into_taints(),
+        PathTaints {
+            tainted: named(&[("env_deps", &["target_dir"])]),
+            kept: named(&[("CARGO_MANIFEST_DIR", &["workspace"])]),
+        }
+    );
 }

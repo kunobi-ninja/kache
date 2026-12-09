@@ -9618,10 +9618,16 @@ fn an_event_carries_its_invocations_key_record() {
     };
     let key = crate::cache_key::KeyOutputs {
         fields: Some(map("args", "aaaa")),
-        path_taints: std::collections::BTreeMap::from([(
-            "args".to_string(),
-            vec!["cwd".to_string()],
-        )]),
+        path_taints: crate::path_taint::PathTaints {
+            tainted: std::collections::BTreeMap::from([(
+                "args".to_string(),
+                vec!["cwd".to_string()],
+            )]),
+            kept: std::collections::BTreeMap::from([(
+                "CARGO_MANIFEST_DIR".to_string(),
+                vec!["workspace".to_string()],
+            )]),
+        },
         env_deps: Some(map("MODE", "eeee")),
         externs: Some(map("dep", "dddd")),
         extern_units: Some(map("dep", "uuuu")),
@@ -9648,11 +9654,14 @@ fn an_event_carries_its_invocations_key_record() {
     assert_eq!(events[2].key_env_deps, Some(map("MODE", "eeee")));
     assert_eq!(events[3].key_env_deps, None);
     // Checkout paths are recorded with the digests, `explain_miss` or not.
-    let tainted = key.path_taints.clone();
+    let crate::path_taint::PathTaints { tainted, kept } = key.path_taints.clone();
     assert_eq!(events[0].path_tainted_fields, tainted);
     assert!(events[1].path_tainted_fields.is_empty());
     assert_eq!(events[2].path_tainted_fields, tainted);
     assert_eq!(events[3].path_tainted_fields, tainted);
+    assert_eq!(events[0].path_kept_env_deps, kept);
+    assert!(events[1].path_kept_env_deps.is_empty());
+    assert_eq!(events[3].path_kept_env_deps, kept);
     assert_eq!(events[0].key_fields, map("args", "aaaa"));
     assert!(events[0].key_externs_recorded);
     assert_eq!(events[0].key_externs, map("dep", "dddd"));

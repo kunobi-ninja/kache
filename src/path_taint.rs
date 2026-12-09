@@ -9,6 +9,13 @@
 //! in the bytes each key field hashes, and the event names the fields that
 //! hold one (`path_tainted_fields`).
 //!
+//! Some values keep a checkout path in the key on purpose: an environment
+//! variable rustc tracks whose value kache keeps literal because the crate
+//! builds it into its output, such as `env!("CARGO_MANIFEST_DIR")` (#167).
+//! The key then differs per checkout by design. The scan reports those apart,
+//! per variable ([`PathTaints::kept`]), so a consumer can tell them from a
+//! path that got past the mapping ([`PathTaints::tainted`]).
+//!
 //! A root is matched as a whole path within one hasher update: the bytes
 //! before it must not continue a name or another path, and the byte after it
 //! must end the root or start a component below it. The start of an update
@@ -23,6 +30,27 @@ struct Spelling {
     root: &'static str,
 }
 
+/// How [`TaintScan::scan`] records the roots it finds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScanAs {
+    /// Under the key field: a path that got past the mapping.
+    Tainted,
+    /// Under this environment variable: a path the key keeps on purpose.
+    Kept(String),
+    /// Not at all: a value that is the same in every checkout.
+    Skipped,
+}
+
+/// The checkout roots a key holds after normalization.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PathTaints {
+    /// Each key field holding a root that got past the mapping, with its roots.
+    pub tainted: BTreeMap<String, Vec<String>>,
+    /// Each environment variable whose value the key keeps literal on
+    /// purpose, with the roots it holds.
+    pub kept: BTreeMap<String, Vec<String>>,
+}
+
 /// Finds this invocation's checkout roots in the bytes a key hashes.
 pub(crate) struct TaintScan {
     /// Longest first, so a path is credited to the most specific root that
@@ -31,6 +59,8 @@ pub(crate) struct TaintScan {
     /// No update shorter than the shortest spelling can hold a root.
     shortest: usize,
     found: BTreeMap<&'static str, BTreeSet<&'static str>>,
+    kept: BTreeMap<String, BTreeSet<&'static str>>,
+    scan_as: ScanAs,
 }
 
 impl TaintScan {
@@ -56,12 +86,20 @@ impl TaintScan {
                 .collect(),
             shortest,
             found: BTreeMap::new(),
+            kept: BTreeMap::new(),
+            scan_as: ScanAs::Tainted,
         }
+    }
+
+    /// Record what the following updates hold as `scan_as` says, until the
+    /// next call.
+    pub(crate) fn scan_as(&mut self, scan_as: ScanAs) {
+        self.scan_as = scan_as;
     }
 
     /// Look for a root in `bytes`, which the key hashes into `field`.
     pub(crate) fn scan(&mut self, field: &'static str, bytes: &[u8]) {
-        if bytes.len() >= self.shortest {
+        if bytes.len() >= self.shortest && self.scan_as != ScanAs::Skipped {
             // Start offsets already credited to a longer root. A root inside
             // another shares its start, so the outer one is not named too.
             let mut credited: Vec<usize> = Vec::new();
@@ -75,23 +113,35 @@ impl TaintScan {
                         continue;
                     }
                     credited.push(start);
-                    self.found.entry(field).or_default().insert(spelling.root);
+                    let roots = match &self.scan_as {
+                        ScanAs::Kept(var) => self.kept.entry(var.clone()).or_default(),
+                        _ => self.found.entry(field).or_default(),
+                    };
+                    roots.insert(spelling.root);
                 }
             }
         }
     }
 
-    /// Each field that held a root, with the roots it held.
-    pub(crate) fn into_fields(self) -> BTreeMap<String, Vec<String>> {
-        self.found
-            .into_iter()
-            .map(|(field, roots)| {
-                (
-                    field.to_string(),
-                    roots.into_iter().map(str::to_string).collect(),
-                )
-            })
-            .collect()
+    /// Each field and each kept variable that held a root, with its roots.
+    pub(crate) fn into_taints(self) -> PathTaints {
+        fn named<K: ToString>(
+            found: BTreeMap<K, BTreeSet<&'static str>>,
+        ) -> BTreeMap<String, Vec<String>> {
+            found
+                .into_iter()
+                .map(|(name, roots)| {
+                    (
+                        name.to_string(),
+                        roots.into_iter().map(str::to_string).collect(),
+                    )
+                })
+                .collect()
+        }
+        PathTaints {
+            tainted: named(self.found),
+            kept: named(self.kept),
+        }
     }
 }
 

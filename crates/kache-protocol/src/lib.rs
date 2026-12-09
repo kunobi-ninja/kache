@@ -417,10 +417,15 @@ pub struct EventStatsResponse {
     /// Zero from a daemon that predates the field.
     #[serde(default)]
     pub readonly_hits: usize,
-    /// Keyed compiles whose key still holds a checkout path. Zero from a
-    /// daemon that predates the field.
+    /// Keyed compiles whose key still holds a checkout path that got past
+    /// path mapping. Zero from a daemon that predates the field.
     #[serde(default)]
     pub path_tainted: usize,
+    /// Keyed compiles whose key keeps a checkout path on purpose, in an
+    /// env-dep value the crate builds into its output. Zero from a daemon that
+    /// predates the field.
+    #[serde(default)]
+    pub path_kept: usize,
     #[serde(default)]
     pub prefetch_hits: usize,
     pub remote_hits: usize,

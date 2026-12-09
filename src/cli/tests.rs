@@ -2084,6 +2084,7 @@ fn zero_event_stats() -> daemon::EventStatsResponse {
         local_hits: 0,
         readonly_hits: 0,
         path_tainted: 0,
+        path_kept: 0,
         prefetch_hits: 0,
         remote_hits: 0,
         dups: 0,
@@ -5180,12 +5181,27 @@ fn stats_count_compiles_keyed_with_a_checkout_path_only_when_there_are_some() {
             "Checkout paths",
         )
     };
+    let kept = |snap: &StatsSnapshot| {
+        stats_row(
+            &render_stats(snap, &config, SinceWindow::DEFAULT),
+            "Kept checkout paths",
+        )
+    };
     assert_eq!(row(&snap), None);
+    assert_eq!(kept(&snap), None);
     snap.event_stats.path_tainted = 1;
     assert_eq!(
         row(&snap).as_deref(),
         Some(
-            "Checkout paths | 1 compile | keyed with a checkout path, so other checkouts miss; `kache explain` names them"
+            "Checkout paths | 1 compile | keyed with a checkout path that got past path mapping, so other checkouts miss; `kache explain` names them"
+        )
+    );
+    assert_eq!(kept(&snap), None);
+    snap.event_stats.path_kept = 2;
+    assert_eq!(
+        kept(&snap).as_deref(),
+        Some(
+            "Kept checkout paths | 2 compiles | keyed with a checkout path the crate builds in, such as env!(\"CARGO_MANIFEST_DIR\"); other checkouts miss by design, and any fix is in the crate"
         )
     );
 }
@@ -6413,6 +6429,7 @@ fn build_event(
         key_externs: Default::default(),
         key_env_deps: None,
         path_tainted_fields: Default::default(),
+        path_kept_env_deps: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
         extern_units: Default::default(),

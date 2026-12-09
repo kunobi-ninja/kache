@@ -250,24 +250,20 @@ pub(crate) fn render(
         }
     }
 
-    let tainted = path_tainted(events, &latest.events);
-    if !tainted.is_empty() {
-        let body: Vec<Vec<String>> = tainted
-            .iter()
-            .map(|unit| vec![unit.crate_name.clone(), tainted_fields_words(&unit.fields)])
-            .collect();
-        lines.push(String::new());
-        lines.push(term::heading("Keys with checkout paths"));
-        lines.extend(term::table(
-            &["CRATE", "KEY FIELDS (ROOTS)"],
-            &[Align::Left, Align::Left],
-            &body,
-        ));
-        lines.push(
-            "  Another checkout computes other keys for these and misses. Kache maps these roots, so each path reached the key without that mapping, for example in a cfg or environment value a build script emits. `kache explain <crate>` names the fields of that crate's miss."
-                .to_string(),
-        );
-    }
+    checkout_path_section(
+        &mut lines,
+        "Keys with checkout paths",
+        "KEY FIELDS (ROOTS)",
+        &path_tainted(events, &latest.events, PathClass::Tainted),
+        "  Another checkout computes other keys for these and misses. Kache maps these roots, so each path reached the key without that mapping, for example in a cfg or environment value a build script emits. `kache explain <crate>` names the fields of that crate's miss.",
+    );
+    checkout_path_section(
+        &mut lines,
+        "Keys that keep a checkout path on purpose",
+        "VARIABLES (ROOTS)",
+        &path_tainted(events, &latest.events, PathClass::Kept),
+        "  The crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\") or by using a path variable's value in its source, so kache keeps the path in the key and each checkout gets its own key by design. Any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config.",
+    );
 
     let (probes, real): (Vec<_>, Vec<_>) = analysis
         .passthroughs
@@ -579,27 +575,94 @@ pub(crate) struct KeepsMissing {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PathTainted {
     pub crate_name: String,
-    /// Each key field that holds one, with the roots it holds
-    /// ([`BuildEvent::path_tainted_fields`]).
+    /// The package, when the event names one.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub package: String,
+    /// The Cargo unit, when the event names one (`[cache] explain_miss`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub unit_id: String,
+    /// In `path_tainted`: each key field holding a path that got past the
+    /// mapping, with its roots ([`BuildEvent::path_tainted_fields`]). In
+    /// `path_kept`: each environment variable whose value the key keeps on
+    /// purpose, with its roots ([`BuildEvent::path_kept_env_deps`]).
     pub fields: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// The compiles in `build` whose key holds a checkout path, once per crate
-/// and set of fields, in log order. Every build script compiles as
-/// `build_script_build`, so build scripts of different packages with the
-/// same fields share a row.
-fn path_tainted(events: &[BuildEvent], build: &[usize]) -> Vec<PathTainted> {
+/// Which checkout paths [`path_tainted`] lists.
+#[derive(Debug, Clone, Copy)]
+enum PathClass {
+    /// Paths that got past the mapping.
+    Tainted,
+    /// Env-dep values kept on purpose.
+    Kept,
+}
+
+/// The compiles in `build` whose key holds a checkout path of `class`, once
+/// per unit and set of fields, in log order. A unit is its crate, package
+/// and Cargo unit as far as the event names them: every build script
+/// compiles as `build_script_build` without a package, so without
+/// `explain_miss` build scripts of different packages with the same fields
+/// share a row.
+fn path_tainted(events: &[BuildEvent], build: &[usize], class: PathClass) -> Vec<PathTainted> {
     let mut tainted: Vec<PathTainted> = Vec::new();
     for event in build.iter().map(|&index| &events[index]) {
         let unit = PathTainted {
             crate_name: event.crate_name.clone(),
-            fields: event.path_tainted_fields.clone(),
+            package: event.package.clone(),
+            unit_id: event.unit_id.clone(),
+            fields: match class {
+                PathClass::Tainted => event.path_tainted_fields.clone(),
+                PathClass::Kept => event.path_kept_env_deps.clone(),
+            },
         };
         if !unit.fields.is_empty() && !tainted.contains(&unit) {
             tainted.push(unit);
         }
     }
     tainted
+}
+
+/// A section listing `units`, when there are any. A unit is named by its
+/// crate, and its package and Cargo unit where another row has that crate.
+fn checkout_path_section(
+    lines: &mut Vec<String>,
+    heading: &str,
+    column: &str,
+    units: &[PathTainted],
+    footer: &str,
+) {
+    if units.is_empty() {
+        return;
+    }
+    let body: Vec<Vec<String>> = units
+        .iter()
+        .map(|unit| {
+            let shared = units
+                .iter()
+                .filter(|other| other.crate_name == unit.crate_name)
+                .count()
+                > 1;
+            let parts: Vec<&str> = [&unit.package, &unit.unit_id]
+                .into_iter()
+                .filter(|part| shared && !part.is_empty())
+                .map(String::as_str)
+                .collect();
+            let name = if parts.is_empty() {
+                unit.crate_name.clone()
+            } else {
+                format!("{} ({})", unit.crate_name, parts.join(", "))
+            };
+            vec![name, tainted_fields_words(&unit.fields)]
+        })
+        .collect();
+    lines.push(String::new());
+    lines.push(term::heading(heading));
+    lines.extend(term::table(
+        &["CRATE", column],
+        &[Align::Left, Align::Left],
+        &body,
+    ));
+    lines.push(footer.to_string());
 }
 
 /// Tainted key fields in words: `args (workspace), env_deps (out_dir)`.
@@ -626,9 +689,12 @@ pub(crate) struct Body {
     pub causes: Vec<CauseBody>,
     pub not_cached: Vec<NotCached>,
     pub keeps_missing: Vec<KeepsMissing>,
-    /// Compiles whose key holds a checkout path. A CI job can fail when this
-    /// is not empty.
+    /// Compiles whose key holds a checkout path that got past the mapping.
+    /// A CI job can fail when this is not empty.
     pub path_tainted: Vec<PathTainted>,
+    /// Compiles whose key keeps a checkout path on purpose, each with the
+    /// environment variables that hold it.
+    pub path_kept: Vec<PathTainted>,
 }
 
 /// The JSON report for the latest build, causes costliest first. Pure.
@@ -686,7 +752,8 @@ pub(crate) fn json_body(
                 seen: chronic.seen,
             })
             .collect(),
-        path_tainted: path_tainted(events, &builds.latest.events),
+        path_tainted: path_tainted(events, &builds.latest.events, PathClass::Tainted),
+        path_kept: path_tainted(events, &builds.latest.events, PathClass::Kept),
     }
 }
 
@@ -1167,10 +1234,78 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("KACHE_BASE_DIR"), "{text}");
+        assert!(!text.contains("on purpose"), "{text}");
+        assert!(body.path_kept.is_empty());
 
         let (lines, body) = report(&events[2..3]);
         assert!(!lines.join("\n").contains("Keys with checkout paths"));
         assert!(body.path_tainted.is_empty());
+    }
+
+    /// An env-dep value kept on purpose is listed apart, by variable, with
+    /// the remedy in the crate. Units that share a crate name are told apart
+    /// by package and Cargo unit where the event names them.
+    #[test]
+    fn keys_that_keep_a_checkout_path_on_purpose_are_listed_apart_by_unit() {
+        let kept = |name: &str, secs, unit: &str| {
+            let mut event = ev(name, EventResult::Miss, "s1", secs, name);
+            event.unit_id = unit.to_string();
+            event.path_kept_env_deps = std::collections::BTreeMap::from([(
+                "CARGO_MANIFEST_DIR".to_string(),
+                vec!["workspace".to_string()],
+            )]);
+            event
+        };
+        let mut tainted = kept("app", 4, "");
+        tainted.path_tainted_fields =
+            std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])]);
+        let events = vec![
+            kept("build_script_build", 1, "aaaa"),
+            kept("build_script_build", 2, "bbbb"),
+            kept("lib", 3, "cccc"),
+            tainted,
+        ];
+        let (lines, body) = report(&events);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("Keys that keep a checkout path on purpose"),
+            "{text}"
+        );
+        for row in [
+            "build_script_build (aaaa)",
+            "build_script_build (bbbb)",
+            "CARGO_MANIFEST_DIR (workspace)",
+        ] {
+            assert!(text.contains(row), "{row}\n{text}");
+        }
+        assert!(!text.contains("lib (cccc)"), "{text}");
+        assert!(
+            text.contains("Any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config."),
+            "{text}"
+        );
+        let units: Vec<(&str, &str)> = body
+            .path_kept
+            .iter()
+            .map(|unit| (unit.crate_name.as_str(), unit.unit_id.as_str()))
+            .collect();
+        assert_eq!(
+            units,
+            [
+                ("build_script_build", "aaaa"),
+                ("build_script_build", "bbbb"),
+                ("lib", "cccc"),
+                ("app", ""),
+            ]
+        );
+        let crates: Vec<&str> = body
+            .path_tainted
+            .iter()
+            .map(|unit| unit.crate_name.as_str())
+            .collect();
+        assert_eq!(crates, ["app"]);
+        let json = serde_json::to_value(&body.path_kept[3]).unwrap();
+        assert!(json.get("unit_id").is_none(), "{json}");
+        assert_eq!(json["fields"]["CARGO_MANIFEST_DIR"][0], "workspace");
     }
 
     #[test]

@@ -10012,7 +10012,7 @@ pub(crate) fn write_event(config: &Config, event: &BuildEvent) {
 #[derive(Clone, Default)]
 pub(crate) struct KeyEventRecord {
     fields: Option<std::collections::BTreeMap<String, String>>,
-    path_taints: std::collections::BTreeMap<String, Vec<String>>,
+    path_taints: crate::path_taint::PathTaints,
     env_deps: Option<std::collections::BTreeMap<String, String>>,
     externs: Option<std::collections::BTreeMap<String, String>>,
     extern_units: Option<std::collections::BTreeMap<String, String>>,
@@ -10104,7 +10104,10 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
     // Recorded whatever `explain_miss` says, like the group digests: it is
     // empty for a portable key, and a CI job reads it to fail on keys that
     // another checkout cannot share.
-    let path_tainted_fields = recorded.path_taints;
+    let crate::path_taint::PathTaints {
+        tainted: path_tainted_fields,
+        kept: path_kept_env_deps,
+    } = recorded.path_taints;
     // Persisted only under `explain_miss` (#609). Unlike `key_diff`,
     // this rides HITS too — the chain walk diffs a miss against the last hit,
     // so a hit with no recorded externs leaves nothing to diff against.
@@ -10226,6 +10229,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         key_fields,
         key_env_deps,
         path_tainted_fields,
+        path_kept_env_deps,
         key_diff,
         key_externs,
         key_externs_recorded,

@@ -77,15 +77,31 @@ pub(super) fn env_hints(names: &[String]) -> Vec<String> {
     }).collect()
 }
 
-/// The checkout paths the miss's own key holds, when it holds any: another
-/// checkout of the same commit computes another key.
+/// The checkout paths that got past path mapping into the miss's own key,
+/// when there are any: another checkout of the same commit computes another
+/// key.
 pub(super) fn path_taint_hint(
     fields: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Option<String> {
     (!fields.is_empty()).then(|| {
         format!(
-            "its key holds a checkout path in {}, so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; `[cache] path_only_env_vars` maps a variable the crate reads only to locate an included file",
+            "its key holds a checkout path in {}, so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; a plain `[cache] path_only_env_vars` entry maps a variable the crate reads only to locate an included file, once kache's source scan agrees",
             crate::explain::tainted_fields_words(fields)
+        )
+    })
+}
+
+/// The env-dep values the miss's own key keeps a checkout path in on
+/// purpose, when there are any. The crate builds the path into its output,
+/// so separate keys per checkout are correct and kache config cannot change
+/// them.
+pub(super) fn path_kept_hint(
+    env_deps: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    (!env_deps.is_empty()).then(|| {
+        format!(
+            "its key keeps a checkout path on purpose in {}: the crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\") or by using a path variable's value in its source, so each checkout gets its own key by design; any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config",
+            crate::explain::tainted_fields_words(env_deps)
         )
     })
 }
@@ -116,9 +132,24 @@ mod tests {
         assert_eq!(
             path_taint_hint(&fields).as_deref(),
             Some(
-                "its key holds a checkout path in args (cwd, workspace), env_deps (out_dir), so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; `[cache] path_only_env_vars` maps a variable the crate reads only to locate an included file"
+                "its key holds a checkout path in args (cwd, workspace), env_deps (out_dir), so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; a plain `[cache] path_only_env_vars` entry maps a variable the crate reads only to locate an included file, once kache's source scan agrees"
             )
         );
+    }
+
+    #[test]
+    fn a_key_that_keeps_a_checkout_path_on_purpose_points_at_the_crate() {
+        assert_eq!(path_kept_hint(&std::collections::BTreeMap::new()), None);
+        let env_deps = std::collections::BTreeMap::from([(
+            "CARGO_MANIFEST_DIR".to_string(),
+            vec!["workspace".to_string()],
+        )]);
+        let hint = path_kept_hint(&env_deps).unwrap();
+        assert_eq!(
+            hint,
+            "its key keeps a checkout path on purpose in CARGO_MANIFEST_DIR (workspace): the crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\") or by using a path variable's value in its source, so each checkout gets its own key by design; any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config"
+        );
+        assert!(!hint.contains("path_only_env_vars"), "{hint}");
     }
 
     #[test]

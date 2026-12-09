@@ -120,7 +120,8 @@ pub struct BuildEvent {
     /// 27 = recorded scheduler decisions and admission outcomes.
     /// 28 = local hits served from the read-only store.
     /// 29 = Cargo launch metadata on attributed compiler events.
-    /// 30 = key fields that still hold a checkout path.
+    /// 30 = key fields that still hold a checkout path, and env deps that keep
+    ///      one on purpose.
     #[serde(default)]
     pub schema: u32,
     /// Build session this event belongs to (kunobi-ninja/kache#583 P0.5).
@@ -360,9 +361,20 @@ pub struct BuildEvent {
     /// roots it holds: `base_dir`, `cwd`, `workspace`, `target_dir`,
     /// `profile_dir` or `out_dir`. Such a key differs in every checkout, so
     /// another checkout of the same commit misses. Recorded on every keyed
-    /// rustc compile; empty when no group holds one.
+    /// rustc compile; empty when no group holds one. An env-dep value kept
+    /// literal on purpose is in [`Self::path_kept_env_deps`] instead.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub path_tainted_fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// The compiler-reported environment variables whose value the key keeps
+    /// literal on purpose although it holds a checkout root, each with the
+    /// roots it holds. Kache keeps `CARGO_MANIFEST_DIR` literal always
+    /// (kunobi-ninja/kache#167), and a path variable whose value the crate's
+    /// source uses outside an include, because the crate can build that path
+    /// into its output. The key then differs per checkout by design; the
+    /// remedy, if one is wanted, is in the crate. Recorded like
+    /// `path_tainted_fields`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub path_kept_env_deps: std::collections::BTreeMap<String, Vec<String>>,
     /// On a miss with `[cache] explain_miss` on: the key groups whose digests
     /// changed vs this crate's last hit in the same build tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -672,6 +684,7 @@ impl BuildEvent {
             key_externs: Default::default(),
             key_env_deps: None,
             path_tainted_fields: Default::default(),
+            path_kept_env_deps: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),

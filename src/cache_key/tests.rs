@@ -25161,9 +25161,101 @@ fn a_checkout_path_left_in_the_key_names_its_field_and_root() {
     };
     assert_eq!(
         path_taints("--cfg", &format!("generated=\"{generated}\"")),
-        std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])])
+        crate::path_taint::PathTaints {
+            tainted: std::collections::BTreeMap::from([(
+                "args".to_string(),
+                vec!["cwd".to_string()]
+            )]),
+            kept: Default::default(),
+        }
     );
-    assert!(path_taints("-L", &format!("native={generated}")).is_empty());
+    assert_eq!(
+        path_taints("-L", &format!("native={generated}")),
+        Default::default()
+    );
     // A coverage build folds its unremapped roots into `remap` on purpose.
-    assert!(path_taints("-C", "instrument-coverage").is_empty());
+    assert_eq!(path_taints("-C", "instrument-coverage"), Default::default());
+}
+
+/// How the checkout-path scan treats each env-dep decision: a value kept
+/// literal because the crate builds it into its output is recorded under its
+/// variable, the aliased `OUT_DIR` is the same in every checkout, and any
+/// other literal path got past the mapping.
+#[test]
+fn env_dep_decisions_choose_how_the_checkout_path_scan_records_the_value() {
+    use crate::path_taint::ScanAs;
+    use EnvDepNormalizationDecision as D;
+    for kept in [D::KeptAbsoluteManifestDir, D::KeptAbsoluteRuntimeUse] {
+        assert_eq!(kept.scan_as("VAR"), ScanAs::Kept("VAR".to_string()));
+    }
+    assert_eq!(D::AliasedOutDir.scan_as("OUT_DIR"), ScanAs::Skipped);
+    for tainted in [
+        D::Unchanged,
+        D::NormalizedPathOnly,
+        D::KeptAbsoluteNotPathOnly,
+        D::KeptAbsoluteNoIncludeProof,
+        D::KeptAbsoluteScanError,
+        D::ForcedPathOnly,
+    ] {
+        assert_eq!(tainted.scan_as("VAR"), ScanAs::Tainted);
+    }
+}
+
+/// A crate that reads `env!("CARGO_MANIFEST_DIR")` keeps its checkout path in
+/// the key on purpose (#167): it is recorded under the variable, apart from a
+/// path that got past the mapping, such as a build script's `rustc-env`
+/// value the crate reads and a `CARGO_CFG_*` value folded after the env deps.
+#[test]
+fn a_manifest_dir_env_dep_is_kept_apart_from_a_checkout_path_that_got_past_the_mapping() {
+    let _lock = key_test_lock();
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("checkout");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let src = workspace.join("helper/src");
+    std::fs::create_dir_all(&src).unwrap();
+    let lib = src.join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"pub fn dirs() -> [&'static str; 2] {
+    [env!("CARGO_MANIFEST_DIR"), env!("KACHE_TEST_GEN_DIR")]
+}
+"#,
+    )
+    .unwrap();
+    let manifest = workspace.join("helper");
+    let generated = workspace.join("gen");
+    let env = client_invocation(
+        &workspace,
+        &[
+            ("CARGO_MANIFEST_DIR", Some(manifest.as_os_str())),
+            ("KACHE_TEST_GEN_DIR", Some(generated.as_os_str())),
+            ("CARGO_CFG_KACHE_TEST_GEN", Some(generated.as_os_str())),
+            ("OUT_DIR", None),
+        ],
+    );
+    let parsed = RustcArgs::parse_for(&base_args(&lib), &env).unwrap();
+    let (key, outputs) = compute_cache_key_with_outputs(
+        &parsed,
+        &FileHasher::new().with_invocation_env(&env),
+        &PathNormalizer::from_invocation(Some(&workspace), &env),
+        &KeyEnv::from_invocation(&env),
+    );
+    key.unwrap();
+    let named = |entries: &[(&str, &str)]| {
+        entries
+            .iter()
+            .map(|(name, root)| (name.to_string(), vec![root.to_string()]))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        outputs.path_taints,
+        crate::path_taint::PathTaints {
+            tainted: named(&[("env_cfg", "cwd"), ("env_deps", "cwd")]),
+            kept: named(&[("CARGO_MANIFEST_DIR", "cwd")]),
+        }
+    );
 }

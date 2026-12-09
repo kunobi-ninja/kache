@@ -839,13 +839,19 @@ impl GroupedHasher {
         }
     }
 
-    /// The groups whose bytes held one of the scanned checkout roots, with
-    /// the roots each held. Empty when no scan was set.
-    fn take_path_taints(&mut self) -> BTreeMap<String, Vec<String>> {
+    /// The checkout roots the scanned bytes held. Empty when no scan was set.
+    fn take_path_taints(&mut self) -> crate::path_taint::PathTaints {
         self.path_taint
             .take()
-            .map(crate::path_taint::TaintScan::into_fields)
+            .map(crate::path_taint::TaintScan::into_taints)
             .unwrap_or_default()
+    }
+
+    /// Record the checkout roots in the following updates as `scan_as` says.
+    fn scan_as(&mut self, scan_as: crate::path_taint::ScanAs) {
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan_as(scan_as);
+        }
     }
 
     /// Final key digest + the per-group hex prefixes for event persistence.
@@ -878,9 +884,10 @@ pub struct KeyOutputs {
     /// (kunobi-ninja/kache#131). Set only once the whole key was hashed.
     pub fields: Option<BTreeMap<String, String>>,
     /// The groups in `fields` that still hold one of this checkout's paths
-    /// after normalization, each with the roots it holds
-    /// ([`crate::path_taint`]). Set with `fields`; empty when none does.
-    pub path_taints: BTreeMap<String, Vec<String>>,
+    /// after normalization, and the environment variables whose value keeps
+    /// one on purpose, each with the roots it holds ([`crate::path_taint`]).
+    /// Set with `fields`; empty when none does.
+    pub path_taints: crate::path_taint::PathTaints,
     /// Hashes of normalized compiler-reported environment values, keyed by
     /// variable name. Values are never written to the event log.
     pub env_deps: Option<BTreeMap<String, String>>,
@@ -4521,11 +4528,13 @@ fn compute_key_into(
                 blake3::hash(normalized_env_dep.value.as_bytes()).to_hex()[..KEY_FIELD_HEX]
                     .to_string(),
             );
+            hasher.scan_as(normalized_env_dep.decision.scan_as(var));
             fold_field(
                 &mut hasher,
                 b"env_dep_val:",
                 normalized_env_dep.value.as_bytes(),
             );
+            hasher.scan_as(crate::path_taint::ScanAs::Tainted);
             tracing::trace!(
                 "[key:{}] env_dep:{}={} ({})",
                 crate_name,
@@ -5410,6 +5419,21 @@ impl EnvDepNormalizationDecision {
     /// Does the key hold the value as rustc sees it, rather than a sentinel?
     fn keeps_literal_value(self) -> bool {
         !matches!(self, Self::NormalizedPathOnly | Self::ForcedPathOnly)
+    }
+
+    /// How the checkout-path scan records `var`'s keyed value. A value kept
+    /// literal because the crate builds it into its output differs per
+    /// checkout on purpose; the aliased `OUT_DIR` is one string on the
+    /// machine. Any other literal path got past the mapping.
+    fn scan_as(self, var: &str) -> crate::path_taint::ScanAs {
+        use crate::path_taint::ScanAs;
+        match self {
+            Self::KeptAbsoluteManifestDir | Self::KeptAbsoluteRuntimeUse => {
+                ScanAs::Kept(var.to_string())
+            }
+            Self::AliasedOutDir => ScanAs::Skipped,
+            _ => ScanAs::Tainted,
+        }
     }
 
     fn as_str(self) -> &'static str {

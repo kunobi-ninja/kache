@@ -1414,10 +1414,15 @@ pub struct EventStats {
     /// upload that then failed is a different condition (cacheable here, likely
     /// a miss on a fresh CI worker) and is not counted here.
     pub store_failures: usize,
-    /// Keyed compiles whose key still holds a checkout path
-    /// ([`BuildEvent::path_tainted_fields`]). Another checkout of the same
-    /// commit computes other keys for these and misses.
+    /// Keyed compiles whose key still holds a checkout path that got past
+    /// path mapping ([`BuildEvent::path_tainted_fields`]). Another checkout of
+    /// the same commit computes other keys for these and misses.
     pub path_tainted: usize,
+    /// Keyed compiles whose key keeps a checkout path on purpose, in an
+    /// env-dep value the crate builds into its output
+    /// ([`BuildEvent::path_kept_env_deps`]). Another checkout misses these
+    /// too, by design. A compile can count in both.
+    pub path_kept: usize,
 }
 
 pub fn compute_stats(events: &[BuildEvent]) -> EventStats {
@@ -1491,6 +1496,9 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
         }
         if !event.path_tainted_fields.is_empty() {
             stats.path_tainted += 1;
+        }
+        if !event.path_kept_env_deps.is_empty() {
+            stats.path_kept += 1;
         }
         stats.total_size += event.size;
         stats.total_elapsed_ms += event.elapsed_ms;
@@ -1704,6 +1712,7 @@ mod tests {
             key_externs: Default::default(),
             key_env_deps: None,
             path_tainted_fields: Default::default(),
+            path_kept_env_deps: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),
@@ -2064,9 +2073,10 @@ mod tests {
         assert!(own.get("readonly_store").is_none(), "{own}");
     }
 
-    /// Schema 30: a compile whose key holds a checkout path counts once, hit
-    /// or miss. A passthrough has no key to count, and a line written before
-    /// the field existed reads as untainted and is written back without it.
+    /// Schema 30: a compile whose key holds a checkout path counts once per
+    /// class, got past the mapping or kept on purpose, hit or miss. A
+    /// passthrough has no key to count, and a line written before the fields
+    /// existed reads as having neither and is written back without them.
     #[test]
     fn path_tainted_counts_keyed_compiles_whose_key_holds_a_checkout_path() {
         let older = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"old",
@@ -2076,20 +2086,30 @@ mod tests {
             "path_tainted_fields":{"args":["cwd"]}}"#;
         let miss = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"miss",
             "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
-            "path_tainted_fields":{"env_deps":["out_dir"],"link":["target_dir"]}}"#;
+            "path_tainted_fields":{"env_deps":["out_dir"],"link":["target_dir"]},
+            "path_kept_env_deps":{"CARGO_MANIFEST_DIR":["workspace"]}}"#;
+        let kept = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"kept",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
+            "path_kept_env_deps":{"CARGO_MANIFEST_DIR":["cwd"]}}"#;
         let passthrough = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"pass",
             "result":"passthrough","elapsed_ms":1,"size":0,"cache_key":"","schema":30,
             "path_tainted_fields":{"args":["cwd"]}}"#;
-        let events: Vec<BuildEvent> = [older, hit, miss, passthrough]
+        let events: Vec<BuildEvent> = [older, hit, miss, passthrough, kept]
             .into_iter()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         assert!(events[0].path_tainted_fields.is_empty());
         assert_eq!(events[2].path_tainted_fields["link"], ["target_dir"]);
-        assert_eq!(compute_stats(&events).path_tainted, 2);
+        assert_eq!(
+            events[2].path_kept_env_deps["CARGO_MANIFEST_DIR"],
+            ["workspace"]
+        );
+        let stats = compute_stats(&events);
+        assert_eq!((stats.path_tainted, stats.path_kept), (2, 2));
 
         let old = serde_json::to_value(&events[0]).unwrap();
         assert!(old.get("path_tainted_fields").is_none(), "{old}");
+        assert!(old.get("path_kept_env_deps").is_none(), "{old}");
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it

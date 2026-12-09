@@ -267,16 +267,28 @@ Do not choose an overly broad base directory. Normalization merges path identiti
 
 After normalization, kache looks for the invocation's own checkout roots in the bytes each key input group hashes: the base directories, the working directory, the workspace, the target and profile directories, and `OUT_DIR` when it is inside one of those. Roots inside the Cargo home are not checkout roots. A key that still holds one differs in every checkout, so another worktree of the same commit misses it. Base directories count because kache maps them for the same reason; a base directory every checkout on the machine shares, such as an SDK, is reported too, though only a machine that has it elsewhere misses on it.
 
-Kache maps every root it reports, so `KACHE_BASE_DIR` and `paths.base_dirs` do not remove these paths. The path reached the key through an input hashed without path mapping, for example a `cargo::rustc-cfg` or `cargo::rustc-env` value a build script emits. A build script can emit a path relative to `OUT_DIR` or the manifest instead, and an environment variable the crate reads only to locate an included file can go in [`cache.path_only_env_vars`](/docs/getting-started/configuration#cache-key-controls). A path the crate builds into its output needs nothing: separate keys are correct for it.
+Each path found falls in one of two classes.
 
-Each such compile records the groups and roots in `path_tainted_fields` on its event, for example `{"args": ["cwd"], "env_deps": ["out_dir"]}`. `kache stats` counts these compiles in a `Checkout paths` row, `kache explain` lists them under `Keys with checkout paths`, and `kache explain <crate>` names the fields of that crate's miss.
+**Got past the mapping.** Kache maps every root it reports, so `KACHE_BASE_DIR` and `paths.base_dirs` do not remove these paths. The path reached the key through an input hashed without path mapping, for example a `cargo::rustc-cfg` or `cargo::rustc-env` value a build script emits. A build script can emit a path relative to `OUT_DIR` or the manifest instead, and an environment variable the crate reads only to locate an included file can go in [`cache.path_only_env_vars`](/docs/getting-started/configuration#cache-key-controls) as a plain entry; kache still checks the crate's sources before it maps the value. The compile records the key groups and roots in `path_tainted_fields` on its event, for example `{"args": ["cwd"], "env_deps": ["out_dir"]}`.
+
+**Kept on purpose.** Some environment values rustc tracks stay literal in the key because the crate can build the path into its output: `CARGO_MANIFEST_DIR` always (see [#167](https://github.com/kunobi-ninja/kache/issues/167)), for example through `env!("CARGO_MANIFEST_DIR")` or `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"))`, and a path variable such as `OUT_DIR` whose value the crate's source uses outside an include. Each checkout gets its own key by design, and no kache setting changes that: `path_only_env_vars` refuses `CARGO_MANIFEST_DIR`. Any fix is in the crate, for example a path relative to the source file in `include_str!("../data.txt")`. The compile records the variables and roots in `path_kept_env_deps`, for example `{"CARGO_MANIFEST_DIR": ["workspace"]}`.
+
+A variable kache keeps literal for another reason, such as one it has no proof is used only to locate an include, counts as got past the mapping, even if the crate builds its value in. The shared `OUT_DIR` an aliased unit compiles with (see `cache.out_dir_alias_root` in the [configuration reference](/docs/getting-started/configuration)) is the same string in every checkout and is not reported.
+
+`kache stats` counts the compiles of each class in a `Checkout paths` and a `Kept checkout paths` row, `kache explain` lists them under `Keys with checkout paths` and `Keys that keep a checkout path on purpose`, and `kache explain <crate>` names the fields or variables of that crate's miss. A compile can be in both classes.
 
 A key that skips path remapping keeps its local paths on purpose: coverage builds, trybuild units, and builds with `KACHE_RUSTC_PATH_NORMALIZE=0`. Those paths are not reported; a checkout path in any other input of such a key still is.
 
-A CI job can fail on them after a build:
+A CI job can fail after a build on the paths kache could map but did not, which leaves alone a workspace whose crates use `env!("CARGO_MANIFEST_DIR")`:
 
 ```bash
 kache --json stats --last-build | jq -e '.report.summary.path_tainted == 0'
+```
+
+To require that every key is the same in another checkout, gate on both classes:
+
+```bash
+kache --json stats --last-build | jq -e '.report.summary.path_tainted + .report.summary.path_kept == 0'
 ```
 
 The scan covers what the key hashes itself. Values folded in afterwards, such as `key_env_vars` and the key salt, and build-script inputs, are not scanned.

@@ -5586,6 +5586,7 @@ fn cc_prefix_map_targets_are_absolute_distinct_and_carry_no_sentinel() {
         CC_SOURCE_SENTINEL,
         CC_BASE_SENTINEL,
         CC_SDKROOT_SENTINEL,
+        CC_RESOURCE_DIR_SENTINEL,
     ];
     for c in all {
         assert!(c.starts_with('/'), "cc target must be absolute: {c}");
@@ -12629,4 +12630,420 @@ fn unused_arguments_switch_is_raw_keyed_and_cacheable() {
         .filter(|arg| *arg != "-Qunused-arguments")
         .collect();
     assert_ne!(raw(&args), raw(&without));
+}
+
+#[test]
+fn cc_prefix_maps_probed_isysroot_fallback_normalizes_identically_across_sdks() {
+    let cwd = Path::new("/work/checkout");
+    let parsed =
+        CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
+    let sdk_a = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.4.sdk";
+    let sdk_b = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.4.sdk";
+
+    let maps_a = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(PathBuf::from(sdk_a)),
+            resource_dir: None,
+        },
+    );
+    let maps_b = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(PathBuf::from(sdk_b)),
+            resource_dir: None,
+        },
+    );
+
+    let tok_a = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{sdk_a}/usr/include").into_bytes(),
+        &maps_a,
+    );
+    let tok_b = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{sdk_b}/usr/include").into_bytes(),
+        &maps_b,
+    );
+    assert_eq!(tok_a, tok_b);
+    assert_eq!(
+        String::from_utf8_lossy(&tok_a),
+        format!("-internal-isystem{CC_SDKROOT_SENTINEL}/usr/include")
+    );
+    assert_eq!(
+        cc_mapped_path(
+            &PathBuf::from(format!("{sdk_a}/usr/include/stdint.h")),
+            &maps_a
+        ),
+        cc_mapped_path(
+            &PathBuf::from(format!("{sdk_b}/usr/include/stdint.h")),
+            &maps_b
+        ),
+    );
+    assert!(
+        file_prefix_map_args(&maps_a)
+            .iter()
+            .any(|arg| arg == &format!("-ffile-prefix-map={sdk_a}={CC_SDKROOT_SENTINEL}"))
+    );
+}
+
+#[test]
+fn cc_prefix_maps_probed_resource_dir_normalizes_identically_across_toolchains() {
+    let cwd = Path::new("/work/checkout");
+    let parsed =
+        CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
+    let res_a = "/Library/Developer/CommandLineTools/usr/lib/clang/21";
+    let res_b = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/17";
+
+    let maps_a = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: None,
+            resource_dir: Some(PathBuf::from(res_a)),
+        },
+    );
+    let maps_b = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: None,
+            resource_dir: Some(PathBuf::from(res_b)),
+        },
+    );
+
+    let tok_a = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{res_a}/include").into_bytes(),
+        &maps_a,
+    );
+    let tok_b = apply_cc_prefix_maps_to_bytes(
+        format!("-internal-isystem{res_b}/include").into_bytes(),
+        &maps_b,
+    );
+    assert_eq!(tok_a, tok_b);
+    assert_eq!(
+        String::from_utf8_lossy(&tok_a),
+        format!("-internal-isystem{CC_RESOURCE_DIR_SENTINEL}/include")
+    );
+    assert_eq!(
+        cc_mapped_path(&PathBuf::from(format!("{res_a}/include/stddef.h")), &maps_a),
+        format!("{CC_RESOURCE_DIR_SENTINEL}/include/stddef.h")
+    );
+    assert_eq!(
+        cc_mapped_path(&PathBuf::from(format!("{res_a}/include/stddef.h")), &maps_a),
+        cc_mapped_path(&PathBuf::from(format!("{res_b}/include/stddef.h")), &maps_b),
+    );
+    assert!(
+        file_prefix_map_args(&maps_a)
+            .iter()
+            .any(|arg| arg == &format!("-ffile-prefix-map={res_a}={CC_RESOURCE_DIR_SENTINEL}"))
+    );
+
+    // Empty probed resource_dir produces no resource-dir map.
+    let empty_res = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: None,
+            resource_dir: Some(PathBuf::from("")),
+        },
+    );
+    assert!(!empty_res.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL));
+
+    // Dialect::Cl stays empty even with probed paths.
+    let cl = CcArgs::parse(&s(&["clang-cl", "/c", "foo.c", "/Fofoo.obj"])).unwrap();
+    assert!(
+        cc_prefix_maps_cfg_with_probed(
+            &cl,
+            cwd,
+            None,
+            None,
+            &[],
+            &CcProbedPaths {
+                isysroot: Some(PathBuf::from("/sdk")),
+                resource_dir: Some(PathBuf::from(res_a)),
+            },
+        )
+        .is_empty()
+    );
+
+    // KACHE_CC_PATH_NORMALIZE=0 stays empty even with probed paths.
+    let mut off_parsed = parsed.clone();
+    off_parsed
+        .invocation_env
+        .set("KACHE_CC_PATH_NORMALIZE", "0");
+    assert!(
+        cc_prefix_maps_with_probed(
+            &off_parsed,
+            &[],
+            &CcProbedPaths {
+                isysroot: Some(PathBuf::from("/sdk")),
+                resource_dir: Some(PathBuf::from(res_a)),
+            },
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn cc_prefix_maps_isysroot_precedence_explicit_over_env_over_probed() {
+    let cwd = Path::new("/work/checkout");
+    let explicit = "/explicit/MacOSX.sdk";
+    let env_sdk = "/env/MacOSX.sdk";
+    let probed_sdk = "/probed/MacOSX.sdk";
+    let probed = CcProbedPaths {
+        isysroot: Some(PathBuf::from(probed_sdk)),
+        resource_dir: None,
+    };
+
+    // 1. Explicit -isysroot beats both SDKROOT env and probed -isysroot.
+    let parsed_explicit = CcArgs::parse(&s(&[
+        "cc",
+        "-isysroot",
+        explicit,
+        "-c",
+        "/work/checkout/src/foo.c",
+        "-o",
+        "foo.o",
+    ]))
+    .unwrap();
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed_explicit,
+        cwd,
+        None,
+        Some(Path::new(env_sdk)),
+        &[],
+        &probed,
+    );
+    assert!(
+        maps.iter()
+            .any(|m| m.from == explicit && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(!maps.iter().any(|m| m.from == env_sdk));
+    assert!(!maps.iter().any(|m| m.from == probed_sdk));
+
+    // 2. SDKROOT env beats probed -isysroot.
+    let parsed_bare =
+        CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed_bare,
+        cwd,
+        None,
+        Some(Path::new(env_sdk)),
+        &[],
+        &probed,
+    );
+    assert!(
+        maps.iter()
+            .any(|m| m.from == env_sdk && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(!maps.iter().any(|m| m.from == probed_sdk));
+
+    // 3. Empty SDKROOT falls through to probed -isysroot.
+    let maps =
+        cc_prefix_maps_cfg_with_probed(&parsed_bare, cwd, None, Some(Path::new("")), &[], &probed);
+    assert!(
+        maps.iter()
+            .any(|m| m.from == probed_sdk && m.to == CC_SDKROOT_SENTINEL)
+    );
+
+    // 4. Empty probed -isysroot adds no SDK map.
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed_bare,
+        cwd,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(PathBuf::from("")),
+            resource_dir: None,
+        },
+    );
+    assert!(!maps.iter().any(|m| m.to == CC_SDKROOT_SENTINEL));
+}
+
+#[cfg(unix)]
+#[test]
+fn cc_prefix_maps_canonicalizes_symlinked_sdk_and_resource_dir() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let work = dir.path().join("work");
+    let sdk_real = dir.path().join("SDKs/MacOSX26.4.sdk");
+    let sdk_link = dir.path().join("SDKs/MacOSX.sdk");
+    let res_real = dir.path().join("clang/21.0.0");
+    let res_link = dir.path().join("clang/current");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&sdk_real).unwrap();
+    std::fs::create_dir_all(&res_real).unwrap();
+    std::os::unix::fs::symlink(&sdk_real, &sdk_link).unwrap();
+    std::os::unix::fs::symlink(&res_real, &res_link).unwrap();
+
+    let parsed = CcArgs::parse(&s(&["cc", "-c", "foo.c", "-o", "foo.o"])).unwrap();
+    let maps = cc_prefix_maps_cfg_with_probed(
+        &parsed,
+        &work,
+        None,
+        None,
+        &[],
+        &CcProbedPaths {
+            isysroot: Some(sdk_link.clone()),
+            resource_dir: Some(res_link.clone()),
+        },
+    );
+
+    let sdk_canon = std::fs::canonicalize(&sdk_real).unwrap();
+    let res_canon = std::fs::canonicalize(&res_real).unwrap();
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == sdk_link && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == sdk_canon && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == res_link && m.to == CC_RESOURCE_DIR_SENTINEL)
+    );
+    assert!(
+        maps.iter()
+            .any(|m| Path::new(&m.from) == res_canon && m.to == CC_RESOURCE_DIR_SENTINEL)
+    );
+
+    // Deduplicated and sorted longest-from-first.
+    let froms: std::collections::HashSet<&str> = maps.iter().map(|m| m.from.as_str()).collect();
+    assert_eq!(froms.len(), maps.len());
+    assert!(maps.windows(2).all(|w| w[0].from.len() >= w[1].from.len()));
+}
+
+#[test]
+fn remembered_prefix_maps_follow_probed_paths() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let env = InvocationEnv::from_parts(
+        Vec::<(String, String)>::new(),
+        Some(dir.path().to_path_buf()),
+        None,
+        dir.path().to_path_buf(),
+    );
+    let parsed = CcArgs::parse_for(&s(&["cc", "-c", "a.c", "-o", "a.o"]), &env).unwrap();
+    let without = cc_prefix_maps_with_probed(&parsed, &[], &CcProbedPaths::default());
+    assert!(!without.iter().any(|m| m.to == CC_SDKROOT_SENTINEL));
+    assert!(!without.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL));
+
+    let probed = CcProbedPaths {
+        isysroot: Some(PathBuf::from("/opt/SDKs/MacOSX.sdk")),
+        resource_dir: Some(PathBuf::from("/opt/clang/21")),
+    };
+    let with = cc_prefix_maps_with_probed(&parsed, &[], &probed);
+    assert!(
+        with.iter()
+            .any(|m| m.from == "/opt/SDKs/MacOSX.sdk" && m.to == CC_SDKROOT_SENTINEL)
+    );
+    assert!(
+        with.iter()
+            .any(|m| m.from == "/opt/clang/21" && m.to == CC_RESOURCE_DIR_SENTINEL)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_bare_cc_maps_probed_sdk_and_resource_dir_end_to_end() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let cache = tempfile::TempDir::new().unwrap();
+    let src = dir.path().join("unit.c");
+    std::fs::write(
+        &src,
+        "#include <stddef.h>\n#include <stdint.h>\nsize_t f(uint32_t x) { return (size_t)x; }\n",
+    )
+    .unwrap();
+    let mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+        .filter(|(k, _)| k != "SDKROOT" && k != "KACHE_CC_PATH_NORMALIZE" && k != "KACHE_BASE_DIR")
+        .collect();
+    vars.push(("SOURCE_DATE_EPOCH".into(), "0".into()));
+    let env = InvocationEnv::from_parts(
+        vars,
+        Some(dir.path().to_path_buf()),
+        None,
+        dir.path().to_path_buf(),
+    );
+    let parsed =
+        CcArgs::parse_for(&s(&["cc", "-c", "-g", "unit.c", "-o", "unit.o"]), &env).unwrap();
+    let compiler = CcCompiler::for_invocation(Vec::new(), &env);
+    let hasher = crate::cache_key::FileHasher::new();
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let ctx = KeyCtx {
+        cache_dir: cache.path(),
+        file_hasher: &hasher,
+        path_normalizer: &normalizer,
+        key_env_vars: &[],
+        key_salt: None,
+        extra_inputs_digest: None,
+        build_script_inputs_digest: None,
+        invocation_env: &env,
+    };
+    let outcome = compiler
+        .cache_key_with(&parsed, &ctx, CcKeyDiscovery::Deferrable)
+        .expect("bare macOS cc key probe succeeds");
+    assert!(matches!(
+        outcome,
+        CcKeyOutcome::Key(_) | CcKeyOutcome::Deferred(_)
+    ));
+
+    let maps = compiler.prefix_maps(&parsed);
+    assert!(
+        maps.iter().any(|m| m.to == CC_SDKROOT_SENTINEL),
+        "bare macOS cc must derive SDKROOT map from probe: {maps:?}"
+    );
+    assert!(
+        maps.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL),
+        "bare macOS cc must derive resource-dir map from probe: {maps:?}"
+    );
+
+    let (result, captured) = compiler
+        .execute_capturing_inputs(&parsed, &hasher)
+        .expect("bare macOS cc compile succeeds");
+    assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
+    let captured = captured.expect("captured inputs present");
+    assert!(
+        captured
+            .fingerprints
+            .iter()
+            .any(|fp| fp.name.starts_with(CC_SDKROOT_SENTINEL)),
+        "captured inputs must normalize SDK headers to {CC_SDKROOT_SENTINEL}: {:?}",
+        captured
+            .fingerprints
+            .iter()
+            .map(|fp| &fp.name)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        captured
+            .fingerprints
+            .iter()
+            .any(|fp| fp.name.starts_with(CC_RESOURCE_DIR_SENTINEL)),
+        "captured inputs must normalize resource-dir headers to {CC_RESOURCE_DIR_SENTINEL}: {:?}",
+        captured
+            .fingerprints
+            .iter()
+            .map(|fp| &fp.name)
+            .collect::<Vec<_>>()
+    );
+    let keyed = compiler
+        .cache_key_with(&parsed, &ctx, CcKeyDiscovery::Captured(captured))
+        .expect("captured key succeeds");
+    assert!(matches!(keyed, CcKeyOutcome::Key(_)));
 }

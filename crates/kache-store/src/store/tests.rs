@@ -3404,33 +3404,22 @@ fn durability_verification_bounds_handles_at_the_64_record_boundary() {
                 .flush_entry_durability_with(
                     "many-artifacts",
                     |file| {
-                        // An entry past the handle bound flushes its metadata
-                        // first and verifies its blobs under the writer lock.
-                        let metadata_sync = if count == 65 {
-                            calls == 0
-                        } else {
-                            calls == count
-                        };
                         calls += 1;
-                        let must_hold_writer = count == 65 && !metadata_sync;
+                        // A flush under the lock keeps every build's index
+                        // write waiting for the journal, for as long as a
+                        // large entry's blobs take to flush.
                         let competing = rusqlite::Transaction::new_unchecked(
                             &peer.db,
                             rusqlite::TransactionBehavior::Immediate,
                         );
                         match competing {
-                            Ok(tx) => {
-                                assert!(
-                                    !must_hold_writer,
-                                    "large-entry verification must retain the writer lock"
-                                );
-                                drop(tx);
-                            }
+                            Ok(tx) => drop(tx),
                             Err(SqlError::SqliteFailure(code, _))
                                 if code.code == ErrorCode::DatabaseBusy =>
                             {
-                                assert!(
-                                    must_hold_writer,
-                                    "ordinary blob IO must run outside the writer lock"
+                                panic!(
+                                    "blob and metadata flushes must run outside the writer \
+                                     lock ({count} records)"
                                 );
                             }
                             Err(error) => panic!("unexpected writer probe: {error}"),
@@ -3455,6 +3444,70 @@ fn durability_verification_bounds_handles_at_the_64_record_boundary() {
         .unwrap();
         let last = &meta.files[count - 1];
         let blob = store.blob_path(&last.hash);
+        // A link and a time stamp on a blob between its flush and the writer
+        // lock, as a restore makes them, leave the same bytes: the blob is
+        // verified again under the lock and promoted. Other bytes of the same
+        // size put in its place are not.
+        #[cfg(unix)]
+        {
+            let original = fs::read(&blob).unwrap();
+            let link = dir.path().join("consumer.rlib");
+            assert!(
+                store
+                    .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                        fs::hard_link(&blob, &link).unwrap();
+                        fs::File::open(&blob)
+                            .unwrap()
+                            .set_modified(
+                                std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000),
+                            )
+                            .unwrap();
+                    })
+                    .unwrap(),
+                "a blob linked after its flush was not promoted ({count} records)"
+            );
+            fs::remove_file(&link).unwrap();
+            assert_eq!(store.pending_durability().unwrap(), 0);
+
+            put();
+            assert!(
+                !store
+                    .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                        let other = blob.with_extension("other");
+                        fs::write(&other, vec![b'y'; last.size as usize]).unwrap();
+                        fs::rename(&other, &blob).unwrap();
+                    })
+                    .unwrap(),
+                "other bytes put in a blob's place after its flush were promoted ({count} records)"
+            );
+            assert_eq!(store.pending_durability().unwrap(), 1);
+            assert!(!store.entry_is_durable("many-artifacts"));
+            let restored = blob.with_extension("restored");
+            fs::write(&restored, &original).unwrap();
+            fs::rename(&restored, &blob).unwrap();
+
+            // Past the handle bound, other bytes written in place after the
+            // blob was read are the same inode: its fingerprint's times tell.
+            if count == 65 {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&blob, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::File::open(&blob)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+                assert!(
+                    !store
+                        .flush_entry_durability_with("many-artifacts", fs::File::sync_all, || {
+                            let other = vec![b'z'; original.len()];
+                            let mut file = fs::OpenOptions::new().write(true).open(&blob).unwrap();
+                            std::io::Write::write_all(&mut file, &other).unwrap();
+                        })
+                        .unwrap(),
+                    "a blob rewritten in place after its flush was promoted"
+                );
+                assert_eq!(store.pending_durability().unwrap(), 1);
+            }
+        }
         let mut permissions = fs::metadata(&blob).unwrap().permissions();
         permissions.set_readonly(false);
         fs::set_permissions(&blob, permissions).unwrap();
@@ -3774,10 +3827,9 @@ fn durability_flush_rechecks_the_verified_cas_inode() {
     assert!(store.flush_entry_durability("same-generation").unwrap());
 }
 
-/// An entry within the handle bound flushes its blobs, metadata and
-/// directory before the writer lock: on macOS each flush is an F_FULLFSYNC,
-/// and lookups and stores wait on that lock. A larger entry still flushes its
-/// blobs under it.
+/// An entry flushes its blobs, metadata and directory before the writer lock:
+/// on macOS each flush is an F_FULLFSYNC, and lookups and stores wait on that
+/// lock.
 #[test]
 fn durability_flush_syncs_blobs_and_metadata_before_taking_the_writer_lock() {
     let dir = tempfile::tempdir().unwrap();

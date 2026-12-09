@@ -579,6 +579,11 @@ exclude_re = [
     # Windows startup releases its inherited cwd; native compiler acceptance
     # checks directory removal while the daemon stays alive.
     "release_daemon_working_directory",
+    # The Windows host-config adapter reads %ProgramData% and warns once about
+    # the legacy path. Linux does not compile it; the choice it makes,
+    # `windows_host_config_location`, and `program_data_host_config_path` stay
+    # in scope with Linux-runnable tests.
+    "windows_default_host_config_path",
     # Linux cannot call LockFileEx or UnlockFileEx. The Windows job verifies
     # both offsets against old whole-file locks and unlocks a single byte
     # with both handles still open. Flag selection and error handling run here.

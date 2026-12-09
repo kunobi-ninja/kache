@@ -112,7 +112,7 @@ cleanup. Experiments still check compiler support and input compatibility.
 
 ### Host config
 
-A machine owner can set keys for every build on the machine in `/etc/kache/config.toml`. Kache merges it with the chosen file key by key: a key the chosen file sets wins, and a key it leaves unset comes from the host file. Environment variables still win over both.
+A machine owner can set keys for every build on the machine in `/etc/kache/config.toml`, or on Windows in `%ProgramData%\kache\config.toml`. Kache merges it with the chosen file key by key: a key the chosen file sets wins, and a key it leaves unset comes from the host file. Environment variables still win over both.
 
 The host file reaches CI jobs too. kache-action points `KACHE_CONFIG` at a file of its own that only sets `[cache.remote]`, so a host file like this applies to every job on the runner:
 
@@ -127,6 +127,7 @@ local_max_size = "200GiB"
 - The host file cannot set `ignore_env`. Kache ignores it with a warning, so the host file can never turn environment overrides off. Only the chosen file can; see [Pin file-backed settings](#pin-file-backed-settings).
 - A host file that cannot be read or parsed is ignored with a warning. `kache doctor` reports it, and lists each host key with whatever overrides it.
 - `KACHE_HOST_CONFIG` reads another path instead. An empty value turns the host layer off.
+- Earlier releases read `\etc\kache\config.toml` on Windows too, on the drive of the working directory. While `%ProgramData%\kache\config.toml` does not exist, Kache still reads that file, and warns once per process to move it.
 - `kache config` edits the chosen file, never the host file.
 
 ## Core settings

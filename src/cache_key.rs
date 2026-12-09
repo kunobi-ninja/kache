@@ -783,6 +783,9 @@ impl KeyFold for GroupedHasher {
         alternate.update(loose);
         self.main.update(raw);
         self.groups.entry(self.current).or_default().update(raw);
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan(self.current, raw);
+        }
     }
 }
 
@@ -806,6 +809,8 @@ struct GroupedHasher {
     main: blake3::Hasher,
     groups: std::collections::BTreeMap<&'static str, blake3::Hasher>,
     current: &'static str,
+    /// Looks for this checkout's paths in what each group hashes.
+    path_taint: Option<crate::path_taint::TaintScan>,
 }
 
 impl GroupedHasher {
@@ -815,6 +820,7 @@ impl GroupedHasher {
             main: blake3::Hasher::new(),
             groups: std::collections::BTreeMap::new(),
             current: initial_group,
+            path_taint: None,
         }
     }
 
@@ -828,6 +834,18 @@ impl GroupedHasher {
             alternate.update(bytes);
         }
         self.groups.entry(self.current).or_default().update(bytes);
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan(self.current, bytes);
+        }
+    }
+
+    /// The groups whose bytes held one of the scanned checkout roots, with
+    /// the roots each held. Empty when no scan was set.
+    fn take_path_taints(&mut self) -> BTreeMap<String, Vec<String>> {
+        self.path_taint
+            .take()
+            .map(crate::path_taint::TaintScan::into_fields)
+            .unwrap_or_default()
     }
 
     /// Final key digest + the per-group hex prefixes for event persistence.
@@ -859,6 +877,10 @@ pub struct KeyOutputs {
     /// Per-group digests of the key, for the event log and `explain_miss`
     /// (kunobi-ninja/kache#131). Set only once the whole key was hashed.
     pub fields: Option<BTreeMap<String, String>>,
+    /// The groups in `fields` that still hold one of this checkout's paths
+    /// after normalization, each with the roots it holds
+    /// ([`crate::path_taint`]). Set with `fields`; empty when none does.
+    pub path_taints: BTreeMap<String, Vec<String>>,
     /// Hashes of normalized compiler-reported environment values, keyed by
     /// variable name. Values are never written to the event log.
     pub env_deps: Option<BTreeMap<String, String>>,
@@ -4128,6 +4150,9 @@ fn compute_key_into(
     // The unit's OUT_DIR, read here once and passed to everything below that
     // needs it.
     let out_dir = env.var_os("OUT_DIR");
+    hasher.path_taint = Some(crate::path_taint::TaintScan::new(
+        path_normalizer.checkout_roots(out_dir.as_deref().map(Path::new)),
+    ));
 
     // key version — bump CACHE_KEY_VERSION to invalidate all prior entries
     hasher.update(b"key_version:");
@@ -5147,6 +5172,9 @@ fn compute_key_into(
         let sources = dep_info
             .as_ref()
             .map_or(&[][..], |dep_info| &dep_info.source_files[..]);
+        // These paths make the key path-local on purpose, so the checkout-path
+        // scan does not report them.
+        let scan = hasher.path_taint.take();
         fold_unremapped_path_identity(
             &mut hasher,
             args,
@@ -5155,6 +5183,7 @@ fn compute_key_into(
             sources,
             out.bakes_out_dir,
         );
+        hasher.path_taint = scan;
         "none".to_string()
     } else {
         hasher.update(b"remap:multi-prefix\n");
@@ -5189,6 +5218,7 @@ fn compute_key_into(
         .loose_coff
         .as_ref()
         .map(|alternate| alternate.finalize().to_hex().to_string());
+    out.path_taints = hasher.take_path_taints();
     let (hash, fields) = hasher.finalize_with_fields();
     out.fields = Some(fields);
     let key = hash.to_hex().to_string();

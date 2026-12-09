@@ -77,6 +77,19 @@ pub(super) fn env_hints(names: &[String]) -> Vec<String> {
     }).collect()
 }
 
+/// The checkout paths the miss's own key holds, when it holds any: another
+/// checkout of the same commit computes another key.
+pub(super) fn path_taint_hint(
+    fields: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    (!fields.is_empty()).then(|| {
+        format!(
+            "its key holds a checkout path in {}, so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; `[cache] path_only_env_vars` maps a variable the crate reads only to locate an included file",
+            crate::explain::tainted_fields_words(fields)
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +101,24 @@ mod tests {
             "cache_key": "same-key", "schema": 14
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_key_with_checkout_paths_names_its_fields_and_roots() {
+        assert_eq!(path_taint_hint(&std::collections::BTreeMap::new()), None);
+        let fields = std::collections::BTreeMap::from([
+            (
+                "args".to_string(),
+                vec!["cwd".to_string(), "workspace".to_string()],
+            ),
+            ("env_deps".to_string(), vec!["out_dir".to_string()]),
+        ]);
+        assert_eq!(
+            path_taint_hint(&fields).as_deref(),
+            Some(
+                "its key holds a checkout path in args (cwd, workspace), env_deps (out_dir), so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; `[cache] path_only_env_vars` maps a variable the crate reads only to locate an included file"
+            )
+        );
     }
 
     #[test]

@@ -417,6 +417,10 @@ pub struct EventStatsResponse {
     /// Zero from a daemon that predates the field.
     #[serde(default)]
     pub readonly_hits: usize,
+    /// Keyed compiles whose key still holds a checkout path. Zero from a
+    /// daemon that predates the field.
+    #[serde(default)]
+    pub path_tainted: usize,
     #[serde(default)]
     pub prefetch_hits: usize,
     pub remote_hits: usize,

@@ -250,6 +250,25 @@ pub(crate) fn render(
         }
     }
 
+    let tainted = path_tainted(events, &latest.events);
+    if !tainted.is_empty() {
+        let body: Vec<Vec<String>> = tainted
+            .iter()
+            .map(|unit| vec![unit.crate_name.clone(), tainted_fields_words(&unit.fields)])
+            .collect();
+        lines.push(String::new());
+        lines.push(term::heading("Keys with checkout paths"));
+        lines.extend(term::table(
+            &["CRATE", "KEY FIELDS (ROOTS)"],
+            &[Align::Left, Align::Left],
+            &body,
+        ));
+        lines.push(
+            "  Another checkout computes other keys for these and misses. Kache maps these roots, so each path reached the key without that mapping, for example in a cfg or environment value a build script emits. `kache explain <crate>` names the fields of that crate's miss."
+                .to_string(),
+        );
+    }
+
     let (probes, real): (Vec<_>, Vec<_>) = analysis
         .passthroughs
         .iter()
@@ -556,6 +575,44 @@ pub(crate) struct KeepsMissing {
     pub seen: usize,
 }
 
+/// A compile of the latest build whose key holds a checkout path.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PathTainted {
+    pub crate_name: String,
+    /// Each key field that holds one, with the roots it holds
+    /// ([`BuildEvent::path_tainted_fields`]).
+    pub fields: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// The compiles in `build` whose key holds a checkout path, once per crate
+/// and set of fields, in log order. Every build script compiles as
+/// `build_script_build`, so build scripts of different packages with the
+/// same fields share a row.
+fn path_tainted(events: &[BuildEvent], build: &[usize]) -> Vec<PathTainted> {
+    let mut tainted: Vec<PathTainted> = Vec::new();
+    for event in build.iter().map(|&index| &events[index]) {
+        let unit = PathTainted {
+            crate_name: event.crate_name.clone(),
+            fields: event.path_tainted_fields.clone(),
+        };
+        if !unit.fields.is_empty() && !tainted.contains(&unit) {
+            tainted.push(unit);
+        }
+    }
+    tainted
+}
+
+/// Tainted key fields in words: `args (workspace), env_deps (out_dir)`.
+pub(crate) fn tainted_fields_words(
+    fields: &std::collections::BTreeMap<String, Vec<String>>,
+) -> String {
+    fields
+        .iter()
+        .map(|(field, roots)| format!("{field} ({})", roots.join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The body of `kache --json explain` with no crate.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct Body {
@@ -569,6 +626,9 @@ pub(crate) struct Body {
     pub causes: Vec<CauseBody>,
     pub not_cached: Vec<NotCached>,
     pub keeps_missing: Vec<KeepsMissing>,
+    /// Compiles whose key holds a checkout path. A CI job can fail when this
+    /// is not empty.
+    pub path_tainted: Vec<PathTainted>,
 }
 
 /// The JSON report for the latest build, causes costliest first. Pure.
@@ -626,6 +686,7 @@ pub(crate) fn json_body(
                 seen: chronic.seen,
             })
             .collect(),
+        path_tainted: path_tainted(events, &builds.latest.events),
     }
 }
 
@@ -1060,6 +1121,56 @@ mod tests {
                 .count(),
             7
         );
+    }
+
+    #[test]
+    fn keys_with_checkout_paths_are_listed_once_per_crate_and_fields() {
+        let tainted = |name: &str, secs| {
+            let mut event = ev(name, EventResult::Miss, "s1", secs, name);
+            event.path_tainted_fields = std::collections::BTreeMap::from([
+                (
+                    "args".to_string(),
+                    vec!["cwd".to_string(), "workspace".to_string()],
+                ),
+                ("link".to_string(), vec!["target_dir".to_string()]),
+            ]);
+            event
+        };
+        let events = vec![
+            tainted("a", 1),
+            tainted("a", 2),
+            ev("b", EventResult::Miss, "s1", 3, "b"),
+            tainted("c", 4),
+        ];
+        let (lines, body) = report(&events);
+        let text = lines.join("\n");
+        assert!(text.contains("Keys with checkout paths"), "{text}");
+        assert_eq!(
+            text.matches("args (cwd, workspace), link (target_dir)")
+                .count(),
+            2,
+            "{text}"
+        );
+        let crates: Vec<&str> = body
+            .path_tainted
+            .iter()
+            .map(|unit| unit.crate_name.as_str())
+            .collect();
+        assert_eq!(crates, ["a", "c"]);
+        assert_eq!(body.path_tainted[0].fields, events[0].path_tainted_fields);
+        // Every reported root is one kache maps, so the footer names how the
+        // path got past the mapping, not a root to add.
+        assert!(
+            text.contains(
+                "Kache maps these roots, so each path reached the key without that mapping, for example in a cfg or environment value a build script emits. `kache explain <crate>` names the fields of that crate's miss."
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("KACHE_BASE_DIR"), "{text}");
+
+        let (lines, body) = report(&events[2..3]);
+        assert!(!lines.join("\n").contains("Keys with checkout paths"));
+        assert!(body.path_tainted.is_empty());
     }
 
     #[test]

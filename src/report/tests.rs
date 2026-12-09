@@ -583,6 +583,7 @@ fn test_event(
         key_diff: Vec::new(),
         key_externs: Default::default(),
         key_env_deps: None,
+        path_tainted_fields: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
         extern_units: Default::default(),
@@ -1062,6 +1063,44 @@ fn readonly_store_hits_are_counted_inside_local_hits() {
     assert!(format_markdown(&report).contains("| Read-only store hits | 1 (included in local) |"));
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["summary"]["readonly_hits"], 1);
+}
+
+/// Compiles whose key holds a checkout path are counted, hit or miss, and
+/// shown only when there are some.
+#[test]
+fn compiles_keyed_with_a_checkout_path_are_counted_and_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.summary.path_tainted, 0);
+    assert!(text_row(&format_text(&report), "Checkout paths").is_none());
+    assert!(!format_markdown(&report).contains("checkout path"));
+    assert!(!format_github(&report).contains("checkout path"));
+
+    for (name, result) in [("hit", EventResult::LocalHit), ("miss", EventResult::Miss)] {
+        let mut event = test_event(name, result, 5, 300, 1024, name);
+        event.path_tainted_fields =
+            std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])]);
+        events::log_event(&config.event_log_path(), &event).unwrap();
+    }
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.summary.path_tainted, 2);
+    assert_eq!(
+        text_row(&format_text(&report), "Checkout paths").as_deref(),
+        Some(
+            "Checkout paths | 2 compiles | keyed with a checkout path, so other checkouts miss; `kache explain` names them"
+        ),
+    );
+    assert!(
+        format_markdown(&report)
+            .contains("| Keyed with a checkout path | 2 (other checkouts miss) |")
+    );
+    assert!(
+        format_github(&report)
+            .contains("| **Keyed with a checkout path** | 2 (other checkouts miss) |")
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["summary"]["path_tainted"], 2);
 }
 
 /// Prefetch imports an entry before the wrapper asks for it, so the wrapper

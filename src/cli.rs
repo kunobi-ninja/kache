@@ -88,6 +88,7 @@ impl Default for StatsSnapshot {
             event_stats: daemon::EventStatsResponse {
                 local_hits: 0,
                 readonly_hits: 0,
+                path_tainted: 0,
                 prefetch_hits: 0,
                 remote_hits: 0,
                 dups: 0,
@@ -304,6 +305,7 @@ pub(crate) fn snapshot_from_direct_reads(
         event_stats: daemon::EventStatsResponse {
             local_hits: es.local_hits,
             readonly_hits: es.readonly_hits,
+            path_tainted: es.path_tainted,
             prefetch_hits: es.prefetch_hits,
             remote_hits: es.remote_hits,
             dups: es.dups,
@@ -927,6 +929,9 @@ pub fn stats(
             /// Local hits restored from `[cache] readonly_store`; part of
             /// `local_hits`.
             readonly_hits: usize,
+            /// Keyed compiles whose key still holds a checkout path, so
+            /// another checkout misses them. `kache explain` names the fields.
+            path_tainted: usize,
             prefetch_hits: usize,
             remote_hits: usize,
             dups: usize,
@@ -976,6 +981,7 @@ pub fn stats(
                 longest_scheduler_wait: snap.event_stats.longest_scheduler_wait.as_ref(),
                 local_hits: snap.event_stats.local_hits,
                 readonly_hits: snap.event_stats.readonly_hits,
+                path_tainted: snap.event_stats.path_tainted,
                 prefetch_hits: snap.event_stats.prefetch_hits,
                 remote_hits: snap.event_stats.remote_hits,
                 dups: snap.event_stats.dups,
@@ -1338,6 +1344,9 @@ fn build_rows(snap: &StatsSnapshot) -> Vec<StatsRow> {
             term::duration_ms(wait.elapsed_ms()),
             crate::report::scheduler_wait_note(wait),
         ));
+    }
+    if es.path_tainted > 0 {
+        rows.push(crate::report::path_tainted_row(es.path_tainted));
     }
     rows
 }
@@ -2264,6 +2273,9 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
         diagnosis.hints =
             miss_diagnosis::env_hints(&crate::miss_chain::changed_env_inputs(&all_events, index));
     }
+    diagnosis
+        .hints
+        .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));
     let mut link_crates = std::collections::BTreeSet::new();
     if miss
         .key_diff

@@ -263,6 +263,24 @@ Source files under Cargo's profile directory, such as the code a build script ge
 
 Do not choose an overly broad base directory. Normalization merges path identities, so two different inputs must not map to the same sentinel.
 
+### Checkout paths left in a key
+
+After normalization, kache looks for the invocation's own checkout roots in the bytes each key input group hashes: the base directories, the working directory, the workspace, the target and profile directories, and `OUT_DIR` when it is inside one of those. Roots inside the Cargo home are not checkout roots. A key that still holds one differs in every checkout, so another worktree of the same commit misses it. Base directories count because kache maps them for the same reason; a base directory every checkout on the machine shares, such as an SDK, is reported too, though only a machine that has it elsewhere misses on it.
+
+Kache maps every root it reports, so `KACHE_BASE_DIR` and `paths.base_dirs` do not remove these paths. The path reached the key through an input hashed without path mapping, for example a `cargo::rustc-cfg` or `cargo::rustc-env` value a build script emits. A build script can emit a path relative to `OUT_DIR` or the manifest instead, and an environment variable the crate reads only to locate an included file can go in [`cache.path_only_env_vars`](/docs/getting-started/configuration#cache-key-controls). A path the crate builds into its output needs nothing: separate keys are correct for it.
+
+Each such compile records the groups and roots in `path_tainted_fields` on its event, for example `{"args": ["cwd"], "env_deps": ["out_dir"]}`. `kache stats` counts these compiles in a `Checkout paths` row, `kache explain` lists them under `Keys with checkout paths`, and `kache explain <crate>` names the fields of that crate's miss.
+
+A key that skips path remapping keeps its local paths on purpose: coverage builds, trybuild units, and builds with `KACHE_RUSTC_PATH_NORMALIZE=0`. Those paths are not reported; a checkout path in any other input of such a key still is.
+
+A CI job can fail on them after a build:
+
+```bash
+kache --json stats --last-build | jq -e '.report.summary.path_tainted == 0'
+```
+
+The scan covers what the key hashes itself. Values folded in afterwards, such as `key_env_vars` and the key salt, and build-script inputs, are not scanned.
+
 Disable Rust path normalization for a local profiling or debugging session:
 
 ```bash

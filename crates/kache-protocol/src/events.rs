@@ -120,6 +120,7 @@ pub struct BuildEvent {
     /// 27 = recorded scheduler decisions and admission outcomes.
     /// 28 = local hits served from the read-only store.
     /// 29 = Cargo launch metadata on attributed compiler events.
+    /// 30 = key fields that still hold a checkout path.
     #[serde(default)]
     pub schema: u32,
     /// Build session this event belongs to (kunobi-ninja/kache#583 P0.5).
@@ -354,6 +355,14 @@ pub struct BuildEvent {
     /// means unrecorded; an empty map means no compiler-reported variables.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_env_deps: Option<std::collections::BTreeMap<String, String>>,
+    /// The groups of `key_fields` whose hashed bytes still hold one of this
+    /// invocation's checkout roots after path normalization, each with the
+    /// roots it holds: `base_dir`, `cwd`, `workspace`, `target_dir`,
+    /// `profile_dir` or `out_dir`. Such a key differs in every checkout, so
+    /// another checkout of the same commit misses. Recorded on every keyed
+    /// rustc compile; empty when no group holds one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub path_tainted_fields: std::collections::BTreeMap<String, Vec<String>>,
     /// On a miss with `[cache] explain_miss` on: the key groups whose digests
     /// changed vs this crate's last hit in the same build tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -662,6 +671,7 @@ impl BuildEvent {
             key_diff: Vec::new(),
             key_externs: Default::default(),
             key_env_deps: None,
+            path_tainted_fields: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),

@@ -25125,3 +25125,45 @@ fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
         assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
     }
 }
+
+/// A checkout path that reaches the key without normalization is recorded
+/// with the field and the root that hold it; the same path in a flag the
+/// normalizer maps is not.
+#[test]
+fn a_checkout_path_left_in_the_key_names_its_field_and_root() {
+    let checkout = tempfile::TempDir::new().unwrap();
+    let invocation = client_invocation(checkout.path(), &[]);
+    let normalizer = PathNormalizer::from_invocation(None, &invocation);
+    let generated = checkout.path().join("gen").display().to_string();
+    let path_taints = |flag: &str, value: &str| {
+        let argv: Vec<String> = [
+            "rustc",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "lib",
+            flag,
+            value,
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &parsed,
+            &FileHasher::new(),
+            &normalizer,
+            &KeyEnv::default(),
+        );
+        key.unwrap();
+        outputs.path_taints
+    };
+    assert_eq!(
+        path_taints("--cfg", &format!("generated=\"{generated}\"")),
+        std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])])
+    );
+    assert!(path_taints("-L", &format!("native={generated}")).is_empty());
+    // A coverage build folds its unremapped roots into `remap` on purpose.
+    assert!(path_taints("-C", "instrument-coverage").is_empty());
+}

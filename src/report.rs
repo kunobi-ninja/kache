@@ -454,6 +454,11 @@ pub struct ReportSummary {
     /// build instead of warming up.
     #[serde(default)]
     pub store_failures: usize,
+    /// Keyed compiles whose key still holds a checkout path, so another
+    /// checkout of the same commit misses them. Zero in reports written
+    /// before this field existed and for events logged before event schema 30.
+    #[serde(default)]
+    pub path_tainted: usize,
     #[serde(default)]
     pub fallbacks: usize,
     pub total_duration_ms: u64,
@@ -1475,6 +1480,7 @@ pub fn generate_report_with_filter(
             probes: bypass.probes,
             skipped: bypass.skipped,
             store_failures: stats.store_failures,
+            path_tainted: stats.path_tainted,
             fallbacks: bypass.fallbacks,
             total_duration_ms: stats.total_elapsed_ms,
             cache_efficiency_pct: weighted.map_or(0.0, |w| (w * 10.0).round() / 10.0),
@@ -2797,6 +2803,16 @@ fn rotation_cut_notice(max_size: u64, last_build: bool) -> String {
     )
 }
 
+/// The summary row for compiles whose key holds a checkout path.
+pub(crate) fn path_tainted_row(count: usize) -> (&'static str, String, String) {
+    (
+        "Checkout paths",
+        crate::term::counted(count as u64, "compile", "compiles"),
+        "keyed with a checkout path, so other checkouts miss; `kache explain` names them"
+            .to_string(),
+    )
+}
+
 /// Describe only recorded history; this is never a claim about current pressure.
 pub(crate) fn scheduler_wait_note(wait: &SchedulerWait) -> String {
     let mut note = format!(
@@ -3668,6 +3684,12 @@ pub fn format_markdown(report: &BuildReport) -> String {
             s.store_failures
         ));
     }
+    if s.path_tainted > 0 {
+        lines.push(format!(
+            "| Keyed with a checkout path | {} (other checkouts miss) |",
+            s.path_tainted
+        ));
+    }
     if s.errors > 0 {
         lines.push(format!("| Errors | {} |", s.errors));
     }
@@ -4036,6 +4058,12 @@ pub fn format_github(report: &BuildReport) -> String {
         lines.push(format!(
             "| **Compiled but not cached** | {} (will miss again) |",
             s.store_failures
+        ));
+    }
+    if s.path_tainted > 0 {
+        lines.push(format!(
+            "| **Keyed with a checkout path** | {} (other checkouts miss) |",
+            s.path_tainted
         ));
     }
     if s.errors > 0 {
@@ -4555,6 +4583,9 @@ pub fn format_text(report: &BuildReport) -> String {
             term::count(s.store_failures as u64),
             "compiled but not cached, so they miss again next build".into(),
         ));
+    }
+    if s.path_tainted > 0 {
+        summary.push(path_tainted_row(s.path_tainted));
     }
     if s.errors > 0 {
         summary.push(("Errors", term::count(s.errors as u64), String::new()));

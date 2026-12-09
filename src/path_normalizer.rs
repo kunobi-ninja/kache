@@ -886,6 +886,73 @@ impl PathNormalizer {
         roots.sort_by_key(|(rank, longest, _)| std::cmp::Reverse((*rank, *longest)));
         roots.into_iter().map(|(_, _, root)| root).collect()
     }
+
+    /// This invocation's checkout roots in every spelling the rules match,
+    /// each with the name [`crate::path_taint`] records for it: the base dirs,
+    /// the working directory, the workspace, and the target and profile
+    /// directories. A root inside `CARGO_HOME` is left out, since a registry
+    /// or git package's directory is the same for every checkout.
+    ///
+    /// `out_dir`, the unit's `OUT_DIR`, is added as `out_dir` when it is
+    /// inside a root above, where it names a path a build script generated
+    /// more exactly; an `OUT_DIR` that Cargo did not put under the target
+    /// directory may be shared by every checkout.
+    pub(crate) fn checkout_roots(&self, out_dir: Option<&Path>) -> Vec<(String, &'static str)> {
+        let cargo_home: Vec<&str> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.key_sentinel == "<CARGO_HOME>")
+            .map(|rule| rule.prefix.as_str())
+            .collect();
+        let mut roots: Vec<(String, &'static str)> = self
+            .rules
+            .iter()
+            .filter(|rule| !cargo_home.iter().any(|home| is_within(&rule.prefix, home)))
+            .filter_map(|rule| {
+                Some((
+                    rule.prefix.clone(),
+                    checkout_root_name(&rule.source_sentinel)?,
+                ))
+            })
+            .collect();
+        let out_dir = out_dir
+            .and_then(Path::to_str)
+            .filter(|out_dir| roots.iter().any(|(root, _)| is_within(out_dir, root)));
+        if let Some(out_dir) = out_dir {
+            roots.push((out_dir.to_string(), "out_dir"));
+            if is_windows_absolute_path(out_dir) {
+                let mut variants = Vec::new();
+                push_slash_and_case_variants(&mut variants, out_dir, "", "", "");
+                roots.extend(variants.into_iter().map(|rule| (rule.prefix, "out_dir")));
+            }
+        }
+        roots
+    }
+}
+
+/// The name [`PathNormalizer::checkout_roots`] gives a rule's root, or
+/// `None` for a root every checkout on the machine shares.
+fn checkout_root_name(source_sentinel: &str) -> Option<&'static str> {
+    match source_sentinel {
+        "<CWD>" => Some("cwd"),
+        "<WORKSPACE>" => Some("workspace"),
+        "<TARGET>" => Some("target_dir"),
+        PROFILE_SENTINEL => Some("profile_dir"),
+        "<BASE_DIR>" => Some("base_dir"),
+        other => configured_base_dir_index(other).map(|_| "base_dir"),
+    }
+}
+
+/// Is `path` the directory `root` or inside it? Both are spellings, compared
+/// as text.
+fn is_within(path: &str, root: &str) -> bool {
+    !root.is_empty()
+        && path.strip_prefix(root).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with('\\')
+                || root.ends_with(['/', '\\'])
+        })
 }
 
 /// A remap target and one real root it stands for in this invocation.
@@ -2671,6 +2738,89 @@ mod tests {
     //   - Idempotency (sentinels themselves don't get re-replaced)
     //   - The known limitation: substring vs. path-component matching
     //   - Realistic OUT_DIR / RUSTFLAGS-shape inputs end-to-end
+
+    #[test]
+    fn checkout_roots_name_each_checkout_rule_and_leave_out_shared_ones() {
+        let n = pn_with_rules(vec![
+            ("/w/base", "<BASE_DIR>"),
+            ("/w/base/app", "<CWD>"),
+            ("/w", "<WORKSPACE>"),
+            ("/w/target", "<TARGET>"),
+            ("/w/target/debug", PROFILE_SENTINEL),
+            ("/srv/shared", "<BASE_DIR_0>"),
+            ("/home/u/.cargo", "<CARGO_HOME>"),
+            ("/home/u/.cargo/registry/src/index/dep-1.0", "<CWD>"),
+            ("/home/u", "<HOME>"),
+            ("/tmp", "<TMPDIR>"),
+        ]);
+        let expected: Vec<(String, &str)> = [
+            ("/w/base", "base_dir"),
+            ("/w/base/app", "cwd"),
+            ("/w", "workspace"),
+            ("/w/target", "target_dir"),
+            ("/w/target/debug", "profile_dir"),
+            ("/srv/shared", "base_dir"),
+        ]
+        .into_iter()
+        .map(|(root, name)| (root.to_string(), name))
+        .collect();
+        assert_eq!(n.checkout_roots(None), expected);
+    }
+
+    #[test]
+    fn checkout_roots_add_out_dir_only_inside_a_checkout_root() {
+        let n = pn_with_rules(vec![
+            ("/w/app", "<CWD>"),
+            ("/w/app/target", "<TARGET>"),
+            ("/home/u/.cargo", "<CARGO_HOME>"),
+        ]);
+        let out_dir = |path: &str| {
+            n.checkout_roots(Some(Path::new(path)))
+                .into_iter()
+                .filter(|(_, name)| *name == "out_dir")
+                .map(|(spelling, _)| spelling)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            out_dir("/w/app/target/debug/build/x-1/out"),
+            ["/w/app/target/debug/build/x-1/out"]
+        );
+        assert!(out_dir("/w/apps/out").is_empty());
+        assert!(out_dir("/cache/out-dirs/v1/d/x-1/out").is_empty());
+        assert!(out_dir("/home/u/.cargo/registry/src/i/dep-1.0/out").is_empty());
+    }
+
+    #[test]
+    fn checkout_roots_spell_a_windows_out_dir_every_way_a_rule_would() {
+        let n = pn_with_rules(vec![(r"C:\w\app", "<CWD>")]);
+        let extra: Vec<String> = n
+            .checkout_roots(Some(Path::new(r"C:\w\app\out")))
+            .into_iter()
+            .filter(|(_, name)| *name == "out_dir")
+            .map(|(spelling, _)| spelling)
+            .collect();
+        assert_eq!(
+            extra,
+            [
+                r"C:\w\app\out",
+                "C:/w/app/out",
+                r"c:\w\app\out",
+                "c:/w/app/out"
+            ]
+        );
+    }
+
+    #[test]
+    fn is_within_compares_whole_components() {
+        assert!(is_within("/w/app", "/w/app"));
+        assert!(is_within("/w/app/x", "/w/app"));
+        assert!(is_within(r"C:\w\app\x", r"C:\w\app"));
+        assert!(is_within("/w/x", "/w/"));
+        assert!(is_within(r"C:\x", r"C:\"));
+        assert!(!is_within("/w/apps", "/w/app"));
+        assert!(!is_within("/w", "/w/app"));
+        assert!(!is_within("/w", ""));
+    }
 
     fn pn_with_rules(rules: Vec<(&str, &'static str)>) -> PathNormalizer {
         // Test helper: build a normalizer with explicit rules,

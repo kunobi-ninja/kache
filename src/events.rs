@@ -1414,6 +1414,10 @@ pub struct EventStats {
     /// upload that then failed is a different condition (cacheable here, likely
     /// a miss on a fresh CI worker) and is not counted here.
     pub store_failures: usize,
+    /// Keyed compiles whose key still holds a checkout path
+    /// ([`BuildEvent::path_tainted_fields`]). Another checkout of the same
+    /// commit computes other keys for these and misses.
+    pub path_tainted: usize,
 }
 
 pub fn compute_stats(events: &[BuildEvent]) -> EventStats {
@@ -1484,6 +1488,9 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
             && !event.store_error.is_empty()
         {
             stats.store_failures += 1;
+        }
+        if !event.path_tainted_fields.is_empty() {
+            stats.path_tainted += 1;
         }
         stats.total_size += event.size;
         stats.total_elapsed_ms += event.elapsed_ms;
@@ -1696,6 +1703,7 @@ mod tests {
             key_diff: Vec::new(),
             key_externs: Default::default(),
             key_env_deps: None,
+            path_tainted_fields: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),
@@ -2054,6 +2062,34 @@ mod tests {
 
         let own = serde_json::to_value(&events[0]).unwrap();
         assert!(own.get("readonly_store").is_none(), "{own}");
+    }
+
+    /// Schema 30: a compile whose key holds a checkout path counts once, hit
+    /// or miss. A passthrough has no key to count, and a line written before
+    /// the field existed reads as untainted and is written back without it.
+    #[test]
+    fn path_tainted_counts_keyed_compiles_whose_key_holds_a_checkout_path() {
+        let older = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"old",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":29}"#;
+        let hit = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"hit",
+            "result":"local_hit","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
+            "path_tainted_fields":{"args":["cwd"]}}"#;
+        let miss = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"miss",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
+            "path_tainted_fields":{"env_deps":["out_dir"],"link":["target_dir"]}}"#;
+        let passthrough = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"pass",
+            "result":"passthrough","elapsed_ms":1,"size":0,"cache_key":"","schema":30,
+            "path_tainted_fields":{"args":["cwd"]}}"#;
+        let events: Vec<BuildEvent> = [older, hit, miss, passthrough]
+            .into_iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events[0].path_tainted_fields.is_empty());
+        assert_eq!(events[2].path_tainted_fields["link"], ["target_dir"]);
+        assert_eq!(compute_stats(&events).path_tainted, 2);
+
+        let old = serde_json::to_value(&events[0]).unwrap();
+        assert!(old.get("path_tainted_fields").is_none(), "{old}");
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it

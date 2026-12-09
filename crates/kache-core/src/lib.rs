@@ -23,10 +23,31 @@ pub struct BuildIntent {
     /// clients and when no lockfile was visible at session start.
     #[serde(default)]
     pub identity_key: Option<String>,
+    /// Explicit manifest key from `KACHE_MANIFEST_KEY` in the wrapper's
+    /// environment, overriding `identity_key` and daemon process env.
+    #[serde(default)]
+    pub manifest_key: Option<String>,
     /// The `Cargo.lock` the identity key was computed from, so the planner
     /// can fall back to manifests published for its earlier revisions.
     #[serde(default)]
     pub lock_path: Option<String>,
+}
+
+impl BuildIntent {
+    /// Effective rank-0 key: trimmed non-empty `manifest_key`, otherwise
+    /// trimmed non-empty `identity_key`.
+    pub fn effective_manifest_key(&self) -> Option<&str> {
+        self.manifest_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .or_else(|| {
+                self.identity_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+            })
+    }
 }
 
 /// Which source produced a candidate, i.e. how much to trust it
@@ -300,12 +321,7 @@ where
 
     // Sources are merged in descending order of confidence, each one filling
     // only the crates the ones before it left unresolved.
-    if let Some(identity_key) = intent
-        .identity_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-    {
+    if let Some(identity_key) = intent.effective_manifest_key() {
         match source.identity_candidates(identity_key).await {
             Ok(identity_candidates) => {
                 for (index, candidate) in identity_candidates.into_iter().enumerate() {
@@ -700,6 +716,7 @@ mod tests {
             namespace: Some("x86_64/hash/release".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: Some("ci/main-linux".into()),
             lock_path: None,
         };
 
@@ -715,6 +732,7 @@ mod tests {
         assert!(parsed.namespace.is_none());
         assert!(parsed.cargo_lock_deps.is_empty());
         assert!(parsed.identity_key.is_none());
+        assert!(parsed.manifest_key.is_none());
     }
 
     #[test]
@@ -766,6 +784,7 @@ mod tests {
             namespace: Some("linux/hash/release".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -797,6 +816,7 @@ mod tests {
             namespace: Some("linux/hash/release".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: Some("id/abcd/x86_64-unknown-linux-gnu/release".into()),
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -828,6 +848,7 @@ mod tests {
             namespace: Some("linux/hash/debug".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -857,6 +878,7 @@ mod tests {
             namespace: Some("linux/hash/debug".into()),
             cargo_lock_deps: vec![("dep".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -898,6 +920,7 @@ mod tests {
             namespace: Some("linux/hash/debug".into()),
             cargo_lock_deps: vec![("dep".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -940,6 +963,7 @@ mod tests {
             namespace: Some("linux/hash/debug".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -971,6 +995,7 @@ mod tests {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -1520,5 +1545,92 @@ mod tests {
             composition.dropped_key_cache_total, 1,
             "k2 dropped by the plan-wide cap, mid-crate"
         );
+    }
+
+    #[cfg(feature = "planning")]
+    #[tokio::test]
+    async fn test_build_prefetch_plan_manifest_key_precedence_and_blank_fallback() {
+        struct RecordingSource {
+            recorded: std::sync::Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl PlannerDataSource for RecordingSource {
+            async fn shard_candidates(
+                &self,
+                _namespace: &str,
+                _deps: &[(String, String)],
+            ) -> Result<Vec<PrefetchCandidate>> {
+                Ok(Vec::new())
+            }
+
+            async fn history_candidates(
+                &self,
+                _crate_names: &[String],
+            ) -> Result<Vec<PrefetchCandidate>> {
+                Ok(Vec::new())
+            }
+
+            async fn key_cache_keys_for_crate(&self, _crate_name: &str) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+
+            async fn identity_candidates(&self, key: &str) -> Result<Vec<PrefetchCandidate>> {
+                self.recorded.lock().unwrap().push(key.to_string());
+                Ok(vec![PrefetchCandidate::new(
+                    format!("cand-{key}"),
+                    "serde".into(),
+                )])
+            }
+        }
+
+        async fn run(
+            manifest_key: Option<&str>,
+            identity_key: Option<&str>,
+        ) -> (PrefetchPlan, PlanComposition, Vec<String>) {
+            let source = RecordingSource {
+                recorded: std::sync::Mutex::new(Vec::new()),
+            };
+            let intent = BuildIntent {
+                crate_names: vec!["serde".into()],
+                manifest_key: manifest_key.map(str::to_owned),
+                identity_key: identity_key.map(str::to_owned),
+                ..Default::default()
+            };
+            let (plan, composition) = build_prefetch_plan_with_limits(
+                &source,
+                &intent,
+                "fallback",
+                PlanLimits::default(),
+            )
+            .await
+            .unwrap();
+            let keys = source.recorded.lock().unwrap().clone();
+            (plan, composition, keys)
+        }
+
+        // manifest_key alone triggers identity_candidates with trimmed value.
+        let (plan, comp, keys) = run(Some("  custom/key  "), None).await;
+        assert_eq!(keys, vec!["custom/key"]);
+        assert_eq!(comp.from_identity, 1);
+        assert_eq!(plan.candidates[0].cache_key, "cand-custom/key");
+
+        // manifest_key wins over identity_key when both are set.
+        let (_plan, _comp, keys) = run(Some("custom/key"), Some("id/fallback")).await;
+        assert_eq!(keys, vec!["custom/key"]);
+
+        // Blank whitespace manifest_key falls back to trimmed identity_key.
+        let (plan, comp, keys) = run(Some("   "), Some("  id/fallback  ")).await;
+        assert_eq!(keys, vec!["id/fallback"]);
+        assert_eq!(comp.from_identity, 1);
+        assert_eq!(plan.candidates[0].cache_key, "cand-id/fallback");
+
+        // Both blank or absent skips identity_candidates.
+        let (_plan, comp, keys) = run(Some("   "), Some("   ")).await;
+        assert!(keys.is_empty());
+        assert_eq!(comp.from_identity, 0);
+        let (_plan, comp, keys) = run(None, None).await;
+        assert!(keys.is_empty());
+        assert_eq!(comp.from_identity, 0);
     }
 }

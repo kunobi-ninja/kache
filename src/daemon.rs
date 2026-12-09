@@ -6181,7 +6181,7 @@ impl Daemon {
                 .list_duration_ms_total
                 .load(Ordering::Relaxed),
         );
-        plan.identity_key = req.intent.effective_manifest_key().map(str::to_owned);
+        plan.identity_key = req.intent.identity_key.clone();
         let prev = {
             let mut slot = self.active_plan.lock().unwrap_or_else(|p| p.into_inner());
             match slot.as_mut() {
@@ -6535,7 +6535,7 @@ impl Daemon {
                             plan_id.as_deref().unwrap_or(""),
                             "advisory",
                             prefetch_req.keys.iter().map(|(k, _)| k.clone()),
-                            req.intent.effective_manifest_key().map(str::to_owned),
+                            req.intent.identity_key.clone(),
                         );
                         let resp = execute_prefetch(
                             Arc::clone(self),
@@ -6645,7 +6645,7 @@ impl Daemon {
             "",
             "fallback",
             prefetch_req.keys.iter().map(|(k, _)| k.clone()),
-            req.intent.effective_manifest_key().map(str::to_owned),
+            req.intent.identity_key.clone(),
         );
         self.handle_prefetch_with_context(&prefetch_req, pack_context, plan_started_at)
             .await

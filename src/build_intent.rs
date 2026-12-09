@@ -92,6 +92,11 @@ fn discover_with_context_for(
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
+    let manifest_key = env
+        .var("KACHE_MANIFEST_KEY")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
 
     let lock_path = discovery.lock_path.clone().unwrap_or_else(|| {
         discovery
@@ -121,6 +126,7 @@ fn discover_with_context_for(
         namespace,
         cargo_lock_deps,
         identity_key,
+        manifest_key,
         lock_path,
     })
 }
@@ -872,6 +878,7 @@ mod tests {
             namespace: Some("x86_64/hash/release".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: Some("id/abcd/x86_64-unknown-linux-gnu/release".into()),
+            manifest_key: None,
             lock_path: None,
         };
 
@@ -1216,5 +1223,41 @@ printf '{"workspace_root":"%s/project","packages":[{"name":"%s"}]}' "$CLIENT_ROO
             Some(dir.path()),
         );
         assert_eq!(result.err(), Some(DiscoveryFailure::UnusableLock));
+    }
+
+    #[test]
+    fn discover_captures_trimmed_manifest_key_from_invocation_env() {
+        let ws = scaffold_workspace();
+        write_lock(ws.path(), &[("app", "0.1.0"), ("serde", "1.0.0")]);
+
+        let with_key = InvocationEnv::from_parts(
+            [("KACHE_MANIFEST_KEY", "  ci/custom-manifest  ")],
+            Some(ws.path().to_path_buf()),
+            None,
+            std::env::temp_dir(),
+        );
+        let intent = discover_with_context_for(None, Some(ws.path()), Some(ws.path()), &with_key)
+            .expect("workspace with Cargo.lock should produce a build intent");
+        assert_eq!(intent.manifest_key.as_deref(), Some("ci/custom-manifest"));
+
+        let blank = InvocationEnv::from_parts(
+            [("KACHE_MANIFEST_KEY", "   ")],
+            Some(ws.path().to_path_buf()),
+            None,
+            std::env::temp_dir(),
+        );
+        let intent = discover_with_context_for(None, Some(ws.path()), Some(ws.path()), &blank)
+            .expect("workspace with Cargo.lock should produce a build intent");
+        assert_eq!(intent.manifest_key, None);
+
+        let unset = InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(ws.path().to_path_buf()),
+            None,
+            std::env::temp_dir(),
+        );
+        let intent = discover_with_context_for(None, Some(ws.path()), Some(ws.path()), &unset)
+            .expect("workspace with Cargo.lock should produce a build intent");
+        assert_eq!(intent.manifest_key, None);
     }
 }

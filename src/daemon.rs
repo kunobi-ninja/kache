@@ -1097,10 +1097,14 @@ impl PackPrefetchContext {
 
     fn from_intent(intent: &kache_core::BuildIntent) -> Option<Self> {
         let namespace = intent.namespace.as_deref()?;
-        let manifest_key = crate::identity::manifest_lookup_keys(intent.identity_key.as_deref())
-            .into_iter()
-            .next()
-            .unwrap_or_else(crate::identity::host_target_triple);
+        let manifest_key = crate::identity::manifest_lookup_keys_for(
+            intent.manifest_key.as_deref(),
+            intent.identity_key.as_deref(),
+            &[],
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(crate::identity::host_target_triple);
         Self::from_deps(manifest_key, namespace, &intent.cargo_lock_deps).ok()
     }
 }
@@ -6164,7 +6168,7 @@ impl Daemon {
                 .list_duration_ms_total
                 .load(Ordering::Relaxed),
         );
-        plan.identity_key = req.intent.identity_key.clone();
+        plan.identity_key = req.intent.effective_manifest_key().map(str::to_owned);
         let prev = {
             let mut slot = self.active_plan.lock().unwrap_or_else(|p| p.into_inner());
             match slot.as_mut() {
@@ -6518,7 +6522,7 @@ impl Daemon {
                             plan_id.as_deref().unwrap_or(""),
                             "advisory",
                             prefetch_req.keys.iter().map(|(k, _)| k.clone()),
-                            req.intent.identity_key.clone(),
+                            req.intent.effective_manifest_key().map(str::to_owned),
                         );
                         let resp = execute_prefetch(
                             Arc::clone(self),
@@ -6628,7 +6632,7 @@ impl Daemon {
             "",
             "fallback",
             prefetch_req.keys.iter().map(|(k, _)| k.clone()),
-            req.intent.identity_key.clone(),
+            req.intent.effective_manifest_key().map(str::to_owned),
         );
         self.handle_prefetch_with_context(&prefetch_req, pack_context, plan_started_at)
             .await

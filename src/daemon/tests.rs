@@ -19632,35 +19632,42 @@ fn packed_prefetch_context_prefers_intent_manifest_key_over_identity_and_env() {
 }
 
 #[test]
-fn active_session_prefers_intent_manifest_key_and_claims_matching_startup_candidates() {
+fn active_session_keeps_identity_key_separate_from_manifest_key() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let daemon = Daemon::new(config);
-    let candidate = test_cache_key("startup-manifest-candidate");
-    assert!(
-        daemon
-            .register_manifest_candidates(
-                "custom/manifest".into(),
-                HashSet::from([candidate.clone()]),
-                None,
-            )
-            .is_none()
-    );
 
-    let req = BuildStartedRequest {
+    // Read-only callers strip identity_key; manifest_key must not populate plan.identity_key.
+    let readonly_req = BuildStartedRequest {
         intent: kache_core::BuildIntent {
-            identity_key: Some("id/ignored".into()),
-            manifest_key: Some("  custom/manifest  ".into()),
+            identity_key: None,
+            manifest_key: Some("ci/shared-manifest".into()),
             ..Default::default()
         },
         client_epoch: 0,
         client_version: None,
-        session_id: "session-explicit-manifest".into(),
+        session_id: "session-readonly".into(),
     };
-    daemon.ensure_active_session(&req);
+    daemon.ensure_active_session(&readonly_req);
+    {
+        let plan = daemon.active_plan.lock().unwrap();
+        let plan = plan.as_ref().unwrap();
+        assert_eq!(plan.identity_key, None);
+    }
 
+    // Writable callers keep their own workspace identity_key, not the shared manifest_key.
+    let writable_req = BuildStartedRequest {
+        intent: kache_core::BuildIntent {
+            identity_key: Some("id/workspace".into()),
+            manifest_key: Some("ci/shared-manifest".into()),
+            ..Default::default()
+        },
+        client_epoch: 0,
+        client_version: None,
+        session_id: "session-writable".into(),
+    };
+    daemon.ensure_active_session(&writable_req);
     let plan = daemon.active_plan.lock().unwrap();
     let plan = plan.as_ref().unwrap();
-    assert_eq!(plan.identity_key.as_deref(), Some("custom/manifest"));
-    assert!(plan.candidates.contains(&candidate));
+    assert_eq!(plan.identity_key.as_deref(), Some("id/workspace"));
 }

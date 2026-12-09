@@ -949,6 +949,7 @@ mod tests {
 
         // Explicit intent.manifest_key works even when identity_key is None.
         let intent_only = BuildIntent {
+            crate_names: vec!["serde".into()],
             manifest_key: Some("  intent-key  ".into()),
             identity_key: None,
             lock_path: Some("/nonexistent/Cargo.lock".into()),
@@ -964,6 +965,17 @@ mod tests {
             SpeculativeIdentityOutcome::Resolved(candidates)
                 if candidates.len() == 1 && candidates[0].cache_key == "d".repeat(64)
         ));
+        let plan = build_prefetch_plan_with_identity(
+            &daemon,
+            &intent_only,
+            SpeculativeIdentityOutcome::NotAdmitted(vec!["intent-key".into()]),
+        )
+        .await
+        .expect(
+            "ordinary fallback planning must honor intent.manifest_key when identity_key is None",
+        );
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].cache_key, "d".repeat(64));
 
         // Missing explicit intent.manifest_key must NOT fall back to env, identity, or legacy.
         let missing_explicit = BuildIntent {

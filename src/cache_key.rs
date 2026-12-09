@@ -300,6 +300,11 @@ mod apple_install_name;
 // Keying adjacent cc `-I` operands in a canonical order needs no bump either.
 // A compile with such a run folds a new marker into its resolution digest, so
 // its earlier entries miss once; a compile without one keys as before.
+//
+// Keying a `.dll` or `.dylib` extern by its `extern-unstamped-v1` digest
+// needs no bump: that digest is domain-separated from a whole-file hash, so
+// no earlier key can recur and no stale entry can be served. Crates with such
+// an extern miss once; every other key stays valid.
 pub(crate) use kache_format::CACHE_KEY_VERSION;
 
 /// Collapse runs of ASCII whitespace into single spaces and trim
@@ -4530,7 +4535,7 @@ fn compute_key_into(
             if let Some(unit) = crate::args::unit_id_from_artifact_path(path) {
                 extern_units.insert(ext.name.clone(), unit);
             }
-            match file_hasher.hash(path) {
+            match file_hasher.hash_extern(path) {
                 Ok(dep_hash) => {
                     hasher.update(b"extern:");
                     hasher.update(ext.name.as_bytes());
@@ -10240,6 +10245,66 @@ impl<'db> FileHasher<'db> {
     /// Hash a file's contents, using the persistent cache when available.
     pub fn hash(&self, path: &Path) -> Result<String> {
         self.hash_and_record(path).map(|recent| recent.hash)
+    }
+
+    /// Hash a `--extern` artifact. A `.dll` or `.dylib` (a proc macro or a
+    /// `dylib` crate) is keyed by [`crate::extern_digest::unstamped_digest`],
+    /// without the bytes a relink of the same code rewrites; otherwise a
+    /// relinked proc macro would change the key of every crate that uses it.
+    /// The file is still hashed and guarded as [`Self::hash`] does, so the
+    /// checks after the compile cover it. Any other file, or one that does
+    /// not parse, keeps that whole-file hash.
+    pub(crate) fn hash_extern(&self, path: &Path) -> Result<String> {
+        let recent = self.hash_and_record(path)?;
+        if !crate::extern_digest::may_have_link_stamps(path) {
+            return Ok(recent.hash);
+        }
+        Ok(self.unstamped_hash(path, &recent).unwrap_or(recent.hash))
+    }
+
+    /// The unstamped digest of the bytes `recent` hashed, from a memo row
+    /// for the same stamp or one more read. `None` when the file does not
+    /// parse or no longer holds those bytes.
+    fn unstamped_hash(&self, path: &Path, recent: &RecentHash) -> Option<String> {
+        let resolved = self.resolve_path(path).ok()?;
+        let memo_key = recent
+            .fingerprint
+            .as_ref()
+            .filter(|stamp| {
+                stamp.size >= MIN_PERSISTED_HASH_BYTES
+                    && file_stamp_memo_eligible(stamp.inode, stamp.refs_id, cfg!(windows))
+            })
+            .map(|stamp| FileFingerprint {
+                path: format!("extern-unstamped-v1\0{}", stamp.path),
+                ..stamp.clone()
+            });
+        if let (Some(cache), Some(key)) = (&self.cache, &memo_key)
+            && let Ok(Some(hash)) = cache.get(key)
+        {
+            self.record_hit();
+            return Some(hash);
+        }
+        let observed = ObservedFingerprint::from_path(&resolved).ok()?;
+        #[cfg(test)]
+        before_file_read(&resolved);
+        let mut image = std::fs::read(&resolved).ok()?;
+        self.record_miss(image.len() as i64);
+        if blake3::hash(&image).to_hex().as_str() != recent.hash {
+            return None;
+        }
+        let hash = crate::extern_digest::unstamped_digest(&mut image)?;
+        if let Some(key) = memo_key
+            && recent.fingerprint.as_ref() == Some(&observed.fingerprint)
+        {
+            self.pending_memo.borrow_mut().push((
+                ObservedFingerprint {
+                    fingerprint: key,
+                    observed_ns: observed.observed_ns,
+                },
+                hash.clone(),
+            ));
+        }
+        Some(hash)
     }
 
     fn hash_and_record(&self, path: &Path) -> Result<RecentHash> {

@@ -14410,6 +14410,238 @@ fn test_unreadable_dep_produces_stable_key() {
     );
 }
 
+/// MSVC writes the time and a new PDB GUID into every link; an incremental
+/// rustc names the objects of a macOS debug map with a new suffix. A proc
+/// macro relinked from the same code keeps the key of a crate that uses it;
+/// a change to its code still changes that key.
+#[test]
+fn relinked_proc_macro_keeps_the_dependent_key() {
+    use crate::extern_digest::fixture_dylib;
+    use crate::pe_pdb::fixture_dll;
+    let _lock = key_test_lock();
+    for (name, fixture) in [
+        (
+            "pm-0123456789abcdef.dll",
+            fixture_dll as fn(u8, u8) -> Vec<u8>,
+        ),
+        ("libpm-0123456789abcdef.dylib", fixture_dylib),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join(name);
+        let key_with =
+            |link: u8, code: u8| dependent_key(dir.path(), &library, &fixture(link, code));
+        let first_link = key_with(1, 0);
+        assert_eq!(first_link, key_with(2, 0), "{name} relinked");
+        assert_ne!(first_link, key_with(1, 1), "{name} code changed");
+    }
+}
+
+/// The key of a crate in `dir` that uses the proc macro at `library`,
+/// written with `bytes`.
+fn dependent_key(dir: &Path, library: &Path, bytes: &[u8]) -> String {
+    let source = dir.join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    std::fs::write(library, bytes).unwrap();
+    let args_vec: Vec<String> = vec![
+        "rustc".to_string(),
+        "--crate-name".to_string(),
+        "mylib".to_string(),
+        source.to_string_lossy().to_string(),
+        "--crate-type".to_string(),
+        "lib".to_string(),
+        "--extern".to_string(),
+        format!("pm={}", library.display()),
+    ];
+    let parsed = RustcArgs::parse(&args_vec).unwrap();
+    compute_cache_key(
+        &parsed,
+        &FileHasher::new(),
+        &PathNormalizer::empty(),
+        &KeyEnv::default(),
+    )
+    .unwrap()
+}
+
+/// Links a real proc macro twice from the same code with debug info, then
+/// once changed: the two links key a dependent the same, the change does
+/// not. On Linux the links are byte-identical; on macOS and Windows they are
+/// not.
+#[test]
+fn a_proc_macro_relinked_by_rustc_keeps_the_dependent_key() {
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let link = |answer: &str, copy: &str| {
+        let source = dir.path().join("pm.rs");
+        let code = format!(
+            "extern crate proc_macro;\n#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"{answer}\".parse().unwrap() }}\n"
+        );
+        std::fs::write(&source, code).unwrap();
+        let mut rustc = std::process::Command::new("rustc");
+        // Other tests move the process's working directory into temporary
+        // directories that may be gone by now; rustup refuses to run there.
+        rustc.current_dir(dir.path());
+        rustc
+            .args([
+                "--crate-type=proc-macro",
+                "--crate-name=pm",
+                "--edition=2021",
+            ])
+            .args(["-Cdebuginfo=2", "-Cextra-filename=-0123456789abcdef"])
+            .arg("--out-dir")
+            .arg(dir.path().join("out"))
+            .arg(&source);
+        if cfg!(target_os = "macos") {
+            // Cargo's default for dev profiles on macOS; it keeps the debug
+            // map's object names in the dylib. Under -Cincremental, rustc
+            // gives those names a random suffix per invocation. Elsewhere a
+            // plain link suffices: link.exe rewrites its stamps on every
+            // link, and an ELF relink is byte-identical.
+            rustc.arg("-Csplit-debuginfo=unpacked").arg(format!(
+                "-Cincremental={}",
+                dir.path().join("incremental").display()
+            ));
+        }
+        let output = rustc.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let library = std::fs::read_dir(dir.path().join("out"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|ext| ["dll", "dylib", "so"].contains(&ext.to_str().unwrap()))
+            })
+            .expect("rustc linked the proc macro");
+        let kept = dir.path().join(copy).join(library.file_name().unwrap());
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::copy(&library, &kept).unwrap();
+        FileHasher::new().hash_extern(&kept).unwrap()
+    };
+    let first = link("42", "first");
+    assert_eq!(first, link("42", "second"), "relinked");
+    assert_ne!(first, link("43", "changed"), "code changed");
+}
+
+#[test]
+fn hash_extern_unstamps_only_a_dll_or_dylib() {
+    use crate::extern_digest::{fixture_dylib, unstamped_digest};
+    use crate::pe_pdb::fixture_dll;
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    // A Linux library or an rlib is keyed by every byte.
+    for name in ["libpm.so", "libdep.rlib"] {
+        let path = write(name, &fixture_dylib(1, 0));
+        assert_eq!(fh.hash_extern(&path).unwrap(), fh.hash(&path).unwrap());
+    }
+    for (name, bytes) in [
+        ("PM.DLL", fixture_dll(1, 0)),
+        ("libpm.dylib", fixture_dylib(1, 0)),
+    ] {
+        let path = write(name, &bytes);
+        assert_eq!(
+            Some(fh.hash_extern(&path).unwrap()),
+            unstamped_digest(&mut bytes.clone()),
+            "{name}"
+        );
+    }
+    let path = write("pm.dll", b"not a PE image");
+    assert_eq!(fh.hash_extern(&path).unwrap(), fh.hash(&path).unwrap());
+    // The second read of a PE `.dll` counts as one more miss.
+    let path = write("pm.dll", &fixture_dll(1, 0));
+    let whole = hash_cost(&fh, || fh.hash(&path).unwrap()).1;
+    let unstamped = hash_cost(&fh, || fh.hash_extern(&path).unwrap()).1;
+    let len = fixture_dll(1, 0).len() as u64;
+    assert_eq!(unstamped, (whole.0, whole.1 + 1, whole.2 + len));
+}
+
+/// What `call` returns, and the hits, misses and bytes it added to
+/// `fh`'s statistics.
+fn hash_cost<T>(fh: &FileHasher<'_>, call: impl FnOnce() -> T) -> (T, (u64, u64, u64)) {
+    let before = fh.stats();
+    let value = call();
+    let after = fh.stats();
+    let cost = (
+        after.cache_hits - before.cache_hits,
+        after.cache_misses - before.cache_misses,
+        after.bytes_hashed - before.bytes_hashed,
+    );
+    (value, cost)
+}
+
+/// The unstamped digest is of the bytes the whole-file hash guards: a
+/// `.dll` rewritten between the two reads keeps the whole-file hash.
+#[test]
+fn hash_extern_keeps_the_whole_file_hash_when_the_dll_moves_between_reads() {
+    use crate::pe_pdb::fixture_dll;
+    let dir = tempfile::tempdir().unwrap();
+    let dll = dir.path().join("pm.dll");
+    std::fs::write(&dll, fixture_dll(1, 0)).unwrap();
+    let relinked = std::cell::Cell::new(false);
+    let relinked = std::rc::Rc::new(relinked);
+    let seen = relinked.clone();
+    set_before_read(Some(Box::new(move |path| {
+        if path.ends_with("pm.dll") && !seen.replace(true) {
+            std::fs::write(path, fixture_dll(2, 0)).unwrap();
+        }
+    })));
+    let hashed = FileHasher::new().hash_extern(&dll);
+    set_before_read(None);
+    assert!(relinked.get(), "the hook ran before the second read");
+    assert_eq!(
+        hashed.unwrap(),
+        blake3::hash(&fixture_dll(1, 0)).to_hex().to_string()
+    );
+}
+
+/// The digest is memoised per stamp under its own namespace, from
+/// `MIN_PERSISTED_HASH_BYTES` up, and a row is served without a read.
+#[test]
+fn hash_extern_memoises_the_unstamped_digest_per_stamp() {
+    use crate::extern_digest::unstamped_digest;
+    use crate::pe_pdb::fixture_dll;
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::persistent(&dir.path().join("index.db"));
+    let cache = fh.cache.as_ref().expect("persistent cache opens");
+    let threshold = usize::try_from(MIN_PERSISTED_HASH_BYTES).unwrap();
+    let row_for = |path: &Path| {
+        let fingerprint = FileFingerprint::from_path(path).unwrap();
+        FileFingerprint {
+            path: format!("extern-unstamped-v1\0{}", fingerprint.path),
+            ..fingerprint
+        }
+    };
+    for (name, len, memoised) in [
+        ("small.dll", threshold - 1, false),
+        ("exact.dll", threshold, true),
+    ] {
+        let dll = dir.path().join(name);
+        let mut bytes = fixture_dll(1, 0);
+        bytes.resize(len, 0);
+        std::fs::write(&dll, &bytes).unwrap();
+        let hash = fh.hash_extern(&dll).unwrap();
+        assert_eq!(Some(hash.clone()), unstamped_digest(&mut bytes), "{name}");
+        fh.flush_memo_as_if_settled();
+        let expected = memoised.then_some(hash);
+        assert_eq!(cache.get(&row_for(&dll)).unwrap(), expected, "{name}");
+    }
+    let dll = dir.path().join("exact.dll");
+    cache.put(&row_for(&dll), "memoised-sentinel").unwrap();
+    let whole = hash_cost(&fh, || fh.hash(&dll).unwrap()).1;
+    let (hash, served) = hash_cost(&fh, || fh.hash_extern(&dll).unwrap());
+    assert_eq!(hash, "memoised-sentinel");
+    assert_eq!(served, (whole.0 + 1, whole.1, whole.2), "a hit, no read");
+}
+
 /// [`path_is_only_used_for_includes`] with both sides in probe form, as the
 /// key computation calls it.
 fn locates_includes(value: &str, source_files: &[PathBuf]) -> bool {

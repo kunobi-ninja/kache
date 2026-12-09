@@ -6731,6 +6731,7 @@ fn workspace_test_roots() -> WorkspaceRoots {
         out_dir: Some(PathBuf::from("/w/target/debug/build/kt-1/out")),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     }
 }
 
@@ -7647,6 +7648,7 @@ fn the_guard_sees_only_the_files_its_walk_reaches() {
         out_dir: Some(out.clone()),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let covers = |sources: &[PathBuf]| guard_covers(sources, &roots);
     let relative = PathBuf::from;
@@ -7787,6 +7789,7 @@ fn the_workspace_guard_covers_everything_but_target_and_git() {
         out_dir: Some(root.join("target/debug/build/kt-1/out")),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = || workspace_tree_digest(&roots, &hasher).unwrap();
@@ -7842,6 +7845,7 @@ fn a_cargo_build_dir_in_the_workspace_counts_by_its_tag() {
         out_dir: Some(out.clone()),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = |budget| workspace_tree_digest_within(&roots, &hasher, budget);
@@ -7967,6 +7971,7 @@ fn a_skipped_path_leaves_out_only_itself_not_its_name_elsewhere() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     for nested in ["assets/target/b.txt", "vendor/.git/index"] {
@@ -8004,6 +8009,7 @@ fn a_closure_reading_a_guard_excluded_directory_keeps_no_guard() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let sources = |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
     let lib = sources(&["kt/src/lib.rs"]);
@@ -8054,6 +8060,80 @@ fn guard_exclude_accepts_only_plain_directory_names() {
     assert!(workspace_guard_excluded(dir.path()).is_empty());
 }
 
+/// A workspace past the guard's entry budget gets no guard, and
+/// `[workspace] guard_max_entries` sets the budget.
+#[test]
+fn guard_max_entries_sets_the_workspace_guard_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, args) = workspace_invocation(dir.path(), "w", "kt");
+    for module in 0..8 {
+        write_file(&root.join(format!("kt/src/m{module}.rs")), "");
+    }
+    let roots = || workspace_roots_in(&args, &manifest_vars(&root.join("kt")), &root).unwrap();
+    let hasher = FileHasher::new();
+    assert_eq!(roots().guard_max_entries, CRATE_TREE_MAX_ENTRIES);
+    assert!(workspace_tree_digest(&roots(), &hasher).is_some());
+
+    // Twelve entries: `Cargo.toml`, `.kache.toml`, `kt`, `kt/src` and the
+    // eight modules. The target directory is left out.
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_max_entries = 11\n",
+    );
+    assert_eq!(roots().guard_max_entries, 11);
+    assert!(
+        workspace_tree_digest(&roots(), &hasher).is_none(),
+        "one entry past the budget"
+    );
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_max_entries = 12\n",
+    );
+    assert_eq!(roots().guard_max_entries, 12);
+    assert!(workspace_tree_digest(&roots(), &hasher).is_some());
+}
+
+/// `guard_max_entries` is used only when it is a positive whole number;
+/// anything else leaves the default. It does not depend on `guard_exclude`
+/// being valid, nor the other way round.
+#[test]
+fn guard_max_entries_accepts_only_a_positive_whole_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = |config: &str| {
+        std::fs::write(dir.path().join(".kache.toml"), config).unwrap();
+        workspace_guard_max_entries(dir.path())
+    };
+    assert_eq!(budget("[workspace]\nguard_max_entries = 50000\n"), 50_000);
+    assert_eq!(budget("[workspace]\nguard_max_entries = 1\n"), 1);
+    for config in [
+        "[workspace]\nguard_max_entries = 0\n",
+        "[workspace]\nguard_max_entries = -1\n",
+        "[workspace]\nguard_max_entries = 1.5\n",
+        "[workspace]\nguard_max_entries = \"50000\"\n",
+        "[workspace]\nguard_exclude = [\"node_modules\"]\n",
+        "guard_max_entries = 50000\n",
+        "workspace = 50000\n",
+        "[workspace\n",
+        "",
+    ] {
+        assert_eq!(budget(config), CRATE_TREE_MAX_ENTRIES, "{config}");
+    }
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = [\"web/node_modules\"]\nguard_max_entries = 50000\n"),
+        50_000
+    );
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = [\"node_modules\"]\nguard_max_entries = \"many\"\n"),
+        CRATE_TREE_MAX_ENTRIES
+    );
+    assert_eq!(workspace_guard_excluded(dir.path()), ["node_modules"]);
+    std::fs::remove_file(dir.path().join(".kache.toml")).unwrap();
+    assert_eq!(
+        workspace_guard_max_entries(dir.path()),
+        CRATE_TREE_MAX_ENTRIES
+    );
+}
+
 #[test]
 fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
@@ -8076,6 +8156,7 @@ fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
         out_dir: Some(root.join("target/debug/build/foo-1/out")),
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = |roots: &WorkspaceRoots| workspace_tree_digest(roots, &hasher).unwrap();
@@ -8152,6 +8233,7 @@ fn a_vendored_guard_moves_with_a_file_at_the_top_of_an_ancestor() {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     // Old times, so a name added beside the package moves them on any clock.
     let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
@@ -8196,6 +8278,7 @@ fn vendored_workspace(root: &Path) -> WorkspaceRoots {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     }
 }
 
@@ -8308,6 +8391,7 @@ fn a_vendored_guard_counts_an_unreadable_ancestor_file_as_unreadable() {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let readable = workspace_tree_digest(&roots, &hasher).unwrap();
@@ -8417,6 +8501,7 @@ fn the_workspace_guard_gives_up_past_its_entry_budget() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     // Three files; `target` is skipped before it is counted.

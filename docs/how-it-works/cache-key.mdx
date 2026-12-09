@@ -155,7 +155,8 @@ The check has costs:
   check, so its crate runs dependency discovery again on the next build,
   even if the files end up unchanged.
 - A workspace of more than 20,000 entries is not checked, so its crates
-  always use dependency discovery.
+  always use dependency discovery. A project raises the limit with
+  [`guard_max_entries`](/docs/getting-started/configuration#large-workspaces).
 - A crate that reads a file outside the workspace, in a target directory
   other than its `OUT_DIR`, through a symlinked directory, or in a directory
   left out with `guard_exclude` always uses dependency discovery.

@@ -909,6 +909,24 @@ fn tracked_checkout(store: &Store, root: &Path, name: &str, packages: &[(&str, &
     workspace
 }
 
+/// The only test that may call `stop_recreating_cache_dir`: it sets one path
+/// for the whole process, once.
+#[test]
+fn a_cache_dir_that_is_no_longer_recreated_stays_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    Store::open(test_config(&cache)).unwrap();
+    stop_recreating_cache_dir(&cache);
+    Store::open(test_config(&cache)).expect("the existing directory still opens");
+
+    std::fs::remove_dir_all(&cache).unwrap();
+    assert!(Store::open(test_config(&cache)).is_err());
+    assert!(!cache.exists(), "the open recreated the removed directory");
+
+    let other = dir.path().join("other");
+    Store::open(test_config(&other)).expect("another cache directory is still created");
+}
+
 #[test]
 fn the_live_set_is_every_tracked_checkout_s_lockfile() {
     let dir = tempfile::tempdir().unwrap();

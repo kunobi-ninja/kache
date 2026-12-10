@@ -182,6 +182,9 @@ pub(super) fn current_socket(socket: &Path, deadline: Instant) -> Result<Option<
 struct KacheReplacement<'a> {
     config: &'a Config,
     force: bool,
+    /// The candidate this run started. Dropping it leaves the daemon running
+    /// and reaps it once it exits: a timeout does not prove that the child
+    /// stopped, and its process lock and next live probe stay authoritative.
     child: Option<kunobi_daemon::launch::DaemonChild>,
     executable: Option<PathBuf>,
     stopping: bool,
@@ -343,19 +346,6 @@ impl Driver for KacheReplacement<'_> {
             _ => anyhow::bail!("unsupported daemon replacement step {step:?}"),
         }
         Ok(Progress::Done)
-    }
-}
-impl Drop for KacheReplacement<'_> {
-    fn drop(&mut self) {
-        // A timeout does not prove that the child stopped. Its process lock and
-        // next live probe remain authoritative. Never kill a managed process.
-        if let Some(mut child) = self.child.take() {
-            let _ = std::thread::Builder::new()
-                .name("daemon-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-        }
     }
 }
 

@@ -10487,7 +10487,11 @@ fn spawn_detached(
     stderr_target: kunobi_daemon::launch::DaemonOutput,
 ) -> Result<kunobi_daemon::launch::DaemonChild> {
     strip_ambient_remote_env(&mut command);
-    let mut daemon = detached_command(&command);
+    // argv[0] is not carried over: kunobi-daemon cannot set it. That is safe
+    // because `SELF_SPAWN_ENV` and the `daemon` argument already route the
+    // child as a self-spawn before any compiler-shim name is considered, which
+    // is how Windows has always worked.
+    let mut daemon = kunobi_daemon::launch::DaemonCommand::from(&command);
     daemon.stderr(stderr_target).readiness_channel();
     let child = {
         #[cfg(unix)]
@@ -10502,26 +10506,6 @@ fn spawn_detached(
         );
     }
     Ok(child)
-}
-
-/// The daemon command `command` describes, as kunobi-daemon's detached
-/// spawn: the same program, arguments and environment changes. Its standard
-/// streams start as the null device.
-///
-/// argv[0] is not carried over: kunobi-daemon cannot set it. That is safe
-/// because [`crate::platform::SELF_SPAWN_ENV`] and the `daemon` argument
-/// already route the child as a self-spawn before any compiler-shim name is
-/// considered, which is how Windows has always worked.
-fn detached_command(command: &std::process::Command) -> kunobi_daemon::launch::DaemonCommand {
-    let mut daemon = kunobi_daemon::launch::DaemonCommand::new(command.get_program());
-    daemon.args(command.get_args());
-    for (name, value) in command.get_envs() {
-        match value {
-            Some(value) => daemon.env(name, value),
-            None => daemon.env_remove(name),
-        };
-    }
-    daemon
 }
 
 // ── Tests ────────────────────────────────────────────────────────

@@ -11207,42 +11207,6 @@ fn only_an_rlib_shares_identical_opaque_archive_bytes_across_checkouts() {
     assert!(hash(&right, StaticLibUse::Rlib).starts_with("path-ar-v1:"));
 }
 
-/// A linking unit keys an MSVC library `cc` built in another build directory
-/// the same: the paths it wrote name the objects beside the archive. Its code
-/// stays keyed, and a unit that copies the members into its output (an rlib
-/// or a staticlib) still keys their exact bytes.
-#[test]
-fn a_linked_msvc_library_keys_by_content_across_build_directories() {
-    let dir = tempfile::tempdir().unwrap();
-    let fh = FileHasher::new();
-    let write = |tree: &str, code: &[u8]| {
-        let out = dir.path().join(tree).join("debug/build/ring/1eab/out");
-        std::fs::create_dir_all(&out).unwrap();
-        let lib = out.join("ring_core.lib");
-        let archive =
-            crate::native_archive::cc_msvc_archive_for_tests(&out.display().to_string(), code);
-        std::fs::write(&lib, archive).unwrap();
-        lib
-    };
-    let left = write("build-a", b"\x48\x31\xc0\xc3");
-    let right = write("build-b", b"\x48\x31\xc0\xc3");
-    let changed = write("build-c", b"\x48\x31\xc0\x90");
-    assert_ne!(
-        std::fs::read(&left).unwrap(),
-        std::fs::read(&right).unwrap()
-    );
-    let hash = |p: &Path, usage| fh.hash_static_lib_for(p, usage).unwrap();
-    let linked = hash(&left, StaticLibUse::Linked);
-    assert!(linked.starts_with("coff-dir-v1:"), "{linked}");
-    assert_eq!(linked, hash(&right, StaticLibUse::Linked));
-    assert_ne!(linked, hash(&changed, StaticLibUse::Linked));
-    for usage in [StaticLibUse::Rlib, StaticLibUse::Bundled] {
-        let copied = hash(&left, usage);
-        assert!(!copied.starts_with("coff-dir-v1:"), "{usage:?}: {copied}");
-        assert_ne!(copied, hash(&right, usage), "{usage:?}");
-    }
-}
-
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
 /// directory keys the archive by content; anything else stays resolved.
 #[cfg(unix)]
@@ -11303,6 +11267,117 @@ fn an_archive_linked_through_a_sealed_out_dir_counts_as_under_the_root() {
         oso_archive_use(&bin, Path::new("/opt/lib/libz.a"), &profile, &root),
         StaticLibUse::Linked
     );
+}
+
+/// `cc` writes the directory it built an MSVC library in into the library,
+/// at a length that moves every offset after it. A unit that links the
+/// library, or only names it in a check, keys it without that directory; a
+/// unit whose output copies its members stays bound to the path.
+#[test]
+fn a_linked_or_checked_msvc_library_keys_the_same_in_any_build_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let build = |checkout: &str, code: &[u8]| {
+        let out = dir.path().join(checkout).join("debug/build/ring-1/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let resolved = fh.resolve_path(&out).unwrap();
+        let lib = out.join("ring_core.lib");
+        std::fs::write(
+            &lib,
+            crate::native_archive::cc_msvc_archive_for_tests(resolved.to_str().unwrap(), code),
+        )
+        .unwrap();
+        lib
+    };
+    let short = build("a", b"code");
+    let long = build("a-much-longer-checkout-name", b"code");
+    assert_ne!(
+        std::fs::metadata(&short).unwrap().len(),
+        std::fs::metadata(&long).unwrap().len()
+    );
+    let hash = |lib: &Path, usage| fh.hash_static_lib_for(lib, usage).unwrap();
+    for usage in [StaticLibUse::Linked, StaticLibUse::Metadata] {
+        let digest = hash(&short, usage);
+        assert!(digest.starts_with("coff-ar-v1:"), "{usage:?}: {digest}");
+        assert_eq!(digest, hash(&long, usage), "{usage:?}");
+    }
+    // An rlib or staticlib copies the members, paths included.
+    for usage in [
+        StaticLibUse::Rlib,
+        StaticLibUse::Bundled,
+        StaticLibUse::LinkedAndBundled,
+    ] {
+        assert_ne!(hash(&short, usage), hash(&long, usage), "{usage:?}");
+    }
+    // An archive kache cannot read keeps its path in a check too.
+    let opaque = short.with_file_name("opaque.lib");
+    std::fs::write(&opaque, b"not an archive kache can read").unwrap();
+    assert!(hash(&opaque, StaticLibUse::Metadata).starts_with("path-ar-v1:"));
+    // Changed content keys differently, and so does another file name.
+    let changed = build("c", b"other code");
+    let renamed = short.with_file_name("ring_core_other.lib");
+    std::fs::copy(&short, &renamed).unwrap();
+    for usage in [StaticLibUse::Linked, StaticLibUse::Metadata] {
+        assert_ne!(hash(&short, usage), hash(&changed, usage), "{usage:?}");
+        assert_ne!(hash(&short, usage), hash(&renamed, usage), "{usage:?}");
+    }
+}
+
+/// A metadata-only compile of a library or staticlib only names the archive;
+/// one of a bin or test names it the way its link would. A unit that links
+/// the archive and also writes an rlib or staticlib copies it.
+#[test]
+fn an_archive_use_follows_what_the_unit_writes() {
+    let archive = Path::new("/w/target/debug/build/s-1/out/libfoo.a");
+    let use_of = |crate_types: &[&str], test: bool, emit: &str| {
+        let mut argv = vec!["rustc".to_string(), "src/lib.rs".to_string()];
+        for crate_type in crate_types {
+            argv.extend(["--crate-type".to_string(), (*crate_type).to_string()]);
+        }
+        argv.push(format!("--emit={emit}"));
+        if test {
+            argv.push("--test".to_string());
+        }
+        linked_archive_use(&RustcArgs::parse(&argv).unwrap(), archive, None)
+    };
+    let check = "dep-info,metadata";
+    let build = "dep-info,metadata,link";
+    for (crate_types, test, emit, expected) in [
+        (&["lib"][..], false, check, StaticLibUse::Metadata),
+        (&["staticlib"], false, check, StaticLibUse::Metadata),
+        (&["lib"], true, check, StaticLibUse::Linked),
+        (&["bin"], false, check, StaticLibUse::Linked),
+        (&["lib", "cdylib"], false, check, StaticLibUse::Linked),
+        (&["lib"], false, build, StaticLibUse::Rlib),
+        (&["staticlib"], false, build, StaticLibUse::Bundled),
+        (&["bin"], false, "link", StaticLibUse::Linked),
+        (&["cdylib"], false, build, StaticLibUse::Linked),
+        (&["lib"], true, build, StaticLibUse::Linked),
+        (
+            &["lib", "cdylib"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+        (
+            &["staticlib", "cdylib"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+        (
+            &["rlib", "bin"],
+            false,
+            build,
+            StaticLibUse::LinkedAndBundled,
+        ),
+    ] {
+        assert_eq!(
+            use_of(crate_types, test, emit),
+            expected,
+            "{crate_types:?} test={test} emit={emit}"
+        );
+    }
 }
 
 /// A unit that does not link bundles the archive. A link reads it by path
@@ -11903,6 +11978,42 @@ fn apple_dynamic_scan_ignores_non_library_entries() {
     assert_eq!(before, fold());
     std::fs::create_dir(tree.out.join("generated.dylib")).unwrap();
     assert_eq!(before, fold());
+}
+
+#[test]
+fn apple_library_search_keys_bundles_without_an_install_name() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("aarch64-apple-darwin", &normalizer);
+    let argv = unit_args("bin", &tree.deps, &[]);
+    let dirs = [tree.out.clone(), tree.elsewhere.clone()];
+    let fold = || fold_inputs(&argv, &dirs, &[], &context).unwrap().0;
+    let library = tree.elsewhere.join("libfoo.dylib");
+    std::fs::write(
+        &library,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    let only_dylib = fold();
+
+    let bundle = tree.out.join("libfoo.dylib");
+    let mut header = [0u8; 32];
+    header[..4].copy_from_slice(&0xfeedfacfu32.to_le_bytes());
+    header[12..16].copy_from_slice(&8u32.to_le_bytes());
+    std::fs::write(&bundle, header).unwrap();
+    let (with_bundle, log) = with_key_trace(fold);
+    assert_ne!(only_dylib, with_bundle, "a bundle can shadow a later dylib");
+    assert!(
+        log.contains("[key:mylib] apple_bundle:0/libfoo.dylib"),
+        "{log}"
+    );
+
+    std::fs::write(
+        &bundle,
+        apple_install_name::tests::dylib("@rpath/libfoo.dylib", false, true),
+    )
+    .unwrap();
+    assert_ne!(with_bundle, fold(), "a dylib can provide an install name");
 }
 
 #[test]
@@ -25098,4 +25209,38 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
         key.loose_coff.unwrap().finalize(),
         blake3::hash(b"firstloose-1bothloose-2trailer")
     );
+}
+
+/// One closure can name a file as `src\decode\x.rs` (a module) and as
+/// `src\decode/x.rs` (`include_str!("decode/x.rs")`) on Windows. Both are
+/// one entry of the recent-hash map, so the scan of either must accept its
+/// stamp. A doubled separator is the same case on Unix.
+#[test]
+fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("decode")).unwrap();
+    let module = dir.path().join("decode").join("x.rs");
+    std::fs::write(&module, r#"include!(concat!(env!("OUT_DIR"), "/g.rs"));"#).unwrap();
+    let spelling = if cfg!(windows) {
+        "decode/x.rs"
+    } else {
+        "decode//x.rs"
+    };
+    let included = dir.path().join(spelling);
+    assert_eq!(included, module);
+    assert_ne!(included.as_os_str(), module.as_os_str());
+    let hasher = FileHasher::new();
+    hasher.hash(&included).unwrap();
+    hasher.hash(&module).unwrap();
+    for path in [&included, &module] {
+        assert_eq!(
+            hasher.env_dep_use(path, "OUT_DIR").unwrap(),
+            SourceEnvDepUse::IncludeLocator
+        );
+    }
+    // A changed file is still refused under either spelling.
+    std::fs::write(&module, "pub const CHANGED: u32 = 1;").unwrap();
+    for path in [&included, &module] {
+        assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
+    }
 }

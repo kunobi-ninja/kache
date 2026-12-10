@@ -2687,6 +2687,34 @@ fn coordinator_cleanup_removes_only_this_process_and_build() {
 }
 
 #[test]
+fn coordinator_heartbeat_refreshes_only_its_own_ready_record() {
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("daemon.sock");
+    let coord = DaemonCoordFile::for_socket(&socket);
+    let mut ready = coord.state(DaemonPhase::Ready);
+    ready.updated_at_ms = 1;
+    write_json_atomically(&coord.path, &ready).unwrap();
+    coord.refresh_ready().unwrap();
+    assert!(read_daemon_state(&socket).unwrap().updated_at_ms > 1);
+
+    let mut other_pid = ready.clone();
+    other_pid.pid = ready.pid.wrapping_add(1);
+    let mut other_build = ready.clone();
+    other_build.build_epoch = ready.build_epoch.wrapping_add(1);
+    let mut starting = ready;
+    starting.phase = DaemonPhase::Starting;
+    for record in [other_pid, other_build, starting] {
+        write_json_atomically(&coord.path, &record).unwrap();
+        coord.refresh_ready().unwrap();
+        assert_eq!(read_daemon_state(&socket).unwrap(), record);
+    }
+
+    drop(DaemonCoordGuard::new(coord.path.clone()));
+    coord.refresh_ready().unwrap();
+    assert!(!coord.path.exists());
+}
+
+#[test]
 fn test_daemon_coord_state_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let socket_path = dir.path().join("daemon.sock");
@@ -19516,4 +19544,57 @@ mod hash_warmup_tests {
         );
         stop(&daemon);
     }
+}
+
+/// The heartbeat's state write (a temporary file that is fsynced, then
+/// renamed) runs on the blocking pool: on a runtime of one worker, a beat
+/// stuck for 1.5 s must not delay another task's 50 ms timer. Inline, the
+/// stuck beat held the only worker and the timer woke 1.5 s late. A stop
+/// waits for the beat in progress, so the state write cannot land after the
+/// heartbeat has returned.
+#[test]
+fn heartbeat_file_work_never_holds_a_runtime_worker() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+    runtime.block_on(async {
+        let stop = Arc::new(Notify::new());
+        let started = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (beat_started, beat_finished) = (Arc::clone(&started), Arc::clone(&finished));
+        let heartbeat = tokio::spawn(run_heartbeat(
+            Duration::from_millis(20),
+            Arc::clone(&stop),
+            move || {
+                beat_started.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1500));
+                beat_finished.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while started.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "the heartbeat never beat");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let asked = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let late = asked.elapsed();
+        stop.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), heartbeat)
+            .await
+            .expect("a stop ends the heartbeat")
+            .expect("the heartbeat does not panic");
+        assert!(
+            late < Duration::from_millis(1000),
+            "a stuck beat held the runtime's only worker: a 50 ms sleep took {late:?}"
+        );
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            finished.load(Ordering::SeqCst),
+            "the heartbeat returned while a beat's state write was still running"
+        );
+    });
 }

@@ -27,6 +27,7 @@ fn recorded_input(message: &str) -> Option<(&str, &str)> {
         | "link_search"
         | "link_lib"
         | "apple_install_name"
+        | "apple_bundle"
         | "host_libc"
         | "host_crt"
         | "host_linker"
@@ -225,6 +226,14 @@ mod tests {
         assert_eq!(
             String::from_utf8(text).unwrap(),
             "link_lib_content[0]: \"z=aaa\" -> \"z=bbb\"\n"
+        );
+    }
+
+    #[test]
+    fn recognizes_macho_bundle_records() {
+        assert_eq!(
+            recorded_input("apple_bundle:0/libfoo.dylib"),
+            Some(("apple_bundle", "0/libfoo.dylib"))
         );
     }
 

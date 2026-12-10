@@ -100,10 +100,10 @@
 //! an rlib-only compile keys the file name and exact bytes. Linking units
 //! also key the lexical absolute path.
 //!
-//! A linking unit keys a recognized MSVC library with
-//! [`portable_coff_archive_digest`]: the archive's own directory is mapped out
-//! of the paths the toolchain wrote into it, so the same library built in
-//! another build directory keys the same. Every other byte stays keyed.
+//! A unit that links a recognized MSVC library, or a metadata-only compile
+//! that names one, keys it with [`portable_coff_archive_digest`] instead: the
+//! library is hashed by structure, without the directory it was built in, so
+//! the same library built in another build directory keys the same.
 //!
 //! Explicit Windows DEFAULTLIB inputs use a separate closed-container check,
 //! [`validate_closed_windows_runtime_archive`], while retaining their raw file
@@ -504,31 +504,47 @@ pub(crate) fn loose_coff_digest(bytes: &[u8]) -> Option<blake3::Hash> {
 }
 
 /// Domain tag of [`portable_coff_archive_digest`].
-const COFF_PORTABLE_DOMAIN: &[u8] = b"kache.native-ar.coff.archive-dir-mapped.v1\0";
+const COFF_DIR_FREE_DOMAIN: &[u8] = b"kache.native-ar.coff.dir-free.v1\0";
 /// CodeView `S_OBJNAME`: the path of the object file, as the compiler wrote it.
 const CV_S_OBJNAME: u16 = 0x1101;
 /// CodeView `DEBUG_S_SYMBOLS` subsection.
 const CV_DEBUG_S_SYMBOLS: u32 = 0xf1;
 /// `CV_SIGNATURE_C13`, the first four bytes of a `.debug$S` section.
 const CV_SIGNATURE_C13: [u8; 4] = [4, 0, 0, 0];
+/// `IMAGE_SCN_LNK_NRELOC_OVFL`: the section's real relocation count is
+/// stored in its first relocation.
+const COFF_NRELOC_OVFL: u32 = 0x0100_0000;
+/// `IMAGE_SYM_CLASS_STATIC`, the storage class of a section symbol.
+const COFF_SYM_CLASS_STATIC: u8 = 3;
 
-/// Digest of an MSVC archive with both linker indexes, in which the
-/// archive's own directory (`archive_dir`) is mapped out of the paths the
-/// toolchain wrote into it: member names in the `//` table and the
-/// `S_OBJNAME` record of each object's `.debug$S` section. `cc` writes both
-/// as the absolute path of the object beside the archive, so a library built
-/// in another build directory differs exactly there.
+/// Digest of an MSVC library with both linker indexes that does not depend on
+/// the directory it was built in (`archive_dir`).
 ///
-/// Also omitted: the twelve date bytes of each ar header, as in
-/// [`loose_coff_digest`]; each object's COFF `TimeDateStamp`, which is
-/// wall-clock time or, under `/Brepro`, a hash over the object including its
-/// `S_OBJNAME`, and which LINK does not copy into an image; and the
-/// `.chks64` entry of a section whose path was mapped, which is computed
-/// from that path. The position of every mapped path is hashed, so a mapped
-/// path never collides with bytes that were not mapped. A path anywhere else
-/// (a string in `.rdata`, another debug record), a name under another
-/// directory and every other byte stay keyed. A directory of another length
-/// moves the offsets after it and keys differently.
+/// `cc` builds each object beside the archive, and `cl`/`ml64` write the
+/// object's absolute path into its `S_OBJNAME` CodeView record (older `cc`
+/// also names members by that path). The directory's length then moves every
+/// member, section and symbol-table offset after it. So this hashes what LINK
+/// reads by structure rather than by position:
+///
+/// - each member's name, with `archive_dir` dropped from a name below it,
+///   and its uid, gid and mode, but not its date (see [`loose_coff_digest`]);
+/// - the linker indexes, with each member offset read as the member's ordinal;
+/// - per object: machine, section and symbol counts, characteristics; each
+///   section's name, addresses, counts, flags, contents and relocations; the
+///   symbol and string tables. Not its `TimeDateStamp` (wall-clock time, or
+///   under `/Brepro` a hash over the object including `S_OBJNAME`), which
+///   LINK does not copy into an image, nor any file offset.
+///
+/// In a `.debug$S` section with an `S_OBJNAME` below `archive_dir`, the
+/// directory is dropped from that path, the section is read as its CodeView
+/// subsections and records, so their lengths and padding are not hashed, and
+/// each relocation is placed by record rather than by offset. The `.chks64`
+/// entry of such a section and the length and checksum its section symbol
+/// carries are computed from those bytes and are left out too. A `.debug$S`
+/// that does not parse is hashed as it is. A path anywhere else (a string in
+/// `.rdata`, another debug record) and a name below another directory stay
+/// keyed, so a library built from the same inputs in another build directory
+/// keys the same and any other change keys differently.
 pub(crate) fn portable_coff_archive_digest(
     bytes: &[u8],
     archive_dir: &[u8],
@@ -553,173 +569,315 @@ pub(crate) fn portable_coff_archive_digest(
     if indexes != 2 {
         return None;
     }
-    let mut normalized = bytes.to_vec();
-    let mut mapped = Vec::new();
-    for start in headers {
-        normalized[start + 16..start + 28].fill(b' ');
-        let field = ar_name(&bytes[start..start + 16])?;
+    // `visit_coff_archive` admitted this layout: both indexes, an optional
+    // `//` table, then the objects, each index entry naming one of them.
+    let member = |start: usize| -> Option<(&str, &[u8])> {
         let data = start + AR_HEADER_LEN;
-        let end = data + parse_ar_decimal(&bytes[start + 48..start + 58])?;
-        if field == "//" {
-            map_longnames(&mut normalized[data..end], archive_dir, data, &mut mapped);
-        } else if field != "/" {
-            map_coff_object(&mut normalized[data..end], archive_dir, data, &mut mapped)?;
+        let size = parse_ar_decimal(&bytes[start + 48..start + 58])?;
+        Some((
+            ar_name(&bytes[start..start + 16])?,
+            bytes.get(data..data + size)?,
+        ))
+    };
+    let mut objects = Vec::new();
+    let mut longnames: &[u8] = &[];
+    for &start in &headers {
+        match member(start)? {
+            ("/", _) => {}
+            ("//", data) => longnames = data,
+            _ => objects.push(start),
         }
     }
     let mut hasher = blake3::Hasher::new();
-    hasher.update(COFF_PORTABLE_DOMAIN);
-    hasher.update(&normalized);
-    hasher.update(&(mapped.len() as u64).to_le_bytes());
-    for position in mapped {
-        hasher.update(&(position as u64).to_le_bytes());
+    hasher.update(COFF_DIR_FREE_DOMAIN);
+    let mut index = 0;
+    for start in headers {
+        let (field, data) = member(start)?;
+        hasher.update(&bytes[start + 28..start + 48]);
+        match field {
+            "/" => {
+                hasher.update(b"I");
+                hash_coff_index(&mut hasher, index, data, &objects)?;
+                index += 1;
+            }
+            "//" => {
+                hasher.update(b"L");
+            }
+            _ => {
+                hasher.update(b"O");
+                let name = match field.strip_prefix('/') {
+                    Some(offset) => runtime_longname(longnames, offset)?,
+                    None => field.strip_suffix('/').unwrap_or(field),
+                };
+                hash_dir_free_path(&mut hasher, name.as_bytes(), archive_dir);
+                hash_coff_object(&mut hasher, data, archive_dir)?;
+            }
+        }
     }
     Some(hasher.finalize())
 }
 
 /// `dir` without a Windows verbatim prefix, which the toolchain does not
-/// write into member names.
+/// write into the paths it records.
 fn strip_verbatim_prefix(dir: &[u8]) -> &[u8] {
     dir.strip_prefix(br"\\?\").unwrap_or(dir)
 }
 
-/// Whether `path` names an entry below `dir`, comparing ASCII case and
-/// either separator the way Windows resolves them.
-fn names_entry_under(path: &[u8], dir: &[u8]) -> bool {
+/// The part of `path` below `dir`, comparing ASCII case and either
+/// separator the way Windows resolves them; `None` unless `path` names an
+/// entry below `dir`.
+fn path_below<'a>(path: &'a [u8], dir: &[u8]) -> Option<&'a [u8]> {
     let fold = |byte: u8| match byte {
         b'/' => b'\\',
         other => other.to_ascii_lowercase(),
     };
-    path.len() > dir.len() + 1
+    (path.len() > dir.len() + 1
         && fold(path[dir.len()]) == b'\\'
-        && path.iter().zip(dir).all(|(a, b)| fold(*a) == fold(*b))
+        && path.iter().zip(dir).all(|(a, b)| fold(*a) == fold(*b)))
+    .then(|| &path[dir.len() + 1..])
 }
 
-/// Zero `dir` at the start of every name in an MSVC `//` table that names
-/// an entry below it, recording each position (`base` is the table's offset
-/// in the archive).
-fn map_longnames(table: &mut [u8], dir: &[u8], base: usize, mapped: &mut Vec<usize>) {
-    let mut start = 0;
-    while start < table.len() {
-        let end = table[start..]
-            .iter()
-            .position(|&byte| matches!(byte, 0 | b'\n'))
-            .map_or(table.len(), |length| start + length);
-        if names_entry_under(&table[start..end], dir) {
-            table[start..start + dir.len()].fill(0);
-            mapped.push(base + start);
-        }
-        start = end + 1;
-    }
+/// Hash `path` with `dir` dropped when it names an entry below it, tagged so
+/// a dropped directory never matches a path that was relative already.
+fn hash_dir_free_path(hasher: &mut blake3::Hasher, path: &[u8], dir: &[u8]) {
+    let (tag, path) = match path_below(path, dir) {
+        Some(below) => (b"D", below),
+        None => (b"P", path),
+    };
+    hasher.update(tag);
+    update_framed(hasher, path);
 }
 
-/// One section's name field and raw-data range, from header `index`.
-fn coff_section(object: &[u8], index: usize) -> Option<([u8; 8], usize, usize)> {
-    let header = object.get(20 + 40 * index..60 + 40 * index)?;
-    let size = usize::try_from(u32::from_le_bytes(header[16..20].try_into().ok()?)).ok()?;
-    let start = usize::try_from(u32::from_le_bytes(header[20..24].try_into().ok()?)).ok()?;
-    let end = start.checked_add(size).filter(|&end| end <= object.len())?;
-    Some((header[..8].try_into().ok()?, start, end))
+fn update_framed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
 }
 
-/// Zero the object's `TimeDateStamp`, map `dir` out of its `S_OBJNAME`
-/// records, and zero the `.chks64` entry of each section a path was mapped
-/// in. `None` for an object with an optional header or a truncated section
-/// table; a section that does not parse is left as it is.
-fn map_coff_object(
-    object: &mut [u8],
-    dir: &[u8],
-    base: usize,
-    mapped: &mut Vec<usize>,
+/// Hash linker index `which` (0: the big-endian first, 1: the second) with
+/// each member offset replaced by the ordinal of the member it names.
+fn hash_coff_index(
+    hasher: &mut blake3::Hasher,
+    which: usize,
+    data: &[u8],
+    objects: &[usize],
 ) -> Option<()> {
-    let sections = usize::from(u16::from_le_bytes(object.get(2..4)?.try_into().ok()?));
-    if object.get(16..18)? != [0, 0] || object.len() < 20 + 40 * sections {
-        return None;
+    let endian = if which == 0 {
+        MachEndian::Big
+    } else {
+        MachEndian::Little
+    };
+    let count = runtime_archive_u32(data, 0, endian)?;
+    let rest = 4_usize.checked_add(count.checked_mul(4)?)?;
+    hasher.update(&(count as u64).to_le_bytes());
+    for entry in 0..count {
+        let offset = runtime_archive_u32(data, 4 + entry * 4, endian)?;
+        let ordinal = objects.binary_search(&offset).ok()?;
+        hasher.update(&(ordinal as u64).to_le_bytes());
     }
-    object[4..8].fill(0);
-    let mut mapped_sections = Vec::new();
-    for index in 0..sections {
-        let Some((name, start, end)) = coff_section(object, index) else {
-            continue;
-        };
-        if &name != b".debug$S" {
-            continue;
-        }
-        let before = mapped.len();
-        map_object_names(&mut object[start..end], dir, base + start, mapped);
-        if mapped.len() > before {
-            mapped_sections.push(index);
-        }
-    }
-    if mapped_sections.is_empty() {
-        return Some(());
-    }
-    for index in 0..sections {
-        let Some((name, start, end)) = coff_section(object, index) else {
-            continue;
-        };
-        if &name == b".chks64\0" && end - start == 8 * sections {
-            for &mapped_index in &mapped_sections {
-                let entry = start + 8 * mapped_index;
-                object[entry..entry + 8].fill(0);
-            }
-        }
-    }
+    update_framed(hasher, data.get(rest..)?);
     Some(())
 }
 
-/// Map `dir` out of each `S_OBJNAME` in a C13 `.debug$S` section.
-fn map_object_names(section: &mut [u8], dir: &[u8], base: usize, mapped: &mut Vec<usize>) {
-    if section.get(..4) != Some(CV_SIGNATURE_C13.as_slice()) {
-        return;
-    }
-    let mut position = 4;
-    while let Some(header) = section.get(position..position + 8) {
-        let kind = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-        let length = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-        let start = position + 8;
-        let Some(end) = usize::try_from(length)
-            .ok()
-            .and_then(|length| start.checked_add(length))
-            .filter(|&end| end <= section.len())
-        else {
-            return;
-        };
-        if kind == CV_DEBUG_S_SYMBOLS {
-            map_symbol_records(&mut section[..end], start, dir, base, mapped);
-        }
-        position = end.next_multiple_of(4);
-    }
+/// One section of a COFF object, read through its header.
+struct CoffSection<'a> {
+    header: &'a [u8],
+    contents: &'a [u8],
+    relocations: &'a [u8],
+    lines: &'a [u8],
+    /// The digest of a `.debug$S` section `archive_dir` was dropped from.
+    dir_free: Option<blake3::Hash>,
 }
 
-/// Map `dir` out of each `S_OBJNAME` among the symbol records from `record`
-/// to the end of `symbols`.
-fn map_symbol_records(
-    symbols: &mut [u8],
-    mut record: usize,
-    dir: &[u8],
-    base: usize,
-    mapped: &mut Vec<usize>,
-) {
-    while let Some(prefix) = symbols.get(record..record + 4) {
-        let record_end = record + 2 + usize::from(u16::from_le_bytes([prefix[0], prefix[1]]));
-        let kind = u16::from_le_bytes([prefix[2], prefix[3]]);
-        if record_end > symbols.len() {
-            return;
-        }
-        // S_OBJNAME: a four-byte signature, then the NUL-terminated name.
-        let name = record + 8;
-        if kind == CV_S_OBJNAME && name < record_end {
-            let length = symbols[name..record_end]
-                .iter()
-                .position(|&byte| byte == 0)
-                .unwrap_or(record_end - name);
-            if names_entry_under(&symbols[name..name + length], dir) {
-                symbols[name..name + dir.len()].fill(0);
-                mapped.push(base + name);
-            }
-        }
-        record = record_end;
+/// Hash a COFF object without its `TimeDateStamp`, its file offsets, or
+/// `dir` in its `S_OBJNAME` records; see [`portable_coff_archive_digest`].
+/// `None` for an object with an optional header, a relocation-count
+/// overflow, or a header that points outside the object.
+fn hash_coff_object(hasher: &mut blake3::Hasher, object: &[u8], dir: &[u8]) -> Option<()> {
+    let le = MachEndian::Little;
+    let count = usize::from(le.u16(object, 2)?);
+    let symbols_at = runtime_archive_u32(object, 8, le)?;
+    let symbol_count = runtime_archive_u32(object, 12, le)?;
+    if le.u16(object, 16)? != 0 {
+        return None;
     }
+    let region = |at: usize, len: usize| -> Option<&[u8]> {
+        if len == 0 {
+            Some(&[])
+        } else {
+            object.get(at..at.checked_add(len)?)
+        }
+    };
+    let mut sections = Vec::with_capacity(count);
+    for index in 0..count {
+        let header = object.get(20 + 40 * index..60 + 40 * index)?;
+        if le.u32(header, 36)? & COFF_NRELOC_OVFL != 0 {
+            return None;
+        }
+        let size = runtime_archive_u32(header, 16, le)?;
+        let raw_at = runtime_archive_u32(header, 20, le)?;
+        let contents = if raw_at == 0 {
+            &[][..]
+        } else {
+            region(raw_at, size)?
+        };
+        let relocations = region(
+            runtime_archive_u32(header, 24, le)?,
+            usize::from(le.u16(header, 32)?) * 10,
+        )?;
+        let lines = region(
+            runtime_archive_u32(header, 28, le)?,
+            usize::from(le.u16(header, 34)?) * 6,
+        )?;
+        let dir_free = (header[..8] == *b".debug$S")
+            .then(|| dir_free_debug_section(contents, relocations, dir))
+            .flatten();
+        sections.push(CoffSection {
+            header,
+            contents,
+            relocations,
+            lines,
+            dir_free,
+        });
+    }
+    // Machine, section count, symbol count, characteristics.
+    hasher.update(&object[..4]);
+    hasher.update(&object[12..16]);
+    hasher.update(&object[18..20]);
+    for section in &sections {
+        // Name, virtual size and address, relocation and line counts, flags.
+        hasher.update(&section.header[..16]);
+        hasher.update(&section.header[32..40]);
+        if let Some(digest) = section.dir_free {
+            hasher.update(b"D");
+            hasher.update(digest.as_bytes());
+        } else if section.header[..8] == *b".chks64\0" && section.contents.len() == 8 * count {
+            hasher.update(b"C");
+            let mut sums = section.contents.to_vec();
+            for (entry, other) in sums.as_chunks_mut::<8>().0.iter_mut().zip(&sections) {
+                if other.dir_free.is_some() {
+                    entry.fill(0);
+                }
+            }
+            update_framed(hasher, &sums);
+            update_framed(hasher, section.relocations);
+        } else {
+            hasher.update(b"R");
+            // An uninitialized section has a size but no contents.
+            hasher.update(&section.header[16..20]);
+            update_framed(hasher, section.contents);
+            update_framed(hasher, section.relocations);
+        }
+        update_framed(hasher, section.lines);
+    }
+    if symbol_count == 0 && symbols_at == 0 {
+        return Some(());
+    }
+    let table_end = symbols_at.checked_add(symbol_count.checked_mul(18)?)?;
+    let mut table = object.get(symbols_at..table_end)?.to_vec();
+    let strings = region(table_end, runtime_archive_u32(object, table_end, le)?)?;
+    let mut symbol = 0;
+    while symbol < symbol_count {
+        let entry = &table[18 * symbol..18 * symbol + 18];
+        let section = usize::try_from(i16::from_le_bytes([entry[12], entry[13]])).unwrap_or(0);
+        let aux = usize::from(entry[17]);
+        let defines_section = entry[16] == COFF_SYM_CLASS_STATIC
+            && entry[8..12] == [0; 4]
+            && aux > 0
+            && symbol + 1 < symbol_count
+            && section
+                .checked_sub(1)
+                .and_then(|index| sections.get(index))
+                .is_some_and(|section| section.dir_free.is_some());
+        if defines_section {
+            // The section definition's length and checksum.
+            let definition = 18 * (symbol + 1);
+            table[definition..definition + 4].fill(0);
+            table[definition + 8..definition + 12].fill(0);
+        }
+        symbol += 1 + aux;
+    }
+    update_framed(hasher, &table);
+    update_framed(hasher, strings);
+    Some(())
+}
+
+/// The digest of a C13 `.debug$S` section with `dir` dropped from each
+/// `S_OBJNAME` below it, read by subsection and record. `None` when no
+/// path was dropped or the section does not parse, for the caller to hash it
+/// as it is.
+fn dir_free_debug_section(section: &[u8], relocations: &[u8], dir: &[u8]) -> Option<blake3::Hash> {
+    let le = MachEndian::Little;
+    if section.get(..4)? != CV_SIGNATURE_C13 {
+        return None;
+    }
+    let mut hasher = blake3::Hasher::new();
+    // The ranges relocations may point into, in section order. A dropped
+    // path's record is not one of them.
+    let mut spans = Vec::new();
+    let mut dropped = false;
+    let mut position = 4;
+    while position < section.len() {
+        let kind = le.u32(section, position)?;
+        let start = position + 8;
+        let end = start
+            .checked_add(runtime_archive_u32(section, position + 4, le)?)
+            .filter(|&end| end <= section.len())?;
+        hasher.update(&kind.to_le_bytes());
+        if kind == CV_DEBUG_S_SYMBOLS {
+            let mut record = start;
+            while record < end {
+                let record_end = (record + 2)
+                    .checked_add(usize::from(le.u16(section, record)?))
+                    .filter(|&record_end| record_end <= end)?;
+                let body = &section[record + 2..record_end];
+                if let Some((name, rest)) = object_name_below(body, dir) {
+                    dropped = true;
+                    hasher.update(b"N");
+                    hasher.update(&body[..6]);
+                    update_framed(&mut hasher, name);
+                    update_framed(&mut hasher, rest);
+                } else {
+                    hasher.update(b"S");
+                    update_framed(&mut hasher, body);
+                    spans.push((record, record_end));
+                }
+                record = record_end;
+            }
+            hasher.update(b"E");
+        } else {
+            update_framed(&mut hasher, &section[start..end]);
+            spans.push((start, end));
+        }
+        let padded = end.next_multiple_of(4).min(section.len());
+        if section[end..padded].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        position = padded;
+    }
+    if !dropped {
+        return None;
+    }
+    for relocation in relocations.as_chunks::<10>().0 {
+        let offset = runtime_archive_u32(relocation, 0, le)?;
+        let span = spans
+            .iter()
+            .position(|&(start, end)| (start..end).contains(&offset))?;
+        hasher.update(&(span as u64).to_le_bytes());
+        hasher.update(&((offset - spans[span].0) as u64).to_le_bytes());
+        hasher.update(&relocation[4..]);
+    }
+    Some(hasher.finalize())
+}
+
+/// The path below `dir` of an `S_OBJNAME` record body (kind, signature,
+/// NUL-terminated path), and what follows the path.
+fn object_name_below<'a>(body: &'a [u8], dir: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if MachEndian::Little.u16(body, 0)? != CV_S_OBJNAME {
+        return None;
+    }
+    let path = body.get(6..)?;
+    let end = path.iter().position(|&byte| byte == 0)?;
+    Some((path_below(&path[..end], dir)?, &path[end..]))
 }
 
 fn visit_coff_archive(
@@ -1904,14 +2062,14 @@ pub(crate) fn coff_archive_with_section_for_tests(name: &[u8], payload: &[u8]) -
 }
 
 /// An MSVC library as `cc` builds one in `dir`: both linker indexes and one
-/// object, named `dir\probe.o` in the `//` table and in its `S_OBJNAME`.
+/// object whose `S_OBJNAME` is `dir\probe.o`.
 #[cfg(test)]
 pub(crate) fn cc_msvc_archive_for_tests(dir: &str, code: &[u8]) -> Vec<u8> {
-    let path = format!("{dir}\\probe.o");
-    let object = tests::cc_coff_object(path.as_bytes(), code, b"", 0, [0; 4]);
-    let mut names = path.into_bytes();
-    names.push(0);
-    tests::indexed_archive_with_names(&names, &object)
+    tests::CcLibrary {
+        code,
+        ..tests::library_in(dir)
+    }
+    .bytes()
 }
 
 #[cfg(test)]
@@ -2025,102 +2183,184 @@ mod tests {
         raw_archive(&[("/", &first), ("/", &second), ("//", names), ("/0", object)])
     }
 
-    /// A COFF object as `cl` writes one for `cc`: `.text$mn`, `.rdata`, a C13
-    /// `.debug$S` whose `S_OBJNAME` is `object_name`, and a `.chks64` entry per
-    /// section. `stamp` and `debug_checksum` vary with the build directory.
-    pub(super) fn cc_coff_object(
-        object_name: &[u8],
-        code: &[u8],
-        rdata: &[u8],
-        stamp: u32,
-        checksums: [u64; 4],
-    ) -> Vec<u8> {
-        let mut record = 0x1101_u16.to_le_bytes().to_vec();
-        record.extend_from_slice(&0_u32.to_le_bytes());
-        record.extend_from_slice(object_name);
-        record.push(0);
-        let mut symbols = u16::try_from(record.len()).unwrap().to_le_bytes().to_vec();
-        symbols.extend_from_slice(&record);
-        let mut debug = vec![4, 0, 0, 0];
-        debug.extend_from_slice(&0xf1_u32.to_le_bytes());
-        debug.extend_from_slice(&u32::try_from(symbols.len()).unwrap().to_le_bytes());
-        debug.extend_from_slice(&symbols);
-        while debug.len() % 4 != 0 {
-            debug.push(0);
+    /// A COFF object as `cl` writes one for `cc`: `.text$mn` with two
+    /// relocations and two line numbers, `.rdata`, a C13 `.debug$S` and a
+    /// `.chks64` entry per section. The `.debug$S` holds `S_OBJNAME` (`object_name`) in its
+    /// first subsection and a relocated record in its second, and its section
+    /// symbol carries its length and `debug_checksum`.
+    pub(super) fn cc_coff_object(library: &CcLibrary<'_>, object_name: &[u8]) -> Vec<u8> {
+        fn subsection(debug: &mut Vec<u8>, records: &[(u16, &[u8])]) {
+            let mut symbols = Vec::new();
+            for (kind, body) in records {
+                symbols.extend_from_slice(&u16::try_from(body.len() + 2).unwrap().to_le_bytes());
+                symbols.extend_from_slice(&kind.to_le_bytes());
+                symbols.extend_from_slice(body);
+            }
+            debug.extend_from_slice(&0xf1_u32.to_le_bytes());
+            debug.extend_from_slice(&u32::try_from(symbols.len()).unwrap().to_le_bytes());
+            debug.extend_from_slice(&symbols);
+            while !debug.len().is_multiple_of(4) {
+                debug.push(0);
+            }
         }
-        let chks: Vec<u8> = checksums.iter().flat_map(|c| c.to_le_bytes()).collect();
-        let sections: [(&[u8; 8], &[u8]); 4] = [
-            (b".text$mn", code),
-            (b".rdata\0\0", rdata),
-            (b".debug$S", &debug),
-            (b".chks64\0", &chks),
+        let mut name = 0_u32.to_le_bytes().to_vec();
+        name.extend_from_slice(object_name);
+        name.push(0);
+        let mut debug = CV_SIGNATURE_C13.to_vec();
+        subsection(&mut debug, &[(CV_S_OBJNAME, &name)]);
+        // An `S_GPROC32_ID`-like record whose bytes 4..8 a SECREL fixes up.
+        let relocated = debug.len() + 8 + 4 + 4;
+        subsection(&mut debug, &[(0x1147, b"\0\0\0\0\0\0\0\0probe\0")]);
+        let chks: Vec<u8> = library
+            .checksums
+            .iter()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        let relocation = |at: usize, symbol: u32, kind: u16| {
+            let mut bytes = u32::try_from(at).unwrap().to_le_bytes().to_vec();
+            bytes.extend_from_slice(&symbol.to_le_bytes());
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes
+        };
+        let code_relocations = [relocation(1, 4, 4), relocation(2, 4, 4)].concat();
+        let debug_relocation = relocation(relocated, library.debug_symbol, 0xb);
+        // A function start (symbol 0), then line 7 at offset 1.
+        let code_lines: Vec<u8> = [0_u16, 0, 0, 1, 0, 7]
+            .iter()
+            .flat_map(|half| half.to_le_bytes())
+            .collect();
+        // Name, contents, relocations and line numbers.
+        type Section<'a> = (&'a [u8; 8], &'a [u8], &'a [u8], &'a [u8]);
+        let sections: [Section<'_>; 4] = [
+            (b".text$mn", library.code, &code_relocations, &code_lines),
+            (b".rdata\0\0", library.rdata, &[], &[]),
+            (b".debug$S", &debug, &debug_relocation, &[]),
+            (b".chks64\0", &chks, &[], &[]),
         ];
-        let mut object = 0x8664_u16.to_le_bytes().to_vec();
-        object.extend_from_slice(&4_u16.to_le_bytes());
-        object.extend_from_slice(&stamp.to_le_bytes());
-        object.extend_from_slice(&[0; 12]);
+        let mut headers = Vec::new();
         let mut data = Vec::new();
         let mut offset = 20 + 40 * sections.len();
-        for (name, bytes) in sections {
-            object.extend_from_slice(name);
-            object.extend_from_slice(&[0; 8]);
-            object.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
-            object.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
-            object.extend_from_slice(&[0; 12]);
-            object.extend_from_slice(&0x4000_0040_u32.to_le_bytes());
+        for (name, bytes, relocations, lines) in sections {
+            let at = |table: &[u8], at: usize| if table.is_empty() { 0 } else { at };
+            headers.extend_from_slice(name);
+            headers.extend_from_slice(&[0; 8]);
+            headers.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_le_bytes());
+            headers.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
+            let relocations_at = at(relocations, offset + bytes.len());
+            headers.extend_from_slice(&u32::try_from(relocations_at).unwrap().to_le_bytes());
+            let lines_at = at(lines, offset + bytes.len() + relocations.len());
+            headers.extend_from_slice(&u32::try_from(lines_at).unwrap().to_le_bytes());
+            headers
+                .extend_from_slice(&u16::try_from(relocations.len() / 10).unwrap().to_le_bytes());
+            headers.extend_from_slice(&u16::try_from(lines.len() / 6).unwrap().to_le_bytes());
+            headers.extend_from_slice(&0x4000_0040_u32.to_le_bytes());
             data.extend_from_slice(bytes);
-            offset += bytes.len();
+            data.extend_from_slice(relocations);
+            data.extend_from_slice(lines);
+            offset += bytes.len() + relocations.len() + lines.len();
         }
+        // Section symbols for `.text$mn` and `.debug$S` with their
+        // definitions, and an external symbol in `.text$mn`.
+        let symbol = |name: &[u8; 8], value: u32, section: i16, class: u8, aux: u8| {
+            let mut bytes = name.to_vec();
+            bytes.extend_from_slice(&value.to_le_bytes());
+            bytes.extend_from_slice(&section.to_le_bytes());
+            bytes.extend_from_slice(&[0, 0, class, aux]);
+            bytes
+        };
+        let definition = |length: usize, checksum: u32| {
+            let mut bytes = u32::try_from(length).unwrap().to_le_bytes().to_vec();
+            bytes.extend_from_slice(&[1, 0, 0, 0]);
+            bytes.extend_from_slice(&checksum.to_le_bytes());
+            bytes.extend_from_slice(&[0; 6]);
+            bytes
+        };
+        let mut table = symbol(b".text$mn", 0, 1, COFF_SYM_CLASS_STATIC, 1);
+        table.extend_from_slice(&definition(library.code.len(), 0x55));
+        table.extend_from_slice(&symbol(b".debug$S", 0, 3, COFF_SYM_CLASS_STATIC, 1));
+        table.extend_from_slice(&definition(debug.len(), library.debug_checksum));
+        table.extend_from_slice(&symbol(b"cc_symbo", 0, 1, 2, 0));
+        let mut object = 0x8664_u16.to_le_bytes().to_vec();
+        object.extend_from_slice(&u16::try_from(sections.len()).unwrap().to_le_bytes());
+        object.extend_from_slice(&library.stamp.to_le_bytes());
+        object.extend_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
+        object.extend_from_slice(&5_u32.to_le_bytes());
+        object.extend_from_slice(&[0; 4]);
+        object.extend_from_slice(&headers);
         object.extend_from_slice(&data);
+        object.extend_from_slice(&table);
+        object.extend_from_slice(&4_u32.to_le_bytes());
         object
     }
 
-    /// `indexed_runtime_archive` with the given `//` table, the object named
-    /// by its first entry.
-    pub(super) fn indexed_archive_with_names(names: &[u8], object: &[u8]) -> Vec<u8> {
+    /// `indexed_runtime_archive` with the given `//` table and `objects`
+    /// (member name, object). Symbol `i` of the first index is defined in
+    /// object `owners[i]`; the second index has one symbol per object.
+    pub(super) fn indexed_archive_with_names(
+        names: &[u8],
+        objects: &[(&str, &[u8])],
+        owners: &[usize],
+    ) -> Vec<u8> {
         let symbol = b"cc_symbol\0";
-        let mut first = 1_u32.to_be_bytes().to_vec();
-        first.extend_from_slice(&0_u32.to_be_bytes());
-        first.extend_from_slice(symbol);
-        let mut second = 1_u32.to_le_bytes().to_vec();
-        second.extend_from_slice(&0_u32.to_le_bytes());
-        second.extend_from_slice(&1_u32.to_le_bytes());
-        second.extend_from_slice(&1_u16.to_le_bytes());
-        second.extend_from_slice(symbol);
-        let offset = AR_MAGIC.len()
+        let mut first = u32::try_from(owners.len()).unwrap().to_be_bytes().to_vec();
+        first.resize(4 + 4 * owners.len(), 0);
+        first.extend(owners.iter().flat_map(|_| symbol));
+        let count = u32::try_from(objects.len()).unwrap();
+        let mut second = count.to_le_bytes().to_vec();
+        second.resize(4 + 4 * objects.len(), 0);
+        second.extend_from_slice(&count.to_le_bytes());
+        for ordinal in 1..=objects.len() {
+            second.extend_from_slice(&u16::try_from(ordinal).unwrap().to_le_bytes());
+        }
+        second.extend(objects.iter().flat_map(|_| symbol));
+        let mut offset = AR_MAGIC.len()
             + member("/", &first).len()
             + member("/", &second).len()
             + member("//", names).len();
-        first[4..8].copy_from_slice(&u32::try_from(offset).unwrap().to_be_bytes());
-        second[4..8].copy_from_slice(&u32::try_from(offset).unwrap().to_le_bytes());
-        raw_archive(&[("/", &first), ("/", &second), ("//", names), ("/0", object)])
+        let mut offsets = Vec::new();
+        for (name, object) in objects {
+            offsets.push(u32::try_from(offset).unwrap());
+            offset += member(name, object).len();
+        }
+        for (entry, &owner) in owners.iter().enumerate() {
+            first[4 + 4 * entry..8 + 4 * entry].copy_from_slice(&offsets[owner].to_be_bytes());
+        }
+        for (entry, offset) in offsets.iter().enumerate() {
+            second[4 + 4 * entry..8 + 4 * entry].copy_from_slice(&offset.to_le_bytes());
+        }
+        let mut members = vec![("/", &first[..]), ("/", &second[..]), ("//", names)];
+        members.extend_from_slice(objects);
+        raw_archive(&members)
     }
 
     /// What varies in one `cc` library.
-    struct CcLibrary<'a> {
+    pub(super) struct CcLibrary<'a> {
         /// The directory `cc` built in, as it spells object paths.
-        dir: &'a str,
-        object: &'a str,
-        code: &'a [u8],
-        rdata: &'a [u8],
-        stamp: u32,
-        checksums: [u64; 4],
-        date: &'a [u8; 12],
+        pub(super) dir: &'a str,
+        pub(super) object: &'a str,
+        /// Whether the member is named by its full path, as older `cc`
+        /// versions have `lib.exe` name it, rather than by its file name.
+        pub(super) full_member_name: bool,
+        pub(super) code: &'a [u8],
+        pub(super) rdata: &'a [u8],
+        pub(super) stamp: u32,
+        pub(super) checksums: [u64; 4],
+        pub(super) debug_checksum: u32,
+        pub(super) debug_symbol: u32,
+        pub(super) date: &'a [u8; 12],
     }
 
     impl CcLibrary<'_> {
-        fn bytes(&self) -> Vec<u8> {
+        pub(super) fn bytes(&self) -> Vec<u8> {
             let path = format!("{}\\{}", self.dir, self.object);
-            let object = cc_coff_object(
-                path.as_bytes(),
-                self.code,
-                self.rdata,
-                self.stamp,
-                self.checksums,
-            );
-            let mut names = path.into_bytes();
+            let object = cc_coff_object(self, path.as_bytes());
+            let mut names = if self.full_member_name {
+                path.into_bytes()
+            } else {
+                self.object.as_bytes().to_vec()
+            };
             names.push(0);
-            let mut archive = indexed_archive_with_names(&names, &object);
+            let mut archive = indexed_archive_with_names(&names, &[("/0", &object)], &[0]);
             let mut pos = AR_MAGIC.len();
             while pos < archive.len() {
                 archive[pos + 16..pos + 28].copy_from_slice(self.date);
@@ -2131,48 +2371,74 @@ mod tests {
         }
     }
 
-    const DIR_A: &str = r"X:\cargo-build\04\7cb0ed9f0412c0\debug\build\ring\1eab3f9bdc410841\out";
-    const DIR_B: &str = r"X:\cargo-build\7c\9136bd0c9826f5\debug\build\ring\1eab3f9bdc410841\out";
+    const DIR_A: &str = r"C:\ab\target\debug\build\ring-1eab3f9bdc410841\out";
+    /// Another build directory, of another length.
+    const DIR_B: &str =
+        r"C:\Users\someone\src\checkout-b\target\debug\build\ring-1eab3f9bdc410841\out";
 
-    fn library_in(dir: &str) -> CcLibrary<'_> {
+    pub(super) fn library_in(dir: &str) -> CcLibrary<'_> {
         CcLibrary {
             dir,
             object: "e46c95d99eadae07-p256-nistz.o",
+            full_member_name: true,
             code: b"\x48\x31\xc0\xc3",
-            rdata: b"constant",
+            // As long as `.chks64`, which only its name sets apart.
+            rdata: b"constant data, thirty-two bytes.",
             stamp: 0x1111_1111,
             checksums: [1, 2, 3, 4],
+            debug_checksum: 0x77,
+            debug_symbol: 4,
             date: b"1764652800  ",
         }
     }
 
-    fn digest(library: &CcLibrary<'_>, dir: &str) -> blake3::Hash {
-        portable_coff_archive_digest(&library.bytes(), dir.as_bytes()).expect("recognized")
-    }
-
-    #[test]
-    fn coff_digest_maps_only_the_archive_directory_out_of_cc_paths() {
-        let a = library_in(DIR_A);
-        // Another build directory: the paths, the object's /Brepro stamp,
-        // the .debug$S checksum and the member dates differ.
-        let b = CcLibrary {
+    /// `library_in(dir)` as built in another directory at another time: the
+    /// object's stamp, the `.debug$S` checksums and the member dates differ.
+    fn rebuilt_in(dir: &str) -> CcLibrary<'_> {
+        CcLibrary {
             stamp: 0x2222_2222,
             checksums: [1, 2, 9, 4],
+            debug_checksum: 0x99,
             date: b"1764656400  ",
-            ..library_in(DIR_B)
-        };
-        assert_ne!(a.bytes(), b.bytes());
-        assert_eq!(digest(&a, DIR_A), digest(&b, DIR_B));
-        // Windows resolves either separator, any ASCII case and a verbatim
-        // prefix to the same directory.
-        let respelled = DIR_B.replace('\\', "/").to_ascii_uppercase();
-        assert_eq!(digest(&a, DIR_A), digest(&b, &respelled));
-        assert_eq!(digest(&a, DIR_A), digest(&b, &format!(r"\\?\{DIR_B}")));
+            ..library_in(dir)
+        }
+    }
+
+    fn digest(library: &CcLibrary<'_>, dir: &str) -> Option<blake3::Hash> {
+        portable_coff_archive_digest(&library.bytes(), dir.as_bytes())
     }
 
     #[test]
-    fn coff_digest_keys_every_byte_it_does_not_map() {
-        let base = digest(&library_in(DIR_A), DIR_A);
+    fn coff_digest_drops_the_build_directory_whatever_its_length() {
+        for full_member_name in [true, false] {
+            let a = CcLibrary {
+                full_member_name,
+                ..library_in(DIR_A)
+            };
+            let b = CcLibrary {
+                full_member_name,
+                ..rebuilt_in(DIR_B)
+            };
+            assert_ne!(a.bytes().len(), b.bytes().len());
+            let expected = digest(&a, DIR_A).expect("recognized");
+            assert_eq!(digest(&b, DIR_B), Some(expected));
+            // Windows resolves either separator, any ASCII case and a
+            // verbatim prefix to the same directory.
+            let respelled = DIR_B.replace('\\', "/").to_ascii_uppercase();
+            assert_eq!(digest(&b, &respelled), Some(expected));
+            assert_eq!(digest(&b, &format!(r"\\?\{DIR_B}")), Some(expected));
+        }
+        // Relative and full member names are different names.
+        let relative = CcLibrary {
+            full_member_name: false,
+            ..library_in(DIR_A)
+        };
+        assert_ne!(digest(&relative, DIR_A), digest(&library_in(DIR_A), DIR_A));
+    }
+
+    #[test]
+    fn coff_digest_keys_every_byte_it_does_not_drop() {
+        let base = digest(&library_in(DIR_A), DIR_A).expect("recognized");
         let changed = [
             CcLibrary {
                 code: b"\x48\x31\xc0\x90",
@@ -2184,10 +2450,10 @@ mod tests {
             },
             // The directory in a string the code can read stays keyed.
             CcLibrary {
-                rdata: DIR_B.as_bytes(),
+                rdata: DIR_A.as_bytes(),
                 ..library_in(DIR_A)
             },
-            // A checksum of a section whose bytes were not mapped.
+            // A checksum of a section no path was dropped from.
             CcLibrary {
                 checksums: [9, 2, 3, 4],
                 ..library_in(DIR_A)
@@ -2196,56 +2462,245 @@ mod tests {
                 checksums: [1, 2, 3, 9],
                 ..library_in(DIR_A)
             },
+            // What the `.debug$S` relocation refers to.
+            CcLibrary {
+                debug_symbol: 2,
+                ..library_in(DIR_A)
+            },
         ];
         for library in &changed {
-            assert_ne!(digest(library, DIR_A), base);
+            assert_ne!(digest(library, DIR_A), Some(base));
         }
-        // A string holding the build directory is not mapped: equal strings
-        // key equal, and each tree's own directory (a `__FILE__`) differs.
+        let bytes = library_in(DIR_A).bytes();
+        let object = bytes.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+        let end = object + parse_ar_decimal(&bytes[object - 12..object - 2]).unwrap();
+        let section = object + 20;
+        // `.text$mn` (4 bytes), its two relocations and two line numbers,
+        // then `.rdata`, as long as `.chks64`: 8 bytes for each section.
+        let relocations = section + 40 * 4 + 4;
+        let lines = relocations + 2 * 10;
+        let rdata = lines + 2 * 6;
+        assert_eq!(&bytes[rdata..rdata + 32], library_in(DIR_A).rdata);
+        let debug = section + 40 * 2;
+        let debug_relocation = object
+            + usize::try_from(u32::from_le_bytes(
+                bytes[debug + 24..debug + 28].try_into().unwrap(),
+            ))
+            .unwrap();
+        // The first index holds a count, an offset and `cc_symbol`; the
+        // second a count, an offset, a count and an index before it.
+        let first = AR_MAGIC.len() + AR_HEADER_LEN;
+        let second = first + 18 + AR_HEADER_LEN;
+        let edits: [(&str, usize); 19] = [
+            ("member mode", object - 20),
+            ("machine", object + 1),
+            ("characteristics", object + 18),
+            ("section name", section),
+            ("virtual address", section + 12),
+            ("section flags", section + 36),
+            (".text$mn relocation", relocations + 4),
+            ("last byte of the second relocation", relocations + 19),
+            ("last byte of the second line number", lines + 11),
+            // Where `.chks64` holds the `.debug$S` checksum.
+            (".rdata", rdata + 2 * 8),
+            // The section definition of `.text$mn`, no path dropped from it.
+            ("section definition length", end - 4 - 18 * 4),
+            ("section definition checksum", end - 4 - 18 * 4 + 8),
+            // Where in its record the `.debug$S` relocation applies, and the
+            // relocation count of that section's definition.
+            (".debug$S relocation offset", debug_relocation),
+            (".debug$S definition relocation count", end - 4 - 18 * 2 + 4),
+            ("symbol value", end - 4 - 18 + 8),
+            ("symbol name", end - 4 - 18),
+            ("first index name", first + 9),
+            ("second index entry", second + 12),
+            ("second index name", second + 15),
+        ];
+        for (what, at) in edits {
+            let mut edited = bytes.clone();
+            edited[at] ^= 1;
+            assert_ne!(
+                portable_coff_archive_digest(&edited, DIR_A.as_bytes()),
+                Some(base),
+                "{what}"
+            );
+        }
+        // Equal strings key equal, and each tree's own directory (a
+        // `__FILE__`) keys differently.
         let a = CcLibrary {
             rdata: DIR_A.as_bytes(),
             ..library_in(DIR_A)
         };
         let b = CcLibrary {
             rdata: DIR_A.as_bytes(),
-            ..library_in(DIR_B)
+            ..rebuilt_in(DIR_B)
         };
         assert_eq!(digest(&a, DIR_A), digest(&b, DIR_B));
         let b = CcLibrary {
             rdata: DIR_B.as_bytes(),
-            ..library_in(DIR_B)
+            ..rebuilt_in(DIR_B)
         };
         assert_ne!(digest(&a, DIR_A), digest(&b, DIR_B));
     }
 
     #[test]
-    fn coff_digest_maps_no_other_directory() {
-        let other = r"X:\cargo-build\04\7cb0ed9f0412c0\debug\build\ring\1eab3f9bdc410841\ou2";
+    fn coff_digest_keys_the_member_each_index_symbol_names() {
+        // Two objects, named by their full paths; symbol `i` of the first
+        // index is defined in object `owners[i]`.
+        let library = |dir: &str, owners: &[usize]| {
+            let [(first, first_path), (second, second_path)] = [
+                library_in(dir),
+                CcLibrary {
+                    object: "e46c95d99eadae07-p256-other.o",
+                    code: b"\x31\xc0\xc3\x90",
+                    ..library_in(dir)
+                },
+            ]
+            .map(|library| {
+                let path = format!(r"{dir}\{}", library.object);
+                (cc_coff_object(&library, path.as_bytes()), path)
+            });
+            let names = format!("{first_path}\0{second_path}\0");
+            let second_name = format!("/{}", first_path.len() + 1);
+            let archive = indexed_archive_with_names(
+                names.as_bytes(),
+                &[("/0", &first), (&second_name, &second)],
+                owners,
+            );
+            portable_coff_archive_digest(&archive, dir.as_bytes()).expect("recognized")
+        };
+        let base = library(DIR_A, &[0, 1]);
+        assert_eq!(library(DIR_B, &[0, 1]), base);
+        // Only the member offset of one first-index entry differs.
+        assert_ne!(library(DIR_A, &[0, 0]), base);
+        assert_ne!(library(DIR_A, &[1, 1]), base);
+    }
+
+    #[test]
+    fn coff_digest_leaves_out_only_a_section_definition_the_table_holds() {
+        // Symbol `index` of the five, edited the same way in each build.
+        let edited = |library: CcLibrary<'_>, index: usize, edit: fn(&mut [u8])| {
+            let mut bytes = library.bytes();
+            let object = bytes.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+            let end = object + parse_ar_decimal(&bytes[object - 12..object - 2]).unwrap();
+            let symbol = end - 4 - 18 * (5 - index);
+            edit(&mut bytes[symbol..symbol + 18]);
+            portable_coff_archive_digest(&bytes, library.dir.as_bytes()).expect("recognized")
+        };
+        // The `.debug$S` section symbol without an aux count defines nothing:
+        // the entry after it, its length and checksum included, stays keyed.
+        let no_aux = |symbol: &mut [u8]| symbol[17] = 0;
+        assert_ne!(
+            edited(library_in(DIR_A), 2, no_aux),
+            edited(rebuilt_in(DIR_B), 2, no_aux)
+        );
+        // The last symbol a `.debug$S` section symbol whose definition would
+        // lie past the table: nothing past it is read.
+        let last = |symbol: &mut [u8]| {
+            symbol[8..12].fill(0);
+            symbol[12..14].copy_from_slice(&3_i16.to_le_bytes());
+            symbol[16] = COFF_SYM_CLASS_STATIC;
+            symbol[17] = 1;
+        };
+        assert_eq!(
+            edited(library_in(DIR_A), 4, last),
+            edited(rebuilt_in(DIR_B), 4, last)
+        );
+    }
+
+    #[test]
+    fn coff_digest_keys_the_strings_of_an_object_without_symbols() {
+        // No sections and no symbols, the table pointer at the string table.
+        let library = |strings: &[u8], symbols_at: u32| {
+            let mut object = 0x8664_u16.to_le_bytes().to_vec();
+            object.extend_from_slice(&[0; 6]);
+            object.extend_from_slice(&symbols_at.to_le_bytes());
+            object.extend_from_slice(&[0; 8]);
+            object.extend_from_slice(&u32::try_from(strings.len() + 4).unwrap().to_le_bytes());
+            object.extend_from_slice(strings);
+            indexed_runtime_archive(&object)
+        };
+        let digest = |strings: &[u8], symbols_at| {
+            portable_coff_archive_digest(&library(strings, symbols_at), DIR_A.as_bytes())
+                .expect("recognized")
+        };
+        assert_ne!(digest(b"one\0", 20), digest(b"two\0", 20));
+        // Without a table pointer the bytes after the headers are not read.
+        assert_eq!(digest(b"one\0", 0), digest(b"two\0", 0));
+    }
+
+    #[test]
+    fn coff_digest_drops_no_other_directory() {
+        let other_a = DIR_A.replace("\\out", "\\ou2");
         let other_b = DIR_B.replace("\\out", "\\ou2");
-        let a = library_in(other);
-        let b = library_in(&other_b);
-        // Built elsewhere than the archive's directory: nothing is mapped.
-        assert_ne!(digest(&a, DIR_A), digest(&b, DIR_B));
+        // Built elsewhere than the archive's directory: nothing is dropped.
+        assert_ne!(
+            digest(&library_in(&other_a), DIR_A),
+            digest(&rebuilt_in(&other_b), DIR_B)
+        );
         // A longer directory with the archive's as its prefix is another one.
-        let longer = format!("{DIR_A}2");
+        let longer_a = format!("{DIR_A}2");
         let longer_b = format!("{DIR_B}2");
         assert_ne!(
-            digest(&library_in(&longer), DIR_A),
-            digest(&library_in(&longer_b), DIR_B)
+            digest(&library_in(&longer_a), DIR_A),
+            digest(&rebuilt_in(&longer_b), DIR_B)
         );
-        // A directory of another length moves every offset after it.
-        let short = r"X:\cargo-build\4\7cb0ed9f0412c0\debug\build\ring\1eab3f9bdc410841\out";
-        assert_ne!(
-            digest(&library_in(DIR_A), DIR_A),
-            digest(&library_in(short), short)
+    }
+
+    #[test]
+    fn coff_digest_hashes_a_debug_section_it_cannot_read_as_it_is() {
+        let library = library_in(DIR_A).bytes();
+        let object = library.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+        let debug = object + 20 + 40 * 2;
+        let at = |field: usize| {
+            object
+                + usize::try_from(u32::from_le_bytes(
+                    library[debug + field..debug + field + 4]
+                        .try_into()
+                        .unwrap(),
+                ))
+                .unwrap()
+        };
+        let (contents, relocation) = (at(20), at(24));
+        let payload = u32::from_le_bytes(library[contents + 8..contents + 12].try_into().unwrap());
+        let payload = usize::try_from(payload).unwrap();
+        assert_ne!(payload % 4, 0, "the first subsection is padded");
+        // Another build directory of the same length: everything else is at
+        // the same offset.
+        let other = DIR_A.replace(r"\ab\", r"\cd\");
+        let elsewhere = library_in(&other).bytes();
+        assert_eq!(
+            portable_coff_archive_digest(&library, DIR_A.as_bytes()),
+            portable_coff_archive_digest(&elsewhere, other.as_bytes())
         );
+        let unreadable = [
+            // A relocation into the dropped path, nonzero padding, and a
+            // subsection running past the section.
+            (relocation, 20),
+            (contents + 12 + payload, 1),
+            (contents + 9, 1),
+        ];
+        for (offset, byte) in unreadable {
+            let edit = |bytes: &[u8], dir: &str| {
+                let mut edited = bytes.to_vec();
+                edited[offset] = byte;
+                // Still recognized, with the path keyed as it is.
+                portable_coff_archive_digest(&edited, dir.as_bytes()).expect("recognized")
+            };
+            assert_ne!(
+                edit(&library, DIR_A),
+                edit(&elsewhere, &other),
+                "byte {offset}"
+            );
+        }
     }
 
     #[test]
     fn coff_digest_refuses_what_it_cannot_read() {
         let library = library_in(DIR_A).bytes();
         assert!(portable_coff_archive_digest(&library, b"").is_none());
-        // No linker indexes, a GNU archive, and a truncated object.
+        assert!(portable_coff_archive_digest(&library, br"\\?\").is_none());
+        // No linker indexes, and a GNU archive.
         assert!(
             portable_coff_archive_digest(&closed_coff_archive_for_tests(b"x"), b"X:\\d").is_none()
         );
@@ -2253,33 +2708,31 @@ mod tests {
             portable_coff_archive_digest(&gnu_crs_longname_archive_for_tests(b"x"), b"X:\\d")
                 .is_none()
         );
-        let mut optional_header = library.clone();
-        let length = library_object_len();
-        let object = optional_header.len() - length - (length & 1);
-        optional_header[object + 16] = 1;
-        assert!(portable_coff_archive_digest(&optional_header, DIR_A.as_bytes()).is_none());
-    }
-
-    fn library_object_len() -> usize {
-        let path = format!("{DIR_A}\\e46c95d99eadae07-p256-nistz.o");
-        cc_coff_object(
-            path.as_bytes(),
-            b"\x48\x31\xc0\xc3",
-            b"constant",
-            0,
-            [1, 2, 3, 4],
-        )
-        .len()
+        let object = library.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+        let truncated = |at: usize, value: u32| {
+            let mut edited = library.clone();
+            edited[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            portable_coff_archive_digest(&edited, DIR_A.as_bytes())
+        };
+        // An optional header, a relocation-count overflow, and headers that
+        // point past the object.
+        assert!(truncated(object + 16, 1).is_none());
+        assert!(truncated(object + 20 + 36, COFF_NRELOC_OVFL).is_none());
+        assert!(truncated(object + 20 + 20, 0x00ff_ffff).is_none());
+        assert!(truncated(object + 20 + 24, 0x00ff_ffff).is_none());
+        assert!(truncated(object + 20 + 28, 0x00ff_ffff).is_none());
+        assert!(truncated(object + 8, 0x00ff_ffff).is_none());
+        assert!(truncated(object + 12, 0x00ff_ffff).is_none());
     }
 
     #[test]
-    fn entry_under_needs_a_separator_and_a_name() {
-        assert!(names_entry_under(br"X:\d\a.o", br"X:\d"));
-        assert!(names_entry_under(br"x:/D/a.o", br"X:\d"));
-        assert!(!names_entry_under(br"X:\d\", br"X:\d"));
-        assert!(!names_entry_under(br"X:\d", br"X:\d"));
-        assert!(!names_entry_under(br"X:\dd\a.o", br"X:\d"));
-        assert!(!names_entry_under(br"X:\e\a.o", br"X:\d"));
+    fn path_below_needs_a_separator_and_a_name() {
+        assert_eq!(path_below(br"X:\d\a.o", br"X:\d"), Some(&b"a.o"[..]));
+        assert_eq!(path_below(br"x:/D/a.o", br"X:\d"), Some(&b"a.o"[..]));
+        assert_eq!(path_below(br"X:\d\", br"X:\d"), None);
+        assert_eq!(path_below(br"X:\d", br"X:\d"), None);
+        assert_eq!(path_below(br"X:\dd\a.o", br"X:\d"), None);
+        assert_eq!(path_below(br"X:\e\a.o", br"X:\d"), None);
     }
 
     #[test]

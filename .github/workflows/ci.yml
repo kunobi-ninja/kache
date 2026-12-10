@@ -1240,6 +1240,10 @@ jobs:
           echo "MISE_DATA_DIR=$RUNNER_TEMP/mise-data" >> "$GITHUB_ENV"
           echo "MISE_CACHE_DIR=$RUNNER_TEMP/mise-cache" >> "$GITHUB_ENV"
           echo "MISE_STATE_DIR=$RUNNER_TEMP/mise-state" >> "$GITHUB_ENV"
+      - name: Ensure mise can extract ZIPs on Windows
+        if: env.RUN_E2E == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ensure-mise-unzip.ps1
       # `cache: false` keeps this a reproducible clean install. The state dirs
       # above are fresh per job, so there are no old shims to repair.
       # mise installs rust + sccache (the latter backs the
@@ -1248,7 +1252,7 @@ jobs:
       # the github backend, so the full `github:mozilla/sccache`
       # identifier is required.
       - name: Install tools via mise
-        if: env.RUN_E2E == 'true' && runner.os != 'Windows'
+        if: env.RUN_E2E == 'true'
         uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
         env:
           # jdx/mise-action extracts into `$TMPDIR/mise` before moving
@@ -1268,22 +1272,6 @@ jobs:
           install_args: --force rust github:mozilla/sccache
           cache: false
           reshim: false
-      # The Windows runner image may omit unzip.exe. This action extracts
-      # the pinned mise ZIP using PowerShell's Expand-Archive.
-      - name: Install tools via mise (Windows)
-        if: env.RUN_E2E == 'true' && runner.os == 'Windows'
-        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
-        env:
-          TMPDIR: ${{ env.MISE_DL_TMPDIR }}
-          TEMP: ${{ env.MISE_DL_TMPDIR }}
-          TMP: ${{ env.MISE_DL_TMPDIR }}
-        with:
-          install: true
-          version: 2026.6.9
-          install_args: --force rust github:mozilla/sccache
-          cache: false
-          reshim: false
-          add_shims_to_path: true
       # mise installs the toolchain via rustup under RUSTUP_HOME, but on a
       # runner with a pre-existing rustup it leaves no cargo proxy on PATH.
       # Prepend the pinned toolchain's own bin dir instead.
@@ -1594,9 +1582,11 @@ jobs:
           echo "MISE_DATA_DIR=$RUNNER_TEMP/mise-data" >> "$GITHUB_ENV"
           echo "MISE_CACHE_DIR=$RUNNER_TEMP/mise-cache" >> "$GITHUB_ENV"
           echo "MISE_STATE_DIR=$RUNNER_TEMP/mise-state" >> "$GITHUB_ENV"
+      - name: Ensure mise can extract ZIPs on Windows
+        shell: pwsh
+        run: ./scripts/ensure-mise-unzip.ps1
       - name: Install Rust via mise
-        # Extract with PowerShell, using the same action as Windows E2E.
-        uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+        uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
         env:
           TMPDIR: ${{ env.MISE_DL_TMPDIR }}
           TEMP: ${{ env.MISE_DL_TMPDIR }}
@@ -1608,7 +1598,6 @@ jobs:
           install_args: --force rust
           cache: false
           reshim: false
-          add_shims_to_path: true
       # No "toolchain first on PATH" step: on Windows mise-action puts cargo on
       # PATH directly and there is no competing system Rust to shadow it.
       # Catch native filesystem failures before compiling the full workspace.

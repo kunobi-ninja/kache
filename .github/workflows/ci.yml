@@ -1227,10 +1227,9 @@ jobs:
             "$RUNNER_TEMP/mise-state"
           rm -rf "$RUNNER_TEMP/mise"
           # Fresh, per-(instance,run) scratch for mise-action's download/extract,
-          # exported as MISE_DL_TMPDIR for the install step below. On Windows
-          # mise-action extracts with chocolatey `unzip.exe`, which can prompt
-          # on overwrite and hang forever in CI (no stdin). Use a unique path;
-          # Windows ignores $TMPDIR, so the install step also sets %TEMP%/%TMP%.
+          # exported as MISE_DL_TMPDIR for the install step below. Use a
+          # unique path per runner and attempt. On Windows the install step
+          # supplies %TEMP%/%TMP% too.
           safe_runner=$(printf '%s' "$RUNNER_NAME" | tr -c 'A-Za-z0-9_.-' '_')
           rm -rf "$RUNNER_TEMP"/mise-dl-"$safe_runner"-* 2>/dev/null || true
           mise_dl="$RUNNER_TEMP/mise-dl-$safe_runner-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -1241,6 +1240,10 @@ jobs:
           echo "MISE_DATA_DIR=$RUNNER_TEMP/mise-data" >> "$GITHUB_ENV"
           echo "MISE_CACHE_DIR=$RUNNER_TEMP/mise-cache" >> "$GITHUB_ENV"
           echo "MISE_STATE_DIR=$RUNNER_TEMP/mise-state" >> "$GITHUB_ENV"
+      - name: Ensure mise can extract ZIPs on Windows
+        if: env.RUN_E2E == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/ensure-mise-unzip.ps1
       # `cache: false` keeps this a reproducible clean install. The state dirs
       # above are fresh per job, so there are no old shims to repair.
       # mise installs rust + sccache (the latter backs the
@@ -1579,6 +1582,9 @@ jobs:
           echo "MISE_DATA_DIR=$RUNNER_TEMP/mise-data" >> "$GITHUB_ENV"
           echo "MISE_CACHE_DIR=$RUNNER_TEMP/mise-cache" >> "$GITHUB_ENV"
           echo "MISE_STATE_DIR=$RUNNER_TEMP/mise-state" >> "$GITHUB_ENV"
+      - name: Ensure mise can extract ZIPs on Windows
+        shell: pwsh
+        run: ./scripts/ensure-mise-unzip.ps1
       - name: Install Rust via mise
         uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0 # v1.5.3
         env:

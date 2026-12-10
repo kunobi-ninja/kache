@@ -11,8 +11,8 @@
 //! (kunobi-ninja/kache#1326).
 //!
 //! kache knows which rustc it runs, so it restores the toolchain's `lib/` for
-//! that child. The variable is only read by dyld, so it is inert elsewhere;
-//! setting it on every platform keeps a single code path.
+//! that child. This is only needed by dyld on macOS, so it's only set there,
+//! to avoid rebuilding crates that read the variable at compile time.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +33,9 @@ pub(crate) fn apply(cmd: &mut Command, rustc: &Path) {
 
 /// Restore the toolchain library path using only this invocation's inputs.
 pub(crate) fn apply_for(cmd: &mut Command, rustc: &Path, env: &crate::invocation::InvocationEnv) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
     let Some(lib) = toolchain_lib_dir_for(rustc, env) else {
         return;
     };
@@ -134,6 +137,17 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn apply_leaves_the_fallback_unset_outside_macos() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustc = toolchain(dir.path());
+        let mut cmd = Command::new(&rustc);
+        apply(&mut cmd, &rustc);
+        assert_eq!(cmd.get_envs().count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn apply_sets_the_fallback_only_for_a_toolchain_rustc() {
         let dir = tempfile::tempdir().unwrap();
@@ -157,6 +171,7 @@ mod tests {
         assert_eq!(other.get_envs().count(), 0);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn invocation_toolchains_and_fallbacks_are_independent() {
         let root = tempfile::tempdir().unwrap();

@@ -159,12 +159,46 @@ fn macho_link_stamps_look_past_linkedit_and_empty_segments() {
 }
 
 #[test]
+fn macho_link_stamps_refuse_a_segment_command_shorter_than_its_fields() {
+    // Each size ends before or inside the segment's file offset and size,
+    // or before the end of its fixed fields. An unknown command fills the
+    // rest, so the load commands still add up.
+    for (wide, big) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (segment, shorts) = if wide {
+            (72, [8, 40, 48, 56, 64])
+        } else {
+            (56, [8, 16, 32, 36, 48])
+        };
+        let command = if wide { 32 + 64 } else { 28 + 64 };
+        for short in shorts {
+            let mut bytes = macho_dylib(1, 0, wide, big);
+            let word = |value: usize| {
+                let value = u32::try_from(value).unwrap();
+                if big {
+                    value.to_be_bytes()
+                } else {
+                    value.to_le_bytes()
+                }
+            };
+            bytes[16..20].copy_from_slice(&word(5));
+            bytes[command + 4..command + 8].copy_from_slice(&word(short));
+            let filler = command + short;
+            bytes[filler..filler + 4].copy_from_slice(&word(0x21));
+            bytes[filler + 4..filler + 8].copy_from_slice(&word(segment - short));
+            let case = format!("wide {wide}, big {big}, cmdsize {short}");
+            assert!(link_stamps(&bytes).is_err(), "{case}");
+            assert_eq!(unstamped_digest(&mut bytes), None, "{case}");
+        }
+    }
+}
+
+#[test]
 fn macho_link_stamps_refuse_images_that_do_not_hold_together() {
     type Case = (&'static str, fn(&mut Vec<u8>));
     let put = |bytes: &mut Vec<u8>, at: usize, value: u32| {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     };
-    let cases: [Case; 19] = [
+    let cases: [Case; 18] = [
         ("a universal binary", |bytes| {
             bytes[..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe])
         }),
@@ -194,11 +228,6 @@ fn macho_link_stamps_refuse_images_that_do_not_hold_together() {
         ("strings beyond the image", |bytes| bytes[53] = 0x02),
         ("strings inside __TEXT", |bytes| bytes[49] = 0x01),
         ("__TEXT over the symbol table", |bytes| bytes[145] = 0x03),
-        ("a segment command of the wrong size", |bytes| {
-            bytes[100] = 64;
-            bytes[16] = 5;
-            bytes[160..168].copy_from_slice(&[0x21, 0, 0, 0, 8, 0, 0, 0]);
-        }),
         ("an N_OSO name without its NUL", |bytes| {
             bytes[0x300 + 0x70..0x300 + 0x80].fill(b'x');
             bytes[0x210..0x214].copy_from_slice(&0x70_u32.to_le_bytes());

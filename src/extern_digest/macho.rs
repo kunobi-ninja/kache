@@ -82,13 +82,18 @@ pub(super) fn link_stamps(image: &[u8]) -> Result<Vec<Range<usize>>> {
                 symtab = Some([8, 12, 16, 20].map(|field| at(command, field)));
             }
             kind @ (LC_SEGMENT | LC_SEGMENT_64) => {
-                let (file_range, min_length) = if kind == LC_SEGMENT_64 {
-                    ((wide(command, 40), wide(command, 48)), 72)
+                // The fixed fields first, so a short command is an error
+                // rather than a read past its end.
+                let wide_segment = kind == LC_SEGMENT_64;
+                ensure!(
+                    length >= if wide_segment { 72 } else { 56 },
+                    "invalid Mach-O segment command"
+                );
+                let (file_offset, file_size) = if wide_segment {
+                    (wide(command, 40), wide(command, 48))
                 } else {
-                    ((at(command, 32) as u64, at(command, 36) as u64), 56)
+                    (at(command, 32) as u64, at(command, 36) as u64)
                 };
-                ensure!(length >= min_length, "invalid Mach-O segment command");
-                let (file_offset, file_size) = file_range;
                 if command[8..24] != LINKEDIT[..] && file_size > 0 {
                     let end = file_offset
                         .checked_add(file_size)

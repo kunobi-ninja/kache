@@ -16,9 +16,9 @@ cargo check
 ```
 
 Or use `KACHE_BLAZE=1 cargo check` for one command with your current config.
-Creating a `.kache.toml` selects that file instead of the user config; they do
-not merge. Check [Configuration](/docs/getting-started/configuration) before
-moving shared settings into a project file.
+A `.kache.toml` is laid over your user config, so the project file only needs
+the keys it changes. See
+[Configuration](/docs/getting-started/configuration#config-file) for the order.
 
 ## What the shim routes
 

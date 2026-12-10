@@ -10,6 +10,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[test]
+fn a_leftover_read_error_stops_rustc_without_fallback() {
+    let stopped =
+        anyhow::anyhow!("leftover reader").context(crate::build_script::leftovers::CompileStopped);
+    assert_eq!(leftover_reader_exit(&stopped), Some(1));
+    assert_eq!(leftover_reader_exit(&anyhow::anyhow!("other error")), None);
+}
+
 struct TestEnvGuard {
     key: &'static str,
     previous: Option<OsString>,

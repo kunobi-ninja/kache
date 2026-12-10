@@ -694,13 +694,7 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
     );
     // Everything below writes into `OUT_DIR` itself.
     detach_out_dir(&run.environment.out_dir)?;
-    // A script that runs over its OUT_DIR reads what it left there. Leftovers
-    // relocated from another directory are not what it left: it starts over,
-    // as after `cargo clean -p`.
-    if leftovers::origin(&run.environment.out_dir) == Some(leftovers::Origin::Relocated) {
-        clear_directory(&run.environment.out_dir)?;
-    }
-    leftovers::forget(&run.environment.out_dir)?;
+    leftovers::prepare_rerun(&run.environment.out_dir)?;
     // Read before any key: a mark made meanwhile leaves a restore labelled
     // as relocated, never the other way round.
     let leftover_readers = run.leftover_readers();
@@ -7647,6 +7641,16 @@ mod tests {
             .unwrap();
         assert!(roots.leftovers.is_empty());
         assert!(roots.embedded.iter().any(|root| root == "${KACHE_OUT_DIR}"));
+    }
+
+    #[test]
+    fn a_target_parent_is_known_without_a_workspace_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("checkout/target");
+        let environment = unit_environment(&target, &dir.path().join("cargo"), LEFTOVER_UNIT);
+        let other_input = target.parent().unwrap().join("vendor/include");
+        assert!(environment.names_checkout(other_input.as_os_str().as_encoded_bytes(), &[]));
+        assert!(!environment.names_checkout(b"/usr/bin/cc", &[]));
     }
 
     /// A root that another recorded file binds the result to is not listed

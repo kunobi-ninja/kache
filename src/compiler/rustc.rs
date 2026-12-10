@@ -886,6 +886,60 @@ mod tests {
         assert!(!bootstrap_metadata_ready(&no_dep_info));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn streaming_compiler_certifies_link_outputs_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rustc = root.join("fixture-rustc");
+        kache_fs::testutil::write_executable(
+            &rustc,
+            r#"#!/bin/sh
+case "$1" in
+    --version|-vV) printf 'rustc 1.100.0\n'; exit 0 ;;
+    --print) exit 1 ;;
+esac
+printf 'library' > out/libleaf.rlib
+exit "$FIXTURE_EXIT"
+"#,
+        );
+        std::fs::write(root.join("leaf.rs"), "pub fn f() {}\n").unwrap();
+        std::fs::create_dir(root.join("out")).unwrap();
+        let artifact = root.join("out/libleaf.rlib");
+        let mut consumer = RustcArgs::default();
+        consumer.externs.push(crate::args::ExternDep {
+            name: "leaf".into(),
+            path: Some(artifact),
+        });
+        for exit in [17, 0] {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                [("FIXTURE_EXIT", exit.to_string())],
+                Some(root.clone()),
+                None,
+                root.clone(),
+            );
+            let compiler = RustcCompiler::new_for(&env);
+            let mut producer = compiler
+                .parse(&[
+                    rustc.to_string_lossy().into_owned(),
+                    "leaf.rs".into(),
+                    "--crate-name=leaf".into(),
+                    "--crate-type=rlib".into(),
+                    "--out-dir".into(),
+                    "out".into(),
+                    "--emit=link".into(),
+                ])
+                .unwrap();
+            producer.hermetic_macro_free = true;
+            let result = compiler.execute_streaming(&producer).unwrap();
+            assert_eq!(result.exit_code, exit);
+            assert_eq!(
+                crate::build_script::macro_deps::proven(&consumer),
+                exit == 0
+            );
+        }
+    }
+
     /// The fake compiler waits for Cargo's channel to receive metadata before
     /// exiting. Buffering until exit makes an otherwise valid attempt fail.
     #[cfg(unix)]

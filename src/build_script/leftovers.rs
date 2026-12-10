@@ -112,8 +112,17 @@ fn record_path(out_dir: &Path) -> Option<PathBuf> {
     Some(out_dir.parent()?.join(RECORD))
 }
 
-pub(super) fn origin(out_dir: &Path) -> Option<Origin> {
+fn origin(out_dir: &Path) -> Option<Origin> {
     read_record(&record_path(out_dir)?).map(|record| record.origin)
+}
+
+/// A script rerun may reuse its own files. Clear relocated files before
+/// removing the record that identifies them.
+pub(super) fn prepare_rerun(out_dir: &Path) -> Result<()> {
+    if origin(out_dir) == Some(Origin::Relocated) {
+        super::clear_directory(out_dir)?;
+    }
+    forget(out_dir).map(drop)
 }
 
 /// A compile using restored leftovers must check its inputs before it starts
@@ -443,6 +452,41 @@ mod tests {
         assert_eq!(forget(Path::new("/")).unwrap(), None);
     }
 
+    #[test]
+    fn forgetting_a_note_propagates_removal_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = out_dir(dir.path());
+        let record = out.parent().unwrap().join(RECORD);
+        std::fs::create_dir(&record).unwrap();
+
+        assert!(forget(&out).is_err());
+        assert!(record.is_dir());
+    }
+
+    #[test]
+    fn a_rerun_clears_relocated_outputs_and_keeps_the_scripts_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = out_dir(dir.path());
+        let file = out.join("build/Makefile");
+        let env = crate::invocation::InvocationEnv::from_parts(
+            [("OUT_DIR", out.clone().into_os_string())],
+            Some(dir.path().to_owned()),
+            None,
+            dir.path().to_owned(),
+        );
+        for (origin, remains) in [(Origin::Own, true), (Origin::Relocated, false)] {
+            std::fs::write(&file, "generated").unwrap();
+            note(&out, UNIT, "jemalloc-sys", origin, files()).unwrap();
+            assert_eq!(has_relocated_out_dir(&env), !remains);
+
+            prepare_rerun(&out).unwrap();
+
+            assert_eq!(file.is_file(), remains);
+            assert!(!out.parent().unwrap().join(RECORD).exists());
+            assert!(!has_relocated_out_dir(&env));
+        }
+    }
+
     /// `DEP_*` values hand over a path, a list of them, or flags naming
     /// them; other variables and words that name no path hand nothing.
     #[cfg(unix)]
@@ -579,6 +623,15 @@ mod tests {
         std::fs::create_dir_all(cache.join("out-dirs")).unwrap();
         std::fs::write(cache.join(READ_DIR), b"").unwrap();
         assert!(observe(&cache, [out.as_path()]).is_err());
+        assert_eq!(readers(&cache, UNIT), Readers::Unseen);
+    }
+
+    #[test]
+    fn an_existing_directory_does_not_count_as_a_read_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(mark_path(&cache, UNIT)).unwrap();
+        assert!(mark(&cache, UNIT).is_err());
         assert_eq!(readers(&cache, UNIT), Readers::Unseen);
     }
 }

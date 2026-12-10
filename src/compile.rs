@@ -621,7 +621,7 @@ fn capture_rustc_stderr_with(
             && sink.ready
         {
             if let (Some(args), Some(path)) = (sink.macro_proof, artifact_path) {
-                crate::build_script::macro_deps::before_metadata(args, path);
+                crate::build_script::macro_deps::before_metadata(args, path, emit);
             }
             // A write/flush error may follow partial or complete delivery.
             // Replaying the line could corrupt JSON or duplicate notification;
@@ -757,10 +757,10 @@ pub(crate) fn passthrough_rustc_status(
     let copy = (|| -> io::Result<()> {
         while input.read_until(b'\n', &mut line)? != 0 {
             if let Some(message) = parse_rustc_artifact(&line)
-                && message.get("emit").and_then(|value| value.as_str()) == Some("metadata")
                 && let Some(path) = message.get("artifact").and_then(|value| value.as_str())
             {
-                crate::build_script::macro_deps::before_metadata(args, path);
+                let emit = message.get("emit").and_then(|value| value.as_str());
+                crate::build_script::macro_deps::before_metadata(args, path, emit);
             }
             let _ = output.write_all(&line).and_then(|()| output.flush());
             line.clear();
@@ -1410,6 +1410,38 @@ fi
             path: Some(other),
         });
         assert!(!crate::build_script::macro_deps::proven(&unrelated));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compiler_passthrough_certifies_an_announced_metadata_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("libleaf.rmeta");
+        let mut producer = crate::args::RustcArgs::default();
+        producer.crate_name = Some("leaf".into());
+        producer.crate_types = vec!["rlib".into()];
+        producer.out_dir = Some(dir.path().to_owned());
+        producer.emit = vec!["metadata".into()];
+        producer.hermetic_macro_free = true;
+        let mut consumer = crate::args::RustcArgs::default();
+        consumer.externs.push(crate::args::ExternDep {
+            name: "leaf".into(),
+            path: Some(artifact.clone()),
+        });
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"printf metadata > "$1"; printf '{"$message_type":"artifact","artifact":"%s","emit":"metadata"}\n' "$1" >&2"#,
+            "rustc-metadata-fixture",
+        ]);
+        command.arg(&artifact);
+
+        assert!(
+            passthrough_rustc_status(&mut command, &producer)
+                .unwrap()
+                .success()
+        );
+        assert!(crate::build_script::macro_deps::proven(&consumer));
     }
 
     #[test]

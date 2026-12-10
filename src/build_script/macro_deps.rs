@@ -82,7 +82,10 @@ fn record_artifact(path: &Path) {
 
 /// Cargo can start downstream rustc as soon as it receives this notification.
 /// Certify only this invocation's output, once rustc has finished writing it.
-pub(crate) fn before_metadata(args: &RustcArgs, artifact: &str) {
+pub(crate) fn before_metadata(args: &RustcArgs, artifact: &str, emit: Option<&str>) {
+    if emit != Some("metadata") {
+        return;
+    }
     let Some(expected) = metadata_path(args) else {
         return;
     };
@@ -172,6 +175,37 @@ mod tests {
         unit.crate_types.clear(); // rustc's default crate type is a binary.
         record(&unit);
         assert!(!proven_library(&previous));
+    }
+
+    #[test]
+    fn a_metadata_output_requires_a_macro_free_graph_and_a_metadata_emit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut unit = args(dir.path());
+        unit.hermetic_macro_free = true;
+        assert_eq!(metadata_path(&unit), None);
+
+        unit.emit = vec!["metadata".into()];
+        unit.hermetic_macro_free = false;
+        assert_eq!(metadata_path(&unit), None);
+
+        unit.hermetic_macro_free = true;
+        assert_eq!(metadata_path(&unit), Some(dir.path().join("libleaf.rmeta")));
+    }
+
+    #[test]
+    fn a_non_metadata_notification_does_not_certify_an_existing_metadata_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libleaf.rmeta");
+        std::fs::write(&path, "metadata").unwrap();
+        let mut unit = args(dir.path());
+        unit.hermetic_macro_free = true;
+        unit.emit = vec!["metadata".into()];
+        for emit in [None, Some("dep-info"), Some("link")] {
+            before_metadata(&unit, path.to_str().unwrap(), emit);
+            assert!(!proven_library(&path));
+        }
+        before_metadata(&unit, path.to_str().unwrap(), Some("metadata"));
+        assert!(proven_library(&path));
     }
 
     #[test]

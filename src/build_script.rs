@@ -662,9 +662,7 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
         start,
     };
 
-    // What an earlier run noted about this OUT_DIR ends with this one, and
-    // the trees this script is handed are about to be read.
-    let noted = leftovers::forget(&run.environment.out_dir)?;
+    // Check dependent inputs before changing this unit's existing output.
     let handed: Vec<PathBuf> = leftovers::handed_paths(std::env::vars_os())
         .into_iter()
         .flat_map(|path| outside::path_aliases(&path).into_iter().chain([path]))
@@ -680,6 +678,7 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
         && run.config.build_script_hermetic
         && let Some(code) = hermetic::run(&run, real, argv, prediction)?
     {
+        leftovers::forget(&run.environment.out_dir)?;
         return Ok(code);
     }
     let predictions = declaration_sets(
@@ -698,9 +697,10 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
     // A script that runs over its OUT_DIR reads what it left there. Leftovers
     // relocated from another directory are not what it left: it starts over,
     // as after `cargo clean -p`.
-    if noted == Some(leftovers::Origin::Relocated) {
+    if leftovers::origin(&run.environment.out_dir) == Some(leftovers::Origin::Relocated) {
         clear_directory(&run.environment.out_dir)?;
     }
+    leftovers::forget(&run.environment.out_dir)?;
     // Read before any key: a mark made meanwhile leaves a restore labelled
     // as relocated, never the other way round.
     let leftover_readers = run.leftover_readers();
@@ -708,7 +708,8 @@ fn run_cached(real: &Path, argv: &[std::ffi::OsString]) -> Result<i32> {
         let key_start = std::time::Instant::now();
         // A stored run Cargo would now rerun is a miss, so running the script
         // records its current declarations.
-        let Some(key) = unless_rerun_every_build(run.action_key(prediction))? else {
+        let Some(key) = unless_rerun_every_build(run.action_key_for(prediction, leftover_readers))?
+        else {
             continue;
         };
         let key_ms = key_start.elapsed().as_millis() as u64;
@@ -1347,11 +1348,12 @@ impl Environment {
     /// names the directory that holds the target directory, the checkout in
     /// Cargo's default layout: a sibling of the package such as a vendored
     /// tree, which another checkout has elsewhere.
-    fn names_checkout(&self, normalized: &[u8]) -> bool {
+    fn names_checkout(&self, normalized: &[u8], workspace_aliases: &[PathBuf]) -> bool {
         self.spellings
             .iter()
             .filter(|(_, placeholder)| *placeholder == TARGET_DIR_PLACEHOLDER)
             .filter_map(|(target, _)| target.parent())
+            .chain(workspace_aliases.iter().map(PathBuf::as_path))
             .any(|checkout| {
                 find_bytes(normalized, checkout.as_os_str().as_encoded_bytes()).is_some()
             })
@@ -1385,6 +1387,7 @@ impl Environment {
         let mut embedded = BTreeSet::new();
         let mut leftovers = Vec::new();
         let mut leftover_roots = BTreeSet::new();
+        let workspace_aliases = std::cell::OnceCell::new();
         for (index, (path, name)) in files.into_iter().enumerate() {
             let contents = std::fs::read(&path)?;
             let spelled = self.spelled_roots(&contents);
@@ -1398,7 +1401,15 @@ impl Environment {
                 // A path left in the checkout would name the recording one
                 // to a reader kache does not see.
                 Some(RootedText::Mixed(normalized))
-                    if name.starts_with(OUT_PREFIX) && !self.names_checkout(&normalized) =>
+                    if name.starts_with(OUT_PREFIX)
+                        && !self.names_checkout(
+                            &normalized,
+                            workspace_aliases.get_or_init(|| {
+                                crate::cli::cargo_workspace_root(&self.manifest_dir)
+                                    .map(|root| outside::path_aliases(&root))
+                                    .unwrap_or_default()
+                            }),
+                        ) =>
                 {
                     leftovers.push(name.clone());
                     leftover_roots.extend(&spelled);
@@ -1902,10 +1913,20 @@ impl Run {
     /// The key a recorded run is stored under: everything Cargo would compare
     /// before deciding the script need not rerun, plus the host it ran on.
     fn action_key(&self, prediction: &Prediction) -> Result<String> {
-        self.action_key_with(
+        self.action_key_for(prediction, self.leftover_readers())
+    }
+
+    fn action_key_for(
+        &self,
+        prediction: &Prediction,
+        readers: leftovers::Readers,
+    ) -> Result<String> {
+        self.action_key_as(
+            ACTION_KIND,
             prediction,
             std::env::var_os(ZERO_AR_DATE_ENV),
             &self.tool_snapshot()?,
+            readers,
         )
     }
 
@@ -1916,7 +1937,13 @@ impl Run {
         inherited_zero_ar_date: Option<std::ffi::OsString>,
         tools: &ToolSnapshot,
     ) -> Result<String> {
-        self.action_key_as(ACTION_KIND, prediction, inherited_zero_ar_date, tools)
+        self.action_key_as(
+            ACTION_KIND,
+            prediction,
+            inherited_zero_ar_date,
+            tools,
+            self.leftover_readers(),
+        )
     }
 
     /// [`Self::action_key_with`] under `kind` in place of [`ACTION_KIND`].
@@ -1926,6 +1953,7 @@ impl Run {
         prediction: &Prediction,
         inherited_zero_ar_date: Option<std::ffi::OsString>,
         tools: &ToolSnapshot,
+        readers: leftovers::Readers,
     ) -> Result<String> {
         let mut hasher = blake3::Hasher::new();
         fold(&mut hasher, "kind", kind);
@@ -2049,7 +2077,6 @@ impl Run {
         }
         // Kache versions that restore a leftover without watching for its
         // readers never compute this key.
-        let readers = self.leftover_readers();
         for placeholder in &prediction.leftover_roots {
             fold(&mut hasher, "leftover_root", placeholder.as_bytes());
             if readers == leftovers::Readers::Seen {
@@ -2112,7 +2139,12 @@ impl Run {
                 self.note_leftovers(&manifest, leftovers::Origin::restored(readers))?;
                 Ok(size)
             });
-        finish_restore(restored, || clear_directory(&self.environment.out_dir))
+        let size = finish_restore(restored, || clear_directory(&self.environment.out_dir))?;
+        replay(
+            &self.environment.denormalize(manifest.stdout.as_bytes()),
+            &self.environment.denormalize(manifest.stderr.as_bytes()),
+        );
+        Ok(size)
     }
 
     fn restore_outputs(&self, blobs: &Store, meta: &EntryMeta, manifest: &Manifest) -> Result<u64> {
@@ -2191,10 +2223,6 @@ impl Run {
         }
         rooted_links::validate_restored_relative(&self.environment, &manifest.symlinks)?;
         size += outside::restore(blobs, &self.environment, meta, manifest, &rewritten)?;
-        replay(
-            &self.environment.denormalize(manifest.stdout.as_bytes()),
-            &self.environment.denormalize(manifest.stderr.as_bytes()),
-        );
         Ok(size)
     }
 
@@ -6266,8 +6294,14 @@ mod tests {
         let prediction = prediction_with(Some(Vec::new()), true);
         let tools = ToolSnapshot::new();
         assert_ne!(
-            a.action_key_as(b"kache-build-script-action-v2", &prediction, None, &tools)
-                .unwrap(),
+            a.action_key_as(
+                b"kache-build-script-action-v2",
+                &prediction,
+                None,
+                &tools,
+                a.leftover_readers()
+            )
+            .unwrap(),
             a.action_key_with(&prediction, None, &tools).unwrap()
         );
     }
@@ -6796,7 +6830,13 @@ mod tests {
         let prediction = prediction_with(Some(Vec::new()), true);
         let tools = ToolSnapshot::new();
         let old = run
-            .action_key_as(b"kache-build-script-action-v4", &prediction, None, &tools)
+            .action_key_as(
+                b"kache-build-script-action-v4",
+                &prediction,
+                None,
+                &tools,
+                run.leftover_readers(),
+            )
             .unwrap();
         let json = serde_json::json!({"version": 1, "directories": [], "empty_files": [], "stdout": "cargo:rustc-link-search=/missing/native\n", "stderr": ""});
         put_manifest(&run, &old, &json.to_string());
@@ -6929,7 +6969,13 @@ mod tests {
         );
         let tools = a.tool_snapshot().unwrap();
         let before = a
-            .action_key_as(b"kache-build-script-action-v1", &prediction, None, &tools)
+            .action_key_as(
+                b"kache-build-script-action-v1",
+                &prediction,
+                None,
+                &tools,
+                a.leftover_readers(),
+            )
             .unwrap();
         put_manifest(
             &a,
@@ -7568,6 +7614,41 @@ mod tests {
         assert!(roots.leftovers.is_empty() && roots.leftover_roots.is_empty());
     }
 
+    #[test]
+    fn a_checkout_path_stays_bound_when_cargo_uses_an_external_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("checkout");
+        let package = workspace.join("pkg");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"pkg\"]\n",
+        )
+        .unwrap();
+        let mut environment = unit_environment(
+            &dir.path().join("vol/target"),
+            &dir.path().join("cargo"),
+            LEFTOVER_UNIT,
+        );
+        environment.manifest_dir = package;
+        let output = environment.out_dir.join("Makefile");
+        std::fs::write(
+            &output,
+            format!(
+                "{}CFLAGS := -I{}\n",
+                makefile(&environment.out_dir),
+                workspace.join("vendor/include").display()
+            ),
+        )
+        .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let roots = environment
+            .classify_outputs(vec![(output, "out/Makefile".into())], staging.path())
+            .unwrap();
+        assert!(roots.leftovers.is_empty());
+        assert!(roots.embedded.iter().any(|root| root == "${KACHE_OUT_DIR}"));
+    }
+
     /// A root that another recorded file binds the result to is not listed
     /// again for the leftovers.
     #[test]
@@ -7720,6 +7801,31 @@ mod tests {
                 .is_none()
         );
         unsafe { std::env::remove_var("CARGO_PKG_NAME") };
+    }
+
+    #[test]
+    fn a_new_reader_does_not_change_an_in_progress_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let run = leftover_run(dir.path(), &config, "target");
+        let mut prediction = prediction_with(Some(Vec::new()), false);
+        prediction.leftover_roots = vec!["${KACHE_OUT_DIR}".to_string()];
+        leftovers::note(
+            &run.environment.out_dir,
+            LEFTOVER_UNIT,
+            "x",
+            leftovers::Origin::Own,
+            vec!["Makefile".into()],
+        )
+        .unwrap();
+        let snapshot = leftovers::readers(&config.cache_dir, LEFTOVER_UNIT);
+        let before = run.action_key_for(&prediction, snapshot).unwrap();
+
+        leftovers::observe(&config.cache_dir, [run.environment.out_dir.as_path()]).unwrap();
+        let current = leftovers::readers(&config.cache_dir, LEFTOVER_UNIT);
+        assert_eq!(current, leftovers::Readers::Seen);
+        assert_eq!(before, run.action_key_for(&prediction, snapshot).unwrap());
+        assert_ne!(before, run.action_key_for(&prediction, current).unwrap());
     }
 
     /// Where no reader could be noticed, a leftover binds from the start: an

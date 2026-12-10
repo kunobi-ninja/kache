@@ -112,6 +112,19 @@ fn record_path(out_dir: &Path) -> Option<PathBuf> {
     Some(out_dir.parent()?.join(RECORD))
 }
 
+pub(super) fn origin(out_dir: &Path) -> Option<Origin> {
+    read_record(&record_path(out_dir)?).map(|record| record.origin)
+}
+
+/// A compile using restored leftovers must check its inputs before it starts
+/// a full speculative compile or announces metadata.
+pub(crate) fn has_relocated_out_dir(env: &crate::invocation::InvocationEnv) -> bool {
+    env.var_os("OUT_DIR")
+        .and_then(|path| env.resolve(Path::new(&path)))
+        .and_then(|path| origin(&path))
+        == Some(Origin::Relocated)
+}
+
 fn mark_path(cache_dir: &Path, unit: &str) -> PathBuf {
     cache_dir.join(READ_DIR).join(unit)
 }
@@ -145,7 +158,7 @@ pub(super) fn note(
         origin,
         files,
     };
-    std::fs::write(path, serde_json::to_vec(&record)?)?;
+    kache_store::atomic::atomic_replace_deferrable(&path, &serde_json::to_vec(&record)?, false)?;
     Ok(())
 }
 
@@ -164,7 +177,15 @@ pub(super) fn forget(out_dir: &Path) -> Result<Option<Origin>> {
 
 fn read_record(path: &Path) -> Option<Record> {
     let record: Record = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (record.version == RECORD_VERSION).then_some(record)
+    let out_dir = path.parent()?.join("out");
+    (record.version == RECORD_VERSION
+        && crate::cargo_layout::out_dir_unit_name(&out_dir, &record.package).as_ref()
+            == Some(&record.unit)
+        && record
+            .files
+            .iter()
+            .all(|name| super::checked_relative(name).is_ok()))
+    .then_some(record)
 }
 
 /// The `OUT_DIR` at or above `path` that has a note, with the note.

@@ -7132,22 +7132,27 @@ fn compile_before_key(
     // is the closure the pre-pass would have found, at the same point
     // in time, without a second rustc.
     let mut hit_closure = None;
+    let mut stopped = None;
     let executed = if stop_on_hit {
         let tree = tree_guard.clone();
         let mut on_dep_info = || {
             let Some(dep_info) = emitted_dep_info(args) else {
                 return true;
             };
-            let keyed = stop_on_hit_key(ctx, dep_info.clone(), tree.clone());
-            let stored = keyed.ok().is_some_and(|keyed| {
-                rustc_diagnostics::usable_entry(
-                    ctx.store,
-                    args,
-                    &keyed.cache_key,
-                    keyed.outputs.loose_coff_key.as_deref(),
-                )
-                .is_ok_and(|entry| entry.is_some())
-            });
+            let keyed = match stop_on_hit_key(ctx, dep_info.clone(), tree.clone()) {
+                Ok(keyed) => keyed,
+                Err(error) => {
+                    stopped = leftover_reader_exit(&error);
+                    return stopped.is_none();
+                }
+            };
+            let stored = rustc_diagnostics::usable_entry(
+                ctx.store,
+                args,
+                &keyed.cache_key,
+                keyed.outputs.loose_coff_key.as_deref(),
+            )
+            .is_ok_and(|entry| entry.is_some());
             if stored {
                 hit_closure = Some((dep_info, tree.clone()));
             }
@@ -7161,6 +7166,9 @@ fn compile_before_key(
         miss_guard.record_compile_rss(crate_name);
     }
     drop(miss_guard);
+    if let Some(exit) = stopped {
+        return Ok(exit);
+    }
     if let Some((dep_info, tree)) = hit_closure {
         return resume_after_compile(executed, |_| {
             // A stop before metadata can key again from this closure and
@@ -7329,6 +7337,7 @@ fn deferral_allowed(
         && config.readonly_store.is_none()
         && !keys_first
         && extra_inputs.is_none()
+        && !crate::build_script::leftovers::has_relocated_out_dir(args.invocation_env())
 }
 
 /// Where the key may fetch a portable prediction row this machine lacks: the

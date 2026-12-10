@@ -9625,7 +9625,10 @@ fn an_event_carries_its_invocations_key_record() {
             )]),
             kept: std::collections::BTreeMap::from([(
                 "CARGO_MANIFEST_DIR".to_string(),
-                vec!["workspace".to_string()],
+                crate::events::PathKeptEnvDep {
+                    reason: crate::events::PathKeptReason::ManifestDir,
+                    roots: vec!["workspace".to_string()],
+                },
             )]),
         },
         env_deps: Some(map("MODE", "eeee")),

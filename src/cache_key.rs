@@ -5421,18 +5421,23 @@ impl EnvDepNormalizationDecision {
         !matches!(self, Self::NormalizedPathOnly | Self::ForcedPathOnly)
     }
 
-    /// How the checkout-path scan records `var`'s keyed value. A value kept
-    /// literal because the crate builds it into its output differs per
-    /// checkout on purpose; the aliased `OUT_DIR` is one string on the
-    /// machine. Any other literal path got past the mapping.
+    /// How the checkout-path scan records `var`'s keyed value. Every
+    /// keep-absolute decision keeps the path on purpose, for its reason; the
+    /// aliased `OUT_DIR` is one string on the machine. A path left in a value
+    /// kache mapped, or in one it does not model as a path, got past the
+    /// mapping.
     fn scan_as(self, var: &str) -> crate::path_taint::ScanAs {
+        use crate::events::PathKeptReason as Reason;
         use crate::path_taint::ScanAs;
+        let kept = |reason| ScanAs::Kept(var.to_string(), reason);
         match self {
-            Self::KeptAbsoluteManifestDir | Self::KeptAbsoluteRuntimeUse => {
-                ScanAs::Kept(var.to_string())
-            }
+            Self::KeptAbsoluteManifestDir => kept(Reason::ManifestDir),
+            Self::KeptAbsoluteRuntimeUse => kept(Reason::RuntimeUse),
+            Self::KeptAbsoluteNotPathOnly => kept(Reason::NotPathOnly),
+            Self::KeptAbsoluteNoIncludeProof => kept(Reason::NoIncludeProof),
+            Self::KeptAbsoluteScanError => kept(Reason::ScanError),
             Self::AliasedOutDir => ScanAs::Skipped,
-            _ => ScanAs::Tainted,
+            Self::Unchanged | Self::NormalizedPathOnly | Self::ForcedPathOnly => ScanAs::Tainted,
         }
     }
 

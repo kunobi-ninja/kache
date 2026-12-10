@@ -3396,6 +3396,7 @@ fn event_stats(
         readonly_hits: 0,
         path_tainted: 0,
         path_kept: 0,
+        path_unproven: 0,
         prefetch_hits,
         remote_hits,
         dups,

@@ -110,6 +110,7 @@
         "store_failures": { "type": "integer", "minimum": 0 },
         "path_tainted": { "type": "integer", "minimum": 0, "description": "Keyed compiles whose key still holds a checkout path that got past path normalization, so another checkout misses them." },
         "path_kept": { "type": "integer", "minimum": 0, "description": "Keyed compiles whose key keeps a checkout path on purpose, in an environment value the crate builds into its output such as CARGO_MANIFEST_DIR, so another checkout misses them by design." },
+        "path_unproven": { "type": "integer", "minimum": 0, "description": "Keyed compiles whose key keeps a checkout path in an environment value kache has no proof it may map, such as CARGO_BIN_EXE_<name>, so another checkout misses them." },
         "fallbacks": { "type": "integer", "minimum": 0 },
         "total_duration_ms": { "type": "integer", "minimum": 0 },
         "cache_efficiency_pct": { "type": "number", "minimum": 0.0, "maximum": 100.0 }

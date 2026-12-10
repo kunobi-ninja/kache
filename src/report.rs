@@ -466,6 +466,12 @@ pub struct ReportSummary {
     /// remedy is in the crate. Zero where `path_tainted` is.
     #[serde(default)]
     pub path_kept: usize,
+    /// Keyed compiles whose key keeps a checkout path in an env-dep value
+    /// kache has no proof it may map. Another checkout misses these too;
+    /// `kache explain` gives the remedy per reason. Zero where
+    /// `path_tainted` is.
+    #[serde(default)]
+    pub path_unproven: usize,
     #[serde(default)]
     pub fallbacks: usize,
     pub total_duration_ms: u64,
@@ -1489,6 +1495,7 @@ pub fn generate_report_with_filter(
             store_failures: stats.store_failures,
             path_tainted: stats.path_tainted,
             path_kept: stats.path_kept,
+            path_unproven: stats.path_unproven,
             fallbacks: bypass.fallbacks,
             total_duration_ms: stats.total_elapsed_ms,
             cache_efficiency_pct: weighted.map_or(0.0, |w| (w * 10.0).round() / 10.0),
@@ -2832,6 +2839,17 @@ pub(crate) fn path_kept_row(count: usize) -> (&'static str, String, String) {
     )
 }
 
+/// The summary row for compiles whose key keeps a checkout path kache has no
+/// proof it may map.
+pub(crate) fn path_unproven_row(count: usize) -> (&'static str, String, String) {
+    (
+        "Unproven checkout paths",
+        crate::term::counted(count as u64, "compile", "compiles"),
+        "keyed with a path variable kache has no proof it may map, so other checkouts miss; `kache explain` gives the remedy per reason"
+            .to_string(),
+    )
+}
+
 /// Describe only recorded history; this is never a claim about current pressure.
 pub(crate) fn scheduler_wait_note(wait: &SchedulerWait) -> String {
     let mut note = format!(
@@ -3715,6 +3733,12 @@ pub fn format_markdown(report: &BuildReport) -> String {
             s.path_kept
         ));
     }
+    if s.path_unproven > 0 {
+        lines.push(format!(
+            "| Keyed with an unproven checkout path | {} (no proof kache may map it) |",
+            s.path_unproven
+        ));
+    }
     if s.errors > 0 {
         lines.push(format!("| Errors | {} |", s.errors));
     }
@@ -4095,6 +4119,12 @@ pub fn format_github(report: &BuildReport) -> String {
         lines.push(format!(
             "| **Keyed with a checkout path on purpose** | {} (the crate builds it in) |",
             s.path_kept
+        ));
+    }
+    if s.path_unproven > 0 {
+        lines.push(format!(
+            "| **Keyed with an unproven checkout path** | {} (no proof kache may map it) |",
+            s.path_unproven
         ));
     }
     if s.errors > 0 {
@@ -4620,6 +4650,9 @@ pub fn format_text(report: &BuildReport) -> String {
     }
     if s.path_kept > 0 {
         summary.push(path_kept_row(s.path_kept));
+    }
+    if s.path_unproven > 0 {
+        summary.push(path_unproven_row(s.path_unproven));
     }
     if s.errors > 0 {
         summary.push(("Errors", term::count(s.errors as u64), String::new()));

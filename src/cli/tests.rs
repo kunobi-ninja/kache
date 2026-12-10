@@ -2085,6 +2085,7 @@ fn zero_event_stats() -> daemon::EventStatsResponse {
         readonly_hits: 0,
         path_tainted: 0,
         path_kept: 0,
+        path_unproven: 0,
         prefetch_hits: 0,
         remote_hits: 0,
         dups: 0,
@@ -5202,6 +5203,20 @@ fn stats_count_compiles_keyed_with_a_checkout_path_only_when_there_are_some() {
         kept(&snap).as_deref(),
         Some(
             "Kept checkout paths | 2 compiles | keyed with a checkout path the crate builds in, such as env!(\"CARGO_MANIFEST_DIR\"); other checkouts miss by design, and any fix is in the crate"
+        )
+    );
+    let unproven = |snap: &StatsSnapshot| {
+        stats_row(
+            &render_stats(snap, &config, SinceWindow::DEFAULT),
+            "Unproven checkout paths",
+        )
+    };
+    assert_eq!(unproven(&snap), None);
+    snap.event_stats.path_unproven = 3;
+    assert_eq!(
+        unproven(&snap).as_deref(),
+        Some(
+            "Unproven checkout paths | 3 compiles | keyed with a path variable kache has no proof it may map, so other checkouts miss; `kache explain` gives the remedy per reason"
         )
     );
 }

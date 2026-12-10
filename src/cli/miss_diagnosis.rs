@@ -85,25 +85,35 @@ pub(super) fn path_taint_hint(
 ) -> Option<String> {
     (!fields.is_empty()).then(|| {
         format!(
-            "its key holds a checkout path in {}, so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; a plain `[cache] path_only_env_vars` entry maps a variable the crate reads only to locate an included file, once kache's source scan agrees",
+            "its key holds a checkout path in {}, so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg value a build script emits, which can name a path relative to OUT_DIR or the manifest instead",
             crate::explain::tainted_fields_words(fields)
         )
     })
 }
 
-/// The env-dep values the miss's own key keeps a checkout path in on
-/// purpose, when there are any. The crate builds the path into its output,
-/// so separate keys per checkout are correct and kache config cannot change
-/// them.
-pub(super) fn path_kept_hint(
-    env_deps: &std::collections::BTreeMap<String, Vec<String>>,
-) -> Option<String> {
-    (!env_deps.is_empty()).then(|| {
-        format!(
-            "its key keeps a checkout path on purpose in {}: the crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\") or by using a path variable's value in its source, so each checkout gets its own key by design; any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config",
-            crate::explain::tainted_fields_words(env_deps)
-        )
-    })
+/// The env-dep values the miss's own key keeps a checkout path in, one hint
+/// per reason, with what the reason means for the crate and its remedy.
+pub(super) fn path_kept_hints(
+    env_deps: &std::collections::BTreeMap<String, crate::events::PathKeptEnvDep>,
+) -> Vec<String> {
+    let mut by_reason: std::collections::BTreeMap<_, std::collections::BTreeMap<_, _>> =
+        std::collections::BTreeMap::new();
+    for (var, dep) in env_deps {
+        by_reason
+            .entry(dep.reason)
+            .or_default()
+            .insert(var.clone(), dep.clone());
+    }
+    by_reason
+        .into_iter()
+        .map(|(reason, deps)| {
+            format!(
+                "its key keeps a checkout path in {}: {}",
+                crate::explain::kept_env_deps_words(&deps),
+                crate::explain::kept_reason_remedy(reason)
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -127,29 +137,65 @@ mod tests {
                 "args".to_string(),
                 vec!["cwd".to_string(), "workspace".to_string()],
             ),
-            ("env_deps".to_string(), vec!["out_dir".to_string()]),
+            ("env_cfg".to_string(), vec!["out_dir".to_string()]),
         ]);
-        assert_eq!(
-            path_taint_hint(&fields).as_deref(),
-            Some(
-                "its key holds a checkout path in args (cwd, workspace), env_deps (out_dir), so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg or environment value a build script emits; a plain `[cache] path_only_env_vars` entry maps a variable the crate reads only to locate an included file, once kache's source scan agrees"
-            )
-        );
-    }
-
-    #[test]
-    fn a_key_that_keeps_a_checkout_path_on_purpose_points_at_the_crate() {
-        assert_eq!(path_kept_hint(&std::collections::BTreeMap::new()), None);
-        let env_deps = std::collections::BTreeMap::from([(
-            "CARGO_MANIFEST_DIR".to_string(),
-            vec!["workspace".to_string()],
-        )]);
-        let hint = path_kept_hint(&env_deps).unwrap();
+        let hint = path_taint_hint(&fields).unwrap();
         assert_eq!(
             hint,
-            "its key keeps a checkout path on purpose in CARGO_MANIFEST_DIR (workspace): the crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\") or by using a path variable's value in its source, so each checkout gets its own key by design; any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config"
+            "its key holds a checkout path in args (cwd, workspace), env_cfg (out_dir), so another checkout computes another key; kache maps these roots, so the path reached the key without that mapping, for example in a cfg value a build script emits, which can name a path relative to OUT_DIR or the manifest instead"
         );
         assert!(!hint.contains("path_only_env_vars"), "{hint}");
+    }
+
+    /// Each reason gets its own hint: a value the crate builds in points at
+    /// the crate, and a value kept without proof names the
+    /// `path_only_env_vars` entry that maps it only if the crate uses the
+    /// variable just to locate an include.
+    #[test]
+    fn a_key_that_keeps_a_checkout_path_gets_a_hint_per_reason() {
+        use crate::events::{PathKeptEnvDep, PathKeptReason};
+        assert!(path_kept_hints(&std::collections::BTreeMap::new()).is_empty());
+        let dep = |reason, root: &str| PathKeptEnvDep {
+            reason,
+            roots: vec![root.to_string()],
+        };
+        let env_deps = std::collections::BTreeMap::from([
+            (
+                "CARGO_MANIFEST_DIR".to_string(),
+                dep(PathKeptReason::ManifestDir, "workspace"),
+            ),
+            (
+                "CARGO_BIN_EXE_app".to_string(),
+                dep(PathKeptReason::NotPathOnly, "profile_dir"),
+            ),
+            (
+                "GEN_DIR".to_string(),
+                dep(PathKeptReason::NotPathOnly, "cwd"),
+            ),
+        ]);
+        let hints = path_kept_hints(&env_deps);
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert!(
+            hints[0].starts_with(
+                "its key keeps a checkout path in CARGO_MANIFEST_DIR (manifest_dir: workspace): kache never maps CARGO_MANIFEST_DIR (#167)."
+            ),
+            "{hints:?}"
+        );
+        assert!(hints[0].contains("Any fix is in the crate"), "{hints:?}");
+        assert!(!hints[0].contains("path_only_env_vars"), "{hints:?}");
+        assert!(
+            hints[1].starts_with(
+                "its key keeps a checkout path in CARGO_BIN_EXE_app (not_path_only: profile_dir), GEN_DIR (not_path_only: cwd): kache maps a path variable only when"
+            ),
+            "{hints:?}"
+        );
+        for part in [
+            "If the crate reads the variable only to locate an included file, list it there as a plain entry",
+            "env!(\"CARGO_BIN_EXE_<name>\")",
+            "any fix is in the crate",
+        ] {
+            assert!(hints[1].contains(part), "{part}\n{hints:?}");
+        }
     }
 
     #[test]

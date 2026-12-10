@@ -45,6 +45,60 @@ impl MissReason {
     }
 }
 
+/// Why a cache key keeps an environment value literal although it holds a
+/// checkout path ([`BuildEvent::path_kept_env_deps`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PathKeptReason {
+    /// `CARGO_MANIFEST_DIR`, which kache never maps (kunobi-ninja/kache#167).
+    ManifestDir,
+    /// A source uses the value outside an include argument, so the crate
+    /// builds the path into its output.
+    RuntimeUse,
+    /// The variable is not `OUT_DIR`, not under `OUT_DIR` and not listed in
+    /// `[cache] path_only_env_vars`, so kache did not look for a proof.
+    NotPathOnly,
+    /// Dep-info lists no file under the value, or no `.rs` source names the
+    /// variable inside an include argument.
+    NoIncludeProof,
+    /// A source could not be read, or changed during the scan.
+    ScanError,
+    /// A reason this version does not know, from a newer writer.
+    #[serde(other)]
+    Other,
+}
+
+impl PathKeptReason {
+    /// Does the crate build the path into its output? Then each checkout
+    /// needs its own key, and any remedy is in the crate. Otherwise kache
+    /// kept the value because it has no proof the crate does not.
+    pub fn by_design(self) -> bool {
+        matches!(self, Self::ManifestDir | Self::RuntimeUse)
+    }
+
+    /// The name the event log uses.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManifestDir => "manifest_dir",
+            Self::RuntimeUse => "runtime_use",
+            Self::NotPathOnly => "not_path_only",
+            Self::NoIncludeProof => "no_include_proof",
+            Self::ScanError => "scan_error",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// An environment value a cache key keeps literal although it holds a
+/// checkout path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathKeptEnvDep {
+    /// Why kache keeps the value literal.
+    pub reason: PathKeptReason,
+    /// The checkout roots the value holds.
+    pub roots: Vec<String>,
+}
+
 /// The Cargo launch that a completed compiler event came from.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CargoCommand {
@@ -121,7 +175,7 @@ pub struct BuildEvent {
     /// 28 = local hits served from the read-only store.
     /// 29 = Cargo launch metadata on attributed compiler events.
     /// 30 = key fields that still hold a checkout path, and env deps that keep
-    ///      one on purpose.
+    ///      one on purpose, with the reason.
     #[serde(default)]
     pub schema: u32,
     /// Build session this event belongs to (kunobi-ninja/kache#583 P0.5).
@@ -367,14 +421,15 @@ pub struct BuildEvent {
     pub path_tainted_fields: std::collections::BTreeMap<String, Vec<String>>,
     /// The compiler-reported environment variables whose value the key keeps
     /// literal on purpose although it holds a checkout root, each with the
-    /// roots it holds. Kache keeps `CARGO_MANIFEST_DIR` literal always
-    /// (kunobi-ninja/kache#167), and a path variable whose value the crate's
-    /// source uses outside an include, because the crate can build that path
-    /// into its output. The key then differs per checkout by design; the
-    /// remedy, if one is wanted, is in the crate. Recorded like
-    /// `path_tainted_fields`.
+    /// reason kache keeps it and the roots it holds. Kache maps a path
+    /// variable only once it has shown that the crate cannot build the path
+    /// into its output; every other value stays literal, so the key differs
+    /// per checkout. [`PathKeptReason::by_design`] tells the values the crate
+    /// does build in (`CARGO_MANIFEST_DIR`, kunobi-ninja/kache#167, and a
+    /// value the source uses outside an include) from the ones kache found no
+    /// proof for. Recorded like `path_tainted_fields`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub path_kept_env_deps: std::collections::BTreeMap<String, Vec<String>>,
+    pub path_kept_env_deps: std::collections::BTreeMap<String, PathKeptEnvDep>,
     /// On a miss with `[cache] explain_miss` on: the key groups whose digests
     /// changed vs this crate's last hit in the same build tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

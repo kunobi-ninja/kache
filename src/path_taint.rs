@@ -10,17 +10,19 @@
 //! hold one (`path_tainted_fields`).
 //!
 //! Some values keep a checkout path in the key on purpose: an environment
-//! variable rustc tracks whose value kache keeps literal because the crate
-//! builds it into its output, such as `env!("CARGO_MANIFEST_DIR")` (#167).
-//! The key then differs per checkout by design. The scan reports those apart,
-//! per variable ([`PathTaints::kept`]), so a consumer can tell them from a
-//! path that got past the mapping ([`PathTaints::tainted`]).
+//! variable rustc tracks whose value kache keeps literal, because the crate
+//! builds it into its output, such as `env!("CARGO_MANIFEST_DIR")` (#167), or
+//! because kache has no proof that it does not. The key then differs per
+//! checkout. The scan reports those apart, per variable and with the reason
+//! ([`PathTaints::kept`]), so a consumer can tell them from a path that got
+//! past the mapping ([`PathTaints::tainted`]).
 //!
 //! A root is matched as a whole path within one hasher update: the bytes
 //! before it must not continue a name or another path, and the byte after it
 //! must end the root or start a component below it. The start of an update
 //! counts as a boundary, as the key folds each value in an update of its own.
 
+use crate::events::{PathKeptEnvDep, PathKeptReason};
 use memchr::memmem::Finder;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,8 +37,9 @@ struct Spelling {
 pub(crate) enum ScanAs {
     /// Under the key field: a path that got past the mapping.
     Tainted,
-    /// Under this environment variable: a path the key keeps on purpose.
-    Kept(String),
+    /// Under this environment variable: a path the key keeps on purpose, for
+    /// this reason.
+    Kept(String, PathKeptReason),
     /// Not at all: a value that is the same in every checkout.
     Skipped,
 }
@@ -47,8 +50,8 @@ pub(crate) struct PathTaints {
     /// Each key field holding a root that got past the mapping, with its roots.
     pub tainted: BTreeMap<String, Vec<String>>,
     /// Each environment variable whose value the key keeps literal on
-    /// purpose, with the roots it holds.
-    pub kept: BTreeMap<String, Vec<String>>,
+    /// purpose, with the reason and the roots it holds.
+    pub kept: BTreeMap<String, PathKeptEnvDep>,
 }
 
 /// Finds this invocation's checkout roots in the bytes a key hashes.
@@ -59,7 +62,7 @@ pub(crate) struct TaintScan {
     /// No update shorter than the shortest spelling can hold a root.
     shortest: usize,
     found: BTreeMap<&'static str, BTreeSet<&'static str>>,
-    kept: BTreeMap<String, BTreeSet<&'static str>>,
+    kept: BTreeMap<String, (PathKeptReason, BTreeSet<&'static str>)>,
     scan_as: ScanAs,
 }
 
@@ -114,7 +117,13 @@ impl TaintScan {
                     }
                     credited.push(start);
                     let roots = match &self.scan_as {
-                        ScanAs::Kept(var) => self.kept.entry(var.clone()).or_default(),
+                        ScanAs::Kept(var, reason) => {
+                            &mut self
+                                .kept
+                                .entry(var.clone())
+                                .or_insert_with(|| (*reason, BTreeSet::new()))
+                                .1
+                        }
                         _ => self.found.entry(field).or_default(),
                     };
                     roots.insert(spelling.root);
@@ -125,22 +134,23 @@ impl TaintScan {
 
     /// Each field and each kept variable that held a root, with its roots.
     pub(crate) fn into_taints(self) -> PathTaints {
-        fn named<K: ToString>(
-            found: BTreeMap<K, BTreeSet<&'static str>>,
-        ) -> BTreeMap<String, Vec<String>> {
-            found
-                .into_iter()
-                .map(|(name, roots)| {
-                    (
-                        name.to_string(),
-                        roots.into_iter().map(str::to_string).collect(),
-                    )
-                })
-                .collect()
+        fn names(roots: BTreeSet<&'static str>) -> Vec<String> {
+            roots.into_iter().map(str::to_string).collect()
         }
         PathTaints {
-            tainted: named(self.found),
-            kept: named(self.kept),
+            tainted: self
+                .found
+                .into_iter()
+                .map(|(field, roots)| (field.to_string(), names(roots)))
+                .collect(),
+            kept: self
+                .kept
+                .into_iter()
+                .map(|(var, (reason, roots))| {
+                    let roots = names(roots);
+                    (var, PathKeptEnvDep { reason, roots })
+                })
+                .collect(),
         }
     }
 }

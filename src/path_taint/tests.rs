@@ -174,19 +174,40 @@ fn an_update_shorter_than_every_root_is_skipped() {
 }
 
 #[test]
-fn a_value_kept_on_purpose_is_named_by_its_variable_and_a_skipped_one_not_at_all() {
+fn a_value_kept_on_purpose_is_named_by_its_variable_and_reason_and_a_skipped_one_not_at_all() {
     let mut scan = TaintScan::new(roots());
-    scan.scan_as(ScanAs::Kept("CARGO_MANIFEST_DIR".to_string()));
+    scan.scan_as(ScanAs::Kept(
+        "CARGO_MANIFEST_DIR".to_string(),
+        PathKeptReason::ManifestDir,
+    ));
     scan.scan("env_deps", b"/w/app/crates/x");
+    scan.scan_as(ScanAs::Kept(
+        "CARGO_BIN_EXE_app".to_string(),
+        PathKeptReason::NotPathOnly,
+    ));
+    scan.scan("env_deps", b"/w/app/target/debug/app");
     scan.scan_as(ScanAs::Skipped);
     scan.scan("env_deps", b"/w/app/target/debug/build/gen-1/out");
     scan.scan_as(ScanAs::Tainted);
     scan.scan("env_deps", b"/w/app/target/y");
+    let kept = |reason, root: &str| PathKeptEnvDep {
+        reason,
+        roots: vec![root.to_string()],
+    };
     assert_eq!(
         scan.into_taints(),
         PathTaints {
             tainted: named(&[("env_deps", &["target_dir"])]),
-            kept: named(&[("CARGO_MANIFEST_DIR", &["workspace"])]),
+            kept: BTreeMap::from([
+                (
+                    "CARGO_BIN_EXE_app".to_string(),
+                    kept(PathKeptReason::NotPathOnly, "target_dir"),
+                ),
+                (
+                    "CARGO_MANIFEST_DIR".to_string(),
+                    kept(PathKeptReason::ManifestDir, "workspace"),
+                ),
+            ]),
         }
     );
 }

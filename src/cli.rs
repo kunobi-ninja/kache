@@ -90,6 +90,7 @@ impl Default for StatsSnapshot {
                 readonly_hits: 0,
                 path_tainted: 0,
                 path_kept: 0,
+                path_unproven: 0,
                 prefetch_hits: 0,
                 remote_hits: 0,
                 dups: 0,
@@ -308,6 +309,7 @@ pub(crate) fn snapshot_from_direct_reads(
             readonly_hits: es.readonly_hits,
             path_tainted: es.path_tainted,
             path_kept: es.path_kept,
+            path_unproven: es.path_unproven,
             prefetch_hits: es.prefetch_hits,
             remote_hits: es.remote_hits,
             dups: es.dups,
@@ -938,6 +940,9 @@ pub fn stats(
             /// Keyed compiles whose key keeps a checkout path on purpose, in an
             /// env-dep value the crate builds into its output.
             path_kept: usize,
+            /// Keyed compiles whose key keeps a checkout path in an env-dep
+            /// value kache has no proof it may map.
+            path_unproven: usize,
             prefetch_hits: usize,
             remote_hits: usize,
             dups: usize,
@@ -989,6 +994,7 @@ pub fn stats(
                 readonly_hits: snap.event_stats.readonly_hits,
                 path_tainted: snap.event_stats.path_tainted,
                 path_kept: snap.event_stats.path_kept,
+                path_unproven: snap.event_stats.path_unproven,
                 prefetch_hits: snap.event_stats.prefetch_hits,
                 remote_hits: snap.event_stats.remote_hits,
                 dups: snap.event_stats.dups,
@@ -1357,6 +1363,9 @@ fn build_rows(snap: &StatsSnapshot) -> Vec<StatsRow> {
     }
     if es.path_kept > 0 {
         rows.push(crate::report::path_kept_row(es.path_kept));
+    }
+    if es.path_unproven > 0 {
+        rows.push(crate::report::path_unproven_row(es.path_unproven));
     }
     rows
 }
@@ -2288,7 +2297,7 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
         .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));
     diagnosis
         .hints
-        .extend(miss_diagnosis::path_kept_hint(&miss.path_kept_env_deps));
+        .extend(miss_diagnosis::path_kept_hints(&miss.path_kept_env_deps));
     let mut link_crates = std::collections::BTreeSet::new();
     if miss
         .key_diff

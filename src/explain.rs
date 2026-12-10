@@ -2,7 +2,7 @@
 //! cause, costliest first, with what would remove each cause.
 
 use crate::config::Config;
-use crate::events::{self, BuildEvent};
+use crate::events::{self, BuildEvent, PathKeptEnvDep, PathKeptReason};
 use crate::term::{self, Align};
 use crate::tui_sessions::{self, Analysis, Cause, Session};
 use anyhow::Result;
@@ -254,15 +254,31 @@ pub(crate) fn render(
         &mut lines,
         "Keys with checkout paths",
         "KEY FIELDS (ROOTS)",
-        &path_tainted(events, &latest.events, PathClass::Tainted),
-        "  Another checkout computes other keys for these and misses. Kache maps these roots, so each path reached the key without that mapping, for example in a cfg or environment value a build script emits. `kache explain <crate>` names the fields of that crate's miss.",
+        &path_tainted(events, &latest.events),
+        tainted_fields_words,
+        &["Another checkout computes other keys for these and misses. Kache maps these roots, so each path reached the key without that mapping, for example in a cfg value a build script emits. `kache explain <crate>` names the fields of that crate's miss.".to_string()],
     );
+    let kept = path_kept(events, &latest.events, true);
+    let mut footer = vec!["The crate builds its checkout path into its output, so kache keeps the path in the key and each checkout gets its own key by design.".to_string()];
+    footer.extend(kept_reason_footer(&kept));
     checkout_path_section(
         &mut lines,
         "Keys that keep a checkout path on purpose",
-        "VARIABLES (ROOTS)",
-        &path_tainted(events, &latest.events, PathClass::Kept),
-        "  The crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\") or by using a path variable's value in its source, so kache keeps the path in the key and each checkout gets its own key by design. Any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config.",
+        "VARIABLES (REASON: ROOTS)",
+        &kept,
+        kept_env_deps_words,
+        &footer,
+    );
+    let unproven = path_kept(events, &latest.events, false);
+    let mut footer = vec!["Kache keeps these values literal because it has no proof the crate does not build them into its output, so another checkout misses. Whether the crate uses the value decides the remedy.".to_string()];
+    footer.extend(kept_reason_footer(&unproven));
+    checkout_path_section(
+        &mut lines,
+        "Keys that keep a checkout path without proof",
+        "VARIABLES (REASON: ROOTS)",
+        &unproven,
+        kept_env_deps_words,
+        &footer,
     );
 
     let (probes, real): (Vec<_>, Vec<_>) = analysis
@@ -571,9 +587,11 @@ pub(crate) struct KeepsMissing {
     pub seen: usize,
 }
 
-/// A compile of the latest build whose key holds a checkout path.
+/// A compile of the latest build whose key holds a checkout path: in
+/// `path_tainted`, each key field with its roots; in `path_kept` and
+/// `path_unproven`, each environment variable with its reason and roots.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub(crate) struct PathTainted {
+pub(crate) struct PathTainted<T = Vec<String>> {
     pub crate_name: String,
     /// The package, when the event names one.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -583,53 +601,77 @@ pub(crate) struct PathTainted {
     pub unit_id: String,
     /// In `path_tainted`: each key field holding a path that got past the
     /// mapping, with its roots ([`BuildEvent::path_tainted_fields`]). In
-    /// `path_kept`: each environment variable whose value the key keeps on
-    /// purpose, with its roots ([`BuildEvent::path_kept_env_deps`]).
-    pub fields: std::collections::BTreeMap<String, Vec<String>>,
+    /// `path_kept` and `path_unproven`: each environment variable whose
+    /// value the key keeps literal, with its reason and roots
+    /// ([`BuildEvent::path_kept_env_deps`]).
+    pub fields: std::collections::BTreeMap<String, T>,
 }
 
-/// Which checkout paths [`path_tainted`] lists.
-#[derive(Debug, Clone, Copy)]
-enum PathClass {
-    /// Paths that got past the mapping.
-    Tainted,
-    /// Env-dep values kept on purpose.
-    Kept,
+/// The env deps of `event` kept literal for a reason whose
+/// [`PathKeptReason::by_design`] is `by_design`.
+fn kept_env_deps(
+    event: &BuildEvent,
+    by_design: bool,
+) -> std::collections::BTreeMap<String, PathKeptEnvDep> {
+    event
+        .path_kept_env_deps
+        .iter()
+        .filter(|(_, dep)| dep.reason.by_design() == by_design)
+        .map(|(var, dep)| (var.clone(), dep.clone()))
+        .collect()
 }
 
-/// The compiles in `build` whose key holds a checkout path of `class`, once
-/// per unit and set of fields, in log order. A unit is its crate, package
-/// and Cargo unit as far as the event names them: every build script
-/// compiles as `build_script_build` without a package, so without
-/// `explain_miss` build scripts of different packages with the same fields
-/// share a row.
-fn path_tainted(events: &[BuildEvent], build: &[usize], class: PathClass) -> Vec<PathTainted> {
-    let mut tainted: Vec<PathTainted> = Vec::new();
+/// The compiles in `build` for which `pick` finds checkout paths, once per
+/// unit and set of fields, in log order. A unit is its crate, package and
+/// Cargo unit as far as the event names them: every build script compiles
+/// as `build_script_build` without a package, so without `explain_miss`
+/// build scripts of different packages with the same fields share a row.
+fn path_units<T: PartialEq>(
+    events: &[BuildEvent],
+    build: &[usize],
+    pick: impl Fn(&BuildEvent) -> std::collections::BTreeMap<String, T>,
+) -> Vec<PathTainted<T>> {
+    let mut units: Vec<PathTainted<T>> = Vec::new();
     for event in build.iter().map(|&index| &events[index]) {
         let unit = PathTainted {
             crate_name: event.crate_name.clone(),
             package: event.package.clone(),
             unit_id: event.unit_id.clone(),
-            fields: match class {
-                PathClass::Tainted => event.path_tainted_fields.clone(),
-                PathClass::Kept => event.path_kept_env_deps.clone(),
-            },
+            fields: pick(event),
         };
-        if !unit.fields.is_empty() && !tainted.contains(&unit) {
-            tainted.push(unit);
+        if !unit.fields.is_empty() && !units.contains(&unit) {
+            units.push(unit);
         }
     }
-    tainted
+    units
 }
 
-/// A section listing `units`, when there are any. A unit is named by its
-/// crate, and its package and Cargo unit where another row has that crate.
-fn checkout_path_section(
+/// Compiles whose key holds a path that got past the mapping.
+fn path_tainted(events: &[BuildEvent], build: &[usize]) -> Vec<PathTainted> {
+    path_units(events, build, |event| event.path_tainted_fields.clone())
+}
+
+/// Compiles whose key keeps an env-dep path literal, for a reason whose
+/// [`PathKeptReason::by_design`] is `by_design`.
+fn path_kept(
+    events: &[BuildEvent],
+    build: &[usize],
+    by_design: bool,
+) -> Vec<PathTainted<PathKeptEnvDep>> {
+    path_units(events, build, |event| kept_env_deps(event, by_design))
+}
+
+/// A section listing `units`, when there are any, with `words` for each
+/// unit's fields and the `footer` lines under the table. A unit is named by
+/// its crate, and its package and Cargo unit where another row has that
+/// crate.
+fn checkout_path_section<T>(
     lines: &mut Vec<String>,
     heading: &str,
     column: &str,
-    units: &[PathTainted],
-    footer: &str,
+    units: &[PathTainted<T>],
+    words: impl Fn(&std::collections::BTreeMap<String, T>) -> String,
+    footer: &[String],
 ) {
     if units.is_empty() {
         return;
@@ -652,7 +694,7 @@ fn checkout_path_section(
             } else {
                 format!("{} ({})", unit.crate_name, parts.join(", "))
             };
-            vec![name, tainted_fields_words(&unit.fields)]
+            vec![name, words(&unit.fields)]
         })
         .collect();
     lines.push(String::new());
@@ -662,7 +704,45 @@ fn checkout_path_section(
         &[Align::Left, Align::Left],
         &body,
     ));
-    lines.push(footer.to_string());
+    lines.extend(footer.iter().map(|line| format!("  {line}")));
+}
+
+/// One footer line per reason the `units` keep a path for: the reason and
+/// what it means for the crate and its remedy.
+fn kept_reason_footer(units: &[PathTainted<PathKeptEnvDep>]) -> Vec<String> {
+    let reasons: std::collections::BTreeSet<PathKeptReason> = units
+        .iter()
+        .flat_map(|unit| unit.fields.values().map(|dep| dep.reason))
+        .collect();
+    reasons
+        .into_iter()
+        .map(|reason| format!("{}: {}", reason.as_str(), kept_reason_remedy(reason)))
+        .collect()
+}
+
+/// Why kache keeps an env-dep value with a checkout path literal, and what
+/// would give another checkout the same key, if anything can.
+pub(crate) fn kept_reason_remedy(reason: PathKeptReason) -> &'static str {
+    match reason {
+        PathKeptReason::ManifestDir => {
+            "kache never maps CARGO_MANIFEST_DIR (#167). The crate builds its checkout path into its output, for example with env!(\"CARGO_MANIFEST_DIR\"), so each checkout gets its own key by design. Any fix is in the crate, such as a path relative to the source file in include_str!; no kache setting maps it."
+        }
+        PathKeptReason::RuntimeUse => {
+            "the crate's source uses the value outside an include, so the crate builds the path into its output and each checkout gets its own key by design. Any fix is in the crate, not in kache config."
+        }
+        PathKeptReason::NotPathOnly => {
+            "kache maps a path variable only when it is OUT_DIR, lies under OUT_DIR or is listed in `[cache] path_only_env_vars`, so it looked for no proof. If the crate reads the variable only to locate an included file, list it there as a plain entry, and kache maps it once the crate's sources show that. If the crate uses the value, as env!(\"CARGO_BIN_EXE_<name>\") does to run a binary, it builds the path in, each checkout gets its own key by design, and any fix is in the crate."
+        }
+        PathKeptReason::NoIncludeProof => {
+            "dep-info lists no file under the value, or no .rs source names the variable inside an include argument, for example when another crate's macro does the include. If you have read the crate and it uses the variable only to locate an included file, a `crate_name:VAR` entry in `[cache] path_only_env_vars` maps it without the check. If it uses the value, it builds the path in, each checkout gets its own key by design, and any fix is in the crate."
+        }
+        PathKeptReason::ScanError => {
+            "kache could not read one of the crate's sources, or one changed while it read it, so it kept the value. The next build that finds the sources settled decides again."
+        }
+        PathKeptReason::Other => {
+            "a newer kache recorded this reason; its documentation explains it."
+        }
+    }
 }
 
 /// Tainted key fields in words: `args (workspace), env_deps (out_dir)`.
@@ -672,6 +752,17 @@ pub(crate) fn tainted_fields_words(
     fields
         .iter()
         .map(|(field, roots)| format!("{field} ({})", roots.join(", ")))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Kept env deps in words: `CARGO_MANIFEST_DIR (manifest_dir: workspace)`.
+pub(crate) fn kept_env_deps_words(
+    env_deps: &std::collections::BTreeMap<String, PathKeptEnvDep>,
+) -> String {
+    env_deps
+        .iter()
+        .map(|(var, dep)| format!("{var} ({}: {})", dep.reason.as_str(), dep.roots.join(", ")))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -692,9 +783,12 @@ pub(crate) struct Body {
     /// Compiles whose key holds a checkout path that got past the mapping.
     /// A CI job can fail when this is not empty.
     pub path_tainted: Vec<PathTainted>,
-    /// Compiles whose key keeps a checkout path on purpose, each with the
-    /// environment variables that hold it.
-    pub path_kept: Vec<PathTainted>,
+    /// Compiles whose key keeps a checkout path on purpose because the crate
+    /// builds it in, each with the environment variables that hold it.
+    pub path_kept: Vec<PathTainted<PathKeptEnvDep>>,
+    /// Compiles whose key keeps a checkout path in an environment variable
+    /// kache has no proof it may map, each with the variables and reasons.
+    pub path_unproven: Vec<PathTainted<PathKeptEnvDep>>,
 }
 
 /// The JSON report for the latest build, causes costliest first. Pure.
@@ -752,8 +846,9 @@ pub(crate) fn json_body(
                 seen: chronic.seen,
             })
             .collect(),
-        path_tainted: path_tainted(events, &builds.latest.events, PathClass::Tainted),
-        path_kept: path_tainted(events, &builds.latest.events, PathClass::Kept),
+        path_tainted: path_tainted(events, &builds.latest.events),
+        path_kept: path_kept(events, &builds.latest.events, true),
+        path_unproven: path_kept(events, &builds.latest.events, false),
     }
 }
 
@@ -1229,73 +1324,103 @@ mod tests {
         // path got past the mapping, not a root to add.
         assert!(
             text.contains(
-                "Kache maps these roots, so each path reached the key without that mapping, for example in a cfg or environment value a build script emits. `kache explain <crate>` names the fields of that crate's miss."
+                "Kache maps these roots, so each path reached the key without that mapping, for example in a cfg value a build script emits. `kache explain <crate>` names the fields of that crate's miss."
             ),
             "{text}"
         );
         assert!(!text.contains("KACHE_BASE_DIR"), "{text}");
         assert!(!text.contains("on purpose"), "{text}");
+        assert!(!text.contains("without proof"), "{text}");
         assert!(body.path_kept.is_empty());
+        assert!(body.path_unproven.is_empty());
 
         let (lines, body) = report(&events[2..3]);
         assert!(!lines.join("\n").contains("Keys with checkout paths"));
         assert!(body.path_tainted.is_empty());
     }
 
-    /// An env-dep value kept on purpose is listed apart, by variable, with
-    /// the remedy in the crate. Units that share a crate name are told apart
-    /// by package and Cargo unit where the event names them.
+    /// An env-dep value kept because the crate builds it in is listed apart
+    /// from one kept without proof, each by variable and reason with the
+    /// remedy for that reason, and both apart from a path that got past the
+    /// mapping. Units that share a crate name are told apart by package and
+    /// Cargo unit where the event names them.
     #[test]
-    fn keys_that_keep_a_checkout_path_on_purpose_are_listed_apart_by_unit() {
+    fn keys_that_keep_a_checkout_path_are_listed_apart_by_class_reason_and_unit() {
+        use crate::events::{PathKeptEnvDep, PathKeptReason};
+        let dep = |reason, root: &str| PathKeptEnvDep {
+            reason,
+            roots: vec![root.to_string()],
+        };
         let kept = |name: &str, secs, unit: &str| {
             let mut event = ev(name, EventResult::Miss, "s1", secs, name);
             event.unit_id = unit.to_string();
             event.path_kept_env_deps = std::collections::BTreeMap::from([(
                 "CARGO_MANIFEST_DIR".to_string(),
-                vec!["workspace".to_string()],
+                dep(PathKeptReason::ManifestDir, "workspace"),
             )]);
             event
         };
-        let mut tainted = kept("app", 4, "");
-        tainted.path_tainted_fields =
+        let mut app = kept("app", 4, "");
+        app.path_tainted_fields =
             std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])]);
+        app.path_kept_env_deps.insert(
+            "CARGO_BIN_EXE_app".to_string(),
+            dep(PathKeptReason::NotPathOnly, "profile_dir"),
+        );
         let events = vec![
             kept("build_script_build", 1, "aaaa"),
             kept("build_script_build", 2, "bbbb"),
             kept("lib", 3, "cccc"),
-            tainted,
+            app,
         ];
         let (lines, body) = report(&events);
         let text = lines.join("\n");
-        assert!(
-            text.contains("Keys that keep a checkout path on purpose"),
-            "{text}"
-        );
+        let on_purpose = text
+            .find("Keys that keep a checkout path on purpose")
+            .expect(&text);
+        let unproven = text
+            .find("Keys that keep a checkout path without proof")
+            .expect(&text);
+        assert!(on_purpose < unproven, "{text}");
+        let (on_purpose, unproven) = text[on_purpose..].split_at(unproven - on_purpose);
         for row in [
             "build_script_build (aaaa)",
             "build_script_build (bbbb)",
-            "CARGO_MANIFEST_DIR (workspace)",
+            "CARGO_MANIFEST_DIR (manifest_dir: workspace)",
+            "manifest_dir: kache never maps CARGO_MANIFEST_DIR (#167).",
+            "Any fix is in the crate, such as a path relative to the source file in include_str!; no kache setting maps it.",
         ] {
-            assert!(text.contains(row), "{row}\n{text}");
+            assert!(on_purpose.contains(row), "{row}\n{text}");
         }
-        assert!(!text.contains("lib (cccc)"), "{text}");
-        assert!(
-            text.contains("Any fix is in the crate, such as a path relative to the source file in include_str!, not in kache config."),
-            "{text}"
-        );
-        let units: Vec<(&str, &str)> = body
-            .path_kept
-            .iter()
-            .map(|unit| (unit.crate_name.as_str(), unit.unit_id.as_str()))
-            .collect();
+        assert!(!on_purpose.contains("lib (cccc)"), "{text}");
+        assert!(!on_purpose.contains("CARGO_BIN_EXE_app"), "{text}");
+        assert!(!on_purpose.contains("path_only_env_vars"), "{text}");
+        for row in [
+            "CARGO_BIN_EXE_app (not_path_only: profile_dir)",
+            "not_path_only: kache maps a path variable only when",
+            "If the crate reads the variable only to locate an included file, list it there as a plain entry",
+        ] {
+            assert!(unproven.contains(row), "{row}\n{text}");
+        }
+        assert!(!unproven.contains("manifest_dir:"), "{text}");
+        let units = |list: &[PathTainted<PathKeptEnvDep>]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|unit| (unit.crate_name.clone(), unit.unit_id.clone()))
+                .collect()
+        };
         assert_eq!(
-            units,
+            units(&body.path_kept),
             [
                 ("build_script_build", "aaaa"),
                 ("build_script_build", "bbbb"),
                 ("lib", "cccc"),
                 ("app", ""),
             ]
+            .map(|(name, unit)| (name.to_string(), unit.to_string()))
+        );
+        assert_eq!(
+            units(&body.path_unproven),
+            [("app".to_string(), String::new())]
         );
         let crates: Vec<&str> = body
             .path_tainted
@@ -1305,7 +1430,15 @@ mod tests {
         assert_eq!(crates, ["app"]);
         let json = serde_json::to_value(&body.path_kept[3]).unwrap();
         assert!(json.get("unit_id").is_none(), "{json}");
-        assert_eq!(json["fields"]["CARGO_MANIFEST_DIR"][0], "workspace");
+        assert_eq!(
+            json["fields"]["CARGO_MANIFEST_DIR"],
+            serde_json::json!({"reason": "manifest_dir", "roots": ["workspace"]})
+        );
+        let json = serde_json::to_value(&body.path_unproven[0]).unwrap();
+        assert_eq!(
+            json["fields"]["CARGO_BIN_EXE_app"]["reason"],
+            "not_path_only"
+        );
     }
 
     #[test]

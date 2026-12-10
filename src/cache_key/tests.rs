@@ -25177,36 +25177,44 @@ fn a_checkout_path_left_in_the_key_names_its_field_and_root() {
     assert_eq!(path_taints("-C", "instrument-coverage"), Default::default());
 }
 
-/// How the checkout-path scan treats each env-dep decision: a value kept
-/// literal because the crate builds it into its output is recorded under its
-/// variable, the aliased `OUT_DIR` is the same in every checkout, and any
-/// other literal path got past the mapping.
+/// How the checkout-path scan treats each env-dep decision: every value kept
+/// literal is recorded under its variable with the reason, the aliased
+/// `OUT_DIR` is the same in every checkout, and a path left in a value kache
+/// mapped or does not model as a path got past the mapping.
 #[test]
 fn env_dep_decisions_choose_how_the_checkout_path_scan_records_the_value() {
+    use crate::events::PathKeptReason as R;
     use crate::path_taint::ScanAs;
     use EnvDepNormalizationDecision as D;
-    for kept in [D::KeptAbsoluteManifestDir, D::KeptAbsoluteRuntimeUse] {
-        assert_eq!(kept.scan_as("VAR"), ScanAs::Kept("VAR".to_string()));
+    for (decision, reason, by_design) in [
+        (D::KeptAbsoluteManifestDir, R::ManifestDir, true),
+        (D::KeptAbsoluteRuntimeUse, R::RuntimeUse, true),
+        (D::KeptAbsoluteNotPathOnly, R::NotPathOnly, false),
+        (D::KeptAbsoluteNoIncludeProof, R::NoIncludeProof, false),
+        (D::KeptAbsoluteScanError, R::ScanError, false),
+    ] {
+        assert!(decision.keeps_literal_value());
+        assert_eq!(
+            decision.scan_as("VAR"),
+            ScanAs::Kept("VAR".to_string(), reason)
+        );
+        assert_eq!(reason.by_design(), by_design, "{reason:?}");
     }
     assert_eq!(D::AliasedOutDir.scan_as("OUT_DIR"), ScanAs::Skipped);
-    for tainted in [
-        D::Unchanged,
-        D::NormalizedPathOnly,
-        D::KeptAbsoluteNotPathOnly,
-        D::KeptAbsoluteNoIncludeProof,
-        D::KeptAbsoluteScanError,
-        D::ForcedPathOnly,
-    ] {
+    for tainted in [D::Unchanged, D::NormalizedPathOnly, D::ForcedPathOnly] {
         assert_eq!(tainted.scan_as("VAR"), ScanAs::Tainted);
     }
 }
 
 /// A crate that reads `env!("CARGO_MANIFEST_DIR")` keeps its checkout path in
-/// the key on purpose (#167): it is recorded under the variable, apart from a
-/// path that got past the mapping, such as a build script's `rustc-env`
-/// value the crate reads and a `CARGO_CFG_*` value folded after the env deps.
+/// the key on purpose (#167), and so does one that reads a path variable
+/// kache has no proof it may map, such as a build script's `rustc-env` value
+/// or `CARGO_BIN_EXE_<name>`: each is recorded under its variable with its
+/// reason, apart from a path that got past the mapping, such as a
+/// `CARGO_CFG_*` value folded after the env deps.
 #[test]
-fn a_manifest_dir_env_dep_is_kept_apart_from_a_checkout_path_that_got_past_the_mapping() {
+fn env_deps_kept_absolute_are_recorded_with_their_reason_apart_from_a_checkout_path_that_got_past_the_mapping()
+ {
     let _lock = key_test_lock();
     if !rustc_available() {
         return;
@@ -25251,11 +25259,24 @@ fn a_manifest_dir_env_dep_is_kept_apart_from_a_checkout_path_that_got_past_the_m
             .map(|(name, root)| (name.to_string(), vec![root.to_string()]))
             .collect::<std::collections::BTreeMap<_, _>>()
     };
+    let kept = |reason| crate::events::PathKeptEnvDep {
+        reason,
+        roots: vec!["cwd".to_string()],
+    };
     assert_eq!(
         outputs.path_taints,
         crate::path_taint::PathTaints {
-            tainted: named(&[("env_cfg", "cwd"), ("env_deps", "cwd")]),
-            kept: named(&[("CARGO_MANIFEST_DIR", "cwd")]),
+            tainted: named(&[("env_cfg", "cwd")]),
+            kept: std::collections::BTreeMap::from([
+                (
+                    "CARGO_MANIFEST_DIR".to_string(),
+                    kept(crate::events::PathKeptReason::ManifestDir),
+                ),
+                (
+                    "KACHE_TEST_GEN_DIR".to_string(),
+                    kept(crate::events::PathKeptReason::NotPathOnly),
+                ),
+            ]),
         }
     );
 }

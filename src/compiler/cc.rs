@@ -5146,18 +5146,20 @@ const CC_ARTIFACT_SCHEMA: &[u8] = b"cc_artifact_schema:5\n";
 /// header availability probes; older read sets have no such proof.
 const CC_PREPROCESS_MEMO_SCHEMA: &[u8] = b"cc-preprocess-memo-v8";
 
-/// Local identity for a preprocessor invocation. The environment is included
-/// as selected by [`cc_memo_env_is_keyed`].
+/// Identity for a preprocessor invocation. The environment is included as
+/// selected by [`cc_memo_env_is_keyed`].
 fn cc_preprocess_memo_key(
     parsed: &CcArgs,
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
+    file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Option<String> {
     cc_preprocess_memo_key_as(
         CC_PREPROCESS_MEMO_SCHEMA,
         parsed,
         prefix_maps,
         compiler_version,
+        file_hasher,
     )
 }
 
@@ -5167,13 +5169,20 @@ fn cc_preprocess_memo_key_as(
     parsed: &CcArgs,
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
+    file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Option<String> {
     let epoch = cc_key_epoch(parsed).ok()?;
     let cwd = parsed.invocation_env.cwd()?;
     let compiler_path = parsed
         .invocation_env
         .resolve_program(Path::new(&parsed.program))?;
-    let compiler_metadata = std::fs::metadata(&compiler_path).ok()?;
+    // The compiler's bytes, not its inode and timestamps. A restored store
+    // carries these memos to other machines, where the same package installs
+    // the same bytes under another inode and change time. Without a memo the
+    // compile runs before its key is known, so a stamp here made every C
+    // compile on such a machine a miss. The hash memo makes this one read per
+    // stamp.
+    let compiler_content = file_hasher.hash_unkeyed(&compiler_path).ok()?;
     let mut hasher = blake3::Hasher::new();
     fold_cc_memo_field(&mut hasher, b"schema", schema);
     fold_cc_memo_field(
@@ -5188,23 +5197,8 @@ fn cc_preprocess_memo_key_as(
     );
     fold_cc_memo_field(
         &mut hasher,
-        b"compiler-size",
-        &compiler_metadata.len().to_le_bytes(),
-    );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"compiler-mtime",
-        &crate::cache_key::metadata_mtime_ns(&compiler_metadata).to_le_bytes(),
-    );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"compiler-ctime",
-        &crate::cache_key::metadata_ctime_ns(&compiler_metadata).to_le_bytes(),
-    );
-    fold_cc_memo_field(
-        &mut hasher,
-        b"compiler-inode",
-        &crate::cache_key::metadata_inode(&compiler_metadata).to_le_bytes(),
+        b"compiler-content",
+        compiler_content.as_bytes(),
     );
     fold_cc_memo_field(
         &mut hasher,
@@ -9607,7 +9601,9 @@ impl CcCompiler {
         let memo_key = ctx
             .file_hasher
             .supports_cc_preprocess_memo()
-            .then(|| cc_preprocess_memo_key(key_parsed, &prefix_maps, &version_line))
+            .then(|| {
+                cc_preprocess_memo_key(key_parsed, &prefix_maps, &version_line, ctx.file_hasher)
+            })
             .flatten();
         drop(trace_memo_key);
         // A content-matching read set is not enough: a formerly absent

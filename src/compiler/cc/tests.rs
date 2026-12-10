@@ -653,7 +653,7 @@ fn terminal_formatting_shares_the_compile_first_read_set_memo() {
         ];
         args.extend(flags.iter().map(|flag| flag.to_string()));
         let parsed = CcArgs::parse(&args).unwrap();
-        cc_preprocess_memo_key(&parsed, &[], "fake clang 1.0").unwrap()
+        test_memo_key(&parsed, &[], "fake clang 1.0").unwrap()
     };
     let baseline = memo(&[]);
     for flag in [
@@ -4845,21 +4845,19 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
     // The key folds the working directory and keyed variables, which other
     // tests change under this lock.
     let _lock = crate::test_support::process_state_test_lock();
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
-    let today = cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let today = test_memo_key(&parsed, &[], "test compiler version").unwrap();
     assert_eq!(
         today,
-        cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap()
+        test_memo_key(&parsed, &[], "test compiler version").unwrap()
     );
     let before = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v5",
         &parsed,
         &[],
         "test compiler version",
+        &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
     assert_ne!(today, before);
@@ -4868,6 +4866,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &parsed,
         &[],
         "test compiler version",
+        &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
     assert_ne!(
@@ -4879,6 +4878,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &parsed,
         &[],
         "test compiler version",
+        &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
     assert_ne!(
@@ -4889,18 +4889,57 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
 
 #[test]
 fn cc_preprocess_memo_key_is_blake3_digest() {
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
-    let key = cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let key = test_memo_key(&parsed, &[], "test compiler version").unwrap();
 
     assert_eq!(key.len(), 64);
     assert!(
         key.bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     );
+}
+
+/// [`cc_preprocess_memo_key`] through a hasher without a hash memo.
+fn test_memo_key(parsed: &CcArgs, maps: &[CcPrefixMap], version: &str) -> Option<String> {
+    cc_preprocess_memo_key(parsed, maps, version, &crate::cache_key::FileHasher::new())
+}
+
+/// A small file that exists, to stand for the compiler: the memo key hashes
+/// the compiler's bytes, and the test binary is large.
+fn memo_test_compiler() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mock_cc_diagnostics.sh")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A store restored on another machine carries its memos there. The same
+/// compiler package installs the same bytes under a new inode and change
+/// time, and the memo must still answer: without it every C compile runs
+/// before kache can look up the key it already holds.
+#[test]
+fn memo_key_follows_the_compiler_bytes_not_its_inode() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let compiler = dir.path().join("cc");
+    std::fs::write(&compiler, b"compiler build 1").unwrap();
+    let parsed = CcArgs::parse(&[
+        compiler.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        "memo-source.c".to_string(),
+    ])
+    .unwrap();
+    let key = || test_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let installed = key();
+
+    let staged = dir.path().join("cc.new");
+    std::fs::copy(&compiler, &staged).unwrap();
+    std::fs::rename(&staged, &compiler).unwrap();
+    assert_eq!(installed, key(), "same bytes, new inode and change time");
+
+    std::fs::write(&compiler, b"compiler build 2").unwrap();
+    assert_ne!(installed, key(), "other bytes under the same name");
 }
 
 /// A variable that cannot reach the preprocessor must not give every
@@ -5074,10 +5113,7 @@ fn cc_memo_paths_map_out_and_back_across_checkouts() {
 #[test]
 fn cc_preprocess_memo_key_follows_the_source_content() {
     let _lock = crate::test_support::process_state_test_lock();
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("parser.c");
     let parsed = CcArgs::parse(&[
@@ -5086,7 +5122,7 @@ fn cc_preprocess_memo_key_follows_the_source_content() {
         source.to_string_lossy().into_owned(),
     ])
     .unwrap();
-    let key = || cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let key = || test_memo_key(&parsed, &[], "test compiler version").unwrap();
     std::fs::write(&source, "int grammar = 1;\n").unwrap();
     let one = key();
     assert_eq!(one, key(), "the same bytes key the same");
@@ -5139,16 +5175,13 @@ fn apply_cc_prefix_maps_to_bytes_skips_without_missing_a_prefix() {
 
 #[test]
 fn cc_preprocess_memo_key_ignores_only_volatile_environment() {
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
-    let baseline = cc_preprocess_memo_key(&parsed, &[], "test compiler version").unwrap();
+    let baseline = test_memo_key(&parsed, &[], "test compiler version").unwrap();
     let key = |name: &str, value: &str| {
         let mut invocation = parsed.clone();
         invocation.invocation_env.set(name, value);
-        cc_preprocess_memo_key(&invocation, &[], "test compiler version").unwrap()
+        test_memo_key(&invocation, &[], "test compiler version").unwrap()
     };
     for (name, value) in [
         ("_", "/usr/bin/whatever"),
@@ -7851,7 +7884,7 @@ exit 0
         !preprocess_log.exists(),
         "a captured read set must not preprocess"
     );
-    let memo_key = cc_preprocess_memo_key(&parsed, &maps, "fixture gcc 1.0").unwrap();
+    let memo_key = test_memo_key(&parsed, &maps, "fixture gcc 1.0").unwrap();
     compiler.commit_preprocess_memo(&new_hasher());
     let id_order = cache
         .db()
@@ -10010,10 +10043,7 @@ fn dependency_out_dir_maps_drop_the_metadata_hash() {
     );
 
     // The same memo, then: `-I` differs only by the hash.
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let memo = |maps: &[CcPrefixMap], include: &str| {
         let parsed = CcArgs::parse(&[
             compiler.clone(),
@@ -10022,7 +10052,7 @@ fn dependency_out_dir_maps_drop_the_metadata_hash() {
             format!("-I{include}"),
         ])
         .unwrap();
-        cc_preprocess_memo_key(&parsed, maps, "test compiler version").unwrap()
+        test_memo_key(&parsed, maps, "test compiler version").unwrap()
     };
     assert_eq!(memo(&check, check_z), memo(&test, test_z));
     assert_ne!(
@@ -10133,10 +10163,7 @@ fn dependency_out_dir_maps_drop_the_metadata_hash() {
 /// two build directories share the memo, unmapped they do not.
 #[test]
 fn memo_key_maps_environment_values_like_arguments() {
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
     let maps_for = |job: &str| {
         vec![CcPrefixMap {
@@ -10150,7 +10177,7 @@ fn memo_key_maps_environment_values_like_arguments() {
             "CPATH",
             format!("/work/{job}/target/debug/build/kt-sys-1/out/include"),
         );
-        cc_preprocess_memo_key(&invocation, &maps_for(job), "test compiler version").unwrap()
+        test_memo_key(&invocation, &maps_for(job), "test compiler version").unwrap()
     };
     let a = key("job-a");
     let b = key("job-b");
@@ -10162,7 +10189,7 @@ fn memo_key_maps_environment_values_like_arguments() {
     elsewhere_invocation
         .invocation_env
         .set("CPATH", "/elsewhere/include");
-    let elsewhere = cc_preprocess_memo_key(
+    let elsewhere = test_memo_key(
         &elsewhere_invocation,
         &maps_for("job-a"),
         "test compiler version",
@@ -10473,10 +10500,7 @@ fn a_memo_hash_carries_the_path_bound_flag() {
 #[test]
 fn memo_key_ignores_the_order_of_the_prefix_maps() {
     let _lock = crate::test_support::process_state_test_lock();
-    let compiler = std::env::current_exe()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
+    let compiler = memo_test_compiler();
     let parsed = CcArgs::parse(&[compiler, "-c".to_string(), "memo-source.c".to_string()]).unwrap();
     let map = |from: &str, to: &str| CcPrefixMap {
         from: from.to_string(),
@@ -10491,13 +10515,13 @@ fn memo_key_ignores_the_order_of_the_prefix_maps() {
         map("/tmp/oot-build", CC_BUILD_SENTINEL),
     ];
     assert_eq!(
-        cc_preprocess_memo_key(&parsed, &short_base, "v").unwrap(),
-        cc_preprocess_memo_key(&parsed, &long_base, "v").unwrap()
+        test_memo_key(&parsed, &short_base, "v").unwrap(),
+        test_memo_key(&parsed, &long_base, "v").unwrap()
     );
     let other_targets = vec![map("/work/a/oot-build", CC_BUILD_SENTINEL)];
     assert_ne!(
-        cc_preprocess_memo_key(&parsed, &short_base, "v").unwrap(),
-        cc_preprocess_memo_key(&parsed, &other_targets, "v").unwrap(),
+        test_memo_key(&parsed, &short_base, "v").unwrap(),
+        test_memo_key(&parsed, &other_targets, "v").unwrap(),
         "a different set of targets is a different mapping"
     );
 }

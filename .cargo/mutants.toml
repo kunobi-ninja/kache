@@ -310,6 +310,11 @@ exclude_re = [
     # `dyld_vars` parser stays in scope; Test (macOS) runs the wrappers.
     "crates/kache-client/src/dyld_env.rs:.*restore_dyld_env",
     "crates/kache-client/src/dyld_env.rs:.*own_procargs",
+    # Mutation testing only runs on Linux, where apply_for returns early and
+    # does nothing. Replacing it with an empty function behaves the same way,
+    # so no Linux test can catch that change. The tests that check it sets
+    # DYLD_FALLBACK_LIBRARY_PATH run in the macOS CI job instead.
+    "src/toolchain_dylib\\.rs:.*replace apply_for with \\(\\)$",
     # touch uses two disjoint kernel flags. XOR and OR produce the same mask;
     # symlink and FIFO tests exercise the meaningful removal of either flag.
     "crates/kache-ipc/src/execution/workspace.rs:.*replace \\| with \\^ in touch$",

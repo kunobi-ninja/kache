@@ -1181,6 +1181,47 @@ impl Environment {
         })
     }
 
+    /// Whether `path` is in the checkout that builds this package, outside
+    /// the Cargo home and the target directory. Paths are resolved first, as
+    /// in [`Self::in_cargo_source_cache`].
+    fn in_checkout(&self, path: &Path) -> bool {
+        let (Some(checkout), Ok(path)) = (self.checkout(), path.canonicalize()) else {
+            return false;
+        };
+        path.starts_with(checkout)
+            && !self
+                .canonical_roots("${KACHE_CARGO_HOME}")
+                .chain(self.canonical_roots(TARGET_DIR_PLACEHOLDER))
+                .any(|root| path.starts_with(root))
+    }
+
+    /// The checkout of a package outside the Cargo home: the nearest
+    /// directory at or above the package holding VCS metadata, else the
+    /// package directory.
+    fn checkout(&self) -> Option<PathBuf> {
+        let package = self.manifest_dir.canonicalize().ok()?;
+        if self
+            .canonical_roots("${KACHE_CARGO_HOME}")
+            .any(|home| package.starts_with(home))
+        {
+            return None;
+        }
+        let root = package.ancestors().find(|dir| {
+            inputs::VCS_METADATA
+                .iter()
+                .any(|name| std::fs::symlink_metadata(dir.join(name)).is_ok())
+        });
+        Some(root.unwrap_or(&package).to_path_buf())
+    }
+
+    /// The roots mapped to `placeholder`, resolved.
+    fn canonical_roots(&self, placeholder: &str) -> impl Iterator<Item = PathBuf> {
+        self.mappings
+            .iter()
+            .filter(move |(_, candidate)| *candidate == placeholder)
+            .filter_map(|(root, _)| root.canonicalize().ok())
+    }
+
     /// All Cargo target views used by ownership guards. Derived canonical
     /// views need not share the spelling layout used for text substitution.
     fn target_roots(&self) -> impl Iterator<Item = &Path> {
@@ -1827,7 +1868,7 @@ impl Run {
                 &mut budget,
                 prediction.default_package,
                 &self.environment,
-                self.config.build_script_omit_cargo_source_dir_mtime,
+                inputs::OmittedTimes::from_config(&self.config),
             )?;
             fold(&mut hasher, "state", state.as_bytes());
         }
@@ -4511,8 +4552,13 @@ mod tests {
     /// A run's roots in one target directory: `<target>/debug/build/x/out`,
     /// a registry package under `cargo_home`.
     fn checkout_environment(target: &Path, cargo_home: &Path) -> Environment {
+        package_environment(target, cargo_home, &cargo_home.join("registry/src/x-1.0.0"))
+    }
+
+    /// [`checkout_environment`] for the package at `manifest_dir`.
+    fn package_environment(target: &Path, cargo_home: &Path, manifest_dir: &Path) -> Environment {
         let out_dir = target.join("debug/build/x-1/out");
-        let manifest_dir = cargo_home.join("registry/src/x-1.0.0");
+        let manifest_dir = manifest_dir.to_path_buf();
         std::fs::create_dir_all(&out_dir).unwrap();
         // Cargo creates source roots before the run captures their aliases.
         std::fs::create_dir_all(&manifest_dir).unwrap();
@@ -5271,7 +5317,9 @@ mod tests {
 
     fn assert_cargo_source_time_policy_switching(key: &dyn Fn(&Run, &Prediction) -> String) {
         let dir = tempfile::tempdir().unwrap();
-        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let mut config = crate::test_support::test_config(dir.path().join("cache"));
+        // The default.
+        config.build_script_omit_cargo_source_dir_mtime = true;
         let mut run = Run {
             store: Store::open(&config).unwrap(),
             config,
@@ -5290,31 +5338,28 @@ mod tests {
         filetime::set_file_mtime(&data, old).unwrap();
         let mut prediction = prediction_with(Some(Vec::new()), true);
         prediction.inputs = vec!["${KACHE_MANIFEST_DIR}/data".to_string()];
-        let strict = key(&run, &prediction);
-        filetime::set_file_mtime(&data, newer).unwrap();
-        assert_ne!(
-            key(&run, &prediction),
-            strict,
-            "the default keeps directory times"
-        );
-        run.config.build_script_omit_cargo_source_dir_mtime = true;
         let omitted = key(&run, &prediction);
-        assert_ne!(
-            omitted, strict,
-            "the opt-in cannot select a timestamped entry"
-        );
-        filetime::set_file_mtime(&data, old).unwrap();
-        assert_eq!(key(&run, &prediction), omitted);
-        run.config.build_script_omit_cargo_source_dir_mtime = false;
+        filetime::set_file_mtime(&data, newer).unwrap();
         assert_eq!(
             key(&run, &prediction),
-            strict,
-            "turning it off restores the strict key"
+            omitted,
+            "the default reuses the run after a fresh unpack"
         );
+        run.config.build_script_omit_cargo_source_dir_mtime = false;
+        let strict = key(&run, &prediction);
+        assert_ne!(strict, omitted, "turning it off cannot select the run");
+        filetime::set_file_mtime(&data, old).unwrap();
+        assert_ne!(
+            key(&run, &prediction),
+            strict,
+            "turned off, the directory's time is keyed"
+        );
+        run.config.build_script_omit_cargo_source_dir_mtime = true;
+        assert_eq!(key(&run, &prediction), omitted);
     }
 
     #[test]
-    fn cargo_source_directory_time_omission_requires_opt_in_and_keeps_keys_separate() {
+    fn cargo_source_directory_time_omission_is_the_default_and_keeps_keys_separate() {
         let _lock = crate::test_support::process_state_test_lock();
         assert_cargo_source_time_policy_switching(&|run, prediction| {
             run.action_key(prediction).unwrap()
@@ -5322,11 +5367,135 @@ mod tests {
     }
 
     #[test]
-    fn hermetic_cargo_source_directory_time_omission_requires_the_same_opt_in() {
+    fn hermetic_cargo_source_directory_time_omission_follows_the_same_setting() {
         let _lock = crate::test_support::process_state_test_lock();
         assert_cargo_source_time_policy_switching(&|run, prediction| {
             hermetic::key(run, prediction, Path::new("debug/build/x-1/out")).unwrap()
         });
+    }
+
+    /// A fresh clone gives every file in the checkout a new time. With
+    /// `build_script_omit_checkout_mtime`, `key` must reuse the run over the
+    /// same contents, and keep runs keyed with and without it apart.
+    fn assert_checkout_content_keys(key: &dyn Fn(&Run, &Prediction) -> String) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let checkout = dir.path().join("checkout");
+        let package = checkout.join("crates/x");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let mut run = Run {
+            store: Store::open(&config).unwrap(),
+            config,
+            binary_hash: "aaaa".to_string(),
+            environment: package_environment(
+                &checkout.join("target"),
+                &dir.path().join("cargo"),
+                &package,
+            ),
+            start: std::time::Instant::now(),
+        };
+        let shared = checkout.join("proto/x.proto");
+        let input = package.join("data/input");
+        for (path, text) in [(&shared, "message X {}"), (&input, "same")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let stamp = |seconds| {
+            let time = filetime::FileTime::from_unix_time(seconds, 0);
+            for path in [&shared, &input, &package.join("data"), &package] {
+                filetime::set_file_mtime(path, time).unwrap();
+            }
+        };
+        stamp(1_700_000_000);
+        let mut declared = prediction_with(Some(Vec::new()), true);
+        declared.inputs = vec![
+            "${KACHE_MANIFEST_DIR}/data".to_string(),
+            shared.to_string_lossy().into_owned(),
+        ];
+        let mut implicit = prediction_with(Some(Vec::new()), true);
+        implicit.default_package = true;
+        implicit.inputs = vec!["${KACHE_MANIFEST_DIR}".to_string()];
+        for prediction in [&declared, &implicit] {
+            run.config.build_script_omit_checkout_mtime = false;
+            stamp(1_700_000_000);
+            let timed = key(&run, prediction);
+            run.config.build_script_omit_checkout_mtime = true;
+            let content = key(&run, prediction);
+            assert_ne!(content, timed, "the setting cannot select a timed run");
+            stamp(1_700_000_060);
+            assert_eq!(key(&run, prediction), content, "a fresh clone's times");
+            run.config.build_script_omit_checkout_mtime = false;
+            assert_ne!(key(&run, prediction), timed, "times are keyed when off");
+            run.config.build_script_omit_checkout_mtime = true;
+            // Another length, so no platform needs the change time to see it.
+            std::fs::write(&input, "changed").unwrap();
+            stamp(1_700_000_000);
+            assert_ne!(key(&run, prediction), content, "a changed content");
+            std::fs::write(&input, "same").unwrap();
+            stamp(1_700_000_000);
+            assert_eq!(key(&run, prediction), content);
+        }
+    }
+
+    #[test]
+    fn checkout_inputs_are_keyed_by_content_when_asked() {
+        let _lock = crate::test_support::process_state_test_lock();
+        assert_checkout_content_keys(&|run, prediction| run.action_key(prediction).unwrap());
+    }
+
+    #[test]
+    fn hermetic_checkout_inputs_are_keyed_by_content_when_asked() {
+        let _lock = crate::test_support::process_state_test_lock();
+        assert_checkout_content_keys(&|run, prediction| {
+            hermetic::key(run, prediction, Path::new("debug/build/x-1/out")).unwrap()
+        });
+    }
+
+    /// Only the building checkout is keyed by content: not the Cargo home, the
+    /// target directory, a path outside, or a registry package's own tree.
+    #[cfg(unix)]
+    #[test]
+    fn the_checkout_is_the_nearest_vcs_root_above_a_package_outside_the_cargo_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        let cargo_home = checkout.join(".cargo");
+        let target = checkout.join("target");
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        for path in [
+            checkout.join("crates/x/data"),
+            checkout.join("proto"),
+            cargo_home.join("registry/src/index/y-1.0.0"),
+            dir.path().join("outside"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let package = checkout.join("crates/x");
+        let environment = package_environment(&target, &cargo_home, &package);
+        let outside = dir.path().join("outside");
+        std::os::unix::fs::symlink(&outside, package.join("escape")).unwrap();
+        assert!(environment.in_checkout(&package.join("data")));
+        assert!(environment.in_checkout(&checkout.join("proto")));
+        assert!(environment.in_checkout(&checkout));
+        assert!(!environment.in_checkout(&outside));
+        assert!(!environment.in_checkout(&package.join("escape")));
+        assert!(!environment.in_checkout(&target.join("debug")));
+        assert!(!environment.in_checkout(&cargo_home.join("registry/src/index/y-1.0.0")));
+        assert!(!environment.in_checkout(&package.join("missing")));
+
+        // Without VCS metadata, the checkout is the package.
+        std::fs::remove_dir(checkout.join(".git")).unwrap();
+        assert!(environment.in_checkout(&package.join("data")));
+        assert!(!environment.in_checkout(&checkout.join("proto")));
+
+        // A registry package has no checkout, whatever holds the Cargo home.
+        std::fs::create_dir_all(checkout.join(".git")).unwrap();
+        let registry = package_environment(
+            &target,
+            &cargo_home,
+            &cargo_home.join("registry/src/index/y-1.0.0"),
+        );
+        assert!(!registry.in_checkout(&cargo_home.join("registry/src/index/y-1.0.0")));
+        assert!(!registry.in_checkout(&checkout.join("proto")));
     }
 
     /// libgit2-sys reads libz-sys's `OUT_DIR` through `DEP_Z_ROOT`, and

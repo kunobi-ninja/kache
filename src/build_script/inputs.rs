@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 /// Names left out of a tree by a walk with [`Walk::skip_metadata`], whether
 /// a directory or a file (`.git` is a file in a worktree).
-const VCS_METADATA: [&str; 4] = [".git", ".hg", ".jj", ".svn"];
+pub(super) const VCS_METADATA: [&str; 4] = [".git", ".hg", ".jj", ".svn"];
 
 /// A digest ran out of budget.
 #[derive(Debug)]
@@ -158,6 +158,46 @@ pub(super) fn input_state_as(
     input_state_with_walk(path, &walk, file_hasher, budget, symlink_depth, text)
 }
 
+/// The modification times a run key leaves out, as configured.
+#[derive(Clone, Copy)]
+pub(super) struct OmittedTimes {
+    /// Directory times in Cargo's source caches.
+    pub(super) cargo_source_dirs: bool,
+    /// Every time in the checkout that builds the package.
+    pub(super) checkout: bool,
+}
+
+impl OmittedTimes {
+    pub(super) fn from_config(config: &crate::config::Config) -> Self {
+        Self {
+            cargo_source_dirs: config.build_script_omit_cargo_source_dir_mtime,
+            checkout: config.build_script_omit_checkout_mtime,
+        }
+    }
+
+    /// The times kept for an input that resolves to `path`.
+    fn at(self, path: &Path, environment: &Environment) -> RunTimes {
+        if self.checkout && environment.in_checkout(path) {
+            RunTimes::ContentOnly
+        } else if self.cargo_source_dirs && environment.in_cargo_source_cache(path) {
+            RunTimes::NoCargoSourceDirs
+        } else {
+            RunTimes::Declared
+        }
+    }
+}
+
+/// The times a run key keeps for one input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunTimes {
+    /// File and directory times; file times only for the implicit package.
+    Declared,
+    /// File times only; symlink referents keep directory times.
+    NoCargoSourceDirs,
+    /// None. The state is marked so it never equals a timed one.
+    ContentOnly,
+}
+
 /// [`run_input_state`] of an input a prediction declares. One in a Git
 /// directory is read where Git keeps it, and also keyed with the commit HEAD
 /// names (see [`super::git`]).
@@ -168,7 +208,7 @@ pub(super) fn declared_input_state(
     budget: &mut usize,
     default_package: bool,
     environment: &Environment,
-    omit_cargo_source_dir_mtime: bool,
+    omitted: OmittedTimes,
 ) -> Result<String> {
     let git = if default_package {
         None
@@ -187,7 +227,7 @@ pub(super) fn declared_input_state(
             budget,
             0,
             default_package,
-            omit_cargo_source_dir_mtime && environment.in_cargo_source_cache(path),
+            omitted.at(path, environment),
         );
     };
     let state = run_input_state(
@@ -197,7 +237,7 @@ pub(super) fn declared_input_state(
         budget,
         0,
         false,
-        omit_cargo_source_dir_mtime && environment.in_cargo_source_cache(&git.path),
+        omitted.at(&git.path, environment),
     )?;
     // What the script sees at the declared path itself: `.git` turning from
     // a directory into a file changes what reading `.git/HEAD` returns.
@@ -236,9 +276,10 @@ pub(super) fn declared_input_files(path: &Path, default_package: bool) -> Result
 
 /// Declared inputs also carry observable modification times. The implicit
 /// package dependency follows Cargo's file list and omits directory times.
-/// An explicitly enabled source-cache policy can omit directory times too:
-/// Cargo stamps unpacked directories with the time of the unpack. Files and
-/// their times remain keyed, and symlink referents retain directory times.
+/// The source-cache policy, on by default, omits directory times too: Cargo
+/// stamps unpacked directories with the time of the unpack. Files and their
+/// times remain keyed, and symlink referents retain directory times. The
+/// opt-in checkout policy keeps no times at all.
 pub(super) fn run_input_state(
     path: &Path,
     excluded: &[PathBuf],
@@ -246,19 +287,24 @@ pub(super) fn run_input_state(
     budget: &mut usize,
     symlink_depth: usize,
     default_package: bool,
-    in_cargo_source_cache: bool,
+    times: RunTimes,
 ) -> Result<String> {
     let walk = Walk {
         excluded,
-        input_times: if default_package || in_cargo_source_cache {
-            InputTimes::Files
-        } else {
-            InputTimes::FilesAndDirectories
+        input_times: match times {
+            RunTimes::ContentOnly => InputTimes::ContentOnly,
+            RunTimes::NoCargoSourceDirs => InputTimes::Files,
+            RunTimes::Declared if default_package => InputTimes::Files,
+            RunTimes::Declared => InputTimes::FilesAndDirectories,
         },
-        strict_symlink_times: in_cargo_source_cache,
+        strict_symlink_times: times == RunTimes::NoCargoSourceDirs,
         ..Walk::default()
     };
-    input_state_with_walk(path, &walk, file_hasher, budget, symlink_depth, None)
+    let state = input_state_with_walk(path, &walk, file_hasher, budget, symlink_depth, None)?;
+    Ok(match times {
+        RunTimes::ContentOnly => format!("content-only:{state}"),
+        _ => state,
+    })
 }
 
 fn input_state_with_walk(
@@ -748,7 +794,8 @@ mod tests {
                 .unwrap();
         };
         let content = || input_state(&file, &[], &hasher, &mut 10, 0).unwrap();
-        let run = || run_input_state(&file, &[], &hasher, &mut 10, 0, false, false).unwrap();
+        let run =
+            || run_input_state(&file, &[], &hasher, &mut 10, 0, false, RunTimes::Declared).unwrap();
         stamp(1_700_000_000, 100);
         let original = run();
         let content_key = content();
@@ -848,10 +895,30 @@ mod tests {
         filetime::set_file_mtime(&package, old).unwrap();
         let excluded = [package.join("target"), package.join(".git")];
         let hasher = crate::cache_key::FileHasher::new();
-        let implicit =
-            || run_input_state(&package, &excluded, &hasher, &mut 20, 0, true, false).unwrap();
-        let explicit =
-            || run_input_state(&package, &[], &hasher, &mut 20, 0, false, false).unwrap();
+        let implicit = || {
+            run_input_state(
+                &package,
+                &excluded,
+                &hasher,
+                &mut 20,
+                0,
+                true,
+                RunTimes::Declared,
+            )
+            .unwrap()
+        };
+        let explicit = || {
+            run_input_state(
+                &package,
+                &[],
+                &hasher,
+                &mut 20,
+                0,
+                false,
+                RunTimes::Declared,
+            )
+            .unwrap()
+        };
         let before = implicit();
         let explicit_before = explicit();
         filetime::set_file_mtime(&package, newer).unwrap();
@@ -882,7 +949,18 @@ mod tests {
             filetime::set_file_mtime(path, old).unwrap();
         }
         let hasher = crate::cache_key::FileHasher::new();
-        let key = || run_input_state(&declared, &[], &hasher, &mut 20, 0, false, true).unwrap();
+        let key = || {
+            run_input_state(
+                &declared,
+                &[],
+                &hasher,
+                &mut 20,
+                0,
+                false,
+                RunTimes::NoCargoSourceDirs,
+            )
+            .unwrap()
+        };
         let before = key();
         filetime::set_file_mtime(&declared, newer).unwrap();
         filetime::set_file_mtime(&nested, newer).unwrap();
@@ -896,6 +974,41 @@ mod tests {
         write(&input, "changed");
         filetime::set_file_mtime(&input, old).unwrap();
         assert_ne!(key(), before, "a file's content is keyed");
+    }
+
+    /// A fresh clone gives every file and directory in a checkout a new
+    /// time; content-only states see only the bytes and the listing.
+    #[test]
+    fn content_only_run_states_ignore_every_time_and_never_match_timed_ones() {
+        let temp = tempfile::tempdir().unwrap();
+        let declared = temp.path().join("data");
+        let input = declared.join("input");
+        write(&input, "same");
+        let stamp = |seconds| {
+            let time = filetime::FileTime::from_unix_time(seconds, 0);
+            filetime::set_file_mtime(&input, time).unwrap();
+            filetime::set_file_mtime(&declared, time).unwrap();
+        };
+        let hasher = crate::cache_key::FileHasher::new();
+        let key = |path: &Path, times| {
+            run_input_state(path, &[], &hasher, &mut 20, 0, false, times).unwrap()
+        };
+        stamp(1_700_000_000);
+        let before = key(&declared, RunTimes::ContentOnly);
+        for times in [RunTimes::Declared, RunTimes::NoCargoSourceDirs] {
+            assert_ne!(key(&declared, times), before);
+        }
+        let missing = temp.path().join("missing");
+        assert_ne!(
+            key(&missing, RunTimes::ContentOnly),
+            key(&missing, RunTimes::Declared),
+            "a state without times is marked too"
+        );
+        stamp(1_700_000_060);
+        assert_eq!(key(&declared, RunTimes::ContentOnly), before);
+        write(&input, "changed");
+        stamp(1_700_000_000);
+        assert_ne!(key(&declared, RunTimes::ContentOnly), before);
     }
 
     #[test]
@@ -979,7 +1092,8 @@ mod tests {
         filetime::set_file_mtime(&file, old).unwrap();
         filetime::set_symlink_file_times(&link, old, old).unwrap();
         let hasher = crate::cache_key::FileHasher::new();
-        let key = || run_input_state(&link, &[], &hasher, &mut 10, 0, false, false).unwrap();
+        let key =
+            || run_input_state(&link, &[], &hasher, &mut 10, 0, false, RunTimes::Declared).unwrap();
         let before = key();
         filetime::set_file_mtime(&file, newer).unwrap();
         assert_ne!(key(), before);
@@ -1002,7 +1116,7 @@ mod tests {
             filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(1_700_000_001, 0))
                 .unwrap();
         })));
-        let result = run_input_state(&file, &[], &hasher, &mut 10, 0, false, false);
+        let result = run_input_state(&file, &[], &hasher, &mut 10, 0, false, RunTimes::Declared);
         crate::cache_key::set_before_read(None);
         assert!(
             result

@@ -1,8 +1,6 @@
 $ErrorActionPreference = 'Stop'
 
-if (Get-Command unzip -CommandType Application -ErrorAction SilentlyContinue) {
-    return
-}
+$existingUnzip = Get-Command unzip -CommandType Application -ErrorAction SilentlyContinue
 
 # The pinned mise action calls unzip <archive> -d <destination>. Supply that
 # operation with the Windows archive module on images without unzip.exe.
@@ -19,5 +17,20 @@ set "MISE_ZIP_DEST=%~3"
 exit /b %ERRORLEVEL%
 '@ | Set-Content -LiteralPath $unzip -Encoding Ascii
 
-Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
-Write-Host 'Using the Windows PowerShell ZIP extractor for mise.'
+# Exercise the same command line on images that still have an unzip binary.
+$scratch = Join-Path $bin 'test files'
+New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+$sample = Join-Path $scratch 'sample.txt'
+$archive = Join-Path $scratch 'sample.zip'
+$destination = Join-Path $scratch 'extracted files'
+'mise zip check' | Set-Content -LiteralPath $sample -Encoding Ascii
+Compress-Archive -LiteralPath $sample -DestinationPath $archive -Force
+& $unzip $archive '-d' $destination
+if ($LASTEXITCODE -ne 0 -or (Get-Content -LiteralPath (Join-Path $destination 'sample.txt')) -ne 'mise zip check') {
+    throw 'The Windows PowerShell ZIP extractor failed its check.'
+}
+Write-Host 'Verified the Windows PowerShell ZIP extractor for mise.'
+
+if (!$existingUnzip) {
+    Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin -Encoding utf8
+}

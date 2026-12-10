@@ -141,6 +141,31 @@ Runs keyed with directory times cannot use a run keyed without them. Git
 checkouts give files new timestamps, which this setting keeps, so it does not
 bring reuse across fresh Git checkouts.
 
+Git gives every file it checks out the time of the checkout, so a workspace
+build script that declares inputs runs again in every fresh clone. If your
+scripts do not read file times, you can key the checkout's inputs by content
+only:
+
+```sh
+kache config set --project cache.build_script_omit_checkout_mtime true
+```
+
+The TOML setting is `[cache] build_script_omit_checkout_mtime = true`; the
+environment override is `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME=1`. It is
+**off by default**. It covers declared inputs, and the implicit package input,
+that resolve inside the checkout: the nearest directory at or above the
+package that holds `.git`, `.hg`, `.jj` or `.svn`, or the package directory
+when there is none. The Cargo home, the target directory, paths outside the
+checkout and registry packages keep their times. Symlinks in the checkout are
+followed and their referents keyed by content too.
+
+With the setting on, a script replays the output of the first run with the
+same input contents, as Cargo does with a kept `target` directory. That output
+is stale for a script that embeds a file's time or the build time, or that runs
+`git rev-parse HEAD` without declaring a `.git` path. A declared `.git` path
+is still keyed with the commit HEAD names. Runs keyed with and without the
+setting cannot use each other.
+
 Two settings let more runs match across checkouts. A keyed variable that uses
 `KACHE_BASE_DIR` as the source of a path prefix map
 (`-ffile-prefix-map=<checkout>=.`, its `-fdebug-`, `-fmacro-` and `-fprofile-`

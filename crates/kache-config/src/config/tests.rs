@@ -3614,6 +3614,7 @@ fn test_file_config_roundtrip() {
             build_script_hermetic: None,
             build_script_image: None,
             build_script_omit_cargo_source_dir_mtime: None,
+            build_script_omit_checkout_mtime: None,
             build_script_out_dir_max_size: None,
             gc_evict_shared: None,
             count_held_in_max_size: None,
@@ -4292,6 +4293,7 @@ fn test_config_store_dir() {
         build_script_hermetic: false,
         build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
         build_script_out_dir_max_size: crate::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
@@ -4398,6 +4400,7 @@ fn test_config_index_db_path() {
         build_script_hermetic: false,
         build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
         build_script_out_dir_max_size: crate::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
@@ -4500,6 +4503,7 @@ fn test_config_event_log_path() {
         build_script_hermetic: false,
         build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
         build_script_out_dir_max_size: crate::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
@@ -4669,6 +4673,7 @@ fn test_config_socket_path() {
         build_script_hermetic: false,
         build_script_image: None,
         build_script_omit_cargo_source_dir_mtime: false,
+        build_script_omit_checkout_mtime: false,
         build_script_out_dir_max_size: crate::config::DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE,
         gc_evict_shared: false,
         held_bytes_budget: Default::default(),
@@ -5513,6 +5518,7 @@ fn test_save_and_load_file_config() {
             build_script_hermetic: None,
             build_script_image: None,
             build_script_omit_cargo_source_dir_mtime: None,
+            build_script_omit_checkout_mtime: None,
             build_script_out_dir_max_size: None,
             gc_evict_shared: None,
             count_held_in_max_size: None,
@@ -7435,6 +7441,61 @@ fn cargo_source_directory_time_omission_is_on_by_default_and_turns_off() {
     )
     .unwrap();
     assert!(!load(&[(env, "1")]));
+}
+
+#[test]
+fn checkout_time_omission_is_an_explicit_opt_in() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(".kache.toml");
+    let load = |extra: &[(&str, &str)]| {
+        let mut vars = vec![
+            (
+                "KACHE_CONFIG".to_owned(),
+                path.to_string_lossy().into_owned(),
+            ),
+            ("KACHE_HOST_CONFIG".into(), String::new()),
+        ];
+        vars.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        let invocation = InvocationEnv::from_parts(
+            vars,
+            Some(root.path().into()),
+            Some(root.path().into()),
+            root.path().into(),
+        );
+        Config::load_for(&invocation)
+            .unwrap()
+            .build_script_omit_checkout_mtime
+    };
+    assert!(!load(&[]), "off by default");
+    std::fs::write(
+        &path,
+        "[cache]\nunstable=true\nbuild_script_hermetic=true\n",
+    )
+    .unwrap();
+    assert!(!load(&[]), "no other mode turns it on");
+    let env = "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME";
+    for (value, expected) in [
+        ("1", true),
+        ("true", true),
+        ("0", false),
+        ("false", false),
+        ("yes", false),
+    ] {
+        assert_eq!(load(&[(env, value)]), expected, "{value}");
+    }
+    std::fs::write(&path, "[cache]\nbuild_script_omit_checkout_mtime=true\n").unwrap();
+    assert!(load(&[]));
+    assert!(!load(&[(env, "0")]));
+    std::fs::write(
+        &path,
+        "[cache]\nignore_env=true\nbuild_script_omit_checkout_mtime=true\n",
+    )
+    .unwrap();
+    assert!(load(&[(env, "0")]));
 }
 
 #[test]

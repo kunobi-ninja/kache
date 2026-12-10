@@ -702,6 +702,12 @@ pub struct Config {
     /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`/`=false` or
     /// `[cache] build_script_omit_cargo_source_dir_mtime = false` turns it off.
     pub build_script_omit_cargo_source_dir_mtime: bool,
+    /// Key a build script's declared inputs in the checkout, and the
+    /// implicit package input, by content only, without modification times.
+    /// Off by default: a script that embeds a time replays its first value.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME=1`/`=true` or
+    /// `[cache] build_script_omit_checkout_mtime = true`.
+    pub build_script_omit_checkout_mtime: bool,
     /// Largest build-script output kache stores: the regular files in
     /// `OUT_DIR` plus the outputs it names outside it. A larger run is not
     /// cached and runs again. 5 GiB by default.
@@ -1123,6 +1129,8 @@ pub struct CacheFileConfig {
     pub build_script_image: Option<String>,
     /// See [`Config::build_script_omit_cargo_source_dir_mtime`].
     pub build_script_omit_cargo_source_dir_mtime: Option<bool>,
+    /// See [`Config::build_script_omit_checkout_mtime`].
+    pub build_script_omit_checkout_mtime: Option<bool>,
     /// See [`Config::build_script_out_dir_max_size`].
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub build_script_out_dir_max_size: Option<String>,
@@ -1588,6 +1596,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_BUILD_SCRIPT_HERMETIC",
     "KACHE_BUILD_SCRIPT_IMAGE",
     "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME",
+    "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME",
     "KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE",
     "KACHE_STORAGE_LAYOUT_ADVICE",
     "KACHE_HEARTBEAT_SECS",
@@ -1763,6 +1772,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     (
         "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME",
         "cache.build_script_omit_cargo_source_dir_mtime",
+    ),
+    (
+        "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME",
+        "cache.build_script_omit_checkout_mtime",
     ),
     (
         "KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE",
@@ -2673,6 +2686,8 @@ impl Config {
             Self::build_script_hermetic_enabled_for(invocation, &file_config);
         let build_script_omit_cargo_source_dir_mtime =
             Self::build_script_omit_cargo_source_dir_mtime_enabled_for(invocation, &file_config);
+        let build_script_omit_checkout_mtime =
+            Self::build_script_omit_checkout_mtime_enabled_for(invocation, &file_config);
         let build_script_out_dir_max_size =
             Self::build_script_out_dir_max_size_for(invocation, &file_config);
         let gc_evict_shared = Self::gc_evict_shared_enabled_for(invocation, &file_config);
@@ -2827,6 +2842,7 @@ impl Config {
             build_script_hermetic,
             build_script_image,
             build_script_omit_cargo_source_dir_mtime,
+            build_script_omit_checkout_mtime,
             build_script_out_dir_max_size,
             gc_evict_shared,
             held_bytes_budget,
@@ -3832,6 +3848,30 @@ impl Config {
             .and_then(|config| config.cache.as_ref())
             .and_then(|cache| cache.build_script_omit_cargo_source_dir_mtime)
             .unwrap_or(true)
+    }
+
+    /// Content-only keys for checkout inputs, off by default.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME=1`/`=true` turns them on and
+    /// any other value off (env wins), else `[cache]
+    /// build_script_omit_checkout_mtime`, else off.
+    fn build_script_omit_checkout_mtime_enabled_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> bool {
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        if let Ok(value) = env_or_ignored_for(
+            invocation,
+            "KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME",
+            ignore_env,
+        ) {
+            return value == "1" || value == "true";
+        }
+        file_config
+            .as_ref()
+            .ok()
+            .and_then(|config| config.cache.as_ref())
+            .and_then(|cache| cache.build_script_omit_checkout_mtime)
+            .unwrap_or(false)
     }
 
     /// Largest build-script output to store, 5 GiB by default.

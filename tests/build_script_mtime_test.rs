@@ -546,3 +546,35 @@ fn an_explicit_cargo_source_directory_keeps_its_observed_time_when_turned_off() 
 fn a_hermetic_cargo_source_directory_keeps_its_observed_time_when_turned_off() {
     assert_explicit_cargo_source_directory_keeps_its_observed_time(true);
 }
+
+/// A fresh clone gives every file in the checkout a new time. With
+/// `build_script_omit_checkout_mtime`, the script's run is reused over the
+/// same contents, and a changed content still runs it.
+#[test]
+fn a_fresh_clone_keeps_the_script_run_when_checkout_times_are_omitted() {
+    build_kache();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let source = root.join("source");
+    fixture(&source, false);
+    let cache = root.join("cache");
+    let config = configure(&cache);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!("{text}build_script_omit_checkout_mtime=true\n"),
+    )
+    .unwrap();
+    let _daemon = DaemonGuard::new(kache_binary(), &cache);
+    build(&source, &root.join("t0"), &cache, false, false, "constant");
+    for path in ["data/input.txt", "data", "build.rs", "Cargo.toml", "src"] {
+        timestamp(&source.join(path), OLD + 60);
+    }
+    let cloned = build(&source, &root.join("t1"), &cache, false, false, "constant");
+    assert_eq!(script(&cloned)["result"], "local_hit");
+
+    std::fs::write(source.join("data/input.txt"), "changed bytes\n").unwrap();
+    timestamp(&source.join("data/input.txt"), OLD + 60);
+    let changed = build(&source, &root.join("t2"), &cache, false, false, "constant");
+    assert_eq!(script(&changed)["result"], "miss");
+}

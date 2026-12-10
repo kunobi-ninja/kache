@@ -511,7 +511,7 @@ pub(super) fn key(run: &Run, prediction: &Prediction, below_target: &Path) -> Re
             &mut budget,
             prediction.default_package,
             &run.environment,
-            run.config.build_script_omit_cargo_source_dir_mtime,
+            super::inputs::OmittedTimes::from_config(&run.config),
         )?;
         fold(&mut hasher, "state", state.as_bytes());
     }

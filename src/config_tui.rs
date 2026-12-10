@@ -2203,6 +2203,7 @@ mod tests {
                 build_script_hermetic: None,
                 build_script_image: None,
                 build_script_omit_cargo_source_dir_mtime: None,
+                build_script_omit_checkout_mtime: None,
                 build_script_out_dir_max_size: None,
                 gc_evict_shared: Some(true),
                 count_held_in_max_size: None,

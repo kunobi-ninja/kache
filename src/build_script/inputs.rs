@@ -236,9 +236,9 @@ pub(super) fn declared_input_files(path: &Path, default_package: bool) -> Result
 
 /// Declared inputs also carry observable modification times. The implicit
 /// package dependency follows Cargo's file list and omits directory times.
-/// An explicitly enabled source-cache policy can omit directory times too:
-/// Cargo stamps unpacked directories with the time of the unpack. Files and
-/// their times remain keyed, and symlink referents retain directory times.
+/// The source-cache policy, on by default, omits directory times too: Cargo
+/// stamps unpacked directories with the time of the unpack. Files and their
+/// times remain keyed, and symlink referents retain directory times.
 pub(super) fn run_input_state(
     path: &Path,
     excluded: &[PathBuf],

@@ -7373,7 +7373,7 @@ fn blaze_requires_explicit_opt_in_and_honors_the_selected_file() {
 }
 
 #[test]
-fn cargo_source_directory_time_omission_requires_its_own_explicit_opt_in() {
+fn cargo_source_directory_time_omission_is_on_by_default_and_turns_off() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(".kache.toml");
     let load = |extra: &[(&str, &str)]| {
@@ -7399,42 +7399,42 @@ fn cargo_source_directory_time_omission_requires_its_own_explicit_opt_in() {
             .unwrap()
             .build_script_omit_cargo_source_dir_mtime
     };
-    assert!(!load(&[]));
+    assert!(load(&[]), "on by default");
     std::fs::write(
         &path,
         "[cache]\nunstable=true\nbuild_script_hermetic=true\n",
     )
     .unwrap();
-    assert!(!load(&[]));
+    assert!(load(&[]));
     let env = "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME";
     for (value, expected) in [
         ("1", true),
         ("true", true),
         ("0", false),
         ("false", false),
-        ("yes", false),
+        ("FALSE", false),
     ] {
         assert_eq!(load(&[(env, value)]), expected, "{value}");
     }
     std::fs::write(
         &path,
-        "[cache]\nbuild_script_omit_cargo_source_dir_mtime=true\n",
-    )
-    .unwrap();
-    assert!(load(&[]));
-    assert!(!load(&[(env, "0")]));
-    std::fs::write(
-        &path,
         "[cache]\nbuild_script_omit_cargo_source_dir_mtime=false\n",
     )
     .unwrap();
-    assert!(load(&[(env, "true")]));
+    assert!(!load(&[]));
+    assert!(load(&[(env, "1")]));
     std::fs::write(
         &path,
-        "[cache]\nignore_env=true\nbuild_script_omit_cargo_source_dir_mtime=true\n",
+        "[cache]\nbuild_script_omit_cargo_source_dir_mtime=true\n",
     )
     .unwrap();
-    assert!(load(&[(env, "0")]));
+    assert!(!load(&[(env, "0")]));
+    std::fs::write(
+        &path,
+        "[cache]\nignore_env=true\nbuild_script_omit_cargo_source_dir_mtime=false\n",
+    )
+    .unwrap();
+    assert!(!load(&[(env, "1")]));
 }
 
 #[test]

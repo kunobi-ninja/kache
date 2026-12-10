@@ -697,10 +697,10 @@ pub struct Config {
     /// Immutable toolchain image whose trusted workers may exchange build-script runs.
     pub build_script_image: Option<String>,
     /// Omit directory mtimes for declared inputs in Cargo's source caches.
-    /// Off by default: enable only when scripts do not read those times.
+    /// On by default; turn it off for a script that reads those times.
     /// Files and symlink referents retain their timestamp checks.
-    /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME` or
-    /// `[cache] build_script_omit_cargo_source_dir_mtime`.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`/`=false` or
+    /// `[cache] build_script_omit_cargo_source_dir_mtime = false` turns it off.
     pub build_script_omit_cargo_source_dir_mtime: bool,
     /// Largest build-script output kache stores: the regular files in
     /// `OUT_DIR` plus the outputs it names outside it. A larger run is not
@@ -3811,8 +3811,9 @@ impl Config {
             .unwrap_or(false)
     }
 
-    /// Source-directory timestamp omission needs its own explicit opt-in;
-    /// neither unstable mode nor hermetic runs enable it.
+    /// Source-directory timestamp omission, on by default.
+    /// `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`/`=false` (env wins),
+    /// else `[cache] build_script_omit_cargo_source_dir_mtime`, else on.
     fn build_script_omit_cargo_source_dir_mtime_enabled_for(
         invocation: &InvocationEnv,
         file_config: &Result<FileConfig>,
@@ -3823,14 +3824,14 @@ impl Config {
             "KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME",
             ignore_env,
         ) {
-            return value == "1" || value == "true";
+            return value != "0" && !value.eq_ignore_ascii_case("false");
         }
         file_config
             .as_ref()
             .ok()
             .and_then(|config| config.cache.as_ref())
             .and_then(|cache| cache.build_script_omit_cargo_source_dir_mtime)
-            .unwrap_or(false)
+            .unwrap_or(true)
     }
 
     /// Largest build-script output to store, 5 GiB by default.

@@ -5271,7 +5271,9 @@ mod tests {
 
     fn assert_cargo_source_time_policy_switching(key: &dyn Fn(&Run, &Prediction) -> String) {
         let dir = tempfile::tempdir().unwrap();
-        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let mut config = crate::test_support::test_config(dir.path().join("cache"));
+        // The default.
+        config.build_script_omit_cargo_source_dir_mtime = true;
         let mut run = Run {
             store: Store::open(&config).unwrap(),
             config,
@@ -5290,31 +5292,28 @@ mod tests {
         filetime::set_file_mtime(&data, old).unwrap();
         let mut prediction = prediction_with(Some(Vec::new()), true);
         prediction.inputs = vec!["${KACHE_MANIFEST_DIR}/data".to_string()];
-        let strict = key(&run, &prediction);
-        filetime::set_file_mtime(&data, newer).unwrap();
-        assert_ne!(
-            key(&run, &prediction),
-            strict,
-            "the default keeps directory times"
-        );
-        run.config.build_script_omit_cargo_source_dir_mtime = true;
         let omitted = key(&run, &prediction);
-        assert_ne!(
-            omitted, strict,
-            "the opt-in cannot select a timestamped entry"
-        );
-        filetime::set_file_mtime(&data, old).unwrap();
-        assert_eq!(key(&run, &prediction), omitted);
-        run.config.build_script_omit_cargo_source_dir_mtime = false;
+        filetime::set_file_mtime(&data, newer).unwrap();
         assert_eq!(
             key(&run, &prediction),
-            strict,
-            "turning it off restores the strict key"
+            omitted,
+            "the default reuses the run after a fresh unpack"
         );
+        run.config.build_script_omit_cargo_source_dir_mtime = false;
+        let strict = key(&run, &prediction);
+        assert_ne!(strict, omitted, "turning it off cannot select the run");
+        filetime::set_file_mtime(&data, old).unwrap();
+        assert_ne!(
+            key(&run, &prediction),
+            strict,
+            "turned off, the directory's time is keyed"
+        );
+        run.config.build_script_omit_cargo_source_dir_mtime = true;
+        assert_eq!(key(&run, &prediction), omitted);
     }
 
     #[test]
-    fn cargo_source_directory_time_omission_requires_opt_in_and_keeps_keys_separate() {
+    fn cargo_source_directory_time_omission_is_the_default_and_keeps_keys_separate() {
         let _lock = crate::test_support::process_state_test_lock();
         assert_cargo_source_time_policy_switching(&|run, prediction| {
             run.action_key(prediction).unwrap()
@@ -5322,7 +5321,7 @@ mod tests {
     }
 
     #[test]
-    fn hermetic_cargo_source_directory_time_omission_requires_the_same_opt_in() {
+    fn hermetic_cargo_source_directory_time_omission_follows_the_same_setting() {
         let _lock = crate::test_support::process_state_test_lock();
         assert_cargo_source_time_policy_switching(&|run, prediction| {
             hermetic::key(run, prediction, Path::new("debug/build/x-1/out")).unwrap()

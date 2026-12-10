@@ -90,8 +90,8 @@ is restored only when all of these match:
   `cargo:rerun-if-changed`, including directory entries and symlink referents
   (a directory is digested recursively; the digest of a directory whose
   entries' sizes and timestamps are unchanged is reused from a memo, so a
-  vendored C library costs one stat walk per run). An explicit opt-in can
-  omit directory modification times in Cargo's source caches (see below).
+  vendored C library costs one stat walk per run). Directory modification
+  times in Cargo's source caches are left out by default (see below).
   A script that declares nothing
   depends on its whole package directory, as in Cargo. An absolute
   declaration outside the mapped package, target and Cargo home roots also
@@ -120,27 +120,26 @@ Hermetic runs check the same declared input times. Older run entries use
 separate keys and cannot satisfy these checks.
 
 Cargo unpacks registry files with their archive timestamps and gives
-directories the time of the unpack. If your scripts do not read directory
-timestamps, you can reuse more runs after a fresh unpack:
+directories the time of the unpack. So that a fresh Cargo home reuses runs,
+Kache leaves directory times out for inputs resolved inside this Cargo home's
+`registry/src` or `git/checkouts`. This is on by default, including in hermetic
+runs. File contents, file times, directory entries and symlink times stay
+keyed. Symlink referents keep directory times too, and a `.git` declaration
+uses the location Git resolves it to.
+
+Kache does not detect whether a script reads directory timestamps. A script
+that embeds one replays its old output after a fresh unpack. For such a
+script, turn the setting off:
 
 ```sh
-kache config set --project cache.build_script_omit_cargo_source_dir_mtime true
+kache config set --project cache.build_script_omit_cargo_source_dir_mtime false
 ```
 
-The TOML setting is `[cache] build_script_omit_cargo_source_dir_mtime = true`;
-the environment override is `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=1`.
-It is **off by default**, including in hermetic and unstable modes. It omits
-directory times only for inputs resolved inside this Cargo home's
-`registry/src` or `git/checkouts`. File contents, file times, directory
-entries and symlink times stay keyed. Symlink referents keep directory
-times too, and a `.git` declaration uses the location Git resolves it to.
-
-Kache does not detect whether a script reads directory timestamps. Enabling
-this setting for a script that embeds one can replay its old output after
-a fresh unpack. Keep it off for those scripts. Git checkouts also give files
-new timestamps, which this setting retains, so it does not promise reuse
-across fresh Git checkouts. Turn it off with the same command and `false`.
-Runs keyed with directory times cannot use a run keyed without them.
+The TOML setting is `[cache] build_script_omit_cargo_source_dir_mtime = false`;
+the environment override is `KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME=0`.
+Runs keyed with directory times cannot use a run keyed without them. Git
+checkouts give files new timestamps, which this setting keeps, so it does not
+bring reuse across fresh Git checkouts.
 
 Two settings let more runs match across checkouts. A keyed variable that uses
 `KACHE_BASE_DIR` as the source of a path prefix map

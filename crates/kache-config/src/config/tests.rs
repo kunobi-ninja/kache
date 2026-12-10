@@ -2011,8 +2011,13 @@ fn config_provenance_distinguishes_absent_and_unreadable_paths() {
 
     let (loaded, absent) = Config::load_file_config_with_provenance(missing.clone());
     assert!(loaded.is_ok(), "a missing config file means defaults");
-    let expected_absent =
-        ConfigFileProvenance::from_snapshot(missing.clone(), ConfigFileState::Absent, &[], None);
+    let expected_absent = ConfigFileProvenance::from_snapshot(
+        missing.clone(),
+        ConfigFileState::Absent,
+        &[],
+        None,
+        None,
+    );
     assert_eq!(absent, expected_absent);
     assert_eq!(config_file_provenance_at(missing), absent);
     assert!(!config_file_has_changed(&absent));
@@ -2027,6 +2032,7 @@ fn config_provenance_distinguishes_absent_and_unreadable_paths() {
         unreadable_path.clone(),
         ConfigFileState::Unreadable,
         &[],
+        None,
         None,
     );
     assert_eq!(unreadable, expected_unreadable);
@@ -2091,6 +2097,7 @@ fn a_missing_host_file_changes_nothing() {
             chosen,
             ConfigFileState::Present,
             content.as_bytes(),
+            None,
             None,
         ),
         "no host file must fingerprint exactly as before"
@@ -2503,6 +2510,7 @@ fn editing_the_host_file_changes_the_fingerprint() {
             ConfigFileState::Present,
             content.as_bytes(),
             None,
+            None,
         )
         .fingerprint
     );
@@ -2548,6 +2556,273 @@ fn host_status_names_what_overrides_each_key() {
     assert_eq!(source("cache.local_only"), HostKeySource::Host);
     assert_eq!(source("cache.remote"), HostKeySource::Host);
     assert_eq!(keys.len(), 4, "a replaced-whole table is listed once");
+}
+
+/// A build in `<root>/project` under a `.kache.toml` holding `project`,
+/// whose user config at `<root>/home/.config/kache/config.toml` holds `user`
+/// when given. `vars` adds to the build's environment.
+fn project_under_user(
+    root: &std::path::Path,
+    project: &str,
+    user: Option<&str>,
+    vars: &[(&str, &str)],
+) -> InvocationEnv {
+    let checkout = root.join("project");
+    std::fs::create_dir_all(&checkout).unwrap();
+    std::fs::write(checkout.join(".kache.toml"), project).unwrap();
+    let user_config = root.join("home/.config/kache/config.toml");
+    std::fs::create_dir_all(user_config.parent().unwrap()).unwrap();
+    if let Some(user) = user {
+        std::fs::write(&user_config, user).unwrap();
+    }
+    InvocationEnv::from_parts(
+        vars.iter().copied(),
+        Some(checkout.join("src")),
+        Some(root.join("home")),
+        root.join("tmp"),
+    )
+}
+
+/// A repository that adds a `.kache.toml` for its workspace keeps the
+/// machine's store and size limits: the project file sets only what it names.
+#[test]
+fn a_project_file_is_laid_over_the_user_config() {
+    let root = tempfile::tempdir().unwrap();
+    let env = project_under_user(
+        root.path(),
+        "[cache]\nlocal_max_size = \"10GiB\"\n\n[workspace]\nguard_exclude = [\"node_modules\"]\n",
+        Some(
+            "[cache]\nlocal_store = \"~/machine-store\"\nlocal_max_size = \"50GiB\"\ninput_predictions = true\n",
+        ),
+        &[],
+    );
+
+    let file = Config::load_file_config_for(&env).unwrap();
+    let cache = file.cache.unwrap();
+    assert_eq!(cache.local_store.as_deref(), Some("~/machine-store"));
+    assert_eq!(
+        cache.local_max_size.as_deref(),
+        Some("10GiB"),
+        "the project wins"
+    );
+    assert_eq!(cache.input_predictions, Some(true));
+    assert!(
+        file.workspace.is_some(),
+        "the project's workspace keys stay"
+    );
+    let config = Config::load_for(&env).unwrap();
+    assert!(
+        config
+            .cache_dir
+            .starts_with(root.path().join("home/machine-store")),
+        "{}",
+        config.cache_dir.display()
+    );
+    assert_eq!(config.max_size, 10 << 30);
+}
+
+#[test]
+fn the_user_config_sits_between_the_project_file_and_the_host() {
+    let root = tempfile::tempdir().unwrap();
+    let host = root.path().join("host.toml");
+    std::fs::write(
+        &host,
+        "[cache]\nrecord_sessions = true\nlocal_max_size = \"1GiB\"\ninput_predictions = false\n",
+    )
+    .unwrap();
+    let env = project_under_user(
+        root.path(),
+        "[cache]\ninput_predictions = false\n",
+        Some("[cache]\nlocal_max_size = \"50GiB\"\ninput_predictions = true\n"),
+        &[("KACHE_HOST_CONFIG", host.to_str().unwrap())],
+    );
+
+    let cache = Config::load_file_config_for(&env).unwrap().cache.unwrap();
+    assert_eq!(cache.record_sessions, Some(true), "only the host sets it");
+    assert_eq!(
+        cache.local_max_size.as_deref(),
+        Some("50GiB"),
+        "user over host"
+    );
+    assert_eq!(cache.input_predictions, Some(false), "project over user");
+}
+
+#[test]
+fn a_project_remote_replaces_the_user_remote_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let user = "[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\nregion = \"eu-west-1\"\n";
+    let env = project_under_user(root.path(), "", Some(user), &[]);
+    let remote = Config::load_file_config_for(&env)
+        .unwrap()
+        .cache
+        .unwrap()
+        .remote
+        .unwrap();
+    assert_eq!(remote.bucket.as_deref(), Some("team"), "inherited whole");
+
+    let env = project_under_user(
+        root.path(),
+        "[cache.remote]\ntype = \"filesystem\"\npath = \"/mnt/kache\"\n",
+        Some(user),
+        &[],
+    );
+    let remote = Config::load_file_config_for(&env)
+        .unwrap()
+        .cache
+        .unwrap()
+        .remote
+        .unwrap();
+    assert_eq!(remote.path.as_deref(), Some("/mnt/kache"));
+    assert_eq!(
+        remote.bucket, None,
+        "no user key leaks into the project remote"
+    );
+    assert_eq!(remote.region, None);
+}
+
+/// A file `KACHE_CONFIG` names is read on its own over the host layer, even
+/// a `.kache.toml`. That keeps CI jobs exact, and it is how a project file is
+/// used without the user config.
+#[test]
+fn a_kache_config_file_is_read_without_the_user_config() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project/.kache.toml");
+    let env = project_under_user(
+        root.path(),
+        "[cache]\nlocal_max_size = \"10GiB\"\n",
+        Some("[cache]\nlocal_store = \"~/machine-store\"\n"),
+        &[("KACHE_CONFIG", project.to_str().unwrap())],
+    );
+    let cache = Config::load_file_config_for(&env).unwrap().cache.unwrap();
+    assert_eq!(cache.local_max_size.as_deref(), Some("10GiB"));
+    assert_eq!(cache.local_store, None);
+}
+
+#[test]
+fn the_user_config_lends_a_project_no_workspace_keys() {
+    let root = tempfile::tempdir().unwrap();
+    let env = project_under_user(
+        root.path(),
+        "[cache]\nlocal_max_size = \"10GiB\"\n",
+        Some("[cache]\nlocal_store = \"/store\"\n\n[workspace]\nguard_exclude = [\"docs\"]\n"),
+        &[],
+    );
+    let file = Config::load_file_config_for(&env).unwrap();
+    assert_eq!(file.workspace, None);
+    assert_eq!(file.cache.unwrap().local_store.as_deref(), Some("/store"));
+}
+
+/// A user config that does not parse, or names a key with the wrong type,
+/// is skipped with a warning, so the project still resolves its own keys.
+#[test]
+fn a_broken_user_config_is_skipped_under_a_project() {
+    for user in ["malformed = [", "[cache]\ninput_predictions = \"yes\"\n"] {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            "[cache]\nlocal_max_size = \"10GiB\"\n",
+            Some(user),
+            &[],
+        );
+        let cache = Config::load_file_config_for(&env).unwrap().cache.unwrap();
+        assert_eq!(cache.local_max_size.as_deref(), Some("10GiB"), "{user}");
+        assert_eq!(cache.input_predictions, None, "{user}");
+    }
+}
+
+/// The daemon restarts when the user config under its project file changes,
+/// as it does for the project file and the host file. Other chosen files
+/// fingerprint exactly as before.
+#[test]
+fn editing_the_user_config_under_a_project_changes_the_fingerprint() {
+    let _lock = config_path_lock();
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project/.kache.toml");
+    let content = "[cache]\nlocal_max_size = \"10GiB\"\n";
+    project_under_user(root.path(), content, None, &[]);
+    let xdg = root.path().join("home/.config");
+    let user = xdg.join("kache/config.toml");
+    let _xdg = set_env_for_test("XDG_CONFIG_HOME", Some(xdg.as_os_str()));
+    let _config = set_env_for_test("KACHE_CONFIG", None);
+    let without_user = ConfigFileProvenance::from_snapshot(
+        project.clone(),
+        ConfigFileState::Present,
+        content.as_bytes(),
+        None,
+        None,
+    );
+
+    let (_, provenance) = Config::load_file_config_with_provenance(project.clone());
+    assert_eq!(
+        provenance, without_user,
+        "no user config fingerprints as before"
+    );
+    std::fs::write(&user, "[cache]\nlocal_store = \"/store\"\n").unwrap();
+    assert!(config_file_has_changed(&provenance), "user config created");
+
+    let (loaded, provenance) = Config::load_file_config_with_provenance(project.clone());
+    assert_eq!(
+        loaded.unwrap().cache.unwrap().local_store.as_deref(),
+        Some("/store")
+    );
+    assert!(!config_file_has_changed(&provenance));
+    std::fs::write(&user, "[cache]\nlocal_store = \"/other\"\n").unwrap();
+    assert!(config_file_has_changed(&provenance), "user config edited");
+
+    // Named by KACHE_CONFIG, the same project file stands alone.
+    let _config = set_kache_config_for_test(&project);
+    let (_, provenance) = Config::load_file_config_with_provenance(project.clone());
+    assert_eq!(provenance, without_user);
+    std::fs::write(&user, "[cache]\nlocal_store = \"/third\"\n").unwrap();
+    assert!(!config_file_has_changed(&provenance));
+}
+
+/// Doctor names the file whose value wins over each host key, now that a
+/// project file and the user config can both sit above the host layer.
+#[test]
+fn host_keys_name_the_highest_file_that_overrides_them() {
+    let host: toml::Table = toml::from_str(
+        "[cache]\ninput_predictions = true\nlocal_max_size = \"1GiB\"\nlocal_only = true\n\n\
+         [cache.remote]\ntype = \"s3\"\nbucket = \"host\"\n",
+    )
+    .unwrap();
+    let project: toml::Table = toml::from_str("[cache]\ninput_predictions = false\n").unwrap();
+    let user: toml::Table = toml::from_str(
+        "[cache]\ninput_predictions = true\nlocal_max_size = \"50GiB\"\n\n\
+         [cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n",
+    )
+    .unwrap();
+    let project_path = std::path::Path::new("/work/.kache.toml");
+    let user_path = std::path::Path::new("/home/me/.config/kache/config.toml");
+    let mut keys = Vec::new();
+    collect_host_keys(
+        &host,
+        &[(Some(&project), project_path), (Some(&user), user_path)],
+        &mut Vec::new(),
+        false,
+        &mut keys,
+    );
+    let source = |key: &str| {
+        keys.iter()
+            .find(|entry| entry.key == key)
+            .unwrap_or_else(|| panic!("{key} missing from {keys:?}"))
+            .source
+            .clone()
+    };
+    assert_eq!(
+        source("cache.input_predictions"),
+        HostKeySource::ChosenFile(project_path.into())
+    );
+    assert_eq!(
+        source("cache.local_max_size"),
+        HostKeySource::ChosenFile(user_path.into())
+    );
+    assert_eq!(
+        source("cache.remote"),
+        HostKeySource::ChosenFile(user_path.into())
+    );
+    assert_eq!(source("cache.local_only"), HostKeySource::Host);
+    assert_eq!(keys.len(), 4);
 }
 
 /// Doctor names the variable config resolution reads, which for many keys

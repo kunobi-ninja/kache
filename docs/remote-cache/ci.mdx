@@ -91,7 +91,7 @@ github_writes = ["schedule", "merge_group"]
 - `schedule` allows scheduled runs on a protected branch.
 - `merge_group` allows merge queue jobs on their temporary branch. An ordinary push to a branch named `gh-readonly-queue/...` still follows the push rule.
 
-For a merge queue, Kache ignores `github_writes` in an automatically discovered project `.kache.toml` because the checkout contains the proposed changes. Use the job environment or the runner's host config. A user config also works when it is the selected file. To select a file explicitly, point `KACHE_CONFIG` at a file managed by the workflow outside the checkout.
+For a merge queue, Kache ignores `github_writes` in an automatically discovered project `.kache.toml` because the checkout contains the proposed changes. Use the job environment, the runner's host config or its user config. To select a file explicitly, point `KACHE_CONFIG` at a file managed by the workflow outside the checkout.
 
 The job environment replaces the TOML list. An empty list disables both exceptions. An unknown event disables both exceptions and `kache doctor` reports the invalid name on a schedule or merge group job. Existing workflows can keep `KACHE_GITHUB_SCHEDULE_WRITES=1` until they switch to the list. An explicit read-only mode still suppresses uploads, and the job needs credentials that can write to the remote.
 
@@ -192,7 +192,7 @@ cargo build --locked
 kache daemon stop
 ```
 
-Kache reads one config file: `KACHE_CONFIG` if set, else the nearest `.kache.toml` in or above the working directory, else `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`. If the repository has a `.kache.toml`, the file written above is ignored. Point `KACHE_CONFIG` at the file you write instead (it then replaces the repository's file for this job), or put the remote in the runner's `/etc/kache/config.toml`, which applies when the `.kache.toml` declares no `[cache.remote]`. See [Config file](/docs/getting-started/configuration#config-file).
+Kache reads `KACHE_CONFIG` if set. Otherwise it reads the nearest `.kache.toml` in or above the working directory laid over `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`, so the remote written above applies unless the repository's `.kache.toml` declares its own `[cache.remote]`. To make the file you write win over the repository's, point `KACHE_CONFIG` at it (it then replaces the repository's file for this job). The runner's `/etc/kache/config.toml` also works; it applies when neither file declares a `[cache.remote]`. See [Config file](/docs/getting-started/configuration#config-file).
 
 `--no-service` keeps the daemon out of a login service. Without it, `init` installs one on macOS, on Windows and on Linux hosts with a systemd user session, and that daemon runs with the service's environment instead of the job's credentials.
 

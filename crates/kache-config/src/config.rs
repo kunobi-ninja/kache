@@ -3015,6 +3015,7 @@ impl Config {
     ) -> (Result<FileConfig>, ConfigFileProvenance) {
         let host = read_host_config_snapshot_for(invocation);
         let host_layer = host_config_layer(host.as_ref());
+        let user = read_user_layer_snapshot_for(invocation, &config_path);
         match std::fs::read(&config_path) {
             Ok(bytes) => {
                 let provenance = ConfigFileProvenance::from_snapshot(
@@ -3022,6 +3023,7 @@ impl Config {
                     ConfigFileState::Present,
                     &bytes,
                     host.as_ref(),
+                    user.as_ref(),
                 );
                 let parsed = std::str::from_utf8(&bytes)
                     .context("reading kache config file as UTF-8")
@@ -3031,6 +3033,7 @@ impl Config {
                             &provenance.path,
                             content,
                             host_layer,
+                            user_config_layer(user.as_ref()),
                         )
                     });
                 (parsed, provenance)
@@ -3041,6 +3044,7 @@ impl Config {
                     ConfigFileState::Absent,
                     &[],
                     host.as_ref(),
+                    user.as_ref(),
                 );
                 // With no chosen file, the host layer is the whole file config.
                 // It already passed the schema check in `parse_host_config`.
@@ -3058,6 +3062,7 @@ impl Config {
                     ConfigFileState::Unreadable,
                     &[],
                     host.as_ref(),
+                    user.as_ref(),
                 );
                 (Err(error).context("reading kache config file"), provenance)
             }
@@ -4690,6 +4695,11 @@ fn resolve_invocation_path(invocation: &InvocationEnv, path: &Path) -> Result<Pa
 
 const PROJECT_CONFIG_NAME: &str = ".kache.toml";
 
+/// Keys a project's `.kache.toml` never takes from the user config laid
+/// under it, and why.
+const USER_LAYER_EXCLUDED_KEYS: &[(&[&str], &str)] =
+    &[(&["workspace"], "only a project's .kache.toml may set it")];
+
 /// Machine-wide config, read underneath whichever single file
 /// [`resolve_config_path`] picks. It lets a host owner set a key for every
 /// build on the machine, including CI jobs whose `KACHE_CONFIG` points at a
@@ -4773,8 +4783,9 @@ pub fn set_host_config_for_test(path: &std::path::Path) -> HostConfigForTest {
     HostConfigForTest(HOST_CONFIG_FOR_TEST.with(|current| current.replace(Some(path.into()))))
 }
 
-/// The host file as read at one moment, shared by the merge and the
-/// provenance fingerprint so both see the same bytes.
+/// A file laid under the chosen one (the host file, or the user config under
+/// a project's `.kache.toml`) as read at one moment, shared by the merge and
+/// the provenance fingerprint so both see the same bytes.
 #[derive(Debug, Clone)]
 struct HostConfigSnapshot {
     path: PathBuf,
@@ -4790,7 +4801,10 @@ fn read_host_config_snapshot() -> Option<HostConfigSnapshot> {
 }
 
 fn read_host_config_snapshot_for(invocation: &InvocationEnv) -> Option<HostConfigSnapshot> {
-    let path = invocation.resolve(&host_config_path_for(invocation)?)?;
+    read_host_config_snapshot_at(invocation.resolve(&host_config_path_for(invocation)?)?)
+}
+
+fn read_host_config_snapshot_at(path: PathBuf) -> Option<HostConfigSnapshot> {
     match std::fs::read(&path) {
         Ok(bytes) => Some(HostConfigSnapshot {
             path,
@@ -4806,27 +4820,62 @@ fn read_host_config_snapshot_for(invocation: &InvocationEnv) -> Option<HostConfi
     }
 }
 
-/// Parse the host file into a table ready to merge. It is checked against
-/// the config schema on its own, so a typo is reported against the host file
-/// instead of surfacing later as an error in the chosen one.
-fn parse_host_config(host: &HostConfigSnapshot) -> Result<toml::Table> {
-    if matches!(host.state, ConfigFileState::Unreadable) {
-        anyhow::bail!("cannot read {}", host.path.display());
+/// The user config to lay a discovered project `.kache.toml` over, or
+/// `None` for any other chosen file or when the user config does not exist.
+/// A file `KACHE_CONFIG` names is read on its own over the host layer, as
+/// every chosen file was before the user layer existed.
+fn read_user_layer_snapshot_for(
+    invocation: &InvocationEnv,
+    chosen: &Path,
+) -> Option<HostConfigSnapshot> {
+    if !is_discovered_project_config(invocation, chosen) {
+        return None;
     }
-    let content = std::str::from_utf8(&host.bytes).context("reading host config as UTF-8")?;
-    let mut table: toml::Table = toml::from_str(content).context("parsing host config")?;
-    for (key, reason) in HOST_EXCLUDED_KEYS {
+    read_host_config_snapshot_at(invocation.resolve(&config_file_path_for(invocation))?)
+}
+
+/// Whether `path` is a `.kache.toml` found by walking up from the working
+/// directory, as opposed to a file `KACHE_CONFIG` names.
+fn is_discovered_project_config(invocation: &InvocationEnv, path: &Path) -> bool {
+    invocation.var("KACHE_CONFIG").is_err()
+        && path
+            .file_name()
+            .is_some_and(|name| name == PROJECT_CONFIG_NAME)
+}
+
+/// Parse the host file into a table ready to merge.
+fn parse_host_config(host: &HostConfigSnapshot) -> Result<toml::Table> {
+    parse_config_layer(host, "host config", HOST_EXCLUDED_KEYS)
+}
+
+/// Parse a layer file into a table ready to merge, without the `excluded`
+/// keys. It is checked against the config schema on its own, so a typo is
+/// reported against the layer's file instead of surfacing later as an error
+/// in the chosen one.
+fn parse_config_layer(
+    layer: &HostConfigSnapshot,
+    kind: &str,
+    excluded: &[(&[&str], &str)],
+) -> Result<toml::Table> {
+    if matches!(layer.state, ConfigFileState::Unreadable) {
+        anyhow::bail!("cannot read {}", layer.path.display());
+    }
+    let content =
+        std::str::from_utf8(&layer.bytes).with_context(|| format!("reading {kind} as UTF-8"))?;
+    let mut table: toml::Table =
+        toml::from_str(content).with_context(|| format!("parsing {kind}"))?;
+    for (key, reason) in excluded {
         if remove_config_key(&mut table, key) {
             tracing::warn!(
-                "host config {}: ignoring {}: {reason}",
-                host.path.display(),
+                "{kind} {}: ignoring {}: {reason}",
+                layer.path.display(),
                 key.join(".")
             );
         }
     }
     toml::Value::Table(table.clone())
         .try_into::<FileConfig>()
-        .context("host config does not match the kache config schema")?;
+        .with_context(|| format!("{kind} does not match the kache config schema"))?;
     Ok(table)
 }
 
@@ -4909,6 +4958,23 @@ fn host_config_layer(host: Option<&HostConfigSnapshot>) -> Option<toml::Table> {
         Ok(table) => Some(table),
         Err(error) => {
             tracing::warn!("ignoring host config {}: {error:#}", host.path.display());
+            None
+        }
+    }
+}
+
+/// The user config to merge under a project's `.kache.toml`, or `None`.
+/// Like the host file, one that cannot be read or parsed is warned about and
+/// skipped, so it cannot change how the project resolves the keys it sets.
+fn user_config_layer(user: Option<&HostConfigSnapshot>) -> Option<toml::Table> {
+    let user = user?;
+    match parse_config_layer(user, "user config", USER_LAYER_EXCLUDED_KEYS) {
+        Ok(table) => Some(table),
+        Err(error) => {
+            tracing::warn!(
+                "ignoring user config {} under the project config: {error:#}",
+                user.path.display()
+            );
             None
         }
     }
@@ -5054,28 +5120,34 @@ fn queue_checkout_config(invocation: &InvocationEnv, path: &Path) -> bool {
     // project file cannot grant that candidate permission to upload.
     invocation.var("GITHUB_EVENT_NAME").as_deref() == Ok("merge_group")
         && crate::policy::env_truthy(invocation.var("GITHUB_ACTIONS").ok())
-        && invocation.var("KACHE_CONFIG").is_err()
-        && path
-            .file_name()
-            .is_some_and(|name| name == PROJECT_CONFIG_NAME)
+        && is_discovered_project_config(invocation, path)
 }
 
-/// Parse the chosen file's content, laid over the host layer when there is
-/// one. With no host layer this is exactly the single-file parse.
+/// Parse the chosen file's content, laid over the user layer and the host
+/// layer when there are any. With neither this is exactly the single-file
+/// parse.
 fn parse_layered_file_config_for(
     invocation: &InvocationEnv,
     path: &Path,
     content: &str,
     host: Option<toml::Table>,
+    user: Option<toml::Table>,
 ) -> Result<FileConfig> {
     let queue_project = queue_checkout_config(invocation, path);
-    if host.is_none() && !queue_project {
+    if host.is_none() && user.is_none() && !queue_project {
         return toml::from_str(content).context("parsing kache config file");
     }
     let mut merged = host.unwrap_or_default();
     let mut chosen: toml::Table = toml::from_str(content).context("parsing kache config file")?;
     if queue_project {
         remove_config_key(&mut chosen, &["cache", "github_writes"]);
+    }
+    // A project file laid over the user config stands where one chosen file
+    // does: together they win over the host file and the environment wins
+    // over both.
+    if let Some(mut user) = user {
+        merge_config_tables(&mut user, chosen);
+        chosen = user;
     }
     yield_host_tables_to_env_for(invocation, &mut merged, Some(&chosen));
     merge_config_tables(&mut merged, chosen);
@@ -5113,14 +5185,16 @@ pub struct HostConfigKey {
 pub enum HostKeySource {
     /// The host value is in effect.
     Host,
-    /// The chosen config file sets the same key.
+    /// A config file above the host layer sets the same key: the chosen
+    /// file, or the user config under a project's `.kache.toml`.
     ChosenFile(PathBuf),
     /// A `KACHE_*` variable overrides it.
     Env(&'static str),
 }
 
 /// Resolve what the host layer contributes and what overrides each of its
-/// keys: the environment first, then the chosen file.
+/// keys: the environment first, then the chosen file, then the user config
+/// under a project file.
 pub fn host_config_status() -> HostConfigStatus {
     let Some(path) = host_config_path() else {
         return HostConfigStatus::Disabled;
@@ -5137,54 +5211,62 @@ pub fn host_config_status() -> HostConfigStatus {
             };
         }
     };
+    let invocation = InvocationEnv::capture();
     let chosen_path = normalize_config_path(resolve_config_path());
     let mut chosen: toml::Table = std::fs::read_to_string(&chosen_path)
         .ok()
         .and_then(|content| toml::from_str(&content).ok())
         .unwrap_or_default();
-    if queue_checkout_config(&InvocationEnv::capture(), &chosen_path) {
+    if queue_checkout_config(&invocation, &chosen_path) {
         remove_config_key(&mut chosen, &["cache", "github_writes"]);
+    }
+    let user = read_user_layer_snapshot_for(&invocation, &chosen_path);
+    let user_table = user_config_layer(user.as_ref());
+    let mut above = vec![(Some(&chosen), chosen_path.as_path())];
+    if let (Some(user), Some(table)) = (&user, &user_table) {
+        above.push((Some(table), user.path.as_path()));
     }
     let ignore_env = Config::ignore_env_enabled(&Config::load_file_config());
     let mut keys = Vec::new();
-    collect_host_keys(
-        &table,
-        Some(&chosen),
-        &mut Vec::new(),
-        &chosen_path,
-        ignore_env,
-        &mut keys,
-    );
+    collect_host_keys(&table, &above, &mut Vec::new(), ignore_env, &mut keys);
     HostConfigStatus::Present {
         path: host.path,
         keys,
     }
 }
 
+/// Record where each key of `host` resolves. `above` holds the tables of
+/// the files laid over the host layer at this depth, highest first, each
+/// with its file's path.
 fn collect_host_keys(
     host: &toml::Table,
-    chosen: Option<&toml::Table>,
+    above: &[(Option<&toml::Table>, &std::path::Path)],
     path: &mut Vec<String>,
-    chosen_path: &std::path::Path,
     ignore_env: bool,
     out: &mut Vec<HostConfigKey>,
 ) {
     for (key, value) in host {
         path.push(key.clone());
-        let chosen_value = chosen.and_then(|table| table.get(key));
+        let above_values: Vec<_> = above
+            .iter()
+            .map(|(table, file)| (table.and_then(|table| table.get(key)), *file))
+            .collect();
         match value {
             toml::Value::Table(inner) if !is_host_atomic_table(path) => {
-                let chosen_inner = match chosen_value {
-                    Some(toml::Value::Table(table)) => Some(table),
-                    _ => None,
-                };
-                collect_host_keys(inner, chosen_inner, path, chosen_path, ignore_env, out);
+                let above_inner: Vec<_> = above_values
+                    .iter()
+                    .map(|(value, file)| (value.and_then(toml::Value::as_table), *file))
+                    .collect();
+                collect_host_keys(inner, &above_inner, path, ignore_env, out);
             }
             _ => {
+                let overriding_file = above_values
+                    .iter()
+                    .find_map(|(value, file)| value.map(|_| *file));
                 let source = if let Some(var) = env_override_for(path, ignore_env) {
                     HostKeySource::Env(var)
-                } else if chosen_value.is_some() {
-                    HostKeySource::ChosenFile(chosen_path.to_path_buf())
+                } else if let Some(file) = overriding_file {
+                    HostKeySource::ChosenFile(file.to_path_buf())
                 } else {
                     HostKeySource::Host
                 };
@@ -5219,8 +5301,9 @@ fn env_override_for(path: &[String], ignore_env: bool) -> Option<&'static str> {
 
 /// Exact config-file snapshot used by one [`Config::load_with_provenance`].
 /// The fingerprint includes the normalized absolute path, presence state, and
-/// bytes, plus the host file's when one exists. It is stable across processes
-/// running the same kache build.
+/// bytes, plus the host file's when one exists and the user config's when it
+/// exists under a project file. It is stable across processes running the
+/// same kache build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigFileProvenance {
     pub path: PathBuf,
@@ -5240,6 +5323,7 @@ impl ConfigFileProvenance {
         state: ConfigFileState,
         bytes: &[u8],
         host: Option<&HostConfigSnapshot>,
+        user: Option<&HostConfigSnapshot>,
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"kache.config-file-provenance.v1\0");
@@ -5247,15 +5331,17 @@ impl ConfigFileProvenance {
         hasher.update(&[0, state as u8]);
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(bytes);
-        // Folded in only when a host file exists, so a machine without one
-        // fingerprints exactly as before, and editing the host file restarts
-        // a daemon the same way editing the chosen file does.
-        if let Some(host) = host {
-            hasher.update(b"\0host\0");
-            hasher.update(host.path.as_os_str().as_encoded_bytes());
-            hasher.update(&[0, host.state as u8]);
-            hasher.update(&(host.bytes.len() as u64).to_le_bytes());
-            hasher.update(&host.bytes);
+        // Each layer is folded in only when its file exists, so a machine
+        // without one fingerprints exactly as before, and editing a layer
+        // restarts a daemon the same way editing the chosen file does.
+        for (tag, layer) in [(&b"\0host\0"[..], host), (&b"\0user\0"[..], user)] {
+            if let Some(layer) = layer {
+                hasher.update(tag);
+                hasher.update(layer.path.as_os_str().as_encoded_bytes());
+                hasher.update(&[0, layer.state as u8]);
+                hasher.update(&(layer.bytes.len() as u64).to_le_bytes());
+                hasher.update(&layer.bytes);
+            }
         }
         Self {
             path,
@@ -5292,16 +5378,21 @@ fn normalize_config_path_from(path: PathBuf, current_dir: Option<&std::path::Pat
 }
 
 pub fn config_file_provenance_at(path: PathBuf) -> ConfigFileProvenance {
-    let host = read_host_config_snapshot();
+    let invocation = InvocationEnv::capture();
+    let host = read_host_config_snapshot_for(&invocation);
     let host = host.as_ref();
+    let user = read_user_layer_snapshot_for(&invocation, &path);
+    let user = user.as_ref();
     match std::fs::read(&path) {
         Ok(bytes) => {
-            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Present, &bytes, host)
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Present, &bytes, host, user)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host)
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host, user)
         }
-        Err(_) => ConfigFileProvenance::from_snapshot(path, ConfigFileState::Unreadable, &[], host),
+        Err(_) => {
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Unreadable, &[], host, user)
+        }
     }
 }
 

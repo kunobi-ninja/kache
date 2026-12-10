@@ -347,7 +347,8 @@ impl RustcCompiler {
             }
             Some(sink) => Some(compile::MetadataSink::immediate(sink)),
             None => None,
-        };
+        }
+        .map(|sink| sink.with_macro_proof(parsed));
         let host_neutral = crate::cache_key::take_execute_remaps(parsed, skip_remap);
         let result = compile::run_rustc(
             &self.invocation_env,
@@ -370,6 +371,9 @@ impl RustcCompiler {
             host_neutral.as_deref(),
         );
         let result = result.map(|mut result| {
+            if metadata_sink.is_some() && parsed.hermetic_macro_free && result.exit_code == 0 {
+                crate::build_script::macro_deps::record(parsed);
+            }
             if !skip_remap
                 && let Cow::Owned(stderr) = restore_diagnostic_paths(
                     result.pending_stderr(),

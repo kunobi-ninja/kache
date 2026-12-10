@@ -23,6 +23,24 @@ pub(crate) fn run_for(
     args: &[String],
     env: &crate::invocation::InvocationEnv,
 ) -> Attempt {
+    run_with_status(
+        command,
+        name,
+        outputs,
+        args,
+        env,
+        crate::invocation::io::status,
+    )
+}
+
+pub(crate) fn run_with_status(
+    command: std::io::Result<Command>,
+    name: &str,
+    outputs: &[&Path],
+    args: &[String],
+    env: &crate::invocation::InvocationEnv,
+    status: impl FnOnce(&mut Command) -> std::io::Result<ExitStatus>,
+) -> Attempt {
     let denied = if requires_direct(args) {
         Some((
             Outcome::DirectRequired,
@@ -46,7 +64,7 @@ pub(crate) fn run_for(
             exit_code: None,
             detail,
         },
-        None => match command.and_then(|mut command| crate::invocation::io::status(&mut command)) {
+        None => match command.and_then(|mut command| status(&mut command)) {
             Ok(status) => status_attempt(name, status),
             Err(error) => Attempt {
                 wrapper: name.to_owned(),
@@ -57,8 +75,7 @@ pub(crate) fn run_for(
         },
     };
     if attempt.terminal_code().is_none() {
-        // stderr remains inherited for streaming compiler diagnostics (including JSON).
-        // Name the failed attempt after its output and before the direct compiler runs.
+        // Name the failed attempt after its diagnostics and before the direct compiler runs.
         let _ = writeln!(
             crate::invocation::io::stderr(),
             "kache: warning: fallback `{}`: {}; compiling directly without fallback",

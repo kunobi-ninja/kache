@@ -25,6 +25,7 @@ pub(crate) struct MetadataSink<'a> {
     ready: bool,
     on_dep_info: Option<&'a mut dyn FnMut() -> bool>,
     attempted: bool,
+    macro_proof: Option<&'a crate::args::RustcArgs>,
 }
 
 impl<'a> MetadataSink<'a> {
@@ -34,6 +35,7 @@ impl<'a> MetadataSink<'a> {
             ready: true,
             on_dep_info: None,
             attempted: false,
+            macro_proof: None,
         }
     }
 
@@ -46,7 +48,13 @@ impl<'a> MetadataSink<'a> {
             ready: false,
             on_dep_info: Some(decide),
             attempted: false,
+            macro_proof: None,
         }
+    }
+
+    pub(crate) fn with_macro_proof(mut self, args: &'a crate::args::RustcArgs) -> Self {
+        self.macro_proof = args.hermetic_macro_free.then_some(args);
+        self
     }
 
     fn dep_info_reported(&mut self) -> io::Result<()> {
@@ -572,11 +580,11 @@ fn capture_rustc_stderr_with(
     while reader.read_until(b'\n', &mut line)? != 0 {
         captured.verbatim.extend_from_slice(&line);
         let artifact = parse_rustc_artifact(&line);
-        if let Some(path) = artifact
+        let artifact_path = artifact
             .as_ref()
             .and_then(|message| message.get("artifact"))
-            .and_then(|path| path.as_str())
-        {
+            .and_then(|path| path.as_str());
+        if let Some(path) = artifact_path {
             captured.artifacts.push(PathBuf::from(path));
         }
         let emit = artifact
@@ -612,6 +620,9 @@ fn capture_rustc_stderr_with(
             && let Some(sink) = metadata_sink.as_deref_mut()
             && sink.ready
         {
+            if let (Some(args), Some(path)) = (sink.macro_proof, artifact_path) {
+                crate::build_script::macro_deps::before_metadata(args, path);
+            }
             // A write/flush error may follow partial or complete delivery.
             // Replaying the line could corrupt JSON or duplicate notification;
             // treat sink errors as best-effort, like ordinary diagnostic replay.
@@ -719,6 +730,48 @@ fn parse_rustc_artifact(line: &[u8]) -> Option<serde_json::Value> {
         .and_then(|value| value.as_str())
         == Some("artifact"))
     .then_some(message)
+}
+
+/// Preserve passthrough stdio and arguments while proving metadata before
+/// forwarding Cargo's artifact notification.
+pub(crate) fn passthrough_rustc_status(
+    command: &mut std::process::Command,
+    args: &crate::args::RustcArgs,
+) -> io::Result<ExitStatus> {
+    if crate::build_script::macro_deps::metadata_path(args).is_none() {
+        return crate::invocation::io::status(command);
+    }
+    use kache_protocol::execution::process::{Stdio, Stream};
+    let mut child = command.invocation_spawn_with_io(Stdio {
+        stderr: Stream::Pipe,
+        ..Stdio::INHERIT
+    })?;
+    let mut input = BufReader::new(
+        child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("missing rustc stderr pipe"))?,
+    );
+    let mut output = crate::invocation::io::stderr();
+    let mut line = Vec::new();
+    let copy = (|| -> io::Result<()> {
+        while input.read_until(b'\n', &mut line)? != 0 {
+            if let Some(message) = parse_rustc_artifact(&line)
+                && message.get("emit").and_then(|value| value.as_str()) == Some("metadata")
+                && let Some(path) = message.get("artifact").and_then(|value| value.as_str())
+            {
+                crate::build_script::macro_deps::before_metadata(args, path);
+            }
+            let _ = output.write_all(&line).and_then(|()| output.flush());
+            line.clear();
+        }
+        Ok(())
+    })();
+    if copy.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait();
+    copy.and(status)
 }
 
 /// Resolve rustc-reported artifact paths into the `(absolute_path,
@@ -1290,6 +1343,73 @@ fi
                 assert!(child.try_wait().unwrap().is_some(), "compiler was reaped");
             }
         }
+    }
+
+    #[test]
+    fn metadata_is_proven_before_cargo_receives_the_notification() {
+        struct CargoReader<'a> {
+            consumer: &'a crate::args::RustcArgs,
+            received: usize,
+        }
+
+        impl Write for CargoReader<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                assert_eq!(
+                    crate::build_script::macro_deps::proven(self.consumer),
+                    self.received == 1,
+                    "only the announced output of the producer is certified",
+                );
+                self.received += 1;
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("libproducer.rmeta");
+        let other = dir.path().join("libother.rmeta");
+        for path in [&artifact, &other] {
+            std::fs::write(path, "metadata").unwrap();
+        }
+        let mut producer = crate::args::RustcArgs::default();
+        producer.crate_name = Some("producer".into());
+        producer.crate_types = vec!["rlib".into()];
+        producer.out_dir = Some(dir.path().to_owned());
+        producer.emit = vec!["metadata".into()];
+        producer.hermetic_macro_free = true;
+        let mut consumer = crate::args::RustcArgs::default();
+        consumer.externs.push(crate::args::ExternDep {
+            name: "producer".into(),
+            path: Some(artifact.clone()),
+        });
+        let mut reader = CargoReader {
+            consumer: &consumer,
+            received: 0,
+        };
+        let notifications = [&other, &artifact]
+            .into_iter()
+            .map(|path| {
+                serde_json::json!({
+                    "$message_type": "artifact",
+                    "artifact": path,
+                    "emit": "metadata",
+                })
+                .to_string()
+                    + "\n"
+            })
+            .collect::<String>();
+        let mut sink = MetadataSink::immediate(&mut reader).with_macro_proof(&producer);
+        capture_rustc_stderr_with(notifications.as_bytes(), Some(&mut sink), None, None).unwrap();
+        assert_eq!(reader.received, 2);
+        let mut unrelated = crate::args::RustcArgs::default();
+        unrelated.externs.push(crate::args::ExternDep {
+            name: "other".into(),
+            path: Some(other),
+        });
+        assert!(!crate::build_script::macro_deps::proven(&unrelated));
     }
 
     #[test]

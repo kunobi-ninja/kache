@@ -58,30 +58,53 @@ pub(crate) fn proven(args: &RustcArgs) -> bool {
     })
 }
 
-pub(crate) fn record(args: &RustcArgs) {
+fn output_base(args: &RustcArgs) -> Option<PathBuf> {
     if args.output.is_some()
+        || args.explicit_emit_output
         || args.crate_types.is_empty()
         || !args
             .crate_types
             .iter()
             .all(|ty| matches!(ty.as_str(), "rlib" | "lib"))
     {
-        return;
+        return None;
     }
-    let (Some(stem), Some(dir)) = (
-        args.output_stem(),
-        args.out_dir
-            .as_ref()
-            .and_then(|d| args.resolve_invocation_path(d)),
-    ) else {
+    let stem = args.output_stem()?;
+    let dir = args.resolve_invocation_path(args.out_dir.as_deref()?)?;
+    Some(dir.join(format!("lib{stem}")))
+}
+
+fn record_artifact(path: &Path) {
+    if let (Some(stamp), Some(dest)) = (fingerprint(path), marker(path)) {
+        let _ = kache_store::atomic::atomic_replace_deferrable(&dest, &stamp, false);
+    }
+}
+
+/// Cargo can start downstream rustc as soon as it receives this notification.
+/// Certify only this invocation's output, once rustc has finished writing it.
+pub(crate) fn before_metadata(args: &RustcArgs, artifact: &str) {
+    let Some(expected) = metadata_path(args) else {
+        return;
+    };
+    if args.resolve_invocation_path(Path::new(artifact)).as_ref() == Some(&expected) {
+        record_artifact(&expected);
+    }
+}
+
+pub(crate) fn metadata_path(args: &RustcArgs) -> Option<PathBuf> {
+    if args.hermetic_macro_free && args.emit.iter().any(|kind| kind == "metadata") {
+        return Some(output_base(args)?.with_added_extension("rmeta"));
+    }
+    None
+}
+
+pub(crate) fn record(args: &RustcArgs) {
+    let Some(base) = output_base(args) else {
         return;
     };
     for (kind, ext) in [("metadata", "rmeta"), ("link", "rlib")] {
         if args.emit.iter().any(|e| e == kind) {
-            let path = dir.join(format!("lib{stem}.{ext}"));
-            if let (Some(stamp), Some(dest)) = (fingerprint(&path), marker(&path)) {
-                let _ = kache_store::atomic::atomic_replace_deferrable(&dest, &stamp, false);
-            }
+            record_artifact(&base.with_added_extension(ext));
         }
     }
 }

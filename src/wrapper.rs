@@ -3693,7 +3693,7 @@ pub(crate) fn run_for(
     // remains the canonical parsed shape; the trait gives us a stable contract
     // when adding gcc/clang.
     let compiler = RustcCompiler::new_for(env).with_base_dirs(config.base_dirs.clone());
-    let args = compiler
+    let mut args = compiler
         .parse(wrapper_args)
         .context("parsing rustc arguments")?;
     let consumer = if cfg!(unix) && config.build_script_hermetic {
@@ -3751,7 +3751,8 @@ pub(crate) fn run_for(
     }
     let effective_config = safe_extra_inputs_config.as_ref().unwrap_or(config);
     let hermetic = cfg!(unix) && config.build_script_hermetic;
-    let macro_free = hermetic && crate::build_script::macro_deps::proven(&args);
+    args.hermetic_macro_free = hermetic && crate::build_script::macro_deps::proven(&args);
+    let macro_free = args.hermetic_macro_free;
     let private_compile = consumer.is_some() && !macro_free;
     if let Some(consumer) = &consumer {
         if private_compile {
@@ -8784,7 +8785,10 @@ fn passthrough_args(
             .into_iter()
             .chain(out_dir.as_deref())
             .collect();
-        let attempt = crate::fallback::run_for(cmd, fb, &outputs, compiler_args, env);
+        let attempt =
+            crate::fallback::run_with_status(cmd, fb, &outputs, compiler_args, env, |cmd| {
+                compile::passthrough_rustc_status(cmd, args)
+            });
         if let Some(exit_code) = attempt.terminal_code() {
             return Ok(PassthroughOutput {
                 exit_code,
@@ -8809,7 +8813,7 @@ fn passthrough_args(
     } else if let Some(direct) = &direct_args {
         cmd.args(direct);
     }
-    let status = crate::invocation::io::status(&mut cmd)
+    let status = compile::passthrough_rustc_status(&mut cmd, args)
         .with_context(|| format!("executing {}", args.rustc.display()))?;
     Ok(PassthroughOutput {
         exit_code: status.code().unwrap_or(1),

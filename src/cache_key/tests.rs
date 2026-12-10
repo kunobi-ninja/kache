@@ -7910,7 +7910,10 @@ fn guard_exclude_leaves_named_directories_out_of_the_workspace_guard() {
     assert_eq!(digest(&b), shared, "another install");
     assert_eq!(digest(&c), shared, "no install");
     let mut plain = roots_of(&c);
-    assert_eq!(plain.guard_excluded, ["node_modules"]);
+    assert_eq!(
+        plain.guard_excluded,
+        [GuardExclude::AnyDepth("node_modules".into())]
+    );
     plain.guard_excluded.clear();
     assert_ne!(
         workspace_tree_digest(&plain, &hasher).unwrap(),
@@ -8011,7 +8014,7 @@ fn a_closure_reading_a_guard_excluded_directory_keeps_no_guard() {
     let other_case = sources(&["kt/src/lib.rs", "web/Node_Modules/y.js"]);
     assert!(guard_covers(&bundled, &roots));
     assert!(guard_covers(&other_case, &roots));
-    roots.guard_excluded = vec!["node_modules".into()];
+    roots.guard_excluded = vec![GuardExclude::AnyDepth("node_modules".into())];
     assert!(guard_covers(&lib, &roots));
     assert!(!guard_covers(&bundled, &roots));
     assert!(
@@ -8020,8 +8023,197 @@ fn a_closure_reading_a_guard_excluded_directory_keeps_no_guard() {
     );
 }
 
-/// The setting is used only when every entry is one directory name; anything
-/// else leaves the whole tree under the guard.
+/// Root-relative entries in `[workspace] guard_exclude` leave out only the
+/// directory at that path below the workspace root: a leading `/` anchors a
+/// single segment (`"/docs"`), and a multi-segment path (`"web/dist"` or
+/// `"/web/dist"`) matches only at that exact path, while identically named
+/// directories elsewhere (such as `projects/a/docs/openapi.yaml`) stay in the
+/// digest and remain covered by `guard_covers`.
+#[test]
+fn guard_exclude_supports_root_relative_directory_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = |name: &str, docs_body: &str, dist_body: &str| {
+        let (root, _) = workspace_invocation(dir.path(), name, "kt");
+        write_file(&root.join("kt/src/lib.rs"), "pub fn a() {}\n");
+        write_file(&root.join("projects/a/docs/openapi.yaml"), "openapi: 3.1\n");
+        write_file(&root.join("web/src/app.js"), "console.log(1);\n");
+        write_file(&root.join("packages/web/dist/bundle.js"), "stable\n");
+        write_file(&root.join("docs/guide.md"), docs_body);
+        write_file(&root.join("web/dist/bundle.js"), dist_body);
+        write_file(
+            &root.join("packages/ui/node_modules/pkg/index.js"),
+            docs_body,
+        );
+        root
+    };
+    let roots_of = |root: &Path| {
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let (_, args) = workspace_invocation(dir.path(), name, "kt");
+        workspace_roots_in(&args, &manifest_vars(&root.join("kt")), root).unwrap()
+    };
+    let hasher = FileHasher::new();
+    let digest = |root: &Path| workspace_tree_digest(&roots_of(root), &hasher).unwrap();
+
+    let a = checkout("a", "v1", "d1");
+    let b = checkout("b", "v2", "d2");
+    assert_ne!(digest(&a), digest(&b), "without exclusions");
+
+    let config = "[workspace]\nguard_exclude = [\"node_modules\", \"/docs\", \"web/dist\"]\n";
+    write_file(&a.join(".kache.toml"), config);
+    write_file(&b.join(".kache.toml"), config);
+
+    let shared = digest(&a);
+    assert_eq!(
+        digest(&b),
+        shared,
+        "excluded root-relative dirs and any-depth dir ignored"
+    );
+
+    // "/web/dist" and "web/dist" normalize to the same rule and produce the
+    // same digest.
+    write_file(
+        &b.join(".kache.toml"),
+        "[workspace]\nguard_exclude = [\"node_modules\", \"/docs\", \"/web/dist\"]\n",
+    );
+    assert_eq!(roots_of(&a).guard_excluded, roots_of(&b).guard_excluded);
+
+    // Changing policy between empty, root-relative "/docs", and any-depth "docs"
+    // changes the digest even when the on-disk tree is identical.
+    let mut empty_policy = roots_of(&a);
+    empty_policy.guard_excluded.clear();
+    let mut any_depth_docs = roots_of(&a);
+    any_depth_docs.guard_excluded = vec![GuardExclude::AnyDepth("docs".into())];
+    let mut root_rel_docs = roots_of(&a);
+    root_rel_docs.guard_excluded = vec![GuardExclude::RootRelative(vec!["docs".into()])];
+    let d_empty = workspace_tree_digest(&empty_policy, &hasher).unwrap();
+    let d_any = workspace_tree_digest(&any_depth_docs, &hasher).unwrap();
+    let d_root = workspace_tree_digest(&root_rel_docs, &hasher).unwrap();
+    assert_ne!(d_empty, d_root, "root-relative rule is hashed into digest");
+    assert_ne!(
+        d_any, d_root,
+        "root-relative vs any-depth rules produce distinct digests"
+    );
+
+    // Writing inside excluded root-relative dirs keeps the guard; writing
+    // inside nested non-matching dirs breaks it.
+    let taken = tree_guard_of(&hasher, || workspace_tree_digest(&roots_of(&a), &hasher)).unwrap();
+    write_file(&a.join("docs/guide.md"), "updated docs");
+    write_file(&a.join("web/dist/bundle.js"), "updated dist");
+    write_file(
+        &a.join("packages/ui/node_modules/pkg/index.js"),
+        "updated nm",
+    );
+    assert!(taken.held(), "writes in excluded dirs keep the guard");
+    assert_eq!(digest(&a), shared);
+
+    for watched in [
+        "projects/a/docs/openapi.yaml",
+        "web/src/app.js",
+        "packages/web/dist/bundle.js",
+    ] {
+        let guard =
+            tree_guard_of(&hasher, || workspace_tree_digest(&roots_of(&a), &hasher)).unwrap();
+        write_file(&a.join(watched), "changed");
+        assert!(!guard.held(), "{watched} must break the guard");
+        assert_ne!(digest(&a), guard.digest, "{watched} must change the digest");
+    }
+
+    // Case-insensitive matching on a case-sensitive filesystem.
+    write_file(&a.join("Docs/extra.md"), "1");
+    write_file(&a.join("Web/Dist/extra.js"), "1");
+    let roots_a = roots_of(&a);
+    let cased = tree_guard_of(&hasher, || workspace_tree_digest(&roots_a, &hasher)).unwrap();
+    write_file(&a.join("Docs/extra.md"), "2");
+    write_file(&a.join("Web/Dist/extra.js"), "2");
+    assert!(cased.held(), "case-insensitive root-relative exclusion");
+    assert_eq!(
+        workspace_tree_digest(&roots_a, &hasher).unwrap(),
+        cased.digest
+    );
+
+    // Only directories are excluded, not regular files at the same path.
+    let c = checkout("c", "v1", "d1");
+    std::fs::remove_dir_all(c.join("docs")).unwrap();
+    write_file(
+        &c.join(".kache.toml"),
+        "[workspace]\nguard_exclude = [\"/docs\"]\n",
+    );
+    let before_file = digest(&c);
+    write_file(&c.join("docs"), "a regular file");
+    assert_ne!(digest(&c), before_file, "a file at /docs is not excluded");
+}
+
+#[test]
+fn guard_covers_respects_root_relative_exclusions_and_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("w");
+    for file in [
+        "kt/src/lib.rs",
+        "docs/openapi.yaml",
+        "Docs/openapi.yaml",
+        "projects/a/docs/openapi.yaml",
+        "web/dist/bundle.js",
+        "Web/Dist/bundle.js",
+        "web/src/app.js",
+        "packages/web/dist/bundle.js",
+        "packages/ui/node_modules/pkg/index.js",
+    ] {
+        write_file(&root.join(file), "");
+    }
+    let canonical_root = root.canonicalize().unwrap();
+    let roots = WorkspaceRoots {
+        root: root.clone(),
+        cwd: String::new(),
+        canonical_target: canonical_root.join("target"),
+        canonical_root,
+        target: root.join("target"),
+        out_dir: None,
+        vendored_package: None,
+        guard_excluded: vec![
+            GuardExclude::AnyDepth("node_modules".into()),
+            GuardExclude::RootRelative(vec!["docs".into()]),
+            GuardExclude::RootRelative(vec!["web".into(), "dist".into()]),
+        ],
+    };
+    let sources = |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
+
+    assert!(guard_covers(&sources(&["kt/src/lib.rs"]), &roots));
+    assert!(
+        guard_covers(
+            &sources(&["kt/src/lib.rs", "projects/a/docs/openapi.yaml"]),
+            &roots
+        ),
+        "nested docs/ is not excluded by /docs"
+    );
+    assert!(
+        guard_covers(&sources(&["kt/src/lib.rs", "web/src/app.js"]), &roots),
+        "sibling under web/ is not excluded by web/dist"
+    );
+    assert!(
+        guard_covers(
+            &sources(&["kt/src/lib.rs", "packages/web/dist/bundle.js"]),
+            &roots
+        ),
+        "nested web/dist is not excluded by root-relative web/dist"
+    );
+
+    for excluded in [
+        "docs/openapi.yaml",
+        "Docs/openapi.yaml",
+        "web/dist/bundle.js",
+        "Web/Dist/bundle.js",
+        "packages/ui/node_modules/pkg/index.js",
+    ] {
+        assert!(
+            !guard_covers(&sources(&["kt/src/lib.rs", excluded]), &roots),
+            "{excluded} must not be covered"
+        );
+    }
+}
+
+/// The setting is used only when every entry is a plain directory name or a
+/// safe workspace-root-relative path; anything else leaves the whole tree
+/// under the guard.
 #[test]
 fn guard_exclude_accepts_only_plain_directory_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -8031,19 +8223,36 @@ fn guard_exclude_accepts_only_plain_directory_names() {
     };
     assert_eq!(
         excluded(
-            "[cache]\nlocal_max_size = \"1GiB\"\n[workspace]\nguard_exclude = [\"node_modules\", \".vite-hooks\"]\n"
+            "[cache]\nlocal_max_size = \"1GiB\"\n[workspace]\nguard_exclude = [\"node_modules\", \".vite-hooks\", \"/docs\", \"web/generated\", \"/web/dist\"]\n"
         ),
         vec![
-            std::ffi::OsString::from("node_modules"),
-            ".vite-hooks".into()
+            GuardExclude::AnyDepth("node_modules".into()),
+            GuardExclude::AnyDepth(".vite-hooks".into()),
+            GuardExclude::RootRelative(vec!["docs".into()]),
+            GuardExclude::RootRelative(vec!["web".into(), "generated".into()]),
+            GuardExclude::RootRelative(vec!["web".into(), "dist".into()]),
         ]
     );
     for config in [
-        "[workspace]\nguard_exclude = [\"node_modules\", \"web/node_modules\"]\n",
         "[workspace]\nguard_exclude = [\"..\"]\n",
         "[workspace]\nguard_exclude = [\".\"]\n",
         "[workspace]\nguard_exclude = [\"\"]\n",
+        "[workspace]\nguard_exclude = [\"/\"]\n",
+        "[workspace]\nguard_exclude = [\"//docs\"]\n",
+        "[workspace]\nguard_exclude = [\"/docs/\"]\n",
+        "[workspace]\nguard_exclude = [\"docs/\"]\n",
+        "[workspace]\nguard_exclude = [\"web/dist/\"]\n",
+        "[workspace]\nguard_exclude = [\"web//dist\"]\n",
+        "[workspace]\nguard_exclude = [\"/.\"]\n",
+        "[workspace]\nguard_exclude = [\"/..\"]\n",
+        "[workspace]\nguard_exclude = [\"./docs\"]\n",
+        "[workspace]\nguard_exclude = [\"../docs\"]\n",
+        "[workspace]\nguard_exclude = [\"web/./dist\"]\n",
+        "[workspace]\nguard_exclude = [\"web/../dist\"]\n",
+        "[workspace]\nguard_exclude = [\"node_modules\", \"web/../dist\"]\n",
         "[workspace]\nguard_exclude = [\"a\\\\b\"]\n",
+        "[workspace]\nguard_exclude = [\"/a\\\\b\"]\n",
+        "[workspace]\nguard_exclude = [\"a/b\\\\c\"]\n",
         "[workspace]\nguard_exclude = \"node_modules\"\n",
         "[workspace\n",
         "",
@@ -18503,8 +18712,9 @@ fn a_root_the_tree_fold_cannot_list_gives_no_digest() {
             root,
             &gone,
             GuardSkips {
+                root,
                 paths: &[],
-                dir_names: &[],
+                excluded_dirs: &[],
             },
             false,
             &GuardFileHashes {
@@ -18556,8 +18766,9 @@ fn the_tree_fold_counts_what_it_cannot_read_as_the_stamp_walk_does() {
         &tree,
         &tree,
         GuardSkips {
+            root: &tree,
             paths: &[],
-            dir_names: &[],
+            excluded_dirs: &[],
         },
         false,
         &GuardFileHashes {

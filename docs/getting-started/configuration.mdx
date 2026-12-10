@@ -722,10 +722,10 @@ Use it only for directories that nothing reads while Rust compiles: no proc macr
 
 ```toml title=".kache.toml"
 [workspace]
-guard_exclude = ["node_modules"]
+guard_exclude = ["node_modules", "/docs", "web/generated"]
 ```
 
-Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
+Each entry is either a plain directory name (left out at any depth below the workspace root, such as `node_modules`) or a workspace-root-relative directory path (starting with `/` or containing `/`, such as `/docs`, `web/generated`, or `/web/generated`), matched without ASCII case. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is invalid (such as empty entries, `.` or `..` components, trailing slashes, or backslashes).
 
 ## Remote settings
 

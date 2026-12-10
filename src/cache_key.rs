@@ -994,18 +994,45 @@ struct WalkedRoot {
     path: PathBuf,
     role: Vec<u8>,
     excluded: Vec<PathBuf>,
-    /// Directory names left out at any depth below the root.
-    excluded_dirs: Vec<std::ffi::OsString>,
+    /// Directory patterns left out below the root.
+    excluded_dirs: Vec<GuardExclude>,
     rules: crate::tree_stamp::StampRules,
 }
 
+/// One directory pattern from `[workspace] guard_exclude`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum GuardExclude {
+    /// A plain directory name left out at any depth below the workspace root.
+    AnyDepth(std::ffi::OsString),
+    /// A path of directory names below the workspace root, left out only at
+    /// that position.
+    RootRelative(Vec<std::ffi::OsString>),
+}
+
+impl GuardExclude {
+    fn fold_into(&self, hasher: &mut blake3::Hasher) {
+        match self {
+            Self::AnyDepth(name) => {
+                fold_field(hasher, b"excluded_dir:", name.as_encoded_bytes());
+            }
+            Self::RootRelative(segments) => {
+                fold_field(hasher, b"excluded_path:", &[]);
+                for segment in segments {
+                    fold_field(hasher, b"segment:", segment.as_encoded_bytes());
+                }
+            }
+        }
+    }
+}
+
 /// What a guard walk leaves out below its root: `paths`, and every
-/// directory named in `dir_names` ([`names_guard_excluded`]). A symlink is
-/// never a directory here.
+/// directory matching `excluded_dirs` ([`path_guard_excluded`]). A symlink
+/// is never a directory here.
 #[derive(Clone, Copy)]
 struct GuardSkips<'a> {
+    root: &'a Path,
     paths: &'a [PathBuf],
-    dir_names: &'a [std::ffi::OsString],
+    excluded_dirs: &'a [GuardExclude],
 }
 
 impl GuardSkips<'_> {
@@ -1013,19 +1040,40 @@ impl GuardSkips<'_> {
         self.paths
             .iter()
             .any(|skipped| skipped.file_name() == path.file_name() && skipped == path)
-            || (!self.dir_names.is_empty()
-                && names_guard_excluded(&entry.file_name(), self.dir_names)
+            || (path_guard_excluded(self.root, path, &entry.file_name(), self.excluded_dirs)
                 && entry.file_type().is_ok_and(|kind| kind.is_dir()))
     }
 }
 
-/// Is `name` one of `excluded`? Compared without ASCII case, as a
-/// case-insensitive filesystem would match it.
-fn names_guard_excluded(name: &OsStr, excluded: &[std::ffi::OsString]) -> bool {
-    excluded.iter().any(|excluded| {
-        excluded
+/// Does `path` (under `root`, with final component `file_name`) match any rule
+/// in `excluded`? Compared without ASCII case, as a case-insensitive
+/// filesystem would match it.
+fn path_guard_excluded(
+    root: &Path,
+    path: &Path,
+    file_name: &OsStr,
+    excluded: &[GuardExclude],
+) -> bool {
+    excluded.iter().any(|rule| match rule {
+        GuardExclude::AnyDepth(name) => name
             .as_encoded_bytes()
-            .eq_ignore_ascii_case(name.as_encoded_bytes())
+            .eq_ignore_ascii_case(file_name.as_encoded_bytes()),
+        GuardExclude::RootRelative(segments) => path
+            .strip_prefix(root)
+            .is_ok_and(|relative| relative_path_matches(relative, segments)),
+    })
+}
+
+fn relative_path_matches(relative: &Path, segments: &[std::ffi::OsString]) -> bool {
+    let mut components = relative.components();
+    segments.iter().all(|segment| {
+        matches!(
+            components.next(),
+            Some(std::path::Component::Normal(component))
+                if segment
+                    .as_encoded_bytes()
+                    .eq_ignore_ascii_case(component.as_encoded_bytes())
+        )
     })
 }
 
@@ -1141,8 +1189,9 @@ fn walk_one_root(root: &WalkedRoot, max_entries: usize) -> StampOutcome {
         }
     };
     let skips = GuardSkips {
+        root: &root.path,
         paths: &root.excluded,
-        dir_names: &root.excluded_dirs,
+        excluded_dirs: &root.excluded_dirs,
     };
     match stamper.walk_skipping_observing(
         &root.path,
@@ -1314,9 +1363,9 @@ struct TreeRoot<'a> {
     /// Kache's own directories, and what Cargo writes in its home, below the
     /// root ([`own_dirs_within`]), left out wherever they lie.
     own: Vec<PathBuf>,
-    /// Directory names left out at any depth below the root
+    /// Directory patterns left out below the root
     /// ([`WorkspaceRoots::guard_excluded`]).
-    excluded_dirs: Vec<std::ffi::OsString>,
+    excluded_dirs: Vec<GuardExclude>,
 }
 
 impl<'a> TreeRoot<'a> {
@@ -1338,9 +1387,9 @@ impl<'a> TreeRoot<'a> {
         }
     }
 
-    fn excluding_dirs(self, names: &[std::ffi::OsString]) -> Self {
+    fn excluding_dirs(self, excluded: &[GuardExclude]) -> Self {
         Self {
-            excluded_dirs: names.to_vec(),
+            excluded_dirs: excluded.to_vec(),
             ..self
         }
     }
@@ -1398,18 +1447,18 @@ fn tree_digest(
 pub(crate) const OVERSIZED_TREE_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// The marker recording that `root` holds more than `max_entries` entries
-/// once the directories named in `excluded_dirs` are left out.
+/// once the directories matching `excluded_dirs` are left out.
 fn oversized_tree_marker(
     memo_dir: &Path,
     root: &Path,
-    excluded_dirs: &[std::ffi::OsString],
+    excluded_dirs: &[GuardExclude],
     max_entries: usize,
 ) -> PathBuf {
     let mut hasher = blake3::Hasher::new();
     hasher.update(root.as_os_str().as_encoded_bytes());
     hasher.update(&max_entries.to_le_bytes());
-    for name in excluded_dirs {
-        fold_field(&mut hasher, b"excluded_dir:", name.as_encoded_bytes());
+    for rule in excluded_dirs {
+        rule.fold_into(&mut hasher);
     }
     memo_dir
         .join("oversized-trees")
@@ -1428,7 +1477,7 @@ fn oversized_roots_marker(memo_dir: &Path, roots: &[WalkedRoot], max_entries: us
             root.path.as_os_str().as_encoded_bytes(),
         );
         for name in &root.excluded_dirs {
-            fold_field(&mut hasher, b"excluded_dir:", name.as_encoded_bytes());
+            name.fold_into(&mut hasher);
         }
     }
     hasher.update(&max_entries.to_le_bytes());
@@ -1595,8 +1644,8 @@ fn root_digest(
         hasher.update(TREE_DIGEST_VERSION);
         fold_field(&mut hasher, b"root:", root.role);
         // Only when set, so a tree without exclusions keeps its digest.
-        for name in &root.excluded_dirs {
-            fold_field(&mut hasher, b"excluded_dir:", name.as_encoded_bytes());
+        for rule in &root.excluded_dirs {
+            rule.fold_into(&mut hasher);
         }
         let excluded = root.excluded();
         let _trace_fold = crate::phase_trace::phase("tree_fold");
@@ -1604,8 +1653,9 @@ fn root_digest(
             &root.path,
             &root.path,
             GuardSkips {
+                root: &root.path,
                 paths: &excluded,
-                dir_names: &root.excluded_dirs,
+                excluded_dirs: &root.excluded_dirs,
             },
             root.skips_build_dirs,
             &GuardFileHashes {
@@ -1706,8 +1756,8 @@ fn tree_digest_memo(memo_dir: &Path, root: &TreeRoot<'_>) -> PathBuf {
     for name in root.skipped {
         fold_field(&mut hasher, b"skipped:", name.as_bytes());
     }
-    for name in &root.excluded_dirs {
-        fold_field(&mut hasher, b"excluded_dir:", name.as_encoded_bytes());
+    for rule in &root.excluded_dirs {
+        rule.fold_into(&mut hasher);
     }
     fold_field(
         &mut hasher,
@@ -3407,9 +3457,9 @@ pub(crate) struct WorkspaceRoots {
     /// The package directory, for a vendored package ([`is_vendored_package`]):
     /// its guard is the package, not the workspace.
     pub(crate) vendored_package: Option<PathBuf>,
-    /// Directory names the workspace guard leaves out at any depth
+    /// Directory patterns the workspace guard leaves out
     /// ([`workspace_guard_excluded`]).
-    pub(crate) guard_excluded: Vec<std::ffi::OsString>,
+    pub(crate) guard_excluded: Vec<GuardExclude>,
 }
 
 impl WorkspaceRoots {
@@ -3502,17 +3552,21 @@ fn workspace_roots_in(
     })
 }
 
-/// The directory names `[workspace] guard_exclude` lists in the `.kache.toml`
-/// at the workspace root. The file is part of the tree the guard digests, so
-/// two checkouts whose guards match leave out the same names.
+/// The directory patterns `[workspace] guard_exclude` lists in the
+/// `.kache.toml` at the workspace root. The file is part of the tree the guard
+/// digests, so two checkouts whose guards match leave out the same paths.
 ///
 /// Leaving a directory out is the project's promise that nothing reads it
 /// while Rust compiles, which Kache cannot check. A closure that names a file
 /// there keeps no guard ([`guard_covers`]), but an unreported read there goes
 /// unseen.
-/// Empty when the file is missing or the setting is not a list of plain
-/// names, so the guard then reads the whole tree.
-fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
+///
+/// Each entry is either a plain directory name (left out at any depth, e.g.
+/// `"node_modules"`) or a workspace-root-relative path (leading `/` or
+/// containing `/`, e.g. `"/docs"`, `"web/generated"`, `"/web/generated"`).
+/// Empty when the file is missing or any entry is invalid, so the guard then
+/// reads the whole tree.
+fn workspace_guard_excluded(root: &Path) -> Vec<GuardExclude> {
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
     struct Envelope {
@@ -3530,21 +3584,43 @@ fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
         Ok(envelope) => envelope.workspace.unwrap_or_default().guard_exclude,
         Err(_) => return Vec::new(),
     };
-    let plain = |name: &str| {
-        !name.contains(['/', '\\'])
-            && matches!(
-                Path::new(name).components().collect::<Vec<_>>().as_slice(),
-                [std::path::Component::Normal(_)]
-            )
-    };
-    if !names.iter().all(|name| plain(name)) {
+    let Some(parsed) = names
+        .iter()
+        .map(|name| parse_guard_exclude(name))
+        .collect::<Option<Vec<_>>>()
+    else {
         tracing::warn!(
-            "ignoring [workspace] guard_exclude in {}: each entry must be one directory name",
+            "ignoring [workspace] guard_exclude in {}: each entry must be a directory name or root-relative path",
             root.join(".kache.toml").display()
         );
         return Vec::new();
+    };
+    parsed
+}
+
+/// Parse one `[workspace] guard_exclude` entry.
+fn parse_guard_exclude(entry: &str) -> Option<GuardExclude> {
+    if entry.contains('\\') {
+        return None;
     }
-    names.into_iter().map(Into::into).collect()
+    let is_plain_segment = |segment: &str| {
+        matches!(
+            Path::new(segment)
+                .components()
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [std::path::Component::Normal(_)]
+        )
+    };
+    if !entry.contains('/') {
+        return is_plain_segment(entry).then(|| GuardExclude::AnyDepth(entry.into()));
+    }
+    let trimmed = entry.strip_prefix('/').unwrap_or(entry);
+    let segments = trimmed
+        .split('/')
+        .map(|segment| is_plain_segment(segment).then(|| segment.into()))
+        .collect::<Option<Vec<std::ffi::OsString>>>()?;
+    Some(GuardExclude::RootRelative(segments))
 }
 
 /// Rows of workspace and path units, filed under an identity with the
@@ -8171,7 +8247,7 @@ fn guard_covers(sources: &[PathBuf], workspace: &WorkspaceRoots) -> bool {
         guard_place(source, workspace).is_some_and(|(root, below, skips_build_dirs)| {
             // Only the workspace walk, the one that skips build dirs, leaves
             // directory names out.
-            let excluded: &[std::ffi::OsString] = if skips_build_dirs {
+            let excluded: &[GuardExclude] = if skips_build_dirs {
                 &workspace.guard_excluded
             } else {
                 &[]
@@ -8204,13 +8280,13 @@ fn guard_place<'a>(
 /// Does a walk from `root` that follows no symlink reach the file at
 /// `below`, a lexical path inside `root`? With `skips_build_dirs`, not
 /// through a directory Cargo tagged as its build directory either, and never
-/// through one named in `excluded_dirs` ([`names_guard_excluded`]).
+/// through one matching `excluded_dirs` ([`path_guard_excluded`]).
 /// `entered` keeps the answer for each directory checked.
 fn walk_reaches(
     root: &Path,
     below: &str,
     skips_build_dirs: bool,
-    excluded_dirs: &[std::ffi::OsString],
+    excluded_dirs: &[GuardExclude],
     entered: &mut HashMap<(PathBuf, bool), bool>,
 ) -> bool {
     use std::path::Component;
@@ -8232,10 +8308,10 @@ fn walk_reaches(
             directory.pop();
             continue;
         }
-        if names_guard_excluded(component.as_os_str(), excluded_dirs) {
+        directory.push(component);
+        if path_guard_excluded(root, &directory, component.as_os_str(), excluded_dirs) {
             return false;
         }
-        directory.push(component);
         depth += 1;
         let walked = *entered
             .entry((directory.clone(), skips_build_dirs))

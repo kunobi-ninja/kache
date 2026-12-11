@@ -7945,9 +7945,9 @@ fn guard_exclude_leaves_named_directories_out_of_the_workspace_guard() {
     );
 }
 
-/// Creating or removing a name moves its directory's own times, also a
-/// left-out one. A left-out directory made, replaced or renamed while a unit
-/// compiles leaves the guard held; any other change still moves it.
+/// A left-out directory made, replaced or renamed while a unit compiles
+/// leaves the guard held, though its parent's own times move; any other
+/// change still moves it.
 #[test]
 fn a_guard_holds_while_only_left_out_directories_come_and_go() {
     let dir = tempfile::tempdir().unwrap();
@@ -7965,7 +7965,18 @@ fn a_guard_holds_while_only_left_out_directories_come_and_go() {
         taken.held()
     };
     let made = |path: &str| std::fs::create_dir_all(root.join(path)).unwrap();
+    // A coarse directory clock could leave a change in the same tick as the
+    // one before it.
+    let aged = |path: &str| {
+        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(root.join(path), old).unwrap();
+    };
+    let came_and_went = |path: &str| {
+        write_file(&root.join(path), "");
+        std::fs::remove_file(root.join(path)).unwrap();
+    };
 
+    aged("");
     assert!(held_across(&|| made("test-results")), "made at the root");
     assert!(
         held_across(&|| made("kt/test-results/run")),
@@ -7975,32 +7986,40 @@ fn a_guard_holds_while_only_left_out_directories_come_and_go() {
         held_across(&|| made("test-results/again")),
         "made inside one"
     );
-    assert!(held_across(&|| {
-        std::fs::remove_dir_all(root.join("kt/test-results")).unwrap();
-        made("kt/test-results");
-    }));
-    assert!(held_across(&|| std::fs::rename(
-        root.join("test-results"),
-        root.join("report")
-    )
-    .unwrap()));
+    // Linux needs creation times (statx) to tell a remade directory apart.
+    if root.metadata().unwrap().created().is_ok() {
+        assert!(
+            held_across(&|| {
+                std::fs::remove_dir_all(root.join("kt/test-results")).unwrap();
+                made("kt/test-results");
+            }),
+            "remade"
+        );
+    }
+    let renamed = || std::fs::rename(root.join("test-results"), root.join("report")).unwrap();
+    assert!(held_across(&renamed), "renamed");
 
     assert!(!held_across(&|| made("kt/assets")), "a new directory");
-    assert!(!held_across(&|| std::fs::remove_dir(
-        root.join("kt/assets")
-    )
-    .unwrap()));
-    assert!(!held_across(&|| write_file(&root.join("kt/new.rs"), "")));
-    assert!(!held_across(&|| write_file(
-        &root.join("kt/src/lib.rs"),
-        "pub fn b() {}\n"
-    )));
+    assert!(
+        !held_across(&|| std::fs::remove_dir(root.join("kt/assets")).unwrap()),
+        "a removed directory"
+    );
+    assert!(
+        !held_across(&|| write_file(&root.join("kt/src/lib.rs"), "pub fn bb() {}\n")),
+        "a rewritten source"
+    );
+    aged("");
+    assert!(
+        !held_across(&|| came_and_went("gone.txt")),
+        "a name that came and went"
+    );
+    aged("kt");
     assert!(
         !held_across(&|| {
-            write_file(&root.join("gone.txt"), "");
-            std::fs::remove_file(root.join("gone.txt")).unwrap();
+            made("kt/test-results/more");
+            came_and_went("kt/gone.txt");
         }),
-        "a name that came and went at the root"
+        "a write inside a left-out directory excuses nothing"
     );
 }
 
@@ -18315,7 +18334,8 @@ fn each_root_of_a_tree_digest_is_memoised_alone() {
 
 /// On Unix a memo answers while every entry has the stamp it was recorded
 /// under. A new target directory moves only the root's own times, and
-/// changes nothing the digest reads; a guard taken before still sees it.
+/// changes nothing the digest reads; a guard taken before still holds, as
+/// the walk leaves the target directory out.
 #[cfg(unix)]
 #[test]
 fn a_tree_memo_outlives_a_new_target_directory() {
@@ -18345,7 +18365,7 @@ fn a_tree_memo_outlives_a_new_target_directory() {
     write_file(&root.join("target/debug/b"), "");
     let (again, read) = guard();
     assert_eq!((again.digest.as_str(), read), (taken.digest.as_str(), 0));
-    assert!(!taken.held(), "the root's own times moved");
+    assert!(taken.held());
     assert!(again.held());
 }
 

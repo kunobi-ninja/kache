@@ -7978,6 +7978,7 @@ fn a_guard_holds_while_only_left_out_directories_come_and_go() {
 
     aged("");
     assert!(held_across(&|| made("test-results")), "made at the root");
+    aged("kt");
     assert!(
         held_across(&|| made("kt/test-results/run")),
         "made below it"
@@ -7987,6 +7988,7 @@ fn a_guard_holds_while_only_left_out_directories_come_and_go() {
         "made inside one"
     );
     // Linux needs creation times (statx) to tell a remade directory apart.
+    aged("kt");
     if root.metadata().unwrap().created().is_ok() {
         assert!(
             held_across(&|| {
@@ -18365,7 +18367,7 @@ fn a_tree_memo_outlives_a_new_target_directory() {
     write_file(&root.join("target/debug/b"), "");
     let (again, read) = guard();
     assert_eq!((again.digest.as_str(), read), (taken.digest.as_str(), 0));
-    assert!(taken.held());
+    assert!(taken.held(), "the walk leaves the target directory out");
     assert!(again.held());
 }
 

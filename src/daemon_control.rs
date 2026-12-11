@@ -105,15 +105,17 @@ pub(super) async fn serve(config: &Config, lifecycle: Arc<Lifecycle>) -> Result<
                     let offer = offer.clone();
                     connections.spawn(async move {
                         let _permit = permit;
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                         #[cfg(unix)]
                         if crate::transport::require_self_peer(crate::transport::peer_euid(&stream)).is_err() { return; }
+                        #[cfg(unix)]
+                        let _ = handler.serve(&stream, &offer, deadline).await;
                         #[cfg(windows)]
                         {
-                            let Ok(credentials) = stream.credentials() else { return; };
+                            let Some((credentials, stream)) = first_byte_then_credentials(&stream, deadline).await else { return; };
                             if SameUser.grant(&credentials).is_err() { return; }
+                            let _ = handler.serve(stream, &offer, deadline).await;
                         }
-                        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                        let _ = handler.serve(&stream, &offer, deadline).await;
                     });
                 }
             }
@@ -128,6 +130,35 @@ pub(super) async fn serve(config: &Config, lifecycle: Arc<Lifecycle>) -> Result<
         stop,
         _socket: socket,
     })
+}
+
+/// The control client's credentials, read once its first byte has arrived,
+/// and the stream with that byte still to be read.
+///
+/// Until a named-pipe client writes, its connection carries no token, so the
+/// credentials come from the client's process, which a daemon that is not
+/// elevated may not open when the client is elevated, even for the same user:
+/// `kache daemon restart` from an elevated terminal had its connection dropped
+/// and failed with "The pipe is being closed".
+#[cfg(windows)]
+#[mutants::skip] // Windows pipe adapter; the Windows test below drives it.
+async fn first_byte_then_credentials(
+    stream: &crate::transport::TokioStream,
+    deadline: tokio::time::Instant,
+) -> Option<(
+    kunobi_daemon::peer::Credentials,
+    impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + '_,
+)> {
+    use tokio::io::AsyncReadExt;
+    let mut first = [0];
+    let mut reader = stream;
+    tokio::time::timeout_at(deadline, reader.read_exact(&mut first))
+        .await
+        .ok()?
+        .ok()?;
+    let credentials = stream.credentials().ok()?;
+    let replayed = std::io::Cursor::new(first).chain(stream);
+    Some((credentials, tokio::io::join(replayed, stream)))
 }
 
 /// None means no binary endpoint was advertised. Any binary failure is final;
@@ -469,6 +500,47 @@ mod tests {
                 "one attempt must not spend the two-second retry budget"
             );
         }
+    }
+
+    /// A named-pipe client is known by its connection only once it has
+    /// written, so the control server reads a byte before the credentials.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_control_clients_are_known_by_their_connection() {
+        use kunobi_daemon::peer::UserEvidence;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let path = endpoint(&super::super::tests::test_config(root.path()));
+        let listener = crate::transport::bind_daemon_listener(&path)
+            .await
+            .unwrap()
+            .unwrap();
+        let (write, may_write) = tokio::sync::oneshot::channel::<()>();
+        let client = tokio::spawn(async move {
+            let stream = crate::transport::connect_tokio(&path, Duration::from_secs(5))
+                .await
+                .unwrap();
+            may_write.await.unwrap();
+            (&stream).write_all(b"hi").await.unwrap();
+            stream
+        });
+        let server = listener.accept().await.unwrap();
+        assert_eq!(
+            server.credentials().unwrap().user_evidence,
+            UserEvidence::PidLookup,
+            "before it writes, only a lookup by PID names the client's user"
+        );
+        write.send(()).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let (credentials, mut stream) = first_byte_then_credentials(&server, deadline)
+            .await
+            .unwrap();
+        assert!(credentials.same_user);
+        assert_eq!(credentials.user_evidence, UserEvidence::Connection);
+        let mut replayed = [0; 2];
+        stream.read_exact(&mut replayed).await.unwrap();
+        assert_eq!(&replayed, b"hi");
+        drop(client.await.unwrap());
     }
 
     /// Both adapters must bound a connected peer that leaves its hello or

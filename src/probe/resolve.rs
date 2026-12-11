@@ -52,6 +52,31 @@
 /// entry, which is correct: the paths' *content* is keyed elsewhere.
 pub const PATH_SENTINEL: &str = "<path>";
 
+/// Codegen-semantic tokens plus host-local SDK/toolchain paths extracted from
+/// a `cc -###` compile line before path sentinelling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedInvocation {
+    pub tokens: Vec<String>,
+    pub isysroot: Option<String>,
+    pub resource_dir: Option<String>,
+}
+
+/// Extract the last non-empty value of a two-token `-flag <value>` pair from
+/// raw (pre-sentinel) `-cc1` / `cc1` tokens.
+fn extract_cc1_flag_value(toks: &[String], flag: &str) -> Option<String> {
+    let mut value = None;
+    let mut iter = toks.iter();
+    while let Some(tok) = iter.next() {
+        if tok == flag
+            && let Some(candidate) = iter.next()
+            && !candidate.is_empty()
+        {
+            value = Some(candidate.clone());
+        }
+    }
+    value
+}
+
 /// Find the `-cc1` command line in `cc -###` output, or `None` if
 /// there isn't one (a failed or non-compile invocation). The caller
 /// then treats the compile as unresolvable — passthrough, not a guess.
@@ -434,15 +459,41 @@ fn gnu_semantic_tokens(
 /// gnu `cc1`/`cc1plus` shape, so a single entry point serves both drivers.
 /// `windows_aware` is threaded to the path sentinel — see
 /// [`is_abs_path_start`] (off for clang-cl).
+#[cfg(test)]
 pub fn resolved_semantic_tokens(
     stderr: &str,
     windows_aware: bool,
     per_tu_paths: &[String],
 ) -> Option<Vec<String>> {
+    resolved_invocation(stderr, windows_aware, per_tu_paths).map(|resolved| resolved.tokens)
+}
+
+/// Extract the resolved compile line from raw `-###` output, capturing
+/// `-isysroot` and `-resource-dir` before path sentinelling alongside the
+/// reduced semantic token list.
+pub fn resolved_invocation(
+    stderr: &str,
+    windows_aware: bool,
+    per_tu_paths: &[String],
+) -> Option<ResolvedInvocation> {
     if let Some(line) = extract_cc1_line(stderr) {
-        return Some(semantic_tokens(line, windows_aware, per_tu_paths));
+        let raw_toks = tokenize(line);
+        let flag_toks = &raw_toks[..raw_toks.len().saturating_sub(1)];
+        return Some(ResolvedInvocation {
+            tokens: semantic_tokens(line, windows_aware, per_tu_paths),
+            isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
+            resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+        });
     }
-    extract_gnu_cc1_line(stderr).map(|line| gnu_semantic_tokens(line, windows_aware, per_tu_paths))
+    extract_gnu_cc1_line(stderr).map(|line| {
+        let raw_toks = tokenize_gnu(line);
+        let flag_toks = raw_toks.get(1..).unwrap_or(&[]);
+        ResolvedInvocation {
+            tokens: gnu_semantic_tokens(line, windows_aware, per_tu_paths),
+            isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
+            resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1137,5 +1188,73 @@ mod tests {
         );
         assert_eq!(per_tu_path_head("-O2", &per), None);
         assert_eq!(per_tu_path_head("u01.c", &per), None);
+    }
+
+    #[test]
+    fn resolved_invocation_extracts_isysroot_and_resource_dir_from_apple_clang() {
+        let resolved = resolved_invocation(O2, true, &[]).expect("fixture resolves");
+        assert_eq!(
+            resolved.isysroot.as_deref(),
+            Some(
+                "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+            )
+        );
+        assert_eq!(
+            resolved.resource_dir.as_deref(),
+            Some(
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21"
+            )
+        );
+        // Sentinelled tokens still blank both paths.
+        let pair = |flag: &str| {
+            resolved
+                .tokens
+                .windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].as_str())
+        };
+        assert_eq!(pair("-isysroot"), Some(PATH_SENTINEL));
+        assert_eq!(pair("-resource-dir"), Some(PATH_SENTINEL));
+    }
+
+    #[test]
+    fn resolved_invocation_extracts_resource_dir_without_isysroot_from_clang_cl() {
+        let resolved = resolved_invocation(CL_WIN, false, &[]).expect("cl fixture resolves");
+        assert_eq!(resolved.isysroot, None);
+        assert_eq!(
+            resolved.resource_dir.as_deref(),
+            Some(
+                r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\lib\clang\19"
+            )
+        );
+    }
+
+    #[test]
+    fn resolved_invocation_extracts_isysroot_from_gcc_and_none_when_absent() {
+        let with_sdk =
+            resolved_invocation(GCC_WRAPV_PARAM, true, &[]).expect("gcc fixture resolves");
+        assert_eq!(
+            with_sdk.isysroot.as_deref(),
+            Some(
+                "/nix/store/mxzgf8zlr2mbxrqp1ami2ixqsqpskv0w-apple-sdk-14.4/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+            )
+        );
+        assert_eq!(with_sdk.resource_dir, None);
+
+        let without = resolved_invocation(GCC_O2, true, &[]).expect("gcc fixture resolves");
+        assert_eq!(without.isysroot, None);
+        assert_eq!(without.resource_dir, None);
+    }
+
+    #[test]
+    fn resolved_invocation_uses_last_non_empty_flag_value_and_ignores_trailing_source() {
+        let line = r#" "/usr/bin/clang" "-cc1" "-isysroot" "/first/sdk" "-isysroot" "/second/sdk" "-isysroot" "" "-resource-dir" "/first/res" "-resource-dir" "" "foo.c" "#;
+        let resolved = resolved_invocation(line, true, &[]).expect("resolves");
+        assert_eq!(resolved.isysroot.as_deref(), Some("/second/sdk"));
+        assert_eq!(resolved.resource_dir.as_deref(), Some("/first/res"));
+
+        let trailing = r#" "/usr/bin/clang" "-cc1" "-isysroot" "foo.c" "#;
+        let resolved = resolved_invocation(trailing, true, &[]).expect("resolves");
+        assert_eq!(resolved.isysroot, None);
     }
 }

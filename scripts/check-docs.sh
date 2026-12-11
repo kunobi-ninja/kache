@@ -4,7 +4,7 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-python3 - <<'PY'
+python3 -X utf8 - <<'PY'
 from __future__ import annotations
 
 import json

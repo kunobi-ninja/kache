@@ -2033,7 +2033,11 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     std::fs::create_dir_all(first_res.parent().unwrap()).unwrap();
     std::fs::write(&first_res, windows_test_resource(b"resource v1")).unwrap();
     std::fs::write(&second_res, windows_test_resource(b"other")).unwrap();
-    let key = |files: &[&Path], extra: Option<&str>| -> Result<String> {
+    let res = |path: &Path| WindowsLinkInput::Resource(path.to_path_buf());
+    let key = |files: &[WindowsLinkInput], extra: Option<&str>| -> Result<String> {
+        let manifest = files
+            .iter()
+            .any(|file| matches!(file, WindowsLinkInput::Manifest(_)));
         let mut argv = vec![
             "rustc".into(),
             "--crate-type=bin".into(),
@@ -2041,11 +2045,15 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
             "-lstatic=example".into(),
             "-Clink-arg=/LIBPATH:C:/sdk-libs".into(),
         ];
-        argv.extend(
-            files
-                .iter()
-                .map(|path| format!("-Clink-arg={}", path.display())),
-        );
+        if manifest {
+            argv.push("-Clink-arg=/MANIFEST:EMBED".into());
+        }
+        argv.extend(files.iter().map(|file| match file {
+            WindowsLinkInput::Resource(path) => format!("-Clink-arg={}", path.display()),
+            WindowsLinkInput::Manifest(path) => {
+                format!("-Clink-arg=/MANIFESTINPUT:{}", path.display())
+            }
+        }));
         argv.extend(extra.map(|argument| format!("-Clink-args={argument}")));
         let args = RustcArgs::parse_for(&argv, &invocation).unwrap();
         let mut hasher = blake3::Hasher::new();
@@ -2066,13 +2074,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
                     search_dirs.linker,
                     [PathBuf::from("native-libs"), PathBuf::from("C:/sdk-libs")]
                 );
-                assert_eq!(
-                    search_dirs.files,
-                    files
-                        .iter()
-                        .map(|path| WindowsLinkInput::Resource(path.to_path_buf()))
-                        .collect::<Vec<_>>()
-                );
+                assert_eq!(search_dirs.files, files);
                 Ok(crate::native_link_key::WindowsMsvcIdentity {
                     linker: "LINK 14".into(),
                     compiler: "cl".into(),
@@ -2081,7 +2083,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
                     ucrt: "10".into(),
                     architecture: architecture.into(),
                     wrapper: None,
-                    manifest_tool: None,
+                    manifest_tool: manifest.then(|| (PathBuf::from("mt.exe"), "mt 10".into())),
                     libraries: BTreeMap::new(),
                 })
             },
@@ -2089,7 +2091,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
         )?;
         Ok(hasher.finalize().to_hex().to_string())
     };
-    let files = [first_arg.as_path(), second_arg.as_path()];
+    let files = [res(&first_arg), res(&second_arg)];
     let first = key(&files, None).unwrap();
     assert_eq!(
         key(&files, None).unwrap(),
@@ -2113,7 +2115,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     );
     std::fs::write(&second_res, windows_test_resource(b"other")).unwrap();
     assert_ne!(
-        key(&[second_arg.as_path(), first_arg.as_path()], None).unwrap(),
+        key(&[res(&second_arg), res(&first_arg)], None).unwrap(),
         first,
         "argument order reaches the key"
     );
@@ -2133,15 +2135,52 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     std::fs::create_dir_all(moved_res.parent().unwrap()).unwrap();
     std::fs::copy(&first_res, &moved_res).unwrap();
     assert_eq!(
-        key(&[moved_arg.as_path(), second_arg.as_path()], None).unwrap(),
+        key(&[res(&moved_arg), res(&second_arg)], None).unwrap(),
         first,
         "a resource keys by its bytes, not its directory"
     );
     std::fs::write(&moved_res, windows_test_resource(b"resource v3")).unwrap();
     assert_ne!(
-        key(&[moved_arg.as_path(), second_arg.as_path()], None).unwrap(),
+        key(&[res(&moved_arg), res(&second_arg)], None).unwrap(),
         first,
         "the moved resource's bytes still reach the key"
+    );
+    // A manifest named alone keys the same way, so a build script's
+    // `/MANIFESTINPUT:<package dir>/app.xml` keys alike in another checkout.
+    let manifest_arg = |checkout: &str| {
+        if cfg!(windows) {
+            dir.path().join(checkout).join("app.xml")
+        } else {
+            PathBuf::from(format!("C:/{checkout}/app.xml"))
+        }
+    };
+    let (manifest, moved_manifest) = (manifest_arg("a"), manifest_arg("b"));
+    for path in [&manifest, &moved_manifest] {
+        let path = file_hasher.resolve_path(path).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, windows_test_manifest("app")).unwrap();
+    }
+    let with_manifest = |path: &Path| {
+        [
+            res(&first_arg),
+            WindowsLinkInput::Manifest(path.to_path_buf()),
+        ]
+    };
+    let manifest_key = key(&with_manifest(&manifest), None).unwrap();
+    assert_eq!(
+        key(&with_manifest(&moved_manifest), None).unwrap(),
+        manifest_key,
+        "a manifest keys by its bytes, not its directory"
+    );
+    std::fs::write(
+        file_hasher.resolve_path(&moved_manifest).unwrap(),
+        windows_test_manifest("edited"),
+    )
+    .unwrap();
+    assert_ne!(
+        key(&with_manifest(&moved_manifest), None).unwrap(),
+        manifest_key,
+        "the moved manifest's bytes still reach the key"
     );
     for argument in [
         "C:/extra.obj",
@@ -2168,6 +2207,50 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
         key(&files, None).is_err(),
         "a directory cannot become a resource input"
     );
+}
+
+/// The generic codegen fields fold a Windows link input named alone as its
+/// constant where its path is never read for the output: a native MSVC link
+/// keys its bytes instead, and a compile that runs no linker reads no link
+/// argument. Everything else keeps its spelling.
+#[test]
+fn codegen_link_argument_folds_inputs_only_where_their_path_is_unread() {
+    let manifest = r"/MANIFESTINPUT:C:\w\a\app.xml";
+    let moved = r"-manifestinput:C:\w\b\app.xml";
+    let resource = r"C:\w\target\debug\build\app-1\out\resource.res";
+    for (native_windows_msvc, links) in [(true, true), (false, false)] {
+        for value in [manifest, moved] {
+            assert_eq!(
+                codegen_link_argument("link-arg", value, native_windows_msvc, links),
+                WINDOWS_MANIFEST_ARGUMENT,
+                "{value} msvc={native_windows_msvc} links={links}"
+            );
+        }
+        assert_eq!(
+            codegen_link_argument("link-arg", resource, native_windows_msvc, links),
+            WINDOWS_RESOURCE_ARGUMENT
+        );
+    }
+    // Another linker, or a link kache does not model, keeps the path.
+    for value in [manifest, resource] {
+        assert_eq!(codegen_link_argument("link-arg", value, false, true), value);
+    }
+    for (key, value) in [
+        ("link-arg", "/MANIFESTINPUT:app.xml"),
+        ("link-arg", "/MANIFEST:EMBED"),
+        ("link-args", manifest),
+        ("link-arg", r"/DEF:C:\w\exports.def"),
+        ("link-arg", r"C:\w\extra.obj"),
+        ("profile-use", r"C:\w\app.profdata"),
+    ] {
+        for (native_windows_msvc, links) in [(true, true), (false, false)] {
+            assert_eq!(
+                codegen_link_argument(key, value, native_windows_msvc, links),
+                value,
+                "{key}={value}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -10381,9 +10464,10 @@ fn cache_key_ignores_linker_path() {
 }
 
 #[test]
-fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
-    // Only a native MSVC link keys a lone `.res` link-arg by its bytes; a
-    // unit that does not link there still keys the path as spelled.
+fn a_resource_path_does_not_key_a_unit_that_runs_no_linker() {
+    // rustc reads no link argument for an rlib, so a lone `.res` link-arg
+    // folds as a constant there. A link that is not native MSVC keeps the
+    // spelling (codegen_link_argument_folds_inputs_only_where_their_path_is_unread).
     let _lock = key_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("lib.rs");
@@ -10406,10 +10490,90 @@ fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
         )
         .unwrap()
     };
-    assert_ne!(
+    assert_eq!(
         key(r"C:\one\resource.res"),
         key(r"C:\two\resource.res"),
-        "off a native MSVC link the resource path stays in the key"
+        "a unit that runs no linker keys no resource path"
+    );
+}
+
+/// `cargo check --tests` and `cargo clippy --all-targets` compile a test
+/// target with `--test --emit=dep-info,metadata`: rustc runs no linker, so a
+/// build script's `/MANIFESTINPUT:<package dir>/app.xml` keys nothing of the
+/// checkout and two checkouts share the check's entry. A link that is not a
+/// native MSVC link keeps the spelling (a native one keys the manifest's
+/// bytes, see windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone).
+#[test]
+fn a_manifest_input_does_not_key_a_check_of_a_test_target() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let key = |checkout: &str, unit: &str, emit: &str, with_manifest: bool| {
+        let workspace = dir.path().join(checkout);
+        let src = workspace.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let source = src.join("lib.rs");
+        std::fs::write(&source, b"pub fn hello() {}").unwrap();
+        // Only a Windows-spelled path names a manifest (windows_absolute_path).
+        let manifest = if cfg!(windows) {
+            workspace.join("app.xml").display().to_string()
+        } else {
+            format!(r"C:\{checkout}\app.xml")
+        };
+        let mut argv = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "mylib".to_string(),
+            source.to_string_lossy().to_string(),
+            format!("--emit={emit}"),
+        ];
+        argv.extend((!unit.is_empty()).then(|| unit.to_string()));
+        if with_manifest {
+            argv.push(format!("-Clink-arg=/MANIFESTINPUT:{manifest}"));
+        }
+        let invocation = client_invocation(&workspace, &[]);
+        compute_cache_key(
+            &RustcArgs::parse_for(&argv, &invocation).unwrap(),
+            &FileHasher::new().with_invocation_env(&invocation),
+            &PathNormalizer::from_invocation(Some(&workspace), &invocation),
+            &KeyEnv::from_invocation(&invocation),
+        )
+        .unwrap()
+    };
+    let check = "dep-info,metadata";
+    assert_eq!(
+        key("checkout-a", "--test", check, true),
+        key("checkout-b", "--test", check, true),
+        "a check of a test target keys no manifest path"
+    );
+    // rustc links a comma-joined crate type that names a linked kind, and a
+    // unit without `--crate-type` (a bin by default). Neither is a native
+    // MSVC link to kache on any host, so the spelling stays in the key.
+    for unit in ["--crate-type=lib,cdylib", ""] {
+        assert_eq!(
+            key("checkout-a", unit, "dep-info,link", false),
+            key("checkout-b", unit, "dep-info,link", false),
+            "{unit:?}: the two checkouts key a link alike without the manifest"
+        );
+        assert_ne!(
+            key("checkout-a", unit, "dep-info,link", true),
+            key("checkout-b", unit, "dep-info,link", true),
+            "{unit:?}: a link keeps the manifest's spelling"
+        );
+    }
+    // On a Windows host this link is a native MSVC link.
+    if cfg!(windows) {
+        return;
+    }
+    let (bin, link) = ("--crate-type=bin", "dep-info,link");
+    assert_eq!(
+        key("checkout-a", bin, link, false),
+        key("checkout-b", bin, link, false),
+        "the two checkouts key a link alike without the manifest"
+    );
+    assert_ne!(
+        key("checkout-a", bin, link, true),
+        key("checkout-b", bin, link, true),
+        "a link off a native MSVC link keeps the manifest's spelling"
     );
 }
 

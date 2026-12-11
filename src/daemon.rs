@@ -265,6 +265,9 @@ const HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// effect — no manual `kache daemon stop`. Cheap (one small-file read); rare to
 /// fire, so a coarse interval is fine.
 const DAEMON_CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(15);
+/// How often the daemon checks that its socket, control socket and run lock
+/// are still the files it created. A `stat` per path, so a short interval.
+const DAEMON_ENDPOINT_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 const DAEMON_COORD_STALE_AFTER: Duration = Duration::from_secs(15);
 const VERSION: &str = crate::VERSION;
 const FILE_HASH_MEMORY_CACHE_CAP: usize = 4096;
@@ -7491,6 +7494,88 @@ async fn reload_when_config_changes(
     }
 }
 
+/// The files that make this daemon reachable, as found when it started: its
+/// socket, its control socket and its run lock. Deleting one leaves a daemon
+/// that holds the lock and listens, but that no client can find; under a
+/// service manager nothing replaces it, because the job is still running
+/// (kunobi-ninja/kache#2188).
+///
+/// A path is compared by device and inode, so a file put back at the same
+/// path also counts as lost. Paths missing at startup are not watched, and
+/// on Windows (named pipes, and a lock file that cannot be deleted while it
+/// is open) nothing is.
+struct EndpointFiles(Vec<(PathBuf, (u64, u64))>);
+
+impl EndpointFiles {
+    fn capture(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self(
+            paths
+                .into_iter()
+                .filter_map(|path| endpoint_file_identity(&path).map(|id| (path, id)))
+                .collect(),
+        )
+    }
+
+    /// The first watched path that no longer names the file captured there.
+    fn lost(&self) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(path, id)| endpoint_file_identity(path) != Some(*id))
+            .map(|(path, _)| path.as_path())
+    }
+}
+
+fn endpoint_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Close admission once `lost` reports a deleted or replaced endpoint file
+/// and no request is running. Returns true when it closed admission, false
+/// when admission closed for another reason first. `lost` is called once per
+/// `interval`, starting one interval in, until it first returns true.
+///
+/// The daemon then exits with an error, so launchd's `KeepAlive` or
+/// systemd's `Restart=on-failure` starts a daemon that recreates the files,
+/// and an unmanaged daemon is started again by the next build.
+async fn drain_when_endpoint_lost(
+    lifecycle: Arc<Lifecycle>,
+    interval: Duration,
+    mut lost: impl FnMut() -> bool,
+) -> bool {
+    let mut ticks = tokio::time::interval(interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticks.tick().await;
+    let mut loss_seen = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = lifecycle.draining() => return false,
+            _ = ticks.tick() => {}
+        }
+        if !loss_seen {
+            if !lost() {
+                continue;
+            }
+            loss_seen = true;
+        }
+        // Accepted requests still finish: see `reload_when_config_changes`.
+        if lifecycle.snapshot().active == 0 {
+            return lifecycle.start_drain();
+        }
+    }
+}
+
 async fn server_main(
     config: &Config,
     provenance: &crate::config::ConfigFileProvenance,
@@ -7510,6 +7595,25 @@ async fn server_main(
     let mut control = lifecycle_control::serve(config, Arc::clone(&lifecycle)).await?;
     coord.control_version = Some(kunobi_daemon::wire::VERSION);
     coord.write_phase(DaemonPhase::Starting)?;
+    let endpoint_files = EndpointFiles::capture([
+        socket_path.clone(),
+        lifecycle_control::endpoint(config),
+        daemon_run_lock_path(&socket_path),
+    ]);
+    let endpoint_watch_handle = tokio::spawn(drain_when_endpoint_lost(
+        Arc::clone(&lifecycle),
+        DAEMON_ENDPOINT_WATCH_INTERVAL,
+        move || {
+            let Some(path) = endpoint_files.lost() else {
+                return false;
+            };
+            tracing::warn!(
+                path = %path.display(),
+                "a daemon endpoint file was deleted or replaced, so clients cannot reach this daemon; restarting once running requests finish"
+            );
+            true
+        },
+    ));
 
     let daemon = Arc::new(Daemon::new_with_provenance(
         config.clone(),
@@ -7852,6 +7956,7 @@ async fn server_main(
         tracing::warn!("the heartbeat's state write did not finish in time; shutting down anyway");
     }
     config_watch_handle.abort();
+    let endpoint_lost = endpoint_watch_handle.await.unwrap_or(false);
 
     drain_publications_then_close_uploads(&daemon, publish_done).await;
     drop(daemon);
@@ -7874,6 +7979,10 @@ async fn server_main(
 
     control.finish().await;
     // Socket file is cleaned up by `_socket_guard` (Drop).
+    anyhow::ensure!(
+        !endpoint_lost,
+        "daemon stopped: its socket, control socket or run lock was deleted or replaced"
+    );
     tracing::info!("daemon stopped");
     Ok(())
 }

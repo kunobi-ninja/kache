@@ -1414,6 +1414,100 @@ async fn config_watcher_skips_its_first_tick() {
     watcher.abort();
 }
 
+#[cfg(unix)]
+#[test]
+fn endpoint_files_report_a_deleted_or_replaced_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("d.sock");
+    let lock = dir.path().join("d.run.lock");
+    fs::write(&socket, b"").unwrap();
+    fs::write(&lock, b"").unwrap();
+    let files = EndpointFiles::capture([socket.clone(), dir.path().join("d.ctl"), lock.clone()]);
+    assert_eq!(files.0.len(), 2, "a path missing at startup is not watched");
+    assert_eq!(files.lost(), None);
+
+    // Keep the old file so the new one cannot reuse its inode.
+    fs::rename(&lock, dir.path().join("old.lock")).unwrap();
+    fs::write(&lock, b"").unwrap();
+    assert_eq!(files.lost(), Some(lock.as_path()));
+
+    let files = EndpointFiles::capture([socket.clone(), lock.clone()]);
+    assert_eq!(files.lost(), None);
+    fs::remove_file(&socket).unwrap();
+    assert_eq!(files.lost(), Some(socket.as_path()));
+}
+
+#[tokio::test]
+async fn endpoint_loss_restarts_only_after_running_requests_finish() {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let compile = lifecycle.begin().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = tokio::spawn(drain_when_endpoint_lost(
+        Arc::clone(&lifecycle),
+        CONFIG_WATCH_TICK,
+        counted_config_check(&calls, true),
+    ));
+
+    wait_for_config_checks(&calls, 1).await;
+    tokio::time::sleep(CONFIG_WATCH_TICK * 20).await;
+    assert!(
+        lifecycle.accepting_calls(),
+        "a lost endpoint must not drain the daemon while a request is running"
+    );
+    assert!(!watcher.is_finished());
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "a loss already seen must not be checked again"
+    );
+
+    drop(compile);
+    let drained = tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+        .await
+        .expect("the daemon must restart once no request is running")
+        .unwrap();
+    assert!(drained, "the watcher must report that it closed admission");
+    assert!(!lifecycle.accepting_calls());
+}
+
+#[tokio::test]
+async fn present_endpoint_keeps_the_daemon_running() {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let watcher = tokio::spawn(drain_when_endpoint_lost(
+        Arc::clone(&lifecycle),
+        CONFIG_WATCH_TICK,
+        counted_config_check(&calls, false),
+    ));
+
+    wait_for_config_checks(&calls, 20).await;
+    assert!(lifecycle.accepting_calls());
+    assert!(!watcher.is_finished());
+    watcher.abort();
+}
+
+#[tokio::test]
+async fn endpoint_watcher_reports_no_loss_when_the_daemon_drains_for_another_reason() {
+    for lost in [false, true] {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let _compile = lifecycle.begin().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let watcher = tokio::spawn(drain_when_endpoint_lost(
+            Arc::clone(&lifecycle),
+            CONFIG_WATCH_TICK,
+            counted_config_check(&calls, lost),
+        ));
+
+        wait_for_config_checks(&calls, 1).await;
+        assert!(lifecycle.start_drain(), "lost: {lost}");
+        let drained = tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+            .await
+            .unwrap_or_else(|_| panic!("another drain must stop the watcher (lost: {lost})"))
+            .unwrap();
+        assert!(!drained, "lost: {lost}");
+    }
+}
+
 struct GatedMissBackend {
     get_started: Arc<Notify>,
     release_get: Arc<tokio::sync::Semaphore>,
@@ -2380,6 +2474,54 @@ async fn server_main_binds_socket_and_handles_shutdown() {
     assert!(
         !socket_path.exists(),
         "server_main should remove its socket during shutdown"
+    );
+}
+
+/// kunobi-ninja/kache#2188: a daemon whose socket is deleted exits with an
+/// error, so its service manager starts one that clients can reach.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_main_exits_with_an_error_when_its_socket_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.daemon_idle_timeout_secs = 0;
+    config.prefetch_enabled = false;
+    let socket_path = config.socket_path();
+    let coord = DaemonCoordFile::for_socket(&socket_path);
+    let server_config = config.clone();
+    let provenance = crate::config::config_file_provenance_at(dir.path().join("config.toml"));
+    let server = tokio::spawn(async move {
+        server_main(
+            &server_config,
+            &provenance,
+            coord,
+            None,
+            PathBuf::from("Cargo.lock"),
+            DaemonCapacity::discover(server_config.daemon_execution_concurrency),
+        )
+        .await
+    });
+
+    let ready_socket = socket_path.clone();
+    let ready = tokio::task::spawn_blocking(move || {
+        kunobi_daemon::readiness::wait_until(Instant::now() + Duration::from_secs(5), |deadline| {
+            lifecycle_client::current_socket(&ready_socket, deadline)
+        })
+        .map(|proof| proof.is_some())
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(ready, "server_main must bind its configured socket");
+
+    fs::remove_file(&socket_path).unwrap();
+    let result = tokio::time::timeout(DAEMON_ENDPOINT_WATCH_INTERVAL * 4, server)
+        .await
+        .expect("server_main must stop once its socket is deleted")
+        .expect("server_main task should not panic");
+    assert!(
+        result.is_err(),
+        "a daemon that lost its socket must exit with an error"
     );
 }
 

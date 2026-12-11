@@ -31,7 +31,7 @@ kache config unset --project cache.local_only
 kache config set --global cache.local_max_size 50GiB
 ```
 
-`get` and `list` report values written in the selected file, before environment overrides, host settings or defaults. `get` and `unset` fail when the key is absent. `set` accepts known keys with matching TOML types; quote array values for the shell, for example `kache config set paths.base_dirs '["/work", "/sources"]'`. Workspace declarations and entire tables are edited directly in TOML.
+`get` and `list` report values written in the selected file, before environment overrides, settings from the user config under a project file, host settings or defaults. `get` and `unset` fail when the key is absent. `set` accepts known keys with matching TOML types; quote array values for the shell, for example `kache config set paths.base_dirs '["/work", "/sources"]'`. Workspace declarations and entire tables are edited directly in TOML.
 
 `--project` uses the nearest existing `.kache.toml`, or creates one in the current directory on `set`. `--global` chooses the user config even when `KACHE_CONFIG` or a project file exists. `--file PATH` selects another file. These selectors are mutually exclusive and follow the subcommand. Without a selector, the commands use the same file selection as the editor. All five subcommands support `--json`.
 
@@ -43,11 +43,13 @@ Or edit TOML directly. Kache chooses the first file in this order:
 2. the nearest `.kache.toml`, walking up from the current directory
 3. `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`
 
-Kache reads only that one file, plus the [host config](#host-config); a `.kache.toml` does not merge with your user config.
+A `.kache.toml` is laid over your user config key by key: a key the project file sets wins, and a key it leaves unset comes from your user config. The [host config](#host-config) sits under both, and environment variables win over every file, so a key resolves from the environment, then the `.kache.toml`, then the user config, then the host config, then the default. `[cache.remote]`, `[cache.planner]` and `[cache.volumes]` come whole from the highest file that declares them, and `[workspace]` comes only from the `.kache.toml`. A user config that cannot be read or parsed is skipped with a warning under a project file.
 
-Each process walks up from its own current directory. Cargo compiles packages under the workspace root from the workspace root, but compiles registry and git dependencies, and runs their build scripts, from each package's source directory under `$CARGO_HOME`, so those compiles do not see your project's `.kache.toml`. A daemon that a build starts resolves its file from the directory of the compile that started it, which can be a dependency's source directory. To apply a setting to every compile and to the daemon, put it in your user config or the host config, or point `KACHE_CONFIG` at the file.
+A file `KACHE_CONFIG` names is read on its own over the host config, without your user config, even when it is a `.kache.toml`. To use a project file without your user config, point `KACHE_CONFIG` at it.
 
-If the chosen file is not valid TOML, or a key has the wrong type, compiler configuration resolution falls back to environment variables and defaults for the whole file, including the host overlay. Run `kache doctor` to check the selected file; the editor and file-editing subcommands refuse invalid TOML instead of saving over it. Byte-size settings (`local_max_size`, `restore_max_size`, `build_script_out_dir_max_size`, `event_log_max_size`, `prefetch_max_bytes`, `auto_recover_min_free_bytes`) accept integer bytes or quoted unit strings. `GB` means 1,000,000,000 bytes; `GiB` means 1,073,741,824. Units are case-insensitive; fractional values such as `"1.5GiB"` also work.
+Each process walks up from its own current directory. Cargo compiles packages under the workspace root from the workspace root, but compiles registry and git dependencies, and runs their build scripts, from each package's source directory under `$CARGO_HOME`, so those compiles do not see your project's `.kache.toml` and use your user config alone. A daemon that a build starts resolves its file from the directory of the compile that started it, which can be a dependency's source directory. To apply a setting to every compile and to the daemon, put it in your user config or the host config, or point `KACHE_CONFIG` at the file.
+
+If the chosen file is not valid TOML, or a key has the wrong type, compiler configuration resolution falls back to environment variables and defaults for the whole file, including the user config under a project file and the host overlay. Run `kache doctor` to check the selected file; the editor and file-editing subcommands refuse invalid TOML instead of saving over it. Byte-size settings (`local_max_size`, `restore_max_size`, `build_script_out_dir_max_size`, `event_log_max_size`, `prefetch_max_bytes`, `auto_recover_min_free_bytes`) accept integer bytes or quoted unit strings. `GB` means 1,000,000,000 bytes; `GiB` means 1,073,741,824. Units are case-insensitive; fractional values such as `"1.5GiB"` also work.
 
 The same units work in environment variables and `kache config set`:
 
@@ -112,7 +114,7 @@ cleanup. Experiments still check compiler support and input compatibility.
 
 ### Host config
 
-A machine owner can set keys for every build on the machine in `/etc/kache/config.toml`. Kache merges it with the chosen file key by key: a key the chosen file sets wins, and a key it leaves unset comes from the host file. Environment variables still win over both.
+A machine owner can set keys for every build on the machine in `/etc/kache/config.toml`. Kache merges it with the chosen file key by key: a key the chosen file sets wins, and a key it leaves unset comes from the host file. Under a project's `.kache.toml`, the project file and your user config together take the chosen file's place. Environment variables still win over all of them.
 
 The host file reaches CI jobs too. kache-action points `KACHE_CONFIG` at a file of its own that only sets `[cache.remote]`, so a host file like this applies to every job on the runner:
 
@@ -124,7 +126,7 @@ local_max_size = "200GiB"
 - `[cache.remote]`, `[cache.planner]` and `[cache.volumes]` are replaced whole. If the chosen file declares one, none of the host file's keys for it apply.
 - A remote set only through `KACHE_S3_*` variables also replaces the host remote, as long as the chosen file declares no `[cache.remote]`. The same goes for `KACHE_PLANNER_*` and `[cache.planner]`, so a host planner token is never sent to an endpoint the environment picked. A daemon started by a build, `kache daemon start` or `kache daemon restart` does not inherit the variables that select the remote, so it uses the host remote; Kache warns when it starts one that way.
 - The host file never contributes `[workspace]` declarations. Those belong to a project's `.kache.toml`.
-- The host file cannot set `ignore_env`. Kache ignores it with a warning, so the host file can never turn environment overrides off. Only the chosen file can; see [Pin file-backed settings](#pin-file-backed-settings).
+- The host file cannot set `ignore_env`. Kache ignores it with a warning, so the host file can never turn environment overrides off. Only the chosen file, or the user config under a project file, can; see [Pin file-backed settings](#pin-file-backed-settings).
 - A host file that cannot be read or parsed is ignored with a warning. `kache doctor` reports it, and lists each host key with whatever overrides it.
 - `KACHE_HOST_CONFIG` reads another path instead. An empty value turns the host layer off.
 - `kache config` edits the chosen file, never the host file.
@@ -201,8 +203,9 @@ and cache; eligible dependency compilations can still use Kache. Workspace resul
 handled by Blaze appear as passthroughs, separately from Kache hits and misses.
 
 Use `KACHE_BLAZE=1 cargo check` to opt in for one command with the current config.
-Creating a `.kache.toml` selects that file instead of the user config, following
-the [config file precedence](#config-file).
+A `.kache.toml` that sets `cache.blaze` turns it on for that project and keeps
+your other settings from the user config, following the
+[config file precedence](#config-file).
 
 ## Test runner
 
@@ -923,7 +926,7 @@ ignore_env = true
 
 It does not suppress `KACHE_DISABLED`, `KACHE_CONFIG`, `KACHE_HOST_CONFIG`, `KACHE_SOCKET_PATH`, `KACHE_TRUST_DOMAIN`, S3 and OCI credentials, logging, progress, or other environment-only controls. It does suppress `KACHE_PLANNER_TOKEN`, which has a TOML key. Kache warns when it ignores a set variable.
 
-The daemon reads configuration at startup and watches the active config file and the host config. When either changes, the daemon waits until no request is running, then drains and exits, and the next start loads the new settings. Other settings come from the environment the daemon started with. A daemon started by a build, `kache daemon start` or `kache daemon restart` drops the variables that select the remote (`KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_REGION`, `KACHE_S3_PREFIX`, `KACHE_S3_PROFILE`, `KACHE_S3_USER_AGENT` and `KACHE_LOCAL_ONLY`), so set those in the config file, or run `kache daemon run` from that environment. An installed service uses its service definition, not your current shell. See [Updates and config changes](/docs/daemon/lifecycle#updates-and-config-changes).
+The daemon reads configuration at startup and watches the active config file, the user config under a project file, and the host config. When any of them changes, the daemon waits until no request is running, then drains and exits, and the next start loads the new settings. Other settings come from the environment the daemon started with. A daemon started by a build, `kache daemon start` or `kache daemon restart` drops the variables that select the remote (`KACHE_S3_BUCKET`, `KACHE_S3_ENDPOINT`, `KACHE_S3_REGION`, `KACHE_S3_PREFIX`, `KACHE_S3_PROFILE`, `KACHE_S3_USER_AGENT` and `KACHE_LOCAL_ONLY`), so set those in the config file, or run `kache daemon run` from that environment. An installed service uses its service definition, not your current shell. See [Updates and config changes](/docs/daemon/lifecycle#updates-and-config-changes).
 
 ### Shared empty OUT_DIRs across stores
 

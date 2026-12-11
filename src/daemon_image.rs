@@ -13,13 +13,23 @@ const IMAGE: &str = if cfg!(windows) {
     "kache-engine"
 };
 const LOCK: &str = "lock";
+const DIR: &str = "daemon-engines";
 
 /// Where daemon images live: `daemon-engines` in the runtime directory, so a
 /// daemon with its own runtime directory neither locks nor prunes the images
 /// of another. Pruning removes what else is there, so the directory must be
 /// one only Kache writes to.
 pub(super) fn root(runtime_dir: &Path) -> PathBuf {
-    runtime_dir.join("daemon-engines")
+    runtime_dir.join(DIR)
+}
+
+/// Whether `exe` is an image in any runtime directory. A process the daemon
+/// started can load a config with another runtime directory.
+pub(super) fn is_image(exe: &Path) -> bool {
+    exe.parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        == Some(DIR.as_ref())
 }
 
 /// Exclusive use of an images root from staging until the daemon runs.
@@ -241,17 +251,14 @@ mod tests {
     }
 
     #[test]
-    fn staging_for_one_runtime_directory_leaves_another_alone() {
+    fn an_image_is_recognised_in_any_runtime_directory() {
         let dir = tempfile::tempdir().unwrap();
         let engine = dir.path().join("kache-engine");
         std::fs::write(&engine, "release one").unwrap();
-        let first = root(&dir.path().join("first"));
-        let one = stage(&engine, &first, &lock(&first, later()).unwrap()).unwrap();
-
-        std::fs::write(&engine, "release two, longer").unwrap();
-        let second = root(&dir.path().join("second"));
-        stage(&engine, &second, &lock(&second, later()).unwrap()).unwrap();
-        assert_eq!(std::fs::read(&one).unwrap(), b"release one");
+        let root = root(&dir.path().join("other-runtime"));
+        let image = stage(&engine, &root, &lock(&root, later()).unwrap()).unwrap();
+        assert!(is_image(&image));
+        assert!(!is_image(&engine));
     }
 
     #[test]

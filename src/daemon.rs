@@ -10450,14 +10450,14 @@ fn spawn_daemon(
 ) -> Result<kunobi_daemon::launch::DaemonChild> {
     #[cfg(windows)]
     {
-        let root = image::root(runtime_dir);
-        if exe.starts_with(&root) {
+        if image::is_image(exe) {
             // A process the daemon started runs its copy already. That copy
             // finds its frontend only through the envelope it was given.
             let frontend =
                 crate::platform::frontend_executable().context("locating the Kache frontend")?;
             return spawn_detached(image::command(exe, &frontend), stderr());
         }
+        let root = image::root(runtime_dir);
         let wait = image::lock_deadline(Instant::now(), deadline);
         let started = image::lock(&root, wait).and_then(|lock| {
             let staged = image::stage(exe, &root, &lock)?;

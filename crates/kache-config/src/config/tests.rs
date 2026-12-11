@@ -2069,6 +2069,83 @@ fn host_layer_is_off_in_unit_tests_and_when_the_variable_is_empty() {
     assert_eq!(HOST_CONFIG_PATH, "/etc/kache/config.toml");
 }
 
+/// `/etc/kache/config.toml` has no drive on Windows, so there it would name
+/// a file on the working directory's drive. Windows reads
+/// `%ProgramData%\kache\config.toml` instead.
+#[test]
+fn the_default_host_file_is_the_platform_one() {
+    let root = tempfile::tempdir().unwrap();
+    let program_data = root.path().join("ProgramData");
+    let invocation = InvocationEnv::from_parts(
+        [("ProgramData", program_data.as_os_str())],
+        Some(root.path().to_owned()),
+        None,
+        root.path().to_owned(),
+    );
+    #[cfg(not(windows))]
+    {
+        let etc = Some(PathBuf::from("/etc/kache/config.toml"));
+        assert_eq!(default_host_config_path_for(&invocation), etc);
+        assert_eq!(default_host_config_path(), etc);
+    }
+    #[cfg(windows)]
+    {
+        let host = program_data.join(r"kache\config.toml");
+        std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+        std::fs::write(&host, "").unwrap();
+        assert_eq!(default_host_config_path_for(&invocation), Some(host));
+    }
+}
+
+#[test]
+fn the_program_data_host_file_needs_an_absolute_program_data() {
+    let root = tempfile::tempdir().unwrap();
+    let with = |value: Option<&std::ffi::OsStr>| {
+        program_data_host_config_path(&InvocationEnv::from_parts(
+            value.map(|value| ("ProgramData", value)),
+            Some(root.path().to_owned()),
+            None,
+            root.path().to_owned(),
+        ))
+    };
+    assert_eq!(
+        with(Some(root.path().as_os_str())),
+        Some(root.path().join(WINDOWS_HOST_CONFIG_FILE))
+    );
+    assert_eq!(with(Some(std::ffi::OsStr::new("ProgramData"))), None);
+    assert_eq!(with(None), None);
+}
+
+/// A Windows host owner who followed the earlier docs put the file at
+/// `\etc\kache\config.toml`. It is still read while it is the only one.
+#[test]
+fn the_legacy_windows_host_file_is_read_only_while_it_is_the_only_one() {
+    let root = tempfile::tempdir().unwrap();
+    let current = root.path().join("program-data.toml");
+    let legacy = root.path().join("etc.toml");
+    let location = || windows_host_config_location(Some(current.clone()), Some(legacy.clone()));
+
+    assert_eq!(location(), Some(current.clone()));
+    std::fs::create_dir(&legacy).unwrap();
+    assert_eq!(
+        location(),
+        Some(current.clone()),
+        "a directory at the legacy path is no host file"
+    );
+    std::fs::remove_dir(&legacy).unwrap();
+    std::fs::write(&legacy, "").unwrap();
+    assert_eq!(location(), Some(legacy.clone()));
+    std::fs::write(&current, "").unwrap();
+    assert_eq!(location(), Some(current.clone()));
+
+    // Without `ProgramData`, the path earlier releases read is all there is.
+    assert_eq!(
+        windows_host_config_location(None, Some(legacy.clone())),
+        Some(legacy)
+    );
+    assert_eq!(windows_host_config_location(None, None), None);
+}
+
 /// Backward compatibility: with no host file, the chosen file resolves
 /// exactly as it did before the host layer, down to the fingerprint.
 #[test]

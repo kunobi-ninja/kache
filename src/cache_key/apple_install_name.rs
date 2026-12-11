@@ -1,6 +1,7 @@
 //! Install names copied by ld64 into linked outputs.
 
-use anyhow::{Context, Result, bail, ensure};
+use crate::macho_header::layout;
+use anyhow::{Context, Result, ensure};
 use std::io::Read;
 use std::path::Path;
 
@@ -105,20 +106,6 @@ fn stub(text: &str) -> Result<String> {
         "invalid stub install name"
     );
     Ok(value.to_owned())
-}
-
-type Word = fn(&[u8]) -> u32;
-
-fn layout(bytes: &[u8]) -> Result<(usize, Word)> {
-    let little = |bytes: &[u8]| u32::from_le_bytes(bytes.try_into().unwrap());
-    let big = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().unwrap());
-    match bytes.get(..4) {
-        Some([0xce, 0xfa, 0xed, 0xfe]) => Ok((28, little)),
-        Some([0xcf, 0xfa, 0xed, 0xfe]) => Ok((32, little)),
-        Some([0xfe, 0xed, 0xfa, 0xce]) => Ok((28, big)),
-        Some([0xfe, 0xed, 0xfa, 0xcf]) => Ok((32, big)),
-        _ => bail!("unsupported Mach-O header (including universal binaries)"),
-    }
 }
 
 fn macho(bytes: &[u8]) -> Result<String> {

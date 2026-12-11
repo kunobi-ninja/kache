@@ -21,7 +21,7 @@ The exact set depends on the invocation. It can include:
 - `-Z` flags, `RUSTC_BOOTSTRAP` when set, `--sysroot`, and the `CARGO_CFG_*` variables
 - the library of a codegen backend selected by name, or a backend dylib passed as a path when `cache.trust_codegen_backends` allows it, by content
 - other rustc flags Kache does not model, with paths normalized (`KACHE_LOG=warn` names them)
-- the contents of `--extern` dependencies
+- the contents of `--extern` dependencies. A `.dll` or `.dylib` extern (a proc macro or a `dylib` crate) is keyed without the link stamps a relink of the same code rewrites: the PE time stamps, checksum and PDB GUID and age, and the Mach-O debug map's object names and times, code signature and UUID
 - native static archives the unit links, found through `-L` directories, `-l` specs and `-C link-arg`
 - compile-time environment values rustc reports
 - `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET`, `TVOS_DEPLOYMENT_TARGET`, `WATCHOS_DEPLOYMENT_TARGET`, and `XROS_DEPLOYMENT_TARGET` for Apple targets and custom target specs, including library and metadata compilations

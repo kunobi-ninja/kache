@@ -2011,8 +2011,13 @@ fn config_provenance_distinguishes_absent_and_unreadable_paths() {
 
     let (loaded, absent) = Config::load_file_config_with_provenance(missing.clone());
     assert!(loaded.is_ok(), "a missing config file means defaults");
-    let expected_absent =
-        ConfigFileProvenance::from_snapshot(missing.clone(), ConfigFileState::Absent, &[], None);
+    let expected_absent = ConfigFileProvenance::from_snapshot(
+        missing.clone(),
+        ConfigFileState::Absent,
+        &[],
+        None,
+        None,
+    );
     assert_eq!(absent, expected_absent);
     assert_eq!(config_file_provenance_at(missing), absent);
     assert!(!config_file_has_changed(&absent));
@@ -2027,6 +2032,7 @@ fn config_provenance_distinguishes_absent_and_unreadable_paths() {
         unreadable_path.clone(),
         ConfigFileState::Unreadable,
         &[],
+        None,
         None,
     );
     assert_eq!(unreadable, expected_unreadable);
@@ -2091,6 +2097,7 @@ fn a_missing_host_file_changes_nothing() {
             chosen,
             ConfigFileState::Present,
             content.as_bytes(),
+            Some(dir.path().join("absent.toml")),
             None,
         ),
         "no host file must fingerprint exactly as before"
@@ -2503,8 +2510,59 @@ fn editing_the_host_file_changes_the_fingerprint() {
             ConfigFileState::Present,
             content.as_bytes(),
             None,
+            None,
         )
         .fingerprint
+    );
+}
+
+/// The daemon loads its config in the directory it was started from, then
+/// (on Windows) moves to its runtime directory, and its watcher polls from
+/// there. The host path can depend on the working directory: the default
+/// `/etc/kache/config.toml` has no drive on Windows, and `KACHE_HOST_CONFIG`
+/// may be relative. So the watcher must read the host file the load read. A
+/// watcher that resolved the path again found another file, or none, on
+/// every poll, and the daemon restarted on every poll.
+#[test]
+fn the_watcher_reads_the_host_file_the_load_resolved() {
+    let started_in = tempfile::tempdir().unwrap();
+    let chosen = started_in.path().join("chosen.toml");
+    std::fs::write(&chosen, "[cache]\nlocal_max_size = \"10GiB\"\n").unwrap();
+    let host = started_in.path().join("etc/kache/config.toml");
+    // This test process has another working directory and its host layer
+    // off, as the daemon has after it moved.
+    let invocation = InvocationEnv::from_parts(
+        [
+            ("KACHE_CONFIG", chosen.as_os_str()),
+            (
+                "KACHE_HOST_CONFIG",
+                std::ffi::OsStr::new("etc/kache/config.toml"),
+            ),
+        ],
+        Some(started_in.path().to_owned()),
+        Some(started_in.path().to_owned()),
+        started_in.path().to_owned(),
+    );
+
+    std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+    std::fs::write(&host, "[cache]\ninput_predictions = true\n").unwrap();
+    let (_, with_host) = Config::load_with_provenance_for(&invocation).unwrap();
+    assert_eq!(with_host.host_path.as_deref(), Some(host.as_path()));
+    assert!(
+        !config_file_has_changed(&with_host),
+        "a working directory with no host file must not read as a change"
+    );
+    std::fs::write(&host, "[cache]\ninput_predictions = false\n").unwrap();
+    assert!(config_file_has_changed(&with_host), "host edit");
+
+    std::fs::remove_file(&host).unwrap();
+    let (_, without_host) = Config::load_with_provenance_for(&invocation).unwrap();
+    assert_eq!(without_host.host_path.as_deref(), Some(host.as_path()));
+    assert!(!config_file_has_changed(&without_host));
+    std::fs::write(&host, "[cache]\ninput_predictions = true\n").unwrap();
+    assert!(
+        config_file_has_changed(&without_host),
+        "creating the host file the load looked for is a change"
     );
 }
 

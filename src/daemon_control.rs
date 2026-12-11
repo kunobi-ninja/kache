@@ -133,13 +133,9 @@ pub(super) async fn serve(config: &Config, lifecycle: Arc<Lifecycle>) -> Result<
 }
 
 /// The control client's credentials, read once its first byte has arrived,
-/// and the stream with that byte still to be read.
-///
-/// Until a named-pipe client writes, its connection carries no token, so the
-/// credentials come from the client's process, which a daemon that is not
-/// elevated may not open when the client is elevated, even for the same user:
-/// `kache daemon restart` from an elevated terminal had its connection dropped
-/// and failed with "The pipe is being closed".
+/// and the stream with that byte still to be read. Before a named-pipe client
+/// writes, its credentials come from its process, which a daemon that is not
+/// elevated may not open when the client is elevated.
 #[cfg(windows)]
 #[mutants::skip] // Windows pipe adapter; the Windows test below drives it.
 async fn first_byte_then_credentials(

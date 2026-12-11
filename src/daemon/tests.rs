@@ -1134,6 +1134,9 @@ fn compile_started_wire_tags_and_stats_default() {
         events: EventStatsResponse {
             local_hits: 0,
             readonly_hits: 0,
+            path_tainted: 0,
+            path_kept: 0,
+            path_unproven: 0,
             prefetch_hits: 0,
             remote_hits: 0,
             dups: 0,
@@ -5267,6 +5270,9 @@ fn test_stats_response_serde() {
         events: EventStatsResponse {
             local_hits: 10,
             readonly_hits: 0,
+            path_tainted: 0,
+            path_kept: 0,
+            path_unproven: 0,
             prefetch_hits: 0,
             remote_hits: 2,
             dups: 1,
@@ -5356,6 +5362,9 @@ fn test_stats_response_with_entries() {
         events: EventStatsResponse {
             local_hits: 0,
             readonly_hits: 0,
+            path_tainted: 0,
+            path_kept: 0,
+            path_unproven: 0,
             prefetch_hits: 0,
             remote_hits: 0,
             dups: 0,

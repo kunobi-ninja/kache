@@ -783,6 +783,9 @@ impl KeyFold for GroupedHasher {
         alternate.update(loose);
         self.main.update(raw);
         self.groups.entry(self.current).or_default().update(raw);
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan(self.current, raw);
+        }
     }
 }
 
@@ -806,6 +809,8 @@ struct GroupedHasher {
     main: blake3::Hasher,
     groups: std::collections::BTreeMap<&'static str, blake3::Hasher>,
     current: &'static str,
+    /// Looks for this checkout's paths in what each group hashes.
+    path_taint: Option<crate::path_taint::TaintScan>,
 }
 
 impl GroupedHasher {
@@ -815,6 +820,7 @@ impl GroupedHasher {
             main: blake3::Hasher::new(),
             groups: std::collections::BTreeMap::new(),
             current: initial_group,
+            path_taint: None,
         }
     }
 
@@ -828,6 +834,24 @@ impl GroupedHasher {
             alternate.update(bytes);
         }
         self.groups.entry(self.current).or_default().update(bytes);
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan(self.current, bytes);
+        }
+    }
+
+    /// The checkout roots the scanned bytes held. Empty when no scan was set.
+    fn take_path_taints(&mut self) -> crate::path_taint::PathTaints {
+        self.path_taint
+            .take()
+            .map(crate::path_taint::TaintScan::into_taints)
+            .unwrap_or_default()
+    }
+
+    /// Record the checkout roots in the following updates as `scan_as` says.
+    fn scan_as(&mut self, scan_as: crate::path_taint::ScanAs) {
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan_as(scan_as);
+        }
     }
 
     /// Final key digest + the per-group hex prefixes for event persistence.
@@ -859,6 +883,11 @@ pub struct KeyOutputs {
     /// Per-group digests of the key, for the event log and `explain_miss`
     /// (kunobi-ninja/kache#131). Set only once the whole key was hashed.
     pub fields: Option<BTreeMap<String, String>>,
+    /// The groups in `fields` that still hold one of this checkout's paths
+    /// after normalization, and the environment variables whose value keeps
+    /// one on purpose, each with the roots it holds ([`crate::path_taint`]).
+    /// Set with `fields`; empty when none does.
+    pub path_taints: crate::path_taint::PathTaints,
     /// Hashes of normalized compiler-reported environment values, keyed by
     /// variable name. Values are never written to the event log.
     pub env_deps: Option<BTreeMap<String, String>>,
@@ -4128,6 +4157,9 @@ fn compute_key_into(
     // The unit's OUT_DIR, read here once and passed to everything below that
     // needs it.
     let out_dir = env.var_os("OUT_DIR");
+    hasher.path_taint = Some(crate::path_taint::TaintScan::new(
+        path_normalizer.checkout_roots(out_dir.as_deref().map(Path::new)),
+    ));
 
     // key version — bump CACHE_KEY_VERSION to invalidate all prior entries
     hasher.update(b"key_version:");
@@ -4496,11 +4528,13 @@ fn compute_key_into(
                 blake3::hash(normalized_env_dep.value.as_bytes()).to_hex()[..KEY_FIELD_HEX]
                     .to_string(),
             );
+            hasher.scan_as(normalized_env_dep.decision.scan_as(var));
             fold_field(
                 &mut hasher,
                 b"env_dep_val:",
                 normalized_env_dep.value.as_bytes(),
             );
+            hasher.scan_as(crate::path_taint::ScanAs::Tainted);
             tracing::trace!(
                 "[key:{}] env_dep:{}={} ({})",
                 crate_name,
@@ -5147,6 +5181,9 @@ fn compute_key_into(
         let sources = dep_info
             .as_ref()
             .map_or(&[][..], |dep_info| &dep_info.source_files[..]);
+        // These paths make the key path-local on purpose, so the checkout-path
+        // scan does not report them.
+        let scan = hasher.path_taint.take();
         fold_unremapped_path_identity(
             &mut hasher,
             args,
@@ -5155,6 +5192,7 @@ fn compute_key_into(
             sources,
             out.bakes_out_dir,
         );
+        hasher.path_taint = scan;
         "none".to_string()
     } else {
         hasher.update(b"remap:multi-prefix\n");
@@ -5189,6 +5227,7 @@ fn compute_key_into(
         .loose_coff
         .as_ref()
         .map(|alternate| alternate.finalize().to_hex().to_string());
+    out.path_taints = hasher.take_path_taints();
     let (hash, fields) = hasher.finalize_with_fields();
     out.fields = Some(fields);
     let key = hash.to_hex().to_string();
@@ -5380,6 +5419,26 @@ impl EnvDepNormalizationDecision {
     /// Does the key hold the value as rustc sees it, rather than a sentinel?
     fn keeps_literal_value(self) -> bool {
         !matches!(self, Self::NormalizedPathOnly | Self::ForcedPathOnly)
+    }
+
+    /// How the checkout-path scan records `var`'s keyed value. Every
+    /// keep-absolute decision keeps the path on purpose, for its reason; the
+    /// aliased `OUT_DIR` is one string on the machine. A path left in a value
+    /// kache mapped, or in one it does not model as a path, got past the
+    /// mapping.
+    fn scan_as(self, var: &str) -> crate::path_taint::ScanAs {
+        use crate::events::PathKeptReason as Reason;
+        use crate::path_taint::ScanAs;
+        let kept = |reason| ScanAs::Kept(var.to_string(), reason);
+        match self {
+            Self::KeptAbsoluteManifestDir => kept(Reason::ManifestDir),
+            Self::KeptAbsoluteRuntimeUse => kept(Reason::RuntimeUse),
+            Self::KeptAbsoluteNotPathOnly => kept(Reason::NotPathOnly),
+            Self::KeptAbsoluteNoIncludeProof => kept(Reason::NoIncludeProof),
+            Self::KeptAbsoluteScanError => kept(Reason::ScanError),
+            Self::AliasedOutDir => ScanAs::Skipped,
+            Self::Unchanged | Self::NormalizedPathOnly | Self::ForcedPathOnly => ScanAs::Tainted,
+        }
     }
 
     fn as_str(self) -> &'static str {

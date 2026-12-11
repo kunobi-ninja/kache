@@ -3424,6 +3424,9 @@ impl Daemon {
             events: EventStatsResponse {
                 local_hits: es.local_hits,
                 readonly_hits: es.readonly_hits,
+                path_tainted: es.path_tainted,
+                path_kept: es.path_kept,
+                path_unproven: es.path_unproven,
                 prefetch_hits: es.prefetch_hits,
                 remote_hits: es.remote_hits,
                 dups: es.dups,

@@ -583,6 +583,8 @@ fn test_event(
         key_diff: Vec::new(),
         key_externs: Default::default(),
         key_env_deps: None,
+        path_tainted_fields: Default::default(),
+        path_kept_env_deps: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
         extern_units: Default::default(),
@@ -1063,6 +1065,107 @@ fn readonly_store_hits_are_counted_inside_local_hits() {
     assert!(format_markdown(&report).contains("| Read-only store hits | 1 (included in local) |"));
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["summary"]["readonly_hits"], 1);
+}
+
+/// Compiles whose key holds a checkout path are counted per class, hit or
+/// miss, and each class is shown only when there are some.
+#[test]
+fn compiles_keyed_with_a_checkout_path_are_counted_and_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_test_events(dir.path());
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.summary.path_tainted, 0);
+    assert_eq!(report.summary.path_kept, 0);
+    assert_eq!(report.summary.path_unproven, 0);
+    for row in [
+        "Checkout paths",
+        "Kept checkout paths",
+        "Unproven checkout paths",
+    ] {
+        assert!(text_row(&format_text(&report), row).is_none(), "{row}");
+    }
+    assert!(!format_markdown(&report).contains("checkout path"));
+    assert!(!format_github(&report).contains("checkout path"));
+
+    for (name, result) in [("hit", EventResult::LocalHit), ("miss", EventResult::Miss)] {
+        let mut event = test_event(name, result, 5, 300, 1024, name);
+        event.path_tainted_fields =
+            std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])]);
+        events::log_event(&config.event_log_path(), &event).unwrap();
+    }
+    let dep = |reason| events::PathKeptEnvDep {
+        reason,
+        roots: vec!["workspace".to_string()],
+    };
+    let mut kept = test_event("kept", EventResult::Miss, 5, 300, 1024, "kept");
+    kept.path_kept_env_deps = std::collections::BTreeMap::from([
+        (
+            "CARGO_MANIFEST_DIR".to_string(),
+            dep(events::PathKeptReason::ManifestDir),
+        ),
+        (
+            "GEN_DIR".to_string(),
+            dep(events::PathKeptReason::NoIncludeProof),
+        ),
+    ]);
+    events::log_event(&config.event_log_path(), &kept).unwrap();
+    let mut unproven = test_event("unproven", EventResult::Miss, 5, 300, 1024, "unproven");
+    unproven.path_kept_env_deps = std::collections::BTreeMap::from([(
+        "CARGO_BIN_EXE_app".to_string(),
+        dep(events::PathKeptReason::NotPathOnly),
+    )]);
+    events::log_event(&config.event_log_path(), &unproven).unwrap();
+    let report = generate_report(&config, SinceWindow::DEFAULT, 10).unwrap();
+    assert_eq!(report.summary.path_tainted, 2);
+    assert_eq!(report.summary.path_kept, 1);
+    assert_eq!(report.summary.path_unproven, 2);
+    assert_eq!(
+        text_row(&format_text(&report), "Unproven checkout paths").as_deref(),
+        Some(
+            "Unproven checkout paths | 2 compiles | keyed with a path variable kache has no proof it may map, so other checkouts miss; `kache explain` gives the remedy per reason"
+        ),
+    );
+    assert!(
+        format_markdown(&report)
+            .contains("| Keyed with an unproven checkout path | 2 (no proof kache may map it) |")
+    );
+    assert!(
+        format_github(&report).contains(
+            "| **Keyed with an unproven checkout path** | 2 (no proof kache may map it) |"
+        )
+    );
+    assert_eq!(
+        text_row(&format_text(&report), "Checkout paths").as_deref(),
+        Some(
+            "Checkout paths | 2 compiles | keyed with a checkout path that got past path mapping, so other checkouts miss; `kache explain` names them"
+        ),
+    );
+    assert_eq!(
+        text_row(&format_text(&report), "Kept checkout paths").as_deref(),
+        Some(
+            "Kept checkout paths | 1 compile | keyed with a checkout path the crate builds in, such as env!(\"CARGO_MANIFEST_DIR\"); other checkouts miss by design, and any fix is in the crate"
+        ),
+    );
+    assert!(
+        format_markdown(&report)
+            .contains("| Keyed with a checkout path on purpose | 1 (the crate builds it in) |")
+    );
+    assert!(
+        format_github(&report)
+            .contains("| **Keyed with a checkout path on purpose** | 1 (the crate builds it in) |")
+    );
+    assert!(
+        format_markdown(&report)
+            .contains("| Keyed with a checkout path | 2 (other checkouts miss) |")
+    );
+    assert!(
+        format_github(&report)
+            .contains("| **Keyed with a checkout path** | 2 (other checkouts miss) |")
+    );
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["summary"]["path_tainted"], 2);
+    assert_eq!(json["summary"]["path_kept"], 1);
+    assert_eq!(json["summary"]["path_unproven"], 2);
 }
 
 /// Prefetch imports an entry before the wrapper asks for it, so the wrapper

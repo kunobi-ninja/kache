@@ -2083,6 +2083,9 @@ fn zero_event_stats() -> daemon::EventStatsResponse {
     daemon::EventStatsResponse {
         local_hits: 0,
         readonly_hits: 0,
+        path_tainted: 0,
+        path_kept: 0,
+        path_unproven: 0,
         prefetch_hits: 0,
         remote_hits: 0,
         dups: 0,
@@ -5169,6 +5172,57 @@ fn stats_sources_name_the_read_only_share_of_local_hits() {
 }
 
 #[test]
+fn stats_count_compiles_keyed_with_a_checkout_path_only_when_there_are_some() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = save_manifest_config(dir.path().join("cache"), None);
+    let mut snap = StatsSnapshot::default();
+    snap.event_stats.misses = 3;
+    let row = |snap: &StatsSnapshot| {
+        stats_row(
+            &render_stats(snap, &config, SinceWindow::DEFAULT),
+            "Checkout paths",
+        )
+    };
+    let kept = |snap: &StatsSnapshot| {
+        stats_row(
+            &render_stats(snap, &config, SinceWindow::DEFAULT),
+            "Kept checkout paths",
+        )
+    };
+    assert_eq!(row(&snap), None);
+    assert_eq!(kept(&snap), None);
+    snap.event_stats.path_tainted = 1;
+    assert_eq!(
+        row(&snap).as_deref(),
+        Some(
+            "Checkout paths | 1 compile | keyed with a checkout path that got past path mapping, so other checkouts miss; `kache explain` names them"
+        )
+    );
+    assert_eq!(kept(&snap), None);
+    snap.event_stats.path_kept = 2;
+    assert_eq!(
+        kept(&snap).as_deref(),
+        Some(
+            "Kept checkout paths | 2 compiles | keyed with a checkout path the crate builds in, such as env!(\"CARGO_MANIFEST_DIR\"); other checkouts miss by design, and any fix is in the crate"
+        )
+    );
+    let unproven = |snap: &StatsSnapshot| {
+        stats_row(
+            &render_stats(snap, &config, SinceWindow::DEFAULT),
+            "Unproven checkout paths",
+        )
+    };
+    assert_eq!(unproven(&snap), None);
+    snap.event_stats.path_unproven = 3;
+    assert_eq!(
+        unproven(&snap).as_deref(),
+        Some(
+            "Unproven checkout paths | 3 compiles | keyed with a path variable kache has no proof it may map, so other checkouts miss; `kache explain` gives the remedy per reason"
+        )
+    );
+}
+
+#[test]
 fn hit_rate_row_adds_every_outcome() {
     let row = |local, prefetch, remote, dups, misses| {
         let dir = tempfile::tempdir().unwrap();
@@ -6390,6 +6444,8 @@ fn build_event(
         key_diff: Vec::new(),
         key_externs: Default::default(),
         key_env_deps: None,
+        path_tainted_fields: Default::default(),
+        path_kept_env_deps: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
         extern_units: Default::default(),

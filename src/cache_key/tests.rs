@@ -25125,3 +25125,158 @@ fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
         assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
     }
 }
+
+/// A checkout path that reaches the key without normalization is recorded
+/// with the field and the root that hold it; the same path in a flag the
+/// normalizer maps is not.
+#[test]
+fn a_checkout_path_left_in_the_key_names_its_field_and_root() {
+    let checkout = tempfile::TempDir::new().unwrap();
+    let invocation = client_invocation(checkout.path(), &[]);
+    let normalizer = PathNormalizer::from_invocation(None, &invocation);
+    let generated = checkout.path().join("gen").display().to_string();
+    let path_taints = |flag: &str, value: &str| {
+        let argv: Vec<String> = [
+            "rustc",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "lib",
+            flag,
+            value,
+        ]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &parsed,
+            &FileHasher::new(),
+            &normalizer,
+            &KeyEnv::default(),
+        );
+        key.unwrap();
+        outputs.path_taints
+    };
+    assert_eq!(
+        path_taints("--cfg", &format!("generated=\"{generated}\"")),
+        crate::path_taint::PathTaints {
+            tainted: std::collections::BTreeMap::from([(
+                "args".to_string(),
+                vec!["cwd".to_string()]
+            )]),
+            kept: Default::default(),
+        }
+    );
+    assert_eq!(
+        path_taints("-L", &format!("native={generated}")),
+        Default::default()
+    );
+    // A coverage build folds its unremapped roots into `remap` on purpose.
+    assert_eq!(path_taints("-C", "instrument-coverage"), Default::default());
+}
+
+/// How the checkout-path scan treats each env-dep decision: every value kept
+/// literal is recorded under its variable with the reason, the aliased
+/// `OUT_DIR` is the same in every checkout, and a path left in a value kache
+/// mapped or does not model as a path got past the mapping.
+#[test]
+fn env_dep_decisions_choose_how_the_checkout_path_scan_records_the_value() {
+    use crate::events::PathKeptReason as R;
+    use crate::path_taint::ScanAs;
+    use EnvDepNormalizationDecision as D;
+    for (decision, reason, by_design) in [
+        (D::KeptAbsoluteManifestDir, R::ManifestDir, true),
+        (D::KeptAbsoluteRuntimeUse, R::RuntimeUse, true),
+        (D::KeptAbsoluteNotPathOnly, R::NotPathOnly, false),
+        (D::KeptAbsoluteNoIncludeProof, R::NoIncludeProof, false),
+        (D::KeptAbsoluteScanError, R::ScanError, false),
+    ] {
+        assert!(decision.keeps_literal_value());
+        assert_eq!(
+            decision.scan_as("VAR"),
+            ScanAs::Kept("VAR".to_string(), reason)
+        );
+        assert_eq!(reason.by_design(), by_design, "{reason:?}");
+    }
+    assert_eq!(D::AliasedOutDir.scan_as("OUT_DIR"), ScanAs::Skipped);
+    for tainted in [D::Unchanged, D::NormalizedPathOnly, D::ForcedPathOnly] {
+        assert_eq!(tainted.scan_as("VAR"), ScanAs::Tainted);
+    }
+}
+
+/// A crate that reads `env!("CARGO_MANIFEST_DIR")` keeps its checkout path in
+/// the key on purpose (#167), and so does one that reads a path variable
+/// kache has no proof it may map, such as a build script's `rustc-env` value
+/// or `CARGO_BIN_EXE_<name>`: each is recorded under its variable with its
+/// reason, apart from a path that got past the mapping, such as a
+/// `CARGO_CFG_*` value folded after the env deps.
+#[test]
+fn env_deps_kept_absolute_are_recorded_with_their_reason_apart_from_a_checkout_path_that_got_past_the_mapping()
+ {
+    let _lock = key_test_lock();
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("checkout");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let src = workspace.join("helper/src");
+    std::fs::create_dir_all(&src).unwrap();
+    let lib = src.join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"pub fn dirs() -> [&'static str; 2] {
+    [env!("CARGO_MANIFEST_DIR"), env!("KACHE_TEST_GEN_DIR")]
+}
+"#,
+    )
+    .unwrap();
+    let manifest = workspace.join("helper");
+    let generated = workspace.join("gen");
+    let env = client_invocation(
+        &workspace,
+        &[
+            ("CARGO_MANIFEST_DIR", Some(manifest.as_os_str())),
+            ("KACHE_TEST_GEN_DIR", Some(generated.as_os_str())),
+            ("CARGO_CFG_KACHE_TEST_GEN", Some(generated.as_os_str())),
+            ("OUT_DIR", None),
+        ],
+    );
+    let parsed = RustcArgs::parse_for(&base_args(&lib), &env).unwrap();
+    let (key, outputs) = compute_cache_key_with_outputs(
+        &parsed,
+        &FileHasher::new().with_invocation_env(&env),
+        &PathNormalizer::from_invocation(Some(&workspace), &env),
+        &KeyEnv::from_invocation(&env),
+    );
+    key.unwrap();
+    let named = |entries: &[(&str, &str)]| {
+        entries
+            .iter()
+            .map(|(name, root)| (name.to_string(), vec![root.to_string()]))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let kept = |reason| crate::events::PathKeptEnvDep {
+        reason,
+        roots: vec!["cwd".to_string()],
+    };
+    assert_eq!(
+        outputs.path_taints,
+        crate::path_taint::PathTaints {
+            tainted: named(&[("env_cfg", "cwd")]),
+            kept: std::collections::BTreeMap::from([
+                (
+                    "CARGO_MANIFEST_DIR".to_string(),
+                    kept(crate::events::PathKeptReason::ManifestDir),
+                ),
+                (
+                    "KACHE_TEST_GEN_DIR".to_string(),
+                    kept(crate::events::PathKeptReason::NotPathOnly),
+                ),
+            ]),
+        }
+    );
+}

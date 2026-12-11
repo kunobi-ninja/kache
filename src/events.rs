@@ -10,7 +10,9 @@ mod overflow;
 use build_path::LogLock;
 pub(crate) use build_path::{lock_for_build, recent_events_for_build};
 
-pub use kache_protocol::{BuildEvent, BuildSummaryEvent, EventResult, MissReason};
+pub use kache_protocol::{
+    BuildEvent, BuildSummaryEvent, EventResult, MissReason, PathKeptEnvDep, PathKeptReason,
+};
 
 /// A liveness ping for an in-flight compile (kunobi-ninja/kache#131),
 /// appended to the same `events.jsonl` stream by the wrapper's monitor thread
@@ -1414,6 +1416,20 @@ pub struct EventStats {
     /// upload that then failed is a different condition (cacheable here, likely
     /// a miss on a fresh CI worker) and is not counted here.
     pub store_failures: usize,
+    /// Keyed compiles whose key still holds a checkout path that got past
+    /// path mapping ([`BuildEvent::path_tainted_fields`]). Another checkout of
+    /// the same commit computes other keys for these and misses.
+    pub path_tainted: usize,
+    /// Keyed compiles whose key keeps a checkout path on purpose, in an
+    /// env-dep value the crate builds into its output
+    /// ([`BuildEvent::path_kept_env_deps`], [`PathKeptReason::by_design`]).
+    /// Another checkout misses these too, by design.
+    pub path_kept: usize,
+    /// Keyed compiles whose key keeps a checkout path in an env-dep value
+    /// kache has no proof it may map ([`BuildEvent::path_kept_env_deps`]):
+    /// another checkout misses these, and whether the crate builds the path
+    /// in decides the remedy. A compile counts in each class it has.
+    pub path_unproven: usize,
 }
 
 pub fn compute_stats(events: &[BuildEvent]) -> EventStats {
@@ -1484,6 +1500,16 @@ pub fn compute_stats_onto(mut stats: EventStats, events: &[BuildEvent]) -> Event
             && !event.store_error.is_empty()
         {
             stats.store_failures += 1;
+        }
+        if !event.path_tainted_fields.is_empty() {
+            stats.path_tainted += 1;
+        }
+        let mut kept = event.path_kept_env_deps.values();
+        if kept.clone().any(|dep| dep.reason.by_design()) {
+            stats.path_kept += 1;
+        }
+        if kept.any(|dep| !dep.reason.by_design()) {
+            stats.path_unproven += 1;
         }
         stats.total_size += event.size;
         stats.total_elapsed_ms += event.elapsed_ms;
@@ -1696,6 +1722,8 @@ mod tests {
             key_diff: Vec::new(),
             key_externs: Default::default(),
             key_env_deps: None,
+            path_tainted_fields: Default::default(),
+            path_kept_env_deps: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),
@@ -2054,6 +2082,67 @@ mod tests {
 
         let own = serde_json::to_value(&events[0]).unwrap();
         assert!(own.get("readonly_store").is_none(), "{own}");
+    }
+
+    /// Schema 30: a compile whose key holds a checkout path counts once per
+    /// class, hit or miss: got past the mapping, kept because the crate
+    /// builds it in, or kept without proof. A reason a newer kache writes
+    /// counts as unproven. A passthrough has no key to count, and a line
+    /// written before the fields existed reads as having none and is written
+    /// back without them.
+    #[test]
+    fn path_tainted_counts_keyed_compiles_whose_key_holds_a_checkout_path() {
+        let older = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"old",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":29}"#;
+        let hit = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"hit",
+            "result":"local_hit","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
+            "path_tainted_fields":{"args":["cwd"]}}"#;
+        let miss = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"miss",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
+            "path_tainted_fields":{"env_deps":["out_dir"],"link":["target_dir"]},
+            "path_kept_env_deps":{
+                "CARGO_MANIFEST_DIR":{"reason":"manifest_dir","roots":["workspace"]},
+                "CARGO_BIN_EXE_app":{"reason":"not_path_only","roots":["profile_dir"]}}}"#;
+        let kept = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"kept",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30,
+            "path_kept_env_deps":{"DATA":{"reason":"runtime_use","roots":["cwd"]}}}"#;
+        let newer = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"newer",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":31,
+            "path_kept_env_deps":{"GEN":{"reason":"a_later_reason","roots":["cwd"]}}}"#;
+        let passthrough = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"pass",
+            "result":"passthrough","elapsed_ms":1,"size":0,"cache_key":"","schema":30,
+            "path_tainted_fields":{"args":["cwd"]}}"#;
+        let events: Vec<BuildEvent> = [older, hit, miss, passthrough, kept, newer]
+            .into_iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events[0].path_tainted_fields.is_empty());
+        assert_eq!(events[2].path_tainted_fields["link"], ["target_dir"]);
+        assert_eq!(
+            events[2].path_kept_env_deps["CARGO_BIN_EXE_app"],
+            PathKeptEnvDep {
+                reason: PathKeptReason::NotPathOnly,
+                roots: vec!["profile_dir".to_string()],
+            }
+        );
+        assert_eq!(
+            events[5].path_kept_env_deps["GEN"].reason,
+            PathKeptReason::Other
+        );
+        let stats = compute_stats(&events);
+        assert_eq!(
+            (stats.path_tainted, stats.path_kept, stats.path_unproven),
+            (2, 2, 2)
+        );
+        let written = serde_json::to_value(&events[2]).unwrap();
+        assert_eq!(
+            written["path_kept_env_deps"]["CARGO_BIN_EXE_app"]["reason"],
+            "not_path_only"
+        );
+
+        let old = serde_json::to_value(&events[0]).unwrap();
+        assert!(old.get("path_tainted_fields").is_none(), "{old}");
+        assert!(old.get("path_kept_env_deps").is_none(), "{old}");
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it

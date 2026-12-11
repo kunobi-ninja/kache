@@ -1538,6 +1538,8 @@ fn sample_build_event(
         key_diff: Vec::new(),
         key_externs: Default::default(),
         key_env_deps: None,
+        path_tainted_fields: Default::default(),
+        path_kept_env_deps: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
         extern_units: Default::default(),
@@ -3393,6 +3395,9 @@ fn event_stats(
     daemon::EventStatsResponse {
         local_hits,
         readonly_hits: 0,
+        path_tainted: 0,
+        path_kept: 0,
+        path_unproven: 0,
         prefetch_hits,
         remote_hits,
         dups,

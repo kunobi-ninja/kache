@@ -454,6 +454,24 @@ pub struct ReportSummary {
     /// build instead of warming up.
     #[serde(default)]
     pub store_failures: usize,
+    /// Keyed compiles whose key still holds a checkout path that got past
+    /// path mapping, so another checkout of the same commit misses them. Zero
+    /// in reports written before this field existed and for events logged
+    /// before event schema 30.
+    #[serde(default)]
+    pub path_tainted: usize,
+    /// Keyed compiles whose key keeps a checkout path on purpose, in an
+    /// env-dep value the crate builds into its output (such as
+    /// `env!("CARGO_MANIFEST_DIR")`). Another checkout misses these too; the
+    /// remedy is in the crate. Zero where `path_tainted` is.
+    #[serde(default)]
+    pub path_kept: usize,
+    /// Keyed compiles whose key keeps a checkout path in an env-dep value
+    /// kache has no proof it may map. Another checkout misses these too;
+    /// `kache explain` gives the remedy per reason. Zero where
+    /// `path_tainted` is.
+    #[serde(default)]
+    pub path_unproven: usize,
     #[serde(default)]
     pub fallbacks: usize,
     pub total_duration_ms: u64,
@@ -1475,6 +1493,9 @@ pub fn generate_report_with_filter(
             probes: bypass.probes,
             skipped: bypass.skipped,
             store_failures: stats.store_failures,
+            path_tainted: stats.path_tainted,
+            path_kept: stats.path_kept,
+            path_unproven: stats.path_unproven,
             fallbacks: bypass.fallbacks,
             total_duration_ms: stats.total_elapsed_ms,
             cache_efficiency_pct: weighted.map_or(0.0, |w| (w * 10.0).round() / 10.0),
@@ -2797,6 +2818,38 @@ fn rotation_cut_notice(max_size: u64, last_build: bool) -> String {
     )
 }
 
+/// The summary row for compiles whose key holds a checkout path that got
+/// past path mapping.
+pub(crate) fn path_tainted_row(count: usize) -> (&'static str, String, String) {
+    (
+        "Checkout paths",
+        crate::term::counted(count as u64, "compile", "compiles"),
+        "keyed with a checkout path that got past path mapping, so other checkouts miss; `kache explain` names them"
+            .to_string(),
+    )
+}
+
+/// The summary row for compiles whose key keeps a checkout path on purpose.
+pub(crate) fn path_kept_row(count: usize) -> (&'static str, String, String) {
+    (
+        "Kept checkout paths",
+        crate::term::counted(count as u64, "compile", "compiles"),
+        "keyed with a checkout path the crate builds in, such as env!(\"CARGO_MANIFEST_DIR\"); other checkouts miss by design, and any fix is in the crate"
+            .to_string(),
+    )
+}
+
+/// The summary row for compiles whose key keeps a checkout path kache has no
+/// proof it may map.
+pub(crate) fn path_unproven_row(count: usize) -> (&'static str, String, String) {
+    (
+        "Unproven checkout paths",
+        crate::term::counted(count as u64, "compile", "compiles"),
+        "keyed with a path variable kache has no proof it may map, so other checkouts miss; `kache explain` gives the remedy per reason"
+            .to_string(),
+    )
+}
+
 /// Describe only recorded history; this is never a claim about current pressure.
 pub(crate) fn scheduler_wait_note(wait: &SchedulerWait) -> String {
     let mut note = format!(
@@ -3668,6 +3721,24 @@ pub fn format_markdown(report: &BuildReport) -> String {
             s.store_failures
         ));
     }
+    if s.path_tainted > 0 {
+        lines.push(format!(
+            "| Keyed with a checkout path | {} (other checkouts miss) |",
+            s.path_tainted
+        ));
+    }
+    if s.path_kept > 0 {
+        lines.push(format!(
+            "| Keyed with a checkout path on purpose | {} (the crate builds it in) |",
+            s.path_kept
+        ));
+    }
+    if s.path_unproven > 0 {
+        lines.push(format!(
+            "| Keyed with an unproven checkout path | {} (no proof kache may map it) |",
+            s.path_unproven
+        ));
+    }
     if s.errors > 0 {
         lines.push(format!("| Errors | {} |", s.errors));
     }
@@ -4036,6 +4107,24 @@ pub fn format_github(report: &BuildReport) -> String {
         lines.push(format!(
             "| **Compiled but not cached** | {} (will miss again) |",
             s.store_failures
+        ));
+    }
+    if s.path_tainted > 0 {
+        lines.push(format!(
+            "| **Keyed with a checkout path** | {} (other checkouts miss) |",
+            s.path_tainted
+        ));
+    }
+    if s.path_kept > 0 {
+        lines.push(format!(
+            "| **Keyed with a checkout path on purpose** | {} (the crate builds it in) |",
+            s.path_kept
+        ));
+    }
+    if s.path_unproven > 0 {
+        lines.push(format!(
+            "| **Keyed with an unproven checkout path** | {} (no proof kache may map it) |",
+            s.path_unproven
         ));
     }
     if s.errors > 0 {
@@ -4555,6 +4644,15 @@ pub fn format_text(report: &BuildReport) -> String {
             term::count(s.store_failures as u64),
             "compiled but not cached, so they miss again next build".into(),
         ));
+    }
+    if s.path_tainted > 0 {
+        summary.push(path_tainted_row(s.path_tainted));
+    }
+    if s.path_kept > 0 {
+        summary.push(path_kept_row(s.path_kept));
+    }
+    if s.path_unproven > 0 {
+        summary.push(path_unproven_row(s.path_unproven));
     }
     if s.errors > 0 {
         summary.push(("Errors", term::count(s.errors as u64), String::new()));

@@ -405,7 +405,8 @@ exclude_re = [
     "delete ! in run_monitor",
     # `scheduler/pressure.rs` asks the OS how short memory is: each
     # `read_level` is compiled for one platform and reads live kernel state
-    # (a sysctl on macOS, `/proc` on Linux, nothing elsewhere) that no test
+    # (a sysctl on macOS, `/proc` on Linux, `GlobalMemoryStatusEx` on Windows,
+    # nothing elsewhere) that no test
     # can set, so a replaced body is unobservable here. The choice among
     # readings, `level_from`, the parsers and the ceiling stay in scope and
     # are tested with fixed inputs.

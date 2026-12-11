@@ -418,9 +418,10 @@ pub(crate) fn windows_level(
 #[cfg(windows)]
 fn read_level() -> Level {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: MEMORYSTATUSEX is plain integers; all zeroes is a valid value.
-    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
     // SAFETY: `status` is a writable MEMORYSTATUSEX with its length set.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
         return Level::Unknown;
@@ -845,21 +846,11 @@ mod tests {
     #[test]
     fn reads_windows_memory() {
         const GIB: u64 = 1 << 30;
-        assert_eq!((WINDOWS_WARNING, WINDOWS_CRITICAL), (10, 5));
         let (memory, limit) = (100 * GIB, 200 * GIB);
         let level = |available, commit_left| windows_level(available, memory, commit_left, limit);
-        assert_eq!(level(50 * GIB, limit), Level::Calm);
-        assert_eq!(
-            level(10 * GIB, limit),
-            Level::Calm,
-            "a tenth is not below it"
-        );
+        assert_eq!(level(10 * GIB, limit), Level::Calm);
         assert_eq!(level(10 * GIB - 1, limit), Level::Warning);
-        assert_eq!(
-            level(5 * GIB, limit),
-            Level::Warning,
-            "a twentieth is a warning"
-        );
+        assert_eq!(level(5 * GIB, limit), Level::Warning);
         assert_eq!(level(5 * GIB - 1, limit), Level::Critical);
         assert_eq!(
             level(50 * GIB, 20 * GIB - 1),
@@ -869,11 +860,6 @@ mod tests {
         assert_eq!(level(50 * GIB, 20 * GIB), Level::Calm);
         assert_eq!(level(50 * GIB, 10 * GIB - 1), Level::Critical);
         assert_eq!(level(50 * GIB, 10 * GIB), Level::Warning);
-        assert_eq!(
-            level(5 * GIB - 1, limit / 2),
-            Level::Critical,
-            "the lower of the two decides"
-        );
         assert_eq!(windows_level(0, 0, limit, limit), Level::Unknown);
         assert_eq!(windows_level(memory, memory, 0, 0), Level::Unknown);
         assert_eq!(

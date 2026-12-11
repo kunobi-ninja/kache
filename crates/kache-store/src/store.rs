@@ -1376,6 +1376,10 @@ pub struct RemovalReclaim {
     pub freed_bytes: u64,
     pub blobs_unlinked: usize,
     pub disk_bytes_reclaimed: u64,
+    /// How long the removal held the index's write lock: from the moment its
+    /// transaction had the lock to its commit. Not the wait for the lock,
+    /// nor the files it removed once it had let go.
+    pub write_lock_held: Duration,
 }
 
 /// What a removal read at `meta.json` before taking the write lock. Under the
@@ -1639,6 +1643,22 @@ impl EvictionWritePacer {
         }
         self.held = Duration::ZERO;
         Some(self.pause)
+    }
+
+    /// [`Self::after_write`] for a removal that took `took` in all.
+    ///
+    /// Every removal that returns Ok held the index write lock, also when it
+    /// kept the entry (pinned, or still linked into a target directory), so
+    /// each one counts toward the write slice. Only the time it held it: a
+    /// removal also waits for the lock, and removes its files once it has
+    /// let go of it, most of its time on a busy disk. Counted in full, a
+    /// sweep paused after nearly every removal. A removal that kept its
+    /// entry does not say how long it held the lock, and counts in full.
+    fn after_removal(&mut self, removal: &GuardedRemoval, took: Duration) -> Option<Duration> {
+        self.after_write(match removal {
+            GuardedRemoval::Reclaimed(reclaim) => reclaim.write_lock_held,
+            GuardedRemoval::Skipped | GuardedRemoval::Unreclaimable => took,
+        })
     }
 
     /// Another writer holds the lock: stand off for a full pause.
@@ -6181,11 +6201,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let removal = self.remove_entry_guarded(key, Some(EVICTION_IDLE_GRACE));
             let took = write_started.elapsed();
             eviction_writes += took;
-            // Every removal that returns Ok held the index write lock, also
-            // when it kept the entry (pinned, or still linked into a target
-            // directory), so each one counts toward the write slice.
-            if removal.is_ok()
-                && let Some(pause) = pacer.after_write(took)
+            if let Ok(outcome) = &removal
+                && let Some(pause) = pacer.after_removal(outcome, took)
             {
                 std::thread::sleep(pause);
             }
@@ -7403,6 +7420,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let locked_at = std::time::Instant::now();
 
         // Active-pin guard (kunobi-ninja/kache#326, #182): bail out — under
         // the write lock, before any decrement or unlink — if the entry was
@@ -7530,6 +7548,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // rebuild reclaims it) or orphaned blob files (the orphan sweep
         // reclaims those), never a live row without its files.
         tx.commit()?;
+        reclaim.write_lock_held = locked_at.elapsed();
 
         // Cleanup pass: a second short transaction whose only purpose is the
         // write lock. Serializing the filesystem deletions against same-key

@@ -15642,6 +15642,53 @@ fn ineligible_ingest_records_ineligible_reason() {
     );
 }
 
+/// A removal counts toward the write slice for as long as it held the lock,
+/// not for what it waited for it or did once it had let go: a sweep on a busy
+/// index used to pause after nearly every removal.
+#[test]
+fn eviction_write_pacer_counts_the_time_a_removal_held_the_lock() {
+    let (slice, pause) = (EVICTION_WRITE_SLICE, EVICTION_WRITE_PAUSE);
+    let took = Duration::from_secs(1);
+    let reclaimed = |write_lock_held| {
+        GuardedRemoval::Reclaimed(RemovalReclaim {
+            write_lock_held,
+            ..RemovalReclaim::default()
+        })
+    };
+    let mut pacer = EvictionWritePacer::new(slice, pause);
+    assert_eq!(pacer.after_removal(&reclaimed(slice / 2), took), None);
+    assert_eq!(
+        pacer.after_removal(&reclaimed(slice / 2), took),
+        Some(pause)
+    );
+    // One that kept its entry held it too, and does not say how long.
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Skipped, took),
+        Some(pause)
+    );
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Unreclaimable, took),
+        Some(pause)
+    );
+}
+
+/// A reclaimed entry says how long its removal held the write lock, and that
+/// is part of the removal's own time.
+#[test]
+fn a_removal_reports_how_long_it_held_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, _config) = store_with_one_evictable_entry(dir.path(), &key);
+    let started = std::time::Instant::now();
+    let removal = store.remove_entry_guarded(&key, None).unwrap();
+    let took = started.elapsed();
+    let GuardedRemoval::Reclaimed(reclaim) = removal else {
+        panic!("the entry is removed: {removal:?}");
+    };
+    assert!(reclaim.write_lock_held > Duration::ZERO);
+    assert!(reclaim.write_lock_held <= took);
+}
+
 #[test]
 fn eviction_write_pacer_pauses_once_per_full_slice() {
     let slice = Duration::from_millis(50);

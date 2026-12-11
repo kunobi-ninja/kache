@@ -860,4 +860,185 @@ mod tests {
     fn utf16_le(text: &str) -> Vec<u8> {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
+
+    #[test]
+    fn nested_default_target_dir_matches_external_cargo_target_dir_key_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let src = workspace.join("src/lib.rs");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "pub fn demo() {}").unwrap();
+
+        let run = |target_dir: &Path, cargo_target_dir: Option<&Path>| {
+            let out_dir = target_dir.join("debug/deps");
+            let own_out_dir = target_dir.join("debug/build/demo-111/out");
+            let own_native = own_out_dir.join("lib");
+            let dep_native = target_dir.join("debug/build/dep-222/out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(&own_native).unwrap();
+            std::fs::create_dir_all(&dep_native).unwrap();
+            let rustflags = format!("-L native={}", dep_native.display());
+            let mut vars = vec![
+                ("OUT_DIR", own_out_dir.to_str().unwrap()),
+                ("RUSTFLAGS", rustflags.as_str()),
+            ];
+            if let Some(env_target) = cargo_target_dir {
+                vars.push(("CARGO_TARGET_DIR", env_target.to_str().unwrap()));
+            }
+            let env = fixture_env(&workspace, &vars);
+            invocation_inputs(
+                &[
+                    "rustc".to_string(),
+                    "--crate-name=demo".to_string(),
+                    "--crate-type=lib".to_string(),
+                    "--out-dir".to_string(),
+                    out_dir.to_str().unwrap().to_string(),
+                    "-L".to_string(),
+                    format!("native={}", dep_native.display()),
+                    "-L".to_string(),
+                    format!("native={}", own_native.display()),
+                    src.to_str().unwrap().to_string(),
+                ],
+                &env,
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+
+        let default_nested = run(&workspace.join("target"), None);
+        let external_env = run(&root.join("ext-target"), Some(&root.join("ext-target")));
+        let config_nested = run(&workspace.join("config-target"), None);
+        let cli_external = run(&root.join("cli-target"), None);
+
+        let expected_dep = format!(
+            "native=<TARGET>{}debug{}build{}dep-222{}out",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR,
+        );
+        assert_eq!(default_nested.link_search[0], expected_dep);
+        assert_eq!(
+            default_nested.rustflags.as_deref(),
+            Some(format!("-L {expected_dep}").as_str())
+        );
+
+        let baseline = value(&default_nested);
+        for candidate in [external_env, config_nested, cli_external] {
+            assert_eq!(
+                diff_key_input_documents(&baseline, &value(&candidate)),
+                Vec::<String>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn nested_member_and_cross_target_triple_normalize_target_dir_identically() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let member = workspace.join("crates/member");
+        let src = member.join("src/lib.rs");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, "pub fn member() {}").unwrap();
+
+        let run = |target_dir: &Path, cargo_target_dir: Option<&Path>| {
+            let out_dir = target_dir.join("wasm32-unknown-unknown/debug/deps");
+            let dep_native = target_dir.join("wasm32-unknown-unknown/debug/build/dep-222/out");
+            std::fs::create_dir_all(&out_dir).unwrap();
+            std::fs::create_dir_all(&dep_native).unwrap();
+            let mut vars = Vec::new();
+            if let Some(env_target) = cargo_target_dir {
+                vars.push(("CARGO_TARGET_DIR", env_target.to_str().unwrap()));
+            }
+            let env = fixture_env(&member, &vars);
+            invocation_inputs(
+                &[
+                    "rustc".to_string(),
+                    "--crate-name=member".to_string(),
+                    "--crate-type=lib".to_string(),
+                    "--target=wasm32-unknown-unknown".to_string(),
+                    "--out-dir".to_string(),
+                    out_dir.to_str().unwrap().to_string(),
+                    "-L".to_string(),
+                    format!("native={}", dep_native.display()),
+                    src.to_str().unwrap().to_string(),
+                ],
+                &env,
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+
+        let nested = run(&workspace.join("target"), None);
+        let external = run(&root.join("ext-target"), Some(&root.join("ext-target")));
+        assert_eq!(
+            nested.link_search,
+            vec![format!(
+                "native=<TARGET>{}wasm32-unknown-unknown{}debug{}build{}dep-222{}out",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+            )]
+        );
+        assert_eq!(
+            diff_key_input_documents(&value(&nested), &value(&external)),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn ancestor_target_dir_preserves_workspace_key_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let vendor = workspace.join("vendor/lib");
+        let out_dir = root.join("debug/deps");
+        let dep_native = root.join("debug/build/dep-222/out");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&dep_native).unwrap();
+
+        let env = fixture_env(&workspace, &[]);
+        let inputs = invocation_inputs(
+            &[
+                "rustc".to_string(),
+                "--crate-name=demo".to_string(),
+                "--crate-type=lib".to_string(),
+                "--out-dir".to_string(),
+                out_dir.to_str().unwrap().to_string(),
+                "-L".to_string(),
+                format!("native={}", vendor.display()),
+                "-L".to_string(),
+                format!("native={}", dep_native.display()),
+            ],
+            &env,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            inputs.link_search,
+            vec![
+                format!(
+                    "native=<WORKSPACE>{}vendor{}lib",
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                ),
+                format!(
+                    "native=<TARGET>{}debug{}build{}dep-222{}out",
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                    std::path::MAIN_SEPARATOR,
+                ),
+            ]
+        );
+    }
 }

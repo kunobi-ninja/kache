@@ -22988,11 +22988,11 @@ mod build_script_target_paths {
     fn native_target_alias_excludes_other_search_kinds_outputs_and_unremapped_units() {
         let _lock = key_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let unit = Unit::new(dir.path());
+        let mut unit = Unit::new(dir.path());
         let a = unit.workspace.join("target-a");
         let b = unit.workspace.join("target-b");
-        let out_a = Unit::out_dir(&a);
-        let out_b = Unit::out_dir(&b);
+        let out_a = Unit::out_dir_in(&a, "debug");
+        let out_b = Unit::out_dir_in(&b, "alt");
         for (kind, crate_type, extra) in [
             ("all=", "rlib", &[][..]),
             ("", "rlib", &[][..]),
@@ -23005,7 +23005,8 @@ mod build_script_target_paths {
             ("native=", "rlib", &["-Cinstrument-coverage"][..]),
             ("native=", "rlib", &["--cfg=trybuild"][..]),
         ] {
-            let key = |target: &Path, out: &Path| {
+            let mut key = |target: &Path, profile: &'static str, out: &Path| {
+                unit.profile = profile;
                 unit.key(
                     Some(target),
                     Some(out),
@@ -23016,8 +23017,8 @@ mod build_script_target_paths {
                 )
             };
             assert_distinct_link(
-                key(&a, &out_a),
-                key(&b, &out_b),
+                key(&a, "debug", &out_a),
+                key(&b, "alt", &out_b),
                 &format!("{kind} {crate_type} {extra:?}"),
             );
         }
@@ -23032,12 +23033,13 @@ mod build_script_target_paths {
             no_remap.invocation.home_dir().map(Path::to_path_buf),
             no_remap.invocation.temp_dir().to_path_buf(),
         );
-        let key = |target: &Path, out: &Path| {
+        let mut key = |target: &Path, profile: &'static str, out: &Path| {
+            no_remap.profile = profile;
             no_remap.key(Some(target), Some(out), &[native(out)], "rlib", &[], None)
         };
         assert_distinct_link(
-            key(&a, &out_a),
-            key(&b, &out_b),
+            key(&a, "debug", &out_a),
+            key(&b, "alt", &out_b),
             "normalization opt-out retains search path identity",
         );
     }
@@ -23046,12 +23048,16 @@ mod build_script_target_paths {
     fn native_target_alias_requires_an_absolute_scanned_path_and_unit_target() {
         let _lock = key_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let unit = Unit::new(dir.path());
+        let mut unit = Unit::new(dir.path());
         let targets = [
             unit.workspace.join("target-a"),
             unit.workspace.join("target-b"),
         ];
-        let outs = targets.each_ref().map(|target| Unit::out_dir(target));
+        let profiles = ["debug", "alt"];
+        let outs = [
+            Unit::out_dir_in(&targets[0], profiles[0]),
+            Unit::out_dir_in(&targets[1], profiles[1]),
+        ];
         for case in [
             "no-target",
             "no-out-dir",
@@ -23064,18 +23070,20 @@ mod build_script_target_paths {
             "empty-suffix",
         ] {
             let keys = [0, 1].map(|i| {
-                let (target, out) = (&targets[i], &outs[i]);
+                let (target, profile, out) = (&targets[i], profiles[i], &outs[i]);
+                let profile_dir = target.join(profile);
+                unit.profile = profile;
                 let relative = out.strip_prefix(&unit.workspace).unwrap();
                 let search = match case {
                     "relative-search" => relative.to_path_buf(),
-                    "outside-out-dir" => target.join("debug/build/other/out"),
+                    "outside-out-dir" => profile_dir.join("build/other/out"),
                     "outside-target" => unit
                         .workspace
                         .join(target.file_name().unwrap())
                         .with_extension("external"),
                     "parent-component" => out.join("../out"),
-                    "parent-escape" => target.join("../escape"),
-                    "empty-suffix" => target.clone(),
+                    "parent-escape" => profile_dir.join("../escape"),
+                    "empty-suffix" => profile_dir.clone(),
                     _ => out.clone(),
                 };
                 if matches!(case, "parent-component" | "parent-escape") {
@@ -23207,13 +23215,14 @@ mod build_script_target_paths {
     fn native_target_alias_never_admits_an_unscanned_symlink_escape() {
         let _lock = key_test_lock();
         let dir = tempfile::tempdir().unwrap();
-        let unit = Unit::new(dir.path());
+        let mut unit = Unit::new(dir.path());
         let external = unit.workspace.join("external");
         std::fs::create_dir(&external).unwrap();
         std::fs::write(external.join("libfoo.a"), gnu_ar_one_object(b"object")).unwrap();
-        let keys = ["target-a", "target-b"].map(|name| {
+        let keys = [("target-a", "debug"), ("target-b", "alt")].map(|(name, profile)| {
+            unit.profile = profile;
             let target = unit.workspace.join(name);
-            let out = Unit::out_dir(&target);
+            let out = Unit::out_dir_in(&target, profile);
             let alias = out.join("escape");
             std::os::unix::fs::symlink(&external, &alias).unwrap();
             unit.key(

@@ -750,7 +750,10 @@ impl PathNormalizer {
     /// historical literal-substring behavior. Explicit `[paths].base_dirs`
     /// rules require path-token and path-component boundaries, matching
     /// rustc's remap behavior. Rules apply in declaration order, so the first
-    /// match for a given byte range wins.
+    /// match for a given byte range wins, except `<TARGET>` rules nested under
+    /// `<WORKSPACE>` are applied before that `<WORKSPACE>` rule so paths under
+    /// Cargo's target directory normalize to `<TARGET>` whether the target dir
+    /// lives inside the workspace or outside it.
     ///
     /// **Pure substring replace, modulo Unicode normalization.**
     /// Earlier drafts canonicalized the input to handle Windows
@@ -771,13 +774,11 @@ impl PathNormalizer {
     /// spellings must not share a key.
     pub fn normalize<S: AsRef<str>>(&self, s: S) -> String {
         let mut out = s.as_ref().to_string();
-        for rule in &self.rules {
-            if rule.prefix.is_empty() || rule.key_sentinel == PROFILE_SENTINEL {
-                continue;
-            }
-            let configured = configured_base_dir_index(&rule.key_sentinel).is_some();
+        for rule in self.key_normalization_rules() {
+            let boundary_checked = configured_base_dir_index(&rule.key_sentinel).is_some()
+                || rule.key_sentinel == "<TARGET>";
             for prefix in unicode_spellings(&rule.prefix) {
-                out = if configured {
+                out = if boundary_checked {
                     replace_configured_path_prefix(&out, &prefix, &rule.key_sentinel)
                 } else {
                     out.replace(prefix.as_ref(), &rule.key_sentinel)
@@ -786,6 +787,36 @@ impl PathNormalizer {
         }
         warn_if_path_leaked(&out);
         out
+    }
+
+    /// Rule order for key-input normalization ([`Self::normalize`]).
+    ///
+    /// `self.rules` keeps rustc's semantic precedence (`<WORKSPACE>` ahead of
+    /// `<TARGET>`) for [`Self::remap_args`], [`Self::source_path_identity`],
+    /// and [`Self::depinfo_source_roots`]. Key inputs need the opposite when
+    /// Cargo's target directory sits inside the workspace: a nested `<TARGET>`
+    /// must win over its enclosing `<WORKSPACE>` so default `<workspace>/target`
+    /// and an external `CARGO_TARGET_DIR` produce identical key inputs. When
+    /// `<TARGET>` is an ancestor of `<WORKSPACE>`, `<WORKSPACE>` is more
+    /// specific and stays ahead.
+    fn key_normalization_rules(&self) -> Vec<&Rule> {
+        let mut ordered: Vec<&Rule> = self
+            .rules
+            .iter()
+            .filter(|rule| !rule.prefix.is_empty() && rule.key_sentinel != PROFILE_SENTINEL)
+            .collect();
+        for index in 0..ordered.len() {
+            let rule = ordered[index];
+            if rule.key_sentinel != "<TARGET>" {
+                continue;
+            }
+            if let Some(insert_at) = ordered[..index].iter().position(|earlier| {
+                earlier.key_sentinel == "<WORKSPACE>" && rule.prefix.starts_with(&earlier.prefix)
+            }) {
+                ordered[insert_at..=index].rotate_right(1);
+            }
+        }
+        ordered
     }
 
     /// Render the rule set as `--remap-path-prefix=PREFIX=TARGET` arguments for
@@ -3614,9 +3645,11 @@ mod tests {
         // preserves rustc's precedence: after every rule that outranks
         // `<TARGET>` and after an equal-ranked peer (`from_env` already
         // installed one when `CARGO_TARGET_DIR` is set), but before anything
-        // that ranks below it. `normalize` applies rules in list order, so
-        // landing on either side of that slot silently changes which root owns
-        // a generated source — and with it the cache key.
+        // that ranks below it. `normalize` keeps equal-ranked `<TARGET>` peers
+        // in list order (only promoting `<TARGET>` rules nested under
+        // `<WORKSPACE>` ahead of that `<WORKSPACE>`), so landing on either side
+        // of that slot silently changes which root owns a generated source —
+        // and with it the cache key.
         let dir = TempDir::new().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let outer_target = base.join("target");
@@ -4338,5 +4371,243 @@ mod tests {
         let mut rules = Vec::new();
         push_rule_spellings(&mut rules, None, "<HOME>");
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn nested_target_dir_normalizes_under_target_while_preserving_remap_and_source_identity() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let nested_target = workspace.join("target");
+        let nested_native = nested_target.join("debug/build/dep-123/out");
+        let external_target = root.join("external-target");
+        let external_native = external_target.join("debug/build/dep-123/out");
+        let workspace_src = workspace.join("src/lib.rs");
+        fs::create_dir_all(&nested_native).unwrap();
+        fs::create_dir_all(&external_native).unwrap();
+        fs::create_dir_all(workspace_src.parent().unwrap()).unwrap();
+        fs::write(&workspace_src, "pub fn demo() {}").unwrap();
+        let nested_gen = nested_native.join("gen.rs");
+        fs::write(&nested_gen, "pub const X: u8 = 1;").unwrap();
+
+        let unset_env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let nested = PathNormalizer::from_invocation(Some(&workspace), &unset_env)
+            .with_target_dir(Some(&nested_target));
+
+        let nested_env = crate::invocation::InvocationEnv::from_parts(
+            [("CARGO_TARGET_DIR", nested_target.as_os_str())],
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let nested_from_env = PathNormalizer::from_invocation(Some(&workspace), &nested_env)
+            .with_target_dir(Some(&nested_target));
+
+        let external_env = crate::invocation::InvocationEnv::from_parts(
+            [("CARGO_TARGET_DIR", external_target.as_os_str())],
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let external = PathNormalizer::from_invocation(Some(&workspace), &external_env)
+            .with_target_dir(Some(&external_target));
+
+        let expected_native = format!(
+            "<TARGET>{}",
+            nested_native
+                .strip_prefix(&nested_target)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replacen("", std::path::MAIN_SEPARATOR_STR, 1)
+        );
+        assert_eq!(
+            nested.normalize(nested_native.to_str().unwrap()),
+            expected_native
+        );
+        assert_eq!(
+            nested_from_env.normalize(nested_native.to_str().unwrap()),
+            expected_native
+        );
+        assert_eq!(
+            external.normalize(external_native.to_str().unwrap()),
+            expected_native
+        );
+        assert_eq!(
+            nested.normalize(workspace_src.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}src{}lib.rs",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        let sibling_dir = workspace.join("target-utils/lib");
+        assert_eq!(
+            nested.normalize(sibling_dir.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}target-utils{}lib",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+
+        // Rustc remap, source identity, and dep-info precedence stay unchanged:
+        // `<WORKSPACE>` / `<CWD>` still outrank nested `<TARGET>`.
+        let rel_from_ws = nested_gen
+            .strip_prefix(&workspace)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            nested.source_path_identity(&nested_gen).unwrap(),
+            format!("<CWD>/{rel_from_ws}").into_bytes()
+        );
+        assert_eq!(
+            apply_last_match(&nested.remap_args(), nested_gen.to_str().unwrap()),
+            format!(
+                "{}{}{rel_from_ws}",
+                workspace_flag_target(),
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        let depinfo_roots = nested.depinfo_source_roots();
+        assert!(
+            depinfo_roots
+                .iter()
+                .any(|root| root.depinfo_sentinel == "__kache_cwd__/" && root.root == workspace)
+        );
+        assert!(
+            !depinfo_roots
+                .iter()
+                .any(|root| root.depinfo_sentinel == "__kache_target_rule__/")
+        );
+        let external_roots = external.depinfo_source_roots();
+        let cwd_pos = external_roots
+            .iter()
+            .position(|root| root.depinfo_sentinel == "__kache_cwd__/")
+            .expect("cwd root present");
+        let target_pos = external_roots
+            .iter()
+            .position(|root| root.depinfo_sentinel == "__kache_target_rule__/")
+            .expect("target root present");
+        assert!(cwd_pos < target_pos);
+        assert!(external_roots[cwd_pos].priority > external_roots[target_pos].priority);
+    }
+
+    #[test]
+    fn ancestor_target_dir_keeps_workspace_precedence_for_workspace_paths() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let workspace_vendor = workspace.join("vendor/lib");
+        let target_native = root.join("debug/build/dep-123/out");
+        fs::create_dir_all(&workspace_vendor).unwrap();
+        fs::create_dir_all(&target_native).unwrap();
+
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let normalizer =
+            PathNormalizer::from_invocation(Some(&workspace), &env).with_target_dir(Some(&root));
+
+        assert_eq!(
+            normalizer.normalize(workspace_vendor.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}vendor{}lib",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(
+            normalizer.normalize(target_native.to_str().unwrap()),
+            format!(
+                "<TARGET>{}debug{}build{}dep-123{}out",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+            )
+        );
+    }
+
+    #[test]
+    fn nested_target_dir_does_not_outrank_explicit_configured_base_dir() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let target = workspace.join("target");
+        let native = target.join("debug/build/dep-123/out");
+        fs::create_dir_all(&native).unwrap();
+
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(workspace.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let configured = root.to_str().unwrap().to_string();
+        let normalizer = PathNormalizer::from_invocation(Some(&workspace), &env)
+            .with_target_dir(Some(&target))
+            .with_base_dirs(std::slice::from_ref(&configured));
+
+        let rel = native.strip_prefix(&root).unwrap().to_str().unwrap();
+        assert_eq!(
+            normalizer.normalize(native.to_str().unwrap()),
+            format!("<BASE_DIR_0>{}{rel}", std::path::MAIN_SEPARATOR)
+        );
+    }
+
+    #[test]
+    fn nested_target_dir_normalizes_for_workspace_member_while_preserving_cwd_identity() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let workspace = root.join("repo");
+        let member = workspace.join("crates/member");
+        let target = workspace.join("target");
+        let native = target.join("debug/build/dep-123/out");
+        let member_src = member.join("src/lib.rs");
+        fs::create_dir_all(&native).unwrap();
+        fs::create_dir_all(member_src.parent().unwrap()).unwrap();
+        fs::write(&member_src, "pub fn member() {}").unwrap();
+
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(member.clone()),
+            None,
+            root.join("tmp"),
+        );
+        let normalizer =
+            PathNormalizer::from_invocation(Some(&workspace), &env).with_target_dir(Some(&target));
+
+        assert_eq!(
+            normalizer.normalize(native.to_str().unwrap()),
+            format!(
+                "<TARGET>{}debug{}build{}dep-123{}out",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR,
+            )
+        );
+        assert_eq!(
+            normalizer.normalize(member_src.to_str().unwrap()),
+            format!(
+                "<WORKSPACE>{}src{}lib.rs",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )
+        );
+        assert_eq!(
+            normalizer.source_path_identity(&member_src).unwrap(),
+            format!("<CWD>/src{}lib.rs", std::path::MAIN_SEPARATOR).into_bytes()
+        );
     }
 }

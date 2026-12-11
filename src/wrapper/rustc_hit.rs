@@ -55,6 +55,9 @@ impl RustcHitContext<'_> {
             meta,
             self.extra_inputs,
         )?;
+        if self.args.hermetic_macro_free {
+            crate::build_script::macro_deps::record(self.args);
+        }
         let restore_ms = restore_start.elapsed().as_millis() as u64;
         let shown;
         let meta = match self

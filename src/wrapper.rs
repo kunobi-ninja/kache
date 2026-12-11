@@ -3693,7 +3693,7 @@ pub(crate) fn run_for(
     // remains the canonical parsed shape; the trait gives us a stable contract
     // when adding gcc/clang.
     let compiler = RustcCompiler::new_for(env).with_base_dirs(config.base_dirs.clone());
-    let args = compiler
+    let mut args = compiler
         .parse(wrapper_args)
         .context("parsing rustc arguments")?;
     let consumer = if cfg!(unix) && config.build_script_hermetic {
@@ -3751,7 +3751,8 @@ pub(crate) fn run_for(
     }
     let effective_config = safe_extra_inputs_config.as_ref().unwrap_or(config);
     let hermetic = cfg!(unix) && config.build_script_hermetic;
-    let macro_free = hermetic && crate::build_script::macro_deps::proven(&args);
+    args.hermetic_macro_free = hermetic && crate::build_script::macro_deps::proven(&args);
+    let macro_free = args.hermetic_macro_free;
     let private_compile = consumer.is_some() && !macro_free;
     if let Some(consumer) = &consumer {
         if private_compile {
@@ -4538,6 +4539,9 @@ fn run_parsed_rustc(
             if let Some(lease) = deferred_seed.take() {
                 let _ = lease.finish(CompileOutcome::Abnormal);
             }
+            if let Some(exit) = leftover_reader_exit(&e) {
+                return Ok(exit);
+            }
             // `{:#}` walks the cause chain; see `uncacheable_reason`.
             if e.downcast_ref::<crate::cache_key::NativeRuntimeHashesWarming>()
                 .is_some()
@@ -4887,6 +4891,7 @@ fn run_parsed_rustc(
                 );
                 guard_inputs.extend(recomputed.guard_inputs);
             }
+            Err(e) if let Some(exit) = leftover_reader_exit(&e) => return Ok(exit),
             // The pre-pass failed, which is the ordinary uncacheable case.
             Err(e) => {
                 return passthrough_with_event(
@@ -6902,6 +6907,8 @@ fn adaptive_compile_before_key(
         };
     let mut hit_closure = None;
     let mut observed = None;
+    // The exit of a compile its key says must not read what it reads.
+    let mut stopped = None;
     let mut lookup_ms = 0_u64;
     let compile_start = std::time::Instant::now();
     let mut on_dep_info = || {
@@ -6917,11 +6924,14 @@ fn adaptive_compile_before_key(
             bootstrap_observed.set(true);
             return false;
         }
-        let Ok(keyed) =
-            emitted_compile_key(ctx, dep_info.clone(), tree_guard.clone(), &mut key_record)
-        else {
-            return true;
-        };
+        let keyed =
+            match emitted_compile_key(ctx, dep_info.clone(), tree_guard.clone(), &mut key_record) {
+                Ok(keyed) => keyed,
+                Err(error) => {
+                    stopped = leftover_reader_exit(&error);
+                    return stopped.is_none();
+                }
+            };
         let lookup_start = std::time::Instant::now();
         let stored = rustc_diagnostics::usable_entry(
             ctx.store,
@@ -6990,6 +7000,11 @@ fn adaptive_compile_before_key(
                 "cannot retire bootstrap-observing private state"
             )));
         }
+    }
+    if let Some(exit) = stopped {
+        drop(permit);
+        let _ = lease.finish(CompileOutcome::Abnormal);
+        return Ok(exit);
     }
     if hit_closure.is_none()
         && let Some((cache_key, fields)) = &observed
@@ -7118,22 +7133,27 @@ fn compile_before_key(
     // is the closure the pre-pass would have found, at the same point
     // in time, without a second rustc.
     let mut hit_closure = None;
+    let mut stopped = None;
     let executed = if stop_on_hit {
         let tree = tree_guard.clone();
         let mut on_dep_info = || {
             let Some(dep_info) = emitted_dep_info(args) else {
                 return true;
             };
-            let keyed = stop_on_hit_key(ctx, dep_info.clone(), tree.clone());
-            let stored = keyed.ok().is_some_and(|keyed| {
-                rustc_diagnostics::usable_entry(
-                    ctx.store,
-                    args,
-                    &keyed.cache_key,
-                    keyed.outputs.loose_coff_key.as_deref(),
-                )
-                .is_ok_and(|entry| entry.is_some())
-            });
+            let keyed = match stop_on_hit_key(ctx, dep_info.clone(), tree.clone()) {
+                Ok(keyed) => keyed,
+                Err(error) => {
+                    stopped = leftover_reader_exit(&error);
+                    return stopped.is_none();
+                }
+            };
+            let stored = rustc_diagnostics::usable_entry(
+                ctx.store,
+                args,
+                &keyed.cache_key,
+                keyed.outputs.loose_coff_key.as_deref(),
+            )
+            .is_ok_and(|entry| entry.is_some());
             if stored {
                 hit_closure = Some((dep_info, tree.clone()));
             }
@@ -7147,6 +7167,9 @@ fn compile_before_key(
         miss_guard.record_compile_rss(crate_name);
     }
     drop(miss_guard);
+    if let Some(exit) = stopped {
+        return Ok(exit);
+    }
     if let Some((dep_info, tree)) = hit_closure {
         return resume_after_compile(executed, |_| {
             // A stop before metadata can key again from this closure and
@@ -7315,6 +7338,7 @@ fn deferral_allowed(
         && config.readonly_store.is_none()
         && !keys_first
         && extra_inputs.is_none()
+        && !crate::build_script::leftovers::has_relocated_out_dir(args.invocation_env())
 }
 
 /// Where the key may fetch a portable prediction row this machine lacks: the
@@ -7792,6 +7816,13 @@ fn compute_rustc_cache_key(
         file_hasher.too_new(),
         extra_inputs_too_new,
     );
+    // The key's inputs are what this compile reads. One of them may be a
+    // build-script leftover only its script can write for this directory.
+    crate::build_script::leftovers::observe_key_inputs(
+        &config.cache_dir,
+        args.invocation_env(),
+        &outputs,
+    )?;
     Ok(ComputedKey {
         cache_key,
         deferred: false,
@@ -8754,7 +8785,10 @@ fn passthrough_args(
             .into_iter()
             .chain(out_dir.as_deref())
             .collect();
-        let attempt = crate::fallback::run_for(cmd, fb, &outputs, compiler_args, env);
+        let attempt =
+            crate::fallback::run_with_status(cmd, fb, &outputs, compiler_args, env, |cmd| {
+                compile::passthrough_rustc_status(cmd, args)
+            });
         if let Some(exit_code) = attempt.terminal_code() {
             return Ok(PassthroughOutput {
                 exit_code,
@@ -8779,7 +8813,7 @@ fn passthrough_args(
     } else if let Some(direct) = &direct_args {
         cmd.args(direct);
     }
-    let status = crate::invocation::io::status(&mut cmd)
+    let status = compile::passthrough_rustc_status(&mut cmd, args)
         .with_context(|| format!("executing {}", args.rustc.display()))?;
     Ok(PassthroughOutput {
         exit_code: status.code().unwrap_or(1),
@@ -9303,6 +9337,19 @@ fn restore_failure_reason(error: &anyhow::Error) -> String {
 /// is not a macro failing to write.
 fn rustc_output_in(reason: &str) -> &str {
     reason.strip_prefix(UNCACHEABLE_REASON).unwrap_or_default()
+}
+
+/// The exit code of a compile whose key folded a build-script leftover it
+/// must not read (see [`crate::build_script::leftovers`]), after saying why.
+/// Unlike every other key error, this one is not passed through to rustc:
+/// the uncached compile would read the same file.
+fn leftover_reader_exit(error: &anyhow::Error) -> Option<i32> {
+    if !error.is::<crate::build_script::leftovers::CompileStopped>() {
+        return None;
+    }
+    use std::io::Write as _;
+    let _ = writeln!(crate::invocation::io::stderr(), "kache: {error:#}");
+    Some(1)
 }
 
 /// After a failed compile, the hint and the deny markers for a shared

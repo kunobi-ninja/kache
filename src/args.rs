@@ -240,6 +240,8 @@ pub struct RustcArgs {
     pub source_file: Option<PathBuf>,
     /// Extern dependencies (--extern name=path)
     pub externs: Vec<ExternDep>,
+    /// The hermetic wrapper verified that the extern graph has no proc macros.
+    pub(crate) hermetic_macro_free: bool,
     /// Target triple (--target)
     pub target: Option<String>,
     /// Edition (--edition)
@@ -447,6 +449,7 @@ impl RustcArgs {
             explicit_emit_output: false,
             source_file: None,
             externs: Vec::new(),
+            hermetic_macro_free: false,
             target: None,
             edition: None,
             codegen_opts: Vec::new(),

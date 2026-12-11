@@ -58,30 +58,56 @@ pub(crate) fn proven(args: &RustcArgs) -> bool {
     })
 }
 
-pub(crate) fn record(args: &RustcArgs) {
+fn output_base(args: &RustcArgs) -> Option<PathBuf> {
     if args.output.is_some()
+        || args.explicit_emit_output
         || args.crate_types.is_empty()
         || !args
             .crate_types
             .iter()
             .all(|ty| matches!(ty.as_str(), "rlib" | "lib"))
     {
+        return None;
+    }
+    let stem = args.output_stem()?;
+    let dir = args.resolve_invocation_path(args.out_dir.as_deref()?)?;
+    Some(dir.join(format!("lib{stem}")))
+}
+
+fn record_artifact(path: &Path) {
+    if let (Some(stamp), Some(dest)) = (fingerprint(path), marker(path)) {
+        let _ = kache_store::atomic::atomic_replace_deferrable(&dest, &stamp, false);
+    }
+}
+
+/// Cargo can start downstream rustc as soon as it receives this notification.
+/// Certify only this invocation's output, once rustc has finished writing it.
+pub(crate) fn before_metadata(args: &RustcArgs, artifact: &str, emit: Option<&str>) {
+    if emit != Some("metadata") {
         return;
     }
-    let (Some(stem), Some(dir)) = (
-        args.output_stem(),
-        args.out_dir
-            .as_ref()
-            .and_then(|d| args.resolve_invocation_path(d)),
-    ) else {
+    let Some(expected) = metadata_path(args) else {
+        return;
+    };
+    if args.resolve_invocation_path(Path::new(artifact)).as_ref() == Some(&expected) {
+        record_artifact(&expected);
+    }
+}
+
+pub(crate) fn metadata_path(args: &RustcArgs) -> Option<PathBuf> {
+    if args.hermetic_macro_free && args.emit.iter().any(|kind| kind == "metadata") {
+        return Some(output_base(args)?.with_added_extension("rmeta"));
+    }
+    None
+}
+
+pub(crate) fn record(args: &RustcArgs) {
+    let Some(base) = output_base(args) else {
         return;
     };
     for (kind, ext) in [("metadata", "rmeta"), ("link", "rlib")] {
         if args.emit.iter().any(|e| e == kind) {
-            let path = dir.join(format!("lib{stem}.{ext}"));
-            if let (Some(stamp), Some(dest)) = (fingerprint(&path), marker(&path)) {
-                let _ = kache_store::atomic::atomic_replace_deferrable(&dest, &stamp, false);
-            }
+            record_artifact(&base.with_added_extension(ext));
         }
     }
 }
@@ -149,6 +175,37 @@ mod tests {
         unit.crate_types.clear(); // rustc's default crate type is a binary.
         record(&unit);
         assert!(!proven_library(&previous));
+    }
+
+    #[test]
+    fn a_metadata_output_requires_a_macro_free_graph_and_a_metadata_emit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut unit = args(dir.path());
+        unit.hermetic_macro_free = true;
+        assert_eq!(metadata_path(&unit), None);
+
+        unit.emit = vec!["metadata".into()];
+        unit.hermetic_macro_free = false;
+        assert_eq!(metadata_path(&unit), None);
+
+        unit.hermetic_macro_free = true;
+        assert_eq!(metadata_path(&unit), Some(dir.path().join("libleaf.rmeta")));
+    }
+
+    #[test]
+    fn a_non_metadata_notification_does_not_certify_an_existing_metadata_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("libleaf.rmeta");
+        std::fs::write(&path, "metadata").unwrap();
+        let mut unit = args(dir.path());
+        unit.hermetic_macro_free = true;
+        unit.emit = vec!["metadata".into()];
+        for emit in [None, Some("dep-info"), Some("link")] {
+            before_metadata(&unit, path.to_str().unwrap(), emit);
+            assert!(!proven_library(&path));
+        }
+        before_metadata(&unit, path.to_str().unwrap(), Some("metadata"));
+        assert!(proven_library(&path));
     }
 
     #[test]

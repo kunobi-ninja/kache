@@ -605,13 +605,26 @@ fn insert_file(snapshot: &mut Snapshot, path: &Path, contents: bool) -> Result<(
 }
 
 fn walk(snapshot: &mut Snapshot, path: &Path, exclude: &[PathBuf], contents: bool) -> Result<()> {
-    walk_bounded(snapshot, path, exclude, contents, &mut 0)
+    walk_bounded(snapshot, path, exclude, &[], contents, &mut 0)
+}
+
+/// [`walk`] that also leaves out every directory named in `excluded_dirs`, at
+/// any depth, as the prediction guard does for `[workspace] guard_exclude`.
+fn walk_excluding_dirs(
+    snapshot: &mut Snapshot,
+    path: &Path,
+    exclude: &[PathBuf],
+    excluded_dirs: &[std::ffi::OsString],
+    contents: bool,
+) -> Result<()> {
+    walk_bounded(snapshot, path, exclude, excluded_dirs, contents, &mut 0)
 }
 
 fn walk_bounded(
     snapshot: &mut Snapshot,
     path: &Path,
     exclude: &[PathBuf],
+    excluded_dirs: &[std::ffi::OsString],
     contents: bool,
     budget: &mut u64,
 ) -> Result<()> {
@@ -627,7 +640,20 @@ fn walk_bounded(
             if entry.file_name() == ".git" {
                 continue;
             }
-            walk_bounded(snapshot, &entry.path(), exclude, contents, budget)?;
+            // A symlink is never a directory here, as in the prediction guard.
+            if crate::cache_key::names_guard_excluded(&entry.file_name(), excluded_dirs)
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            walk_bounded(
+                snapshot,
+                &entry.path(),
+                exclude,
+                excluded_dirs,
+                contents,
+                budget,
+            )?;
         }
     } else {
         ensure!(metadata.is_file(), "special file in evidence tree");
@@ -647,10 +673,15 @@ fn walk_bounded(
 
 fn source_snapshot(workspace: &Path, target: &Path, cache: &Path) -> Result<Snapshot> {
     let mut snapshot = Snapshot::new();
-    walk(
+    // Tool output such as a pnpm `node_modules` can hold symlinks and files
+    // over the evidence limits, which would leave the target without a
+    // receipt. The `.kache.toml` that lists it is itself evidence.
+    let excluded_dirs = crate::cache_key::workspace_guard_excluded(workspace);
+    walk_excluding_dirs(
         &mut snapshot,
         workspace,
         &[target.to_path_buf(), cache.to_path_buf()],
+        &excluded_dirs,
         true,
     )?;
     for dir in workspace.ancestors() {
@@ -1835,6 +1866,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(workspace_root(&member.join("src")).unwrap(), dir.path());
+    }
+
+    /// A file the evidence walk refuses: larger than a receipt may hold.
+    fn oversized(path: &Path) {
+        std::fs::File::create(path)
+            .unwrap()
+            .set_len(MAX_RECEIPT + 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn guard_excluded_directories_stay_out_of_the_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("app").join("node_modules");
+        std::fs::create_dir_all(&tool).unwrap();
+        oversized(&tool.join("binding.node"));
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src").join("lib.rs"), "").unwrap();
+        // Only directories are left out: a file with the same name stays.
+        std::fs::write(dir.path().join("Node_Modules"), "file").unwrap();
+        let names = [std::ffi::OsString::from("node_modules")];
+
+        assert!(walk(&mut Snapshot::new(), dir.path(), &[], true).is_err());
+        let mut snapshot = Snapshot::new();
+        walk_excluding_dirs(&mut snapshot, dir.path(), &[], &names, true).unwrap();
+        assert!(!snapshot.keys().any(|path| path.starts_with(&tool)));
+        assert!(snapshot.contains_key(&dir.path().join("src").join("lib.rs")));
+        assert!(snapshot.contains_key(&dir.path().join("Node_Modules")));
+    }
+
+    #[test]
+    fn source_snapshot_honours_workspace_guard_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().canonicalize().unwrap();
+        let tool = workspace.join("node_modules");
+        std::fs::create_dir(&tool).unwrap();
+        oversized(&tool.join("binding.node"));
+        let (target, cache) = (workspace.join("target"), workspace.join("cache"));
+
+        assert!(source_snapshot(&workspace, &target, &cache).is_err());
+        let config = workspace.join(".kache.toml");
+        std::fs::write(&config, "[workspace]\nguard_exclude = ['node_modules']\n").unwrap();
+        let snapshot = source_snapshot(&workspace, &target, &cache).unwrap();
+        assert!(snapshot.contains_key(&config));
+        assert!(!snapshot.keys().any(|path| path.starts_with(&tool)));
     }
 
     #[test]

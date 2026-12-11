@@ -544,6 +544,8 @@ The receipt uses successful stable Cargo `build`/`check` JSON output, including 
 
 Recording and validation scan workspace inputs, build-script package inputs and fingerprint/output inventories only when this mode is enabled. Source walks stop at 32,768 entries or 128 MiB; oversized inputs and split build directories retain their units.
 
+The workspace walk leaves out `.git`, the target directory and every directory listed in [`guard_exclude`](#tool-output-in-the-workspace). A symlink or a file over 16 MiB anywhere else in the workspace leaves the target without a receipt. A workspace with a pnpm `node_modules` at its root gets receipts once that directory is listed there.
+
 Missing, changed or incomplete evidence keeps the units. Unsupported layouts, symlinks and held build locks also prevent removal. Other profiles and unknown units are kept. Run the supported Cargo command again to refresh a receipt after changing sources, manifests, configuration or the toolchain. Existing private Cargo files alone are not a complete build graph.
 
 `kache clean --artifacts` is an alias for `--units`. A path selects an intact tracked target directory or its workspace; without a path, the command previews or cleans all live tracked targets. `--json` previews unless paired with `--yes`, and `--dry-run` always removes nothing. `kache targets --json` includes each target's unit-cleanup plan.
@@ -726,7 +728,7 @@ Use it only for directories that nothing reads while Rust compiles: no proc macr
 guard_exclude = ["node_modules"]
 ```
 
-Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
+Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. [Recorded-command cleanup](#recorded-command-cleanup) leaves the same directories out of its workspace walk. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
 
 ## Remote settings
 

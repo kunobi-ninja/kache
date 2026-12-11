@@ -28,7 +28,7 @@ pub(crate) struct TreeStamp {
 }
 
 /// A directory's own metadata, and the entries a walk left out of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct DirStamp {
     own: blake3::Hash,
     skipped: blake3::Hash,

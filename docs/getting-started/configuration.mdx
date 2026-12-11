@@ -728,6 +728,17 @@ guard_exclude = ["node_modules"]
 
 Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
 
+## Large workspaces
+
+Kache checks the whole workspace before it reuses a workspace crate's recorded inputs. It does not check a workspace of more than 20,000 files and directories, counted together with the crate's build-script output directory (`OUT_DIR`), and without the target directory, `.git` and the directories `guard_exclude` leaves out. Every workspace crate then runs dependency discovery, a rustc run up to macro expansion, on each build that would otherwise restore it. Leave tool output out with `guard_exclude` first. If the workspace is still larger, raise the limit in the `.kache.toml` at the workspace root:
+
+```toml title=".kache.toml"
+[workspace]
+guard_max_entries = 50000
+```
+
+The check stats every entry up to once per crate; crates checked at the same time share one walk. A walk takes roughly 0.3 s per 100,000 entries on macOS and about a second on a Windows Dev Drive, more on NTFS with real-time antivirus. Dependency discovery takes from a fraction of a second for a small crate to tens of seconds for a large one. Raise the limit while the check stays well below your crates' dependency discovery time. The value must be a positive whole number; Kache ignores any other value and keeps 20,000.
+
 ## Remote settings
 
 | Environment | TOML key | Default | Purpose |

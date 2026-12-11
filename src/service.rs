@@ -638,27 +638,65 @@ pub(crate) fn manages_instance_until(
         // ambiguous without a manager-specific environment probe.
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
         let xdg = std::env::var_os("XDG_CONFIG_HOME");
-        let host = std::env::var_os("KACHE_HOST_CONFIG");
-        if unknown_non_linux_environment(&home, xdg.as_deref(), host.as_deref()) {
+        if unknown_non_linux_environment(&home, xdg.as_deref()) {
             return Ok(false);
         }
-        configured_instance_matches(
+        let host = std::env::var_os("KACHE_HOST_CONFIG");
+        login_service_instance_matches(
             &requested_socket,
             crate::config::default_cache_dir(),
-            std::iter::once(PathBuf::from(crate::config::HOST_CONFIG_PATH))
-                .chain(std::iter::once(crate::config::config_file_path())),
+            PathBuf::from(crate::config::HOST_CONFIG_PATH),
+            host.as_deref(),
+            crate::config::config_file_path(),
         )
     }
 }
 
 #[cfg(any(test, not(target_os = "linux")))]
-fn unknown_non_linux_environment(
-    home: &Path,
-    xdg: Option<&std::ffi::OsStr>,
-    host: Option<&std::ffi::OsStr>,
-) -> bool {
+fn unknown_non_linux_environment(home: &Path, xdg: Option<&std::ffi::OsStr>) -> bool {
     xdg.is_some_and(|path| Path::new(path) != home.join(".config"))
-        || host.is_some_and(|path| !path.is_empty())
+}
+
+/// Whether the login service runs the requested instance, read from the
+/// service's default host file and its user config. A build's
+/// `KACHE_HOST_CONFIG` may or may not be set where the service manager
+/// starts the daemon too, so a host file the build names counts only when the
+/// service runs the same instance with it as without it: for example, when
+/// neither it nor the default host file sets a store or runtime directory
+/// the user config leaves unset.
+#[cfg(any(test, not(target_os = "linux")))]
+fn login_service_instance_matches(
+    requested_socket: &Path,
+    store: PathBuf,
+    default_host: PathBuf,
+    build_host: Option<&std::ffi::OsStr>,
+    service_config: PathBuf,
+) -> Result<bool> {
+    if !configured_instance_matches(
+        requested_socket,
+        store.clone(),
+        [default_host, service_config.clone()],
+    )? {
+        return Ok(false);
+    }
+    let Some(build_host) = build_host.filter(|value| !value.is_empty()) else {
+        return Ok(true);
+    };
+    // The service's working directory is unknown, so a relative path names
+    // no file in particular.
+    let Some(build_host) = build_host
+        .to_str()
+        .map(crate::config::shellexpand)
+        .filter(|path| path.is_absolute())
+    else {
+        return Ok(false);
+    };
+    // A build ignores a host file it cannot read or parse, and so does a
+    // service that is given one; either way the answer is unverified.
+    Ok(
+        configured_instance_matches(requested_socket, store, [build_host, service_config])
+            .unwrap_or(false),
+    )
 }
 
 /// Where a daemon started for this instance writes the error that stops it
@@ -1382,26 +1420,130 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn private_host_and_xdg_overrides_do_not_prove_non_linux_ownership() {
+    fn a_private_xdg_override_does_not_prove_non_linux_ownership() {
         use std::ffi::OsStr;
         let home = Path::new("/home/alice");
         let normal = home.join(".config");
-        assert!(!unknown_non_linux_environment(home, None, None));
+        assert!(!unknown_non_linux_environment(home, None));
         assert!(!unknown_non_linux_environment(
             home,
-            Some(normal.as_os_str()),
-            Some(OsStr::new(""))
+            Some(normal.as_os_str())
         ));
         assert!(unknown_non_linux_environment(
             home,
-            Some(OsStr::new("/private/config")),
-            None
+            Some(OsStr::new("/private/config"))
         ));
-        assert!(unknown_non_linux_environment(
-            home,
-            None,
-            Some(OsStr::new("/private/host.toml"))
+    }
+
+    /// The service's own files for `login_service_instance_matches`: a
+    /// default host file and a user config that pins the runtime directory,
+    /// so the socket is the same on every platform.
+    struct ServiceFiles {
+        root: tempfile::TempDir,
+        store: PathBuf,
+        default_host: PathBuf,
+        service_config: PathBuf,
+        socket: PathBuf,
+    }
+
+    impl ServiceFiles {
+        fn new() -> Self {
+            let root = tempfile::tempdir().unwrap();
+            let store = root.path().join("store");
+            let runtime = root.path().join("runtime");
+            let service_config = root.path().join("home/.config/kache/config.toml");
+            std::fs::create_dir_all(service_config.parent().unwrap()).unwrap();
+            std::fs::write(
+                &service_config,
+                format!("[cache]\nruntime_dir = {:?}\n", runtime.to_str().unwrap()),
+            )
+            .unwrap();
+            Self {
+                default_host: root.path().join("etc/kache/config.toml"),
+                socket: runtime.join("daemon.sock"),
+                store,
+                service_config,
+                root,
+            }
+        }
+
+        fn build_host(&self, text: &str) -> PathBuf {
+            let path = self.root.path().join("build-host.toml");
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn matches(&self, socket: &Path, build_host: Option<&std::ffi::OsStr>) -> bool {
+            login_service_instance_matches(
+                socket,
+                self.store.clone(),
+                self.default_host.clone(),
+                build_host,
+                self.service_config.clone(),
+            )
+            .unwrap()
+        }
+    }
+
+    /// A build can point `KACHE_HOST_CONFIG` at a file that moves neither the
+    /// store nor the runtime directory, such as the user's own config. The
+    /// socket it asks for is still the service's, so the service starts the
+    /// daemon, not the build.
+    #[test]
+    fn a_host_override_that_keeps_the_instance_leaves_it_to_the_login_service() {
+        let files = ServiceFiles::new();
+        let host = files.build_host("[cache]\nlocal_max_size = \"1GiB\"\n");
+        assert!(files.matches(&files.socket, None));
+        assert!(files.matches(&files.socket, Some(std::ffi::OsStr::new(""))));
+        assert!(files.matches(&files.socket, Some(host.as_os_str())));
+        // The user config itself as the host file, the same instance again.
+        assert!(files.matches(&files.socket, Some(files.service_config.as_os_str())));
+    }
+
+    /// A host file that moves the runtime directory names another instance
+    /// if the service never sees it, and the service's if it does. Kache
+    /// cannot tell which, so the build starts its daemon itself.
+    #[test]
+    fn a_host_override_that_moves_the_instance_is_not_the_login_services() {
+        let files = ServiceFiles::new();
+        let moved = files.root.path().join("moved");
+        let host = files.build_host(&format!(
+            "[cache]\nruntime_dir = {:?}\n",
+            moved.to_str().unwrap()
         ));
+        // The user config sets its own runtime directory over either host
+        // file, so the instance is the service's whichever one it reads.
+        assert!(files.matches(&files.socket, Some(host.as_os_str())));
+        // Without one in the user config, the host file decides.
+        let runtime = files.socket.parent().unwrap().to_str().unwrap();
+        std::fs::create_dir_all(files.default_host.parent().unwrap()).unwrap();
+        std::fs::write(
+            &files.default_host,
+            format!("[cache]\nruntime_dir = {runtime:?}\n"),
+        )
+        .unwrap();
+        std::fs::write(&files.service_config, "").unwrap();
+        assert!(files.matches(&files.socket, None));
+        assert!(!files.matches(&files.socket, Some(host.as_os_str())));
+        assert!(!files.matches(&moved.join("daemon.sock"), Some(host.as_os_str())));
+    }
+
+    #[test]
+    fn a_host_override_kache_cannot_read_from_the_service_is_not_the_login_services() {
+        let files = ServiceFiles::new();
+        let relative = std::ffi::OsStr::new("kache/host.toml");
+        assert!(!files.matches(&files.socket, Some(relative)));
+        let malformed = files.build_host("malformed = [");
+        assert!(!files.matches(&files.socket, Some(malformed.as_os_str())));
+        let missing = files.root.path().join("missing.toml");
+        assert!(files.matches(&files.socket, Some(missing.as_os_str())));
+    }
+
+    #[test]
+    fn another_requested_socket_is_not_the_login_services() {
+        let files = ServiceFiles::new();
+        let other = files.root.path().join("other/daemon.sock");
+        assert!(!files.matches(&other, None));
     }
 
     fn write_service_file(path: &Path, exe: &Path) {

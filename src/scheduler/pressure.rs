@@ -20,6 +20,11 @@
 //!   stalled that long is critical. The cgroup's own `memory.pressure` is
 //!   read when there is one, so a container sees its limit rather than the
 //!   host's.
+//! - Windows: `GlobalMemoryStatusEx`. Less than [`WINDOWS_WARNING`] percent
+//!   of physical memory available, or of the commit limit left, is a
+//!   warning; less than [`WINDOWS_CRITICAL`] percent is critical. Available
+//!   memory includes the standby cache Windows hands back at once, and a
+//!   commit charge at its limit fails allocations even with memory free.
 //! - Elsewhere, and when nothing can be read: unknown, which leaves the
 //!   ceiling where it is.
 
@@ -43,6 +48,15 @@ pub(crate) const SETTLE: Duration = Duration::from_secs(10);
 /// task for critical.
 #[cfg(any(test, target_os = "linux"))]
 pub(crate) const PSI_AVG10: f64 = 10.0;
+
+/// Percent of physical memory available, or of the commit limit left,
+/// below which Windows counts as under pressure.
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_WARNING: u64 = 10;
+
+/// Percent below which Windows counts as critically short.
+#[cfg(any(test, windows))]
+pub(crate) const WINDOWS_CRITICAL: u64 = 5;
 
 /// `[cache] scheduler_memory_pressure`, set once at wrapper startup.
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -82,7 +96,7 @@ impl Drop for InvocationPressureScope {
 /// produce [`Level::Unknown`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
-    not(any(test, target_os = "macos", target_os = "linux")),
+    not(any(test, windows, target_os = "macos", target_os = "linux")),
     allow(dead_code)
 )]
 pub(crate) enum Level {
@@ -376,7 +390,50 @@ pub(crate) fn level_from(cgroup: Option<&Path>, host: &Path) -> Level {
         .unwrap_or(Level::Unknown)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+/// The level from Windows' available physical memory and commit headroom,
+/// in bytes. Unknown when either total is zero.
+#[cfg(any(test, windows))]
+pub(crate) fn windows_level(
+    available: u64,
+    physical: u64,
+    commit_left: u64,
+    commit_limit: u64,
+) -> Level {
+    if physical == 0 || commit_limit == 0 {
+        return Level::Unknown;
+    }
+    let below = |percent: u64| {
+        u128::from(available) * 100 < u128::from(physical) * u128::from(percent)
+            || u128::from(commit_left) * 100 < u128::from(commit_limit) * u128::from(percent)
+    };
+    if below(WINDOWS_CRITICAL) {
+        Level::Critical
+    } else if below(WINDOWS_WARNING) {
+        Level::Warning
+    } else {
+        Level::Calm
+    }
+}
+
+#[cfg(windows)]
+fn read_level() -> Level {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain integers; all zeroes is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is a writable MEMORYSTATUSEX with its length set.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Level::Unknown;
+    }
+    windows_level(
+        status.ullAvailPhys,
+        status.ullTotalPhys,
+        status.ullAvailPageFile,
+        status.ullTotalPageFile,
+    )
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn read_level() -> Level {
     Level::Unknown
 }
@@ -783,6 +840,53 @@ mod tests {
         assert_eq!(macos_level(5), Level::Critical);
         assert_eq!(macos_level(0), Level::Unknown);
         assert_eq!(macos_level(-1), Level::Unknown);
+    }
+
+    #[test]
+    fn reads_windows_memory() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!((WINDOWS_WARNING, WINDOWS_CRITICAL), (10, 5));
+        let (memory, limit) = (100 * GIB, 200 * GIB);
+        let level = |available, commit_left| windows_level(available, memory, commit_left, limit);
+        assert_eq!(level(50 * GIB, limit), Level::Calm);
+        assert_eq!(
+            level(10 * GIB, limit),
+            Level::Calm,
+            "a tenth is not below it"
+        );
+        assert_eq!(level(10 * GIB - 1, limit), Level::Warning);
+        assert_eq!(
+            level(5 * GIB, limit),
+            Level::Warning,
+            "a twentieth is a warning"
+        );
+        assert_eq!(level(5 * GIB - 1, limit), Level::Critical);
+        assert_eq!(
+            level(50 * GIB, 20 * GIB - 1),
+            Level::Warning,
+            "a commit charge near its limit, with memory free"
+        );
+        assert_eq!(level(50 * GIB, 20 * GIB), Level::Calm);
+        assert_eq!(level(50 * GIB, 10 * GIB - 1), Level::Critical);
+        assert_eq!(level(50 * GIB, 10 * GIB), Level::Warning);
+        assert_eq!(
+            level(5 * GIB - 1, limit / 2),
+            Level::Critical,
+            "the lower of the two decides"
+        );
+        assert_eq!(windows_level(0, 0, limit, limit), Level::Unknown);
+        assert_eq!(windows_level(memory, memory, 0, 0), Level::Unknown);
+        assert_eq!(
+            windows_level(u64::MAX, u64::MAX, u64::MAX, u64::MAX),
+            Level::Calm,
+            "no overflow"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_its_memory() {
+        assert_ne!(read_level(), Level::Unknown);
     }
 
     #[test]

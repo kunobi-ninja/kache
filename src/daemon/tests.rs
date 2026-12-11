@@ -15487,15 +15487,17 @@ fn first_upload_intent_requires_a_committed_local_payload() {
     assert!(!upload_spool_path(&config, &key).exists());
 }
 
+/// Publishing an intent never waits for a sweep, and a sweep keeps the entry
+/// of an intent published before it or while it runs.
 #[test]
-fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
+fn an_upload_intent_neither_waits_for_a_sweep_nor_loses_its_entry_to_one() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let key = test_cache_key("upload-gc-ordering");
     seed_store_entry(&config, &key, "serde", dir.path());
     let store = Store::open(&config).unwrap();
     store.set_last_accessed_for_test(&key, "-48 hours");
-    let held_gc = store.acquire_gc_lock().unwrap();
+    let _sweep = store.acquire_gc_lock().unwrap();
     let job = UploadJob {
         key: key.clone(),
         entry_dir: "/ignored".into(),
@@ -15503,40 +15505,15 @@ fn first_upload_intent_publication_serializes_with_gc_in_both_orders() {
         client_epoch: 0,
         client_version: None,
     };
-    let path = upload_spool_path(&config, &key);
     let publisher_config = config.clone();
-    let (started_tx, started_rx) = mpsc::channel();
     let (done_tx, done_rx) = mpsc::channel();
-    let publisher = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        done_tx
-            .send(persist_upload_job(&publisher_config, &job))
-            .unwrap();
-    });
-
-    started_rx
-        .recv_timeout(Duration::from_secs(1))
-        .expect("publisher started");
-    match done_rx.recv_timeout(Duration::from_millis(100)) {
-        Err(mpsc::RecvTimeoutError::Timeout) => {}
-        other => panic!("publisher must wait behind GC, got {other:?}"),
-    }
-    assert!(
-        !path.exists(),
-        "GC-first ordering must not publish outside gc.lock"
-    );
-
-    drop(held_gc);
+    std::thread::spawn(move || done_tx.send(persist_upload_job(&publisher_config, &job)));
     done_rx
         .recv_timeout(Duration::from_secs(5))
-        .expect("publisher unblocked")
-        .expect("publication succeeds after GC");
-    publisher.join().unwrap();
-    assert!(path.is_file());
+        .expect("the publisher waited for the sweep")
+        .expect("publication succeeds beside a sweep");
+    assert!(upload_spool_path(&config, &key).is_file());
 
-    // Reverse order: once publication wins, a later GC snapshots the
-    // intent and pins its deliberately stale payload.
-    let _gc_after_publication = store.acquire_gc_lock().unwrap();
     let stats = store.evict_older_than(24).unwrap();
     assert_eq!(stats.entries_pinned, 1);
     assert!(store.contains(&key));
@@ -17303,6 +17280,15 @@ async fn request_read_refuses_frames_across_both_shutdown_boundaries() {
     assert!(
         completed_during_shutdown.is_none(),
         "a frame completed after shutdown must not be dispatched"
+    );
+}
+
+#[test]
+fn a_shutdown_warns_only_about_uploads_left_in_memory() {
+    assert_eq!(upload_intake_drain_warning(0), None);
+    assert_eq!(
+        upload_intake_drain_warning(1).as_deref(),
+        Some("1 uploads were not queued before shutdown; their entries stay local")
     );
 }
 

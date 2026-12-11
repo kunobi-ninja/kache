@@ -6180,6 +6180,43 @@ fn every_upload_spool_of_the_store_pins_its_entries_against_eviction() {
     assert!(!store.contains(&key), "a retired intent no longer pins");
 }
 
+/// Publishing an intent takes no lock, so one can land after a sweep read the
+/// spools: the walk looks again right before it removes the entry, in every
+/// spool of the store.
+#[test]
+fn an_intent_published_during_a_sweep_pins_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, config) = store_with_one_evictable_entry(dir.path(), &key);
+    let sweep = |store: &Store| {
+        store.apply_eviction(
+            std::slice::from_ref(&key),
+            &std::collections::HashMap::new(),
+            "test",
+            None,
+            None,
+            // What the sweep read before the intent was published.
+            &std::collections::HashSet::new(),
+            &HeldByLiveFiles::default(),
+            &mut || false,
+        )
+    };
+    for spool in [
+        config.upload_spool_dir(),
+        dir.path().join("upload-queue-pr-0123abcd"),
+    ] {
+        fs::create_dir_all(&spool).unwrap();
+        let intent = spool.join(format!("{key}.json"));
+        fs::write(&intent, b"{}").unwrap();
+        let stats = sweep(&store);
+        assert_eq!(stats.entries_pinned, 1, "{}", spool.display());
+        assert!(store.contains(&key));
+        fs::remove_file(intent).unwrap();
+    }
+    assert_eq!(sweep(&store).entries_evicted, 1);
+    assert!(!store.contains(&key));
+}
+
 #[test]
 fn listing_upload_spools_tolerates_only_a_missing_cache_directory() {
     let dir = tempfile::tempdir().unwrap();

@@ -1607,6 +1607,11 @@ pub const EVICTION_WRITE_SLICE: Duration = Duration::from_millis(50);
 /// writer polls at least once while the lock is free.
 pub const EVICTION_WRITE_PAUSE: Duration = Duration::from_millis(150);
 
+/// How far past its cap a spool of upload intents may be found. Publishers
+/// count the spool and add to it without a lock between them, so those at work
+/// together can pass the cap by one each, and each has a temporary file there.
+const UPLOAD_SPOOL_OVERSHOOT: usize = 1024;
+
 /// Paces an eviction sweep's writes so build processes waiting on the index
 /// write lock get it between slices.
 #[derive(Debug)]
@@ -3401,12 +3406,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         StoreLock::try_acquire(&self.config.store_dir().join("durability.lock"))
     }
 
-    /// Block until the cross-process GC lock is held.
-    ///
-    /// Durable upload-intent publication uses the same lock as every
-    /// production GC driver: either GC finishes first and publication
-    /// revalidates that the payload survived, or the intent becomes durable
-    /// before GC snapshots its protected keys.
+    /// Block until the cross-process GC lock is held: for a sweep a person
+    /// asked for. Nothing a build does may wait here, as a sweep holds the
+    /// lock for as long as it ranks and evicts. Upload intents take no lock:
+    /// a sweep looks for one right before it removes an entry.
     pub fn acquire_gc_lock(&self) -> Result<GcLock> {
         self.refuse_write("acquire a GC lock")?;
         StoreLock::acquire(&self.config.store_dir().join("gc.lock"))
@@ -6014,6 +6017,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         Ok(keys)
     }
 
+    /// Whether a spool among `spools` holds an intent for `key` right now.
+    fn upload_intent_exists(spools: &[PathBuf], key: &str) -> bool {
+        let name = format!("{key}.json");
+        spools.iter().any(|dir| dir.join(&name).exists())
+    }
+
     /// The unscoped spool and every scoped `upload-queue-*` directory beside
     /// it. A missing cache directory has only the unscoped one, which is then
     /// missing too; any other read error fails closed.
@@ -6056,7 +6065,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         Self::durable_upload_keys_from_names(
             entries.map(|entry| entry.map(|entry| entry.file_name())),
-            self.config.upload_spool_max_jobs,
+            self.config
+                .upload_spool_max_jobs
+                .saturating_add(UPLOAD_SPOOL_OVERSHOOT),
         )
         .with_context(|| format!("reading {}", dir.display()))
     }
@@ -6119,6 +6130,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut held_released = 0u64;
         // The shadow's victims are stamped with the sweep's start, so the
         // sweep's own tombstones are never older than them.
+        // Where intents published while the walk runs land: publishing one
+        // takes no lock, so the walk looks for it right before each removal.
+        let spools = self
+            .upload_spool_dirs()
+            .unwrap_or_else(|_| vec![self.config.upload_spool_dir()]);
         let swept_at: Option<String> = shadow.and_then(|_| {
             self.db
                 .query_row("SELECT datetime('now')", [], |row| row.get(0))
@@ -6134,7 +6150,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             {
                 break;
             }
-            if durable_upload_keys.contains(key) {
+            // An intent published since the sweep read the spool counts too.
+            // One published between this look and the removal finds its entry
+            // gone, and the upload gives up on it.
+            if durable_upload_keys.contains(key) || Self::upload_intent_exists(&spools, key) {
                 stats.entries_pinned += 1;
                 tracing::debug!(
                     key = key.as_str(),

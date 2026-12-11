@@ -14,14 +14,12 @@ const IMAGE: &str = if cfg!(windows) {
 };
 const LOCK: &str = "lock";
 
-/// Where daemon images live: one directory per user, so each engine is
-/// copied once however many caches its daemons serve. Pruning removes what
-/// else is there, so the directory must be one only Kache writes to.
-pub(super) fn root() -> Result<PathBuf> {
-    Ok(dirs::data_local_dir()
-        .context("locating the local application data directory")?
-        .join("kache")
-        .join("daemon-engines"))
+/// Where daemon images live: `daemon-engines` in the runtime directory, so a
+/// daemon with its own runtime directory neither locks nor prunes the images
+/// of another. Pruning removes what else is there, so the directory must be
+/// one only Kache writes to.
+pub(super) fn root(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("daemon-engines")
 }
 
 /// Exclusive use of an images root from staging until the daemon runs.
@@ -32,7 +30,7 @@ pub(super) struct Lock {
 }
 
 /// When to stop waiting for the images lock: 5 s from `now`, or the start
-/// `deadline` if that is sooner. Another cache's start holds the lock only
+/// `deadline` if that is sooner. Another daemon start holds the lock only
 /// while it copies and spawns, and waiting longer would stall this build.
 pub(super) fn lock_deadline(now: Instant, deadline: Instant) -> Instant {
     deadline.min(now + Duration::from_secs(5))
@@ -44,7 +42,7 @@ fn keep_waiting(now: Instant, deadline: Instant) -> bool {
 }
 
 /// Take the images lock, or fail at `deadline` so the caller starts the
-/// installed engine instead of waiting on another cache's daemon start.
+/// installed engine instead of waiting on another daemon start.
 pub(super) fn lock(root: &Path, deadline: Instant) -> Result<Lock> {
     std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
     let path = root.join(LOCK);
@@ -228,13 +226,32 @@ mod tests {
     }
 
     #[test]
-    fn images_live_in_a_kache_directory_under_local_app_data() {
-        let root = root().unwrap();
-        assert!(
-            root.starts_with(dirs::data_local_dir().unwrap()),
-            "{root:?}"
+    fn images_live_in_the_runtime_directory() {
+        let runtime = Path::new("runtime");
+        assert_eq!(root(runtime), runtime.join("daemon-engines"));
+        // The default runtime directory keeps them where earlier releases did.
+        #[cfg(windows)]
+        assert_eq!(
+            root(&crate::config::default_cache_dir()),
+            dirs::data_local_dir()
+                .unwrap()
+                .join("kache")
+                .join("daemon-engines")
         );
-        assert!(root.ends_with(Path::new("kache").join("daemon-engines")));
+    }
+
+    #[test]
+    fn staging_for_one_runtime_directory_leaves_another_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("kache-engine");
+        std::fs::write(&engine, "release one").unwrap();
+        let first = root(&dir.path().join("first"));
+        let one = stage(&engine, &first, &lock(&first, later()).unwrap()).unwrap();
+
+        std::fs::write(&engine, "release two, longer").unwrap();
+        let second = root(&dir.path().join("second"));
+        stage(&engine, &second, &lock(&second, later()).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&one).unwrap(), b"release one");
     }
 
     #[test]

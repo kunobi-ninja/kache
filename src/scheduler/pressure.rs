@@ -418,10 +418,9 @@ pub(crate) fn windows_level(
 #[cfg(windows)]
 fn read_level() -> Level {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    let mut status = MEMORYSTATUSEX {
-        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-        ..Default::default()
-    };
+    // SAFETY: MEMORYSTATUSEX is plain integers; all zeroes is a valid value.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `status` is a writable MEMORYSTATUSEX with its length set.
     if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
         return Level::Unknown;

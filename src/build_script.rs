@@ -7647,10 +7647,12 @@ mod tests {
     fn a_target_parent_is_known_without_a_workspace_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("checkout/target");
-        let environment = unit_environment(&target, &dir.path().join("cargo"), LEFTOVER_UNIT);
-        let other_input = target.parent().unwrap().join("vendor/include");
-        assert!(environment.names_checkout(other_input.as_os_str().as_encoded_bytes(), &[]));
-        assert!(!environment.names_checkout(b"/usr/bin/cc", &[]));
+        let cargo_home = dir.path().join("shared/cargo");
+        let environment = unit_environment(&target, &cargo_home, LEFTOVER_UNIT);
+        let checkout_input = dir.path().join("checkout/vendor/include");
+        let shared_input = dir.path().join("shared/sdk/include");
+        assert!(environment.names_checkout(checkout_input.as_os_str().as_encoded_bytes(), &[]));
+        assert!(!environment.names_checkout(shared_input.as_os_str().as_encoded_bytes(), &[]));
     }
 
     /// A root that another recorded file binds the result to is not listed

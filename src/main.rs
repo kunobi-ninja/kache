@@ -116,6 +116,7 @@ mod tui;
 mod tui_sessions;
 mod unit_outdated;
 mod unit_prune;
+mod upload_intake;
 mod verify_compare;
 mod volume_gc;
 mod walk_flight;

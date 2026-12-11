@@ -493,7 +493,9 @@ fn discard_handoff_files(request: &PublishCcRequest) {
 }
 
 /// Queue the entry for upload the way the wrapper would have: a durable
-/// intent first, then the daemon's own upload pipeline.
+/// intent first, then the daemon's own upload pipeline. Never waits for
+/// either ([`crate::upload_intake`]): the worker holds the key lock of what
+/// it stored here, and every hand-off queued behind it holds its own.
 fn enqueue_upload(daemon: &Arc<Daemon>, config: &Config, request: &PublishCcRequest) {
     if config.remote_readonly {
         daemon.warn_readonly_upload_skipped();
@@ -510,13 +512,7 @@ fn enqueue_upload(daemon: &Arc<Daemon>, config: &Config, request: &PublishCcRequ
         client_epoch: 0,
         client_version: Some(crate::VERSION.to_owned()),
     };
-    let daemon = Arc::clone(daemon);
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let response = handle.block_on(daemon.handle_upload(&job));
-        if let Some(error) = response.error {
-            tracing::debug!("upload of {} not queued: {error}", request.crate_name);
-        }
-    }
+    daemon.upload_intake().offer(daemon, job);
 }
 
 /// Bytes recorded on the publication thread. Remote imports may run on
@@ -1304,7 +1300,11 @@ mod tests {
             .await
             .unwrap();
         }
-        let queued = uploads.try_recv().expect("the shared entry is queued");
+        let queued = tokio::time::timeout(Duration::from_secs(30), uploads.recv())
+            .await
+            .ok()
+            .flatten()
+            .expect("the shared entry is queued");
         assert_eq!(queued.key, key("shared"));
         assert!(uploads.try_recv().is_err(), "the local-only entry is not");
         std::fs::write(dir.join("publisher-complete"), b"ok").unwrap();
@@ -1489,6 +1489,72 @@ mod tests {
         let left = drain_publications(done, &progress, Duration::from_millis(100)).await;
         assert_eq!(left, 2);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// A sweep holds `gc.lock` for minutes. The worker stores what it was
+    /// handed and lets go of the keys all the same: neither the entry whose
+    /// upload is wanted nor the one queued behind it waits for the sweep,
+    /// and a lookup that missed one gets it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_holds_up_no_hand_off_and_no_lookup() {
+        let Some(dir) = publish_fixture_child_root(
+            "daemon_publish::tests::a_sweep_holds_up_no_hand_off_and_no_lookup",
+            "KACHE_TEST_SWEEP_PUBLISH_ROOT",
+        ) else {
+            return;
+        };
+        let mut config = crate::test_support::test_config(dir.join("cache"));
+        config.auto_gc = false;
+        config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
+        let daemon = Arc::new(Daemon::new(config.clone()));
+        let (upload_tx, mut uploads) = tokio::sync::mpsc::unbounded_channel();
+        daemon.set_upload_tx(upload_tx);
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        daemon.publish_queue().set_sender(tx);
+        let store = Store::open(&config).unwrap();
+        let _sweep = store.try_gc_lock().unwrap().expect("nothing sweeps yet");
+
+        let mut receipts = Vec::new();
+        for label in ["uploaded", "queued behind it"] {
+            let mut request = handoff_request(&config, &key(label), &dir);
+            request.publishes_to_remote = true;
+            receipts.push(HandoffReceipt::new(&request).unwrap());
+            assert!(daemon.handle_publish_cc(request).await.ok);
+        }
+        let done = spawn_publish_worker(Arc::clone(&daemon), rx).unwrap();
+        for label in ["uploaded", "queued behind it"] {
+            let config = config.clone();
+            // Committed, and the key free for the next build: the worker let
+            // go of it. Before, it held the key until the sweep was over.
+            let free = tokio::task::spawn_blocking(move || {
+                let store = Store::open(&config).unwrap();
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                loop {
+                    if store.contains(&key(label)) && store.try_lock(&key(label)).unwrap().is_some()
+                    {
+                        return true;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .await
+            .unwrap();
+            assert!(free, "the lookup of `{label}` waited for the sweep");
+        }
+        // The uploads did not wait either.
+        for label in ["uploaded", "queued behind it"] {
+            let queued = tokio::time::timeout(Duration::from_secs(10), uploads.recv())
+                .await
+                .expect("the upload waited for the sweep")
+                .expect("the upload queue is open");
+            assert_eq!(queued.key, key(label));
+        }
+        daemon.publish_queue().close();
+        done.await.unwrap();
+        std::fs::write(dir.join("publisher-complete"), b"ok").unwrap();
     }
 
     /// A hand-off the shutdown drain stores is still queued for upload: the

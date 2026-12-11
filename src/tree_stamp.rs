@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// A digest of every entry a [`Stamper`] walked: name, kind, size,
 /// modification and change time, and the link text of a symlink.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct TreeStamp {
     pub(crate) digest: String,
     /// [`Self::digest`] without the roots' own metadata
@@ -21,6 +21,17 @@ pub(crate) struct TreeStamp {
     pub(crate) unreadable: usize,
     /// The newest modification time seen in the walk.
     newest: std::time::SystemTime,
+    /// [`Self::digest`] without any directory's own metadata.
+    listing: blake3::Hash,
+    /// Each directory the walk reached, in walk order ([`Self::holds_since`]).
+    dirs: std::sync::Arc<[DirStamp]>,
+}
+
+/// A directory's own metadata, and the entries a walk left out of it.
+#[derive(Debug)]
+struct DirStamp {
+    own: blake3::Hash,
+    skipped: blake3::Hash,
 }
 
 impl TreeStamp {
@@ -44,6 +55,21 @@ impl TreeStamp {
         } else {
             &self.digest
         }
+    }
+
+    /// Does this stamp, from a later walk with the same rules, still match
+    /// `earlier`? A directory's own times move whenever a name in it is
+    /// created or removed, also one the walk leaves out; they count only
+    /// where no entry left out of that directory changed meanwhile.
+    pub(crate) fn holds_since(&self, earlier: &TreeStamp) -> bool {
+        self.digest == earlier.digest
+            || self.listing == earlier.listing
+                && self.dirs.len() == earlier.dirs.len()
+                && self
+                    .dirs
+                    .iter()
+                    .zip(earlier.dirs.iter())
+                    .all(|(now, then)| now.own == then.own || now.skipped != then.skipped)
     }
 }
 
@@ -92,6 +118,9 @@ pub(crate) struct Stamper {
     hasher: blake3::Hasher,
     /// The roots' own metadata, kept apart from the entries.
     roots: Option<blake3::Hasher>,
+    /// The other directories' own metadata, kept apart from the listing.
+    dir_times: blake3::Hasher,
+    dirs: Vec<DirStamp>,
     unreadable: usize,
     newest: std::time::SystemTime,
 }
@@ -101,6 +130,8 @@ impl Stamper {
         Self {
             hasher: blake3::Hasher::new(),
             roots: None,
+            dir_times: blake3::Hasher::new(),
+            dirs: Vec::new(),
             unreadable: 0,
             newest: std::time::SystemTime::UNIX_EPOCH,
         }
@@ -173,17 +204,23 @@ impl Stamper {
         budget: &mut usize,
         observe: &mut dyn FnMut(PathBuf, &std::fs::Metadata),
     ) -> WalkOutcome {
+        let mut own = blake3::Hasher::new();
         if rules.root_metadata {
             let Ok(metadata) = std::fs::metadata(root) else {
                 return WalkOutcome::Unreadable;
             };
+            fold_metadata_stamp(&mut own, &metadata);
             let roots = self.roots.get_or_insert_with(blake3::Hasher::new);
             roots.update(b"top");
             fold_metadata_stamp(roots, &metadata);
             self.saw(&metadata);
         }
-        let mut pending = vec![root.to_path_buf()];
-        while let Some(directory) = pending.pop() {
+        let mut pending = vec![(root.to_path_buf(), self.dirs.len())];
+        self.dirs.push(DirStamp {
+            own: own.finalize(),
+            skipped: blake3::hash(b""),
+        });
+        while let Some((directory, index)) = pending.pop() {
             let listed = std::fs::read_dir(&directory)
                 .and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>());
             let mut entries = match listed {
@@ -214,11 +251,21 @@ impl Stamper {
             if rules.skip_build_dirs && directory != root {
                 keep_only_build_tag(&mut entries);
             }
+            let mut skipped = blake3::Hasher::new();
             for entry in entries {
                 let child = entry.path();
-                if skips(&child, &entry)
-                    || rules.top_files_only && entry.file_type().is_ok_and(|kind| kind.is_dir())
-                {
+                if skips(&child, &entry) {
+                    fold(
+                        &mut skipped,
+                        "skipped",
+                        entry.file_name().as_encoded_bytes(),
+                    );
+                    if let Ok(metadata) = entry.metadata() {
+                        fold_identity(&mut skipped, &metadata);
+                    }
+                    continue;
+                }
+                if rules.top_files_only && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                     continue;
                 }
                 let Some(left) = budget.checked_sub(1) else {
@@ -271,16 +318,25 @@ impl Stamper {
                             .update(if metadata.is_dir() { b"dir" } else { b"fil" });
                     }
                 }
-                fold_metadata_stamp(&mut self.hasher, &metadata);
                 self.saw(&metadata);
                 if metadata.is_dir() {
+                    let mut own = blake3::Hasher::new();
+                    fold_metadata_stamp(&mut own, &metadata);
+                    let own = own.finalize();
+                    self.dir_times.update(own.as_bytes());
                     if !rules.top_files_only {
-                        pending.push(child);
+                        pending.push((child, self.dirs.len()));
                     }
+                    self.dirs.push(DirStamp {
+                        own,
+                        skipped: blake3::hash(b""),
+                    });
                 } else {
+                    fold_metadata_stamp(&mut self.hasher, &metadata);
                     observe(child, &metadata);
                 }
             }
+            self.dirs[index].skipped = skipped.finalize();
         }
         WalkOutcome::Fits
     }
@@ -293,7 +349,11 @@ impl Stamper {
     }
 
     pub(crate) fn finish(self) -> TreeStamp {
-        let entries = self.hasher.finalize();
+        let listing = self.hasher.finalize();
+        let mut entries = blake3::Hasher::new();
+        entries.update(listing.as_bytes());
+        entries.update(self.dir_times.finalize().as_bytes());
+        let entries = entries.finalize();
         let digest = match self.roots {
             Some(roots) => {
                 let mut hasher = blake3::Hasher::new();
@@ -308,6 +368,8 @@ impl Stamper {
             entries: entries.to_hex().to_string(),
             unreadable: self.unreadable,
             newest: self.newest,
+            listing,
+            dirs: self.dirs.into(),
         }
     }
 }
@@ -392,6 +454,21 @@ pub(crate) fn fold_metadata_stamp(hasher: &mut blake3::Hasher, metadata: &std::f
             hasher.update(&value.to_le_bytes());
         }
     }
+}
+
+/// When an entry was created, and its inode where the platform has one:
+/// what changes when its name is removed and made again, and not when what
+/// it holds changes. NTFS keeps the creation time of a file, not of a
+/// directory, recreated within 15 s.
+fn fold_identity(hasher: &mut blake3::Hasher, metadata: &std::fs::Metadata) {
+    let created = metadata
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    hasher.update(&created.to_le_bytes());
+    #[cfg(unix)]
+    hasher.update(&std::os::unix::fs::MetadataExt::ino(metadata).to_le_bytes());
 }
 
 /// The digest recorded at `memo`, when it was recorded under `stamp` in this
@@ -586,6 +663,8 @@ mod tests {
             entries: String::new(),
             unreadable: 0,
             newest,
+            listing: blake3::hash(b""),
+            dirs: Vec::new().into(),
         };
         assert!(stamp.settled_at(newest + TreeStamp::SETTLE));
         assert!(stamp.settled_at(newest + TreeStamp::SETTLE * 3));

@@ -171,6 +171,9 @@ The check does not see:
 - On Windows, a listed file removed and put back with its old size and
   modification time while the crate compiles. On Linux and macOS its new
   inode and change time show it.
+- A name created and removed again while the crate compiles, in a directory
+  where something the check leaves out (a `guard_exclude` directory, say)
+  is made, removed or replaced meanwhile.
 
 A registry crate is the same files wherever it is built, so it is checked
 against its package and `OUT_DIR` only when it has a proc-macro dependency of

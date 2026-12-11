@@ -6988,44 +6988,58 @@ fn a_checkout_on_another_tree_keys_without_waiting_for_the_owner() {
     another_tree_joins_the_flight(true);
 }
 
+/// Checkout `base/<name>` of a workspace with the member `kt`, its
+/// `lib.rs` holding `source`, and the member's invocation there. The kache
+/// cache, with the discovery flights, is `base/cache`.
+fn kt_checkout(base: &Path, name: &str, source: &str) -> (PathBuf, InvocationEnv, RustcArgs) {
+    let (root, args) = workspace_invocation(base, name, "kt");
+    write_file(&root.join("kt/src/lib.rs"), source);
+    let manifest = root.join("kt");
+    let cache = base.join("cache");
+    let env = client_invocation(
+        &root,
+        &[
+            ("CARGO_MANIFEST_DIR", Some(manifest.as_os_str())),
+            ("OUT_DIR", None),
+            ("KACHE_CACHE_DIR", Some(cache.as_os_str())),
+        ],
+    );
+    let args = reparse_for_client(&args, &env);
+    (root, env, args)
+}
+
+/// A hasher for a [`kt_checkout`] under `base` that predicts inputs and
+/// shares the checkouts' discovery flights and index.
+fn flight_hasher<'a>(base: &Path, env: &'a InvocationEnv) -> FileHasher<'a> {
+    FileHasher::persistent(&base.join("index.db"))
+        .with_invocation_env(env)
+        .with_input_predictions(true)
+        .with_prediction_flights(Some(base.join("cache")))
+}
+
+/// Keys `kt` as a unit that compiles before keying does: a holder of the
+/// discovery flight leaves the discovery to its compile.
+fn resolve_compiling_first(
+    args: &RustcArgs,
+    hasher: &FileHasher<'_>,
+) -> (Result<Option<DepInfo>>, KeyOutputs) {
+    set_defer_discovery(true);
+    set_compile_while_keying(true);
+    let mut outputs = KeyOutputs::default();
+    let result = resolve_key_inputs(args, hasher, "kt", &KeyEnv::default(), &mut outputs);
+    set_compile_while_keying(false);
+    set_defer_discovery(false);
+    (result, outputs)
+}
+
 fn another_tree_joins_the_flight(release_within_grace: bool) {
-    let base = tempfile::tempdir().unwrap();
-    let db = base.path().join("index.db");
-    let flights = base.path().join("cache");
-    let checkout = |name: &str, source: &str| {
-        let (root, args) = workspace_invocation(base.path(), name, "kt");
-        write_file(&root.join("kt/src/lib.rs"), source);
-        let manifest = root.join("kt");
-        let env = client_invocation(
-            &root,
-            &[
-                ("CARGO_MANIFEST_DIR", Some(manifest.as_os_str())),
-                ("OUT_DIR", None),
-            ],
-        );
-        let args = reparse_for_client(&args, &env);
-        (root, env, args)
-    };
-    let hasher = |env: &InvocationEnv| {
-        FileHasher::persistent(&db)
-            .with_invocation_env(env)
-            .with_input_predictions(true)
-            .with_prediction_flights(Some(flights.clone()))
-    };
-    let resolve = |args: &RustcArgs, hasher: &FileHasher<'_>| {
-        set_defer_discovery(true);
-        set_compile_while_keying(true);
-        let mut outputs = KeyOutputs::default();
-        let result = resolve_key_inputs(args, hasher, "kt", &KeyEnv::default(), &mut outputs);
-        set_compile_while_keying(false);
-        set_defer_discovery(false);
-        (result, outputs)
-    };
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
 
     // The first checkout owns the flight and compiles before keying.
-    let (root, env, args) = checkout("a", "pub fn value() -> u32 { 1 }\n");
-    let owner = hasher(&env);
-    let (deferred, outputs) = resolve(&args, &owner);
+    let (root, env, args) = kt_checkout(base, "a", "pub fn value() -> u32 { 1 }\n");
+    let owner = flight_hasher(base, &env);
+    let (deferred, outputs) = resolve_compiling_first(&args, &owner);
     assert!(deferred.unwrap_err().is::<DeferredDiscovery>());
     // What its compile records, under its own tree.
     let tree = outputs
@@ -7048,10 +7062,10 @@ fn another_tree_joins_the_flight(release_within_grace: bool) {
             let waiting = waiting.clone();
             let released = &released;
             scope.spawn(move || {
-                let (root, env, args) = checkout(name, source);
-                let hasher = hasher(&env);
+                let (root, env, args) = kt_checkout(base, name, source);
+                let hasher = flight_hasher(base, &env);
                 crate::scheduler::observe_next_discovery_wait_for_test(waiting);
-                let (result, outputs) = resolve(&args, &hasher);
+                let (result, outputs) = resolve_compiling_first(&args, &hasher);
                 let before_release = !released.load(std::sync::atomic::Ordering::SeqCst);
                 let deferred = result
                     .as_ref()
@@ -7118,6 +7132,140 @@ fn another_tree_joins_the_flight(release_within_grace: bool) {
             inputs.map(|inputs| inputs.source_files),
             Some(vec![root.join("kt/src/lib.rs")])
         );
+    });
+}
+
+/// A [`kt_checkout`] of a workspace past the guard's entry budget, as its
+/// first unit to walk the tree leaves it, with its walked workspace root.
+fn checkout_past_the_guard_budget(
+    base: &Path,
+    name: &str,
+    source: &str,
+) -> (PathBuf, InvocationEnv, RustcArgs) {
+    let (_, env, args) = kt_checkout(base, name, source);
+    let vars: Vec<_> = env.vars_os().collect();
+    let walked = env
+        .resolve(&workspace_roots(&args, &vars).unwrap().root)
+        .unwrap();
+    write_marker(&oversized_tree_marker(
+        &crate::config::probe_memo_dir_for(&env).unwrap(),
+        &walked,
+        &[],
+        CRATE_TREE_MAX_ENTRIES,
+    ));
+    (walked, env, args)
+}
+
+/// A workspace unit without a tree guard notes its workspace root alone
+/// beside a discovery flight: another checkout is another tree, and the
+/// same checkout is not. A guarded unit notes its guard, and any other unit
+/// without one notes nothing.
+#[test]
+fn an_unguarded_workspace_unit_notes_its_workspace_root() {
+    let _lock = key_test_lock();
+    let base = tempfile::tempdir().unwrap();
+    let note = |args: &RustcArgs, hasher: &FileHasher<'_>| {
+        let mut guard = None;
+        let prediction = predicted_key_inputs(args, hasher, &mut guard);
+        assert_eq!(prediction, Err(Rejection::NotEligible));
+        assert!(guard.is_none(), "no guard past the budget");
+        discovery_flight_note(args, hasher, None, &prediction).expect("a workspace root to note")
+    };
+    let (walked, env, args) = checkout_past_the_guard_budget(base.path(), "a", "");
+    let hasher = flight_hasher(base.path(), &env);
+    let a = note(&args, &hasher);
+    assert_eq!(a, format!("\n{}", walked.to_string_lossy()));
+    let guard = TreeGuard::stamping("d", &walked);
+    assert_eq!(
+        discovery_flight_note(&args, &hasher, Some(&guard), &Err(Rejection::NotEligible)),
+        Some(guard.flight_note()),
+        "a guard notes itself"
+    );
+    assert_eq!(
+        discovery_flight_note(&args, &hasher, None, &Err(Rejection::NoRecord)),
+        None,
+        "a unit that needs no guard notes nothing"
+    );
+
+    let (_, env_b, args_b) = checkout_past_the_guard_budget(base.path(), "b", "");
+    let b = note(&args_b, &flight_hasher(base.path(), &env_b));
+    assert!(
+        crate::scheduler::is_another_tree(&a, &b),
+        "another checkout"
+    );
+    let again = note(&args, &flight_hasher(base.path(), &env));
+    assert!(
+        !crate::scheduler::is_another_tree(&a, &again),
+        "the same checkout"
+    );
+}
+
+/// Checkouts of a workspace without a tree guard share a unit's discovery
+/// flight, though its holder publishes nothing they can use. A unit in
+/// another checkout keys without the flight once the grace has passed,
+/// instead of waiting through the holder's whole compile. A unit in the
+/// holder's checkout still waits, for the entry the holder stores, then keys
+/// without the flight.
+#[test]
+fn an_unguarded_checkout_waits_only_for_its_own_checkout() {
+    let _lock = key_test_lock();
+    if get_rustc_version(Path::new("rustc")).is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+
+    // The first checkout owns the flight and compiles before keying.
+    let (_, env, args) = checkout_past_the_guard_budget(base, "a", "pub fn one() {}\n");
+    let owner = flight_hasher(base, &env);
+    let (deferred, _) = resolve_compiling_first(&args, &owner);
+    assert!(deferred.unwrap_err().is::<DeferredDiscovery>());
+
+    let released = std::sync::atomic::AtomicBool::new(false);
+    let (waiting, observed) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let wait = |name: &'static str| {
+            let waiting = waiting.clone();
+            let released = &released;
+            scope.spawn(move || {
+                let (_, env, args) =
+                    checkout_past_the_guard_budget(base, name, "pub fn one() {}\n");
+                let hasher = flight_hasher(base, &env);
+                crate::scheduler::observe_next_discovery_wait_for_test(waiting);
+                let (result, _) = resolve_compiling_first(&args, &hasher);
+                let before_release = !released.load(std::sync::atomic::Ordering::SeqCst);
+                let held = hasher.take_discovery_flight().is_some();
+                (result.ok().flatten(), held, before_release)
+            })
+        };
+        let other_checkout = wait("b");
+        let same_checkout = wait("a");
+        let all_waiting =
+            (0..2).try_for_each(|_| observed.recv_timeout(std::time::Duration::from_secs(30)));
+        // Bounded here: a waiter that kept waiting would sit until the owner
+        // releases.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !other_checkout.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        released.store(true, std::sync::atomic::Ordering::SeqCst);
+        drop(owner.take_discovery_flight());
+        // Release before asserting so a failed handshake cannot leave the
+        // scoped workers blocked behind the owner's lock during unwinding.
+        all_waiting.expect("each checkout must observe the held discovery flight");
+
+        let (inputs, held, before_release) = other_checkout.join().unwrap();
+        assert!(
+            before_release,
+            "another checkout does not wait for the owner's whole compile"
+        );
+        assert!(!held, "and keys without the flight");
+        assert!(inputs.is_some(), "the pre-pass found the closure");
+
+        let (inputs, held, before_release) = same_checkout.join().unwrap();
+        assert!(!before_release, "the owner's checkout waits for the owner");
+        assert!(!held, "and keys without the flight it cannot use");
+        assert!(inputs.is_some(), "the pre-pass found the closure");
     });
 }
 

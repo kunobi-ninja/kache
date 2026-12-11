@@ -953,6 +953,31 @@ impl TreeGuard {
     }
 }
 
+/// The note a unit leaves beside a discovery flight it holds (see
+/// [`crate::scheduler::is_another_tree`]). A guarded unit notes its guard. A
+/// workspace unit without a guard (its tree is past the entry budget or
+/// cannot be walked) notes an empty digest and its workspace root, so
+/// waiters in other checkouts leave after the grace and waiters in this
+/// checkout still wait for its entry. Other units note nothing.
+fn discovery_flight_note(
+    args: &RustcArgs,
+    file_hasher: &FileHasher<'_>,
+    guard: Option<&TreeGuard>,
+    prediction: &std::result::Result<DepInfo, Rejection>,
+) -> Option<String> {
+    if let Some(guard) = guard {
+        return Some(guard.flight_note());
+    }
+    if !matches!(prediction, Err(Rejection::NotEligible)) {
+        return None;
+    }
+    let vars: Vec<_> = file_hasher.invocation_env.vars_os().collect();
+    let root = file_hasher
+        .invocation_env
+        .resolve(&workspace_roots(args, &vars)?.root)?;
+    Some(format!("\n{}", root.to_string_lossy()))
+}
+
 #[cfg(test)]
 impl TreeGuard {
     /// A guard carrying `digest`, with a walk of `root` as it is now.
@@ -3884,7 +3909,8 @@ fn resolve_key_inputs(
             && let Some(cache_dir) = &file_hasher.prediction_flight_dir
             && let Some(identity) = discovery_flight_identity(args, file_hasher)
         {
-            let tree = out.tree_guard.as_ref().map(TreeGuard::flight_note);
+            let tree =
+                discovery_flight_note(args, file_hasher, out.tree_guard.as_ref(), &prediction);
             let flight = crate::scheduler::join_discovery_flight_of_tree(
                 cache_dir,
                 &identity,

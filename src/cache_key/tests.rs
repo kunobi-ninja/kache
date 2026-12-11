@@ -7945,6 +7945,65 @@ fn guard_exclude_leaves_named_directories_out_of_the_workspace_guard() {
     );
 }
 
+/// Creating or removing a name moves its directory's own times, also a
+/// left-out one. A left-out directory made, replaced or renamed while a unit
+/// compiles leaves the guard held; any other change still moves it.
+#[test]
+fn a_guard_holds_while_only_left_out_directories_come_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, args) = workspace_invocation(dir.path(), "w", "kt");
+    write_file(&root.join("kt/src/lib.rs"), "pub fn a() {}\n");
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_exclude = [\"test-results\", \"report\"]\n",
+    );
+    let roots = workspace_roots_in(&args, &manifest_vars(&root.join("kt")), &root).unwrap();
+    let hasher = FileHasher::new();
+    let held_across = |change: &dyn Fn()| {
+        let taken = tree_guard_of(&hasher, || workspace_tree_digest(&roots, &hasher)).unwrap();
+        change();
+        taken.held()
+    };
+    let made = |path: &str| std::fs::create_dir_all(root.join(path)).unwrap();
+
+    assert!(held_across(&|| made("test-results")), "made at the root");
+    assert!(
+        held_across(&|| made("kt/test-results/run")),
+        "made below it"
+    );
+    assert!(
+        held_across(&|| made("test-results/again")),
+        "made inside one"
+    );
+    assert!(held_across(&|| {
+        std::fs::remove_dir_all(root.join("kt/test-results")).unwrap();
+        made("kt/test-results");
+    }));
+    assert!(held_across(&|| std::fs::rename(
+        root.join("test-results"),
+        root.join("report")
+    )
+    .unwrap()));
+
+    assert!(!held_across(&|| made("kt/assets")), "a new directory");
+    assert!(!held_across(&|| std::fs::remove_dir(
+        root.join("kt/assets")
+    )
+    .unwrap()));
+    assert!(!held_across(&|| write_file(&root.join("kt/new.rs"), "")));
+    assert!(!held_across(&|| write_file(
+        &root.join("kt/src/lib.rs"),
+        "pub fn b() {}\n"
+    )));
+    assert!(
+        !held_across(&|| {
+            write_file(&root.join("gone.txt"), "");
+            std::fs::remove_file(root.join("gone.txt")).unwrap();
+        }),
+        "a name that came and went at the root"
+    );
+}
+
 /// The guard leaves out the target directory and `.git` at the workspace
 /// root only. Entries with those names deeper in the tree still count, in
 /// the digest and in the stat walk behind the guard.
@@ -18658,7 +18717,7 @@ fn a_tree_that_moved_while_it_was_read_is_not_memoised() {
         let walk = GuardWalk {
             root: walked,
             max_entries: 10,
-            stamp: stamp.digest.clone(),
+            stamp: stamp.clone(),
         };
         (walk, stamp)
     };
@@ -18695,7 +18754,7 @@ fn a_guard_check_and_a_unit_wait_for_the_same_stamp_walk() {
     let guard = GuardWalk {
         root: root.clone(),
         max_entries: 10,
-        stamp: stamp_root(&root, 10).unwrap().digest,
+        stamp: stamp_root(&root, 10).unwrap(),
     };
     let key = (root.clone(), 10);
     let (walking, wait_walking) = std::sync::mpsc::channel();

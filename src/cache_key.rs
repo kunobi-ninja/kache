@@ -958,9 +958,7 @@ impl TreeGuard {
     /// A guard carrying `digest`, with a walk of `root` as it is now.
     pub(crate) fn stamping(digest: &str, root: &Path) -> Self {
         let root = TreeRoot::new(root.to_path_buf(), b"root", &[]).walked();
-        let stamp = stamp_root(&root, CRATE_TREE_MAX_ENTRIES)
-            .expect("a tree to stamp")
-            .digest;
+        let stamp = stamp_root(&root, CRATE_TREE_MAX_ENTRIES).expect("a tree to stamp");
         Self {
             digest: digest.to_string(),
             walks: vec![GuardWalk {
@@ -978,13 +976,13 @@ impl TreeGuard {
 struct GuardWalk {
     root: WalkedRoot,
     max_entries: usize,
-    stamp: String,
+    stamp: crate::tree_stamp::TreeStamp,
 }
 
 impl GuardWalk {
     /// Does a walk of the root give the same stamp again?
     fn holds(&self) -> bool {
-        stamp_root(&self.root, self.max_entries).is_some_and(|stamp| stamp.digest == self.stamp)
+        stamp_root(&self.root, self.max_entries).is_some_and(|stamp| stamp.holds_since(&self.stamp))
     }
 }
 
@@ -1526,7 +1524,7 @@ fn tree_digest_memoised(
         let walk = GuardWalk {
             root: walked,
             max_entries,
-            stamp: stamped.stamp.digest.clone(),
+            stamp: stamped.stamp.clone(),
         };
         // A read may spend what the other roots leave of the budget.
         let budget = max_entries - (total - stamped.entries);
@@ -3744,7 +3742,7 @@ fn ancestor_top_digest(directory: &Path, file_hasher: &FileHasher<'_>) -> Option
     file_hasher.note_tree_walk(GuardWalk {
         root: top,
         max_entries: CRATE_TREE_MAX_ENTRIES,
-        stamp: stamp.digest,
+        stamp,
     });
     let own = own_dirs_within(directory, &file_hasher.own_dirs);
     let mut hasher = blake3::Hasher::new();

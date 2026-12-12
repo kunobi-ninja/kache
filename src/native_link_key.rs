@@ -158,10 +158,16 @@ struct CrtPlacementMemo {
 /// Variables that change where a GCC or Clang driver looks for files.
 const CRT_SEARCH_ENV: &[&str] = &["LIBRARY_PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH"];
 
+/// Variables a forwarding driver reads to choose the compiler it runs. A link
+/// driver that only swaps the linker answers `-print-file-name=` and
+/// `-print-search-dirs` with the compiler `CC` names, so the same driver file
+/// places differently, under the same `PATH`, when `CC` names another one.
+const FORWARDING_DRIVER_ENV: &[&str] = &["CC"];
+
 fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<(PathBuf, String)> {
     let canonical = std::fs::canonicalize(driver).ok()?;
     let metadata = std::fs::metadata(&canonical).ok()?;
-    let mut material = Material::new("linux-crt-placements-v2");
+    let mut material = Material::new("linux-crt-placements-v3");
     // Both spellings: a driver that dispatches on its own name (`ccache`,
     // `clang` via `aarch64-linux-gnu-clang`) canonicalizes to one binary and
     // places differently under each name.
@@ -169,7 +175,7 @@ fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<(PathBuf, Str
     material.push(canonical.as_os_str().as_encoded_bytes());
     material.push(&metadata.len().to_le_bytes());
     material.push(&crate::cache_key::metadata_mtime_ns(&metadata).to_le_bytes());
-    for name in CRT_SEARCH_ENV {
+    for name in CRT_SEARCH_ENV.iter().chain(FORWARDING_DRIVER_ENV) {
         material.push(name.as_bytes());
         material.push(
             &env.var_os(name)
@@ -569,8 +575,8 @@ pub(crate) fn linker_banner(linker: &Path, env: &InvocationEnv) -> Option<String
 /// directory the search could look in (the driver's program directories,
 /// each `-B` directory, every PATH entry, the placed linker's directory)
 /// and the linker's name inside each of them must look as they did. See
-/// [`location_stamp`]. The caller hashes the placed file's content on every
-/// call. A linker given by path needs no driver and is not memoised.
+/// [`location_stamp`]. The caller probes the placed linker's release
+/// identity on every call. A linker given by path needs no driver and is not memoised.
 pub(crate) fn place_linker_memoized_for(
     memo_dir: &Path,
     driver: &Path,
@@ -3370,6 +3376,36 @@ done
         assert!(missing.to_string().contains("not installed"), "{missing:#}");
         let gone = format!("--ld-path={}", root.join("nowhere").display());
         assert!(place(&[&gone]).is_err());
+    }
+
+    /// The CRT and linker placement memos are keyed by the compiler a
+    /// forwarding driver selects through `CC`: under the same `PATH` and the
+    /// same driver file, another `CC` is another placement.
+    #[cfg(unix)]
+    #[test]
+    fn placement_memos_are_keyed_by_the_compiler_cc_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let driver = root.join("link-driver");
+        kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexit 0\n");
+        let with_cc = |cc: &str| {
+            InvocationEnv::from_parts(
+                [("PATH", "/bin"), ("CC", cc)],
+                Some(root.clone()),
+                None,
+                root.clone(),
+            )
+        };
+        let digest = |cc: &str| crt_memo_material(&driver, &with_cc(cc)).unwrap().1;
+        assert_ne!(digest("gcc"), digest("clang"));
+        assert_eq!(digest("gcc"), digest("gcc"));
+        let selection = LinkerSelection::from_words(&words(&[])).unwrap();
+        let linker = |cc: &str| {
+            linker_memo_digest(&driver, &selection, &with_cc(cc))
+                .unwrap()
+                .1
+        };
+        assert_ne!(linker("gcc"), linker("clang"));
     }
 
     #[cfg(unix)]

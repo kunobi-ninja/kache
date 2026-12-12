@@ -5274,7 +5274,23 @@ fn run_parsed_rustc(
         }
         Err(reason) => Some(reason),
     };
-    if let Some(reason) = unaudited.or(degraded).or(unpaired).or_else(names_checkout) {
+    // A managed incremental compile ran outside the keyed flow's remap.
+    let names_build_dir = || {
+        precompiled_incremental
+            .then(|| {
+                crate::embedded_checkout::incremental_output_names_build_dir(
+                    args,
+                    &result.artifacts,
+                )
+            })
+            .flatten()
+    };
+    if let Some(reason) = unaudited
+        .or(degraded)
+        .or(unpaired)
+        .or_else(names_build_dir)
+        .or_else(names_checkout)
+    {
         tracing::warn!("not caching {crate_name}: {reason}");
         let elapsed = start.elapsed().as_millis() as u64;
         log_event(

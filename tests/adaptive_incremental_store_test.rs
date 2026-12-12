@@ -2,7 +2,13 @@
 //! restore it once its private incremental state is gone, while the unit
 //! itself keeps compiling incrementally.
 //!
-//! One test drives two fixture packages through one daemon and store, each
+//! A unit whose build-script `OUT_DIR` lies in a build directory outside the
+//! checkout is stored without naming that directory.
+//!
+//! A managed incremental compile whose metadata still names the build
+//! directory is not stored.
+//!
+//! One test drives four fixture packages through one daemon and store, each
 //! in its own thread: the store-up cost of a fresh cache is paid once, and the
 //! phases overlap.
 
@@ -26,6 +32,11 @@ struct Fixture<'a> {
     /// `KACHE_DEFERRED_DISCOVERY`: off keys every unit before it compiles,
     /// so a seed takes the lane after the key's lookups.
     deferred: bool,
+    /// Cargo's `build.build-dir`: the package's own `target`, or a
+    /// directory outside the checkout.
+    build_dir: PathBuf,
+    /// Source the library starts with, before the edited function.
+    prelude: &'static str,
 }
 
 impl Fixture<'_> {
@@ -41,10 +52,37 @@ impl Fixture<'_> {
         .unwrap();
         Fixture {
             package,
+            build_dir: project.join("target"),
             project,
             cache,
             deferred,
+            prelude: "",
         }
+    }
+
+    /// The package with a build script that generates a source file into
+    /// `OUT_DIR`, which the library includes, and its build directory
+    /// outside the checkout, as `build.build-dir` puts it.
+    fn with_generated_source_outside(mut self, root: &Path) -> Self {
+        self.build_dir = root.join(format!("{}-build", self.package));
+        // Written once: a generated file newer than the build would keep
+        // the compile out of the store.
+        fs::write(
+            self.project.join("build.rs"),
+            "fn main() {\n    let generated = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"generated.rs\");\n    if !generated.exists() {\n        std::fs::write(generated, \"pub fn generated() -> u64 { 7 }\\n\").unwrap();\n    }\n}\n",
+        )
+        .unwrap();
+        self.prelude = "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n";
+        self
+    }
+
+    /// The package with a build script whose library keeps its `OUT_DIR`
+    /// as a value, which no path remap reaches, and its build directory
+    /// outside the checkout.
+    fn with_baked_out_dir_outside(mut self, root: &Path) -> Self {
+        self = self.with_generated_source_outside(root);
+        self.prelude = "pub const OUT_DIR: &str = env!(\"OUT_DIR\");\n";
+        self
     }
 
     fn crate_name(&self) -> String {
@@ -71,7 +109,11 @@ impl Fixture<'_> {
     /// compiler for every variant.
     fn build(&self, tick: i64, answer: u64) -> (Value, String) {
         let source = self.project.join("src/lib.rs");
-        fs::write(&source, format!("pub fn answer() -> u64 {{ {answer} }}\n")).unwrap();
+        fs::write(
+            &source,
+            format!("{}pub fn answer() -> u64 {{ {answer} }}\n", self.prelude),
+        )
+        .unwrap();
         let mtime = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -79,7 +121,7 @@ impl Fixture<'_> {
             - 3_600
             + tick;
         filetime::set_file_mtime(&source, filetime::FileTime::from_unix_time(mtime, 0)).unwrap();
-        for fingerprint in common::cargo_fingerprints(&self.target().join("debug"), self.package) {
+        for fingerprint in common::cargo_fingerprints(&self.build_dir.join("debug"), self.package) {
             fs::remove_dir_all(fingerprint).unwrap();
         }
         let before = self.events().len();
@@ -93,7 +135,7 @@ impl Fixture<'_> {
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", self.target())
         // A configured `build.build-dir` would move the policy state.
-        .env("CARGO_BUILD_BUILD_DIR", self.target())
+        .env("CARGO_BUILD_BUILD_DIR", &self.build_dir)
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
         .env(
@@ -136,7 +178,27 @@ impl Fixture<'_> {
 
     /// Drop the unit's private incremental state.
     fn forget_private_state(&self) {
-        fs::remove_dir_all(self.target().join("debug/incremental.kache-auto")).unwrap();
+        fs::remove_dir_all(self.build_dir.join("debug/incremental.kache-auto")).unwrap();
+    }
+
+    /// The stored metadata of the entry `event` names.
+    fn stored_metadata(&self, event: &Value) -> Vec<u8> {
+        let store = self.cache.join("store");
+        let key = event["cache_key"].as_str().expect("a keyed event");
+        let meta: Value =
+            serde_json::from_slice(&fs::read(store.join(key).join("meta.json")).unwrap()).unwrap();
+        let hash = meta["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| {
+                file["name"]
+                    .as_str()
+                    .is_some_and(|name| name.ends_with(".rmeta"))
+            })
+            .and_then(|file| file["hash"].as_str())
+            .unwrap_or_else(|| panic!("no stored metadata: {meta:#}"));
+        fs::read(store.join("blobs").join(&hash[..2]).join(hash)).unwrap()
     }
 }
 
@@ -170,6 +232,42 @@ fn deferred_seed_and_active_edit(fixture: &Fixture<'_>) {
     assert_restored(fixture, 3, 3);
 }
 
+/// A generated source under a build directory outside the checkout reaches
+/// the stored metadata only through Kache's remap: the stored copy names no
+/// build directory, so every checkout that restores it holds the same bytes.
+fn generated_source_outside_the_checkout(fixture: &Fixture<'_>) {
+    assert_result(&fixture.build(0, 1).0, "miss");
+    let stored = fixture.build(1, 2);
+    assert_stored_incremental(&stored);
+    let metadata = fixture.stored_metadata(&stored.0);
+    let build_dir = fixture.build_dir.to_str().unwrap();
+    for spelling in [build_dir.to_owned(), build_dir.replace('\\', "/")] {
+        assert!(
+            memchr::memmem::find(&metadata, spelling.as_bytes()).is_none(),
+            "the stored metadata names the build directory {spelling}"
+        );
+    }
+    fixture.forget_private_state();
+    assert_restored(fixture, 2, 2);
+}
+
+/// Metadata that still names the build directory, here through a constant no
+/// remap rewrites, is compiled incrementally but not stored.
+fn baked_build_dir_is_not_stored(fixture: &Fixture<'_>) {
+    assert_result(&fixture.build(0, 1).0, "miss");
+    let (event, log) = fixture.build(1, 2);
+    assert_result(&event, "skipped");
+    let reason = event["skip_reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("names the build directory"),
+        "event: {event:#}"
+    );
+    assert!(
+        log.contains("incremental.kache-auto"),
+        "not compiled incrementally:\n{log}"
+    );
+}
+
 /// A seed keyed before its compile is stored and restores.
 fn keyed_seed(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(0, 1).0, "miss");
@@ -185,10 +283,16 @@ fn an_adaptive_incremental_compile_is_stored_in_each_lane() {
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
     let deferred = Fixture::new(root.path(), cache.path(), "store-deferred", true);
     let keyed = Fixture::new(root.path(), cache.path(), "store-keyed", false);
+    let generated = Fixture::new(root.path(), cache.path(), "store-generated", false)
+        .with_generated_source_outside(root.path());
+    let baked = Fixture::new(root.path(), cache.path(), "store-baked", false)
+        .with_baked_out_dir_outside(root.path());
     std::thread::scope(|scope| {
         let phases = [
             scope.spawn(|| deferred_seed_and_active_edit(&deferred)),
             scope.spawn(|| keyed_seed(&keyed)),
+            scope.spawn(|| generated_source_outside_the_checkout(&generated)),
+            scope.spawn(|| baked_build_dir_is_not_stored(&baked)),
         ];
         for phase in phases {
             if let Err(panic) = phase.join() {

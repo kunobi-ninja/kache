@@ -47,6 +47,9 @@ impl Lease {
         let Some(cwd) = args.invocation_env().cwd().map(Path::to_owned) else {
             return isolated;
         };
+        if out_dir_outside(args, &cwd) {
+            return isolated;
+        }
         let Some(crate_name) = args.crate_name.as_deref() else {
             return isolated;
         };
@@ -248,6 +251,25 @@ fn portable_key(
         fold(&mut hasher, arg.as_bytes());
     }
     hasher.finalize().to_hex().to_string()
+}
+
+/// Whether the unit's build-script `OUT_DIR` lies outside `cwd`.
+///
+/// A portable compile maps only `cwd`, through `-Zremap-cwd-prefix`, so its
+/// output names any other directory as it is. Generated sources a unit
+/// `include!`s from an `OUT_DIR` under a `build.build-dir` outside the
+/// checkout would put that checkout's build directory into the metadata and
+/// debug info, and a stored copy would carry it into every checkout that
+/// restores it. A `--remap-path-prefix` cannot map it either: rustc hashes
+/// every remap rule into the options its incremental state is checked
+/// against, and the build directory differs per checkout, so no donor's state
+/// would ever be accepted. Such a unit keeps Kache's own path remap and its
+/// own checkout's incremental state. An `OUT_DIR` inside `cwd` is mapped
+/// with it, and a unit without a build script has none.
+fn out_dir_outside(args: &RustcArgs, cwd: &Path) -> bool {
+    args.invocation_env()
+        .var_os("OUT_DIR")
+        .is_some_and(|out_dir| !cwd.join(out_dir).starts_with(cwd))
 }
 
 /// The target directory whose operands a seed key may name relative to it:
@@ -1410,6 +1432,74 @@ mod tests {
                 assert!(lease.worktree_portable());
             }
             assert!(!lease.worktree_bootstrap());
+        }
+    }
+
+    #[test]
+    fn only_an_out_dir_outside_the_checkout_counts() {
+        let cwd = Path::new("/w/a");
+        let outside = |out_dir: Option<&str>| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                out_dir.map(|dir| ("OUT_DIR", dir)),
+                Some(cwd.to_path_buf()),
+                None,
+                cwd.to_path_buf(),
+            );
+            let args = RustcArgs::parse_for(&["rustc".into(), "src/lib.rs".into()], &env).unwrap();
+            out_dir_outside(&args, cwd)
+        };
+        assert!(outside(Some("/w/build/debug/build/a-1/out")));
+        // A sibling that shares the checkout's name as a prefix is outside.
+        assert!(outside(Some("/w/ab/target/debug/build/a-1/out")));
+        assert!(!outside(Some("/w/a/target/debug/build/a-1/out")));
+        assert!(!outside(Some("target/debug/build/a-1/out")));
+        assert!(!outside(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_out_dir_outside_the_checkout_keeps_the_unit_off_the_portable_lane() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let _cache =
+            crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
+        let compiler = root.join("rustc-mock");
+        kache_fs::testutil::write_executable(
+            &compiler,
+            "#!/bin/sh\nprintf 'rustc test compiler\\n'\n",
+        );
+        // One checkout per case: each lease leaves its unit's state busy.
+        for (name, outside) in [("outside", true), ("inside", false)] {
+            let checkout = root.join(name);
+            let out_dir = if outside {
+                root.join(format!("{name}-build/debug/build/sample-1/out"))
+            } else {
+                checkout.join("target/debug/build/sample-1/out")
+            };
+            let portable = !outside;
+            let (fixture_args, _) = fixture(&checkout);
+            // `all_args` holds the arguments after the compiler.
+            let argv: Vec<String> = std::iter::once(compiler.to_str().unwrap().to_owned())
+                .chain(fixture_args.all_args.iter().cloned())
+                .collect();
+            let env = crate::invocation::InvocationEnv::from_parts(
+                [("OUT_DIR", out_dir.as_os_str())],
+                Some(checkout.clone()),
+                None,
+                root.clone(),
+            );
+            let args = RustcArgs::parse_for(&argv, &env).unwrap();
+            let unit = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+            let mut lease = unit.try_immediate().unwrap();
+            lease.kind = LeaseKind::Seed;
+            let isolated = lease.compiler_args(&args);
+            // A portable compile names its paths relative to the checkout.
+            let compiled = lease.worktree_compiler_args(&args, None, true);
+            assert_eq!(compiled == isolated, outside, "{compiled:?}");
+            assert_eq!(lease.worktree_portable(), portable, "{}", out_dir.display());
+            assert!(!lease.worktree_bootstrap());
+            drop(lease);
         }
     }
 

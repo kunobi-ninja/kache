@@ -45,7 +45,10 @@ A mutant that fails to compile keeps the crate's incremental state, so the next 
 With rustc 1.98 or later, Kache can start an edited crate from another checkout's
 finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
-dependencies and build scripts keep their existing compilation paths.
+dependencies and build scripts keep their existing compilation paths. A unit
+whose build script's `OUT_DIR` lies outside the checkout, as under a
+`build.build-dir` elsewhere, compiles with Kache's usual path remapping and
+its own checkout's incremental state.
 
 Kache searches up to 128 recently built target directories, newest first.
 It checks up to 256 units per directory and 2,048 units in total. A donor unit

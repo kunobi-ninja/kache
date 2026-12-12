@@ -7224,36 +7224,39 @@ fn an_unguarded_checkout_waits_only_for_its_own_checkout() {
     let released = std::sync::atomic::AtomicBool::new(false);
     let (waiting, observed) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        let wait = |name: &'static str| {
+        let (finished, completion) = std::sync::mpsc::channel();
+        let wait = |env: InvocationEnv, args: RustcArgs, other: bool| {
             let waiting = waiting.clone();
+            let finished = finished.clone();
             let released = &released;
             scope.spawn(move || {
-                let (_, env, args) =
-                    checkout_past_the_guard_budget(base, name, "pub fn one() {}\n");
                 let hasher = flight_hasher(base, &env);
                 crate::scheduler::observe_next_discovery_wait_for_test(waiting);
                 let (result, _) = resolve_compiling_first(&args, &hasher);
                 let before_release = !released.load(std::sync::atomic::Ordering::SeqCst);
                 let held = hasher.take_discovery_flight().is_some();
+                if other {
+                    let _ = finished.send(());
+                }
                 (result.ok().flatten(), held, before_release)
             })
         };
-        let other_checkout = wait("b");
-        let same_checkout = wait("a");
+        let (_, other_env, other_args) =
+            checkout_past_the_guard_budget(base, "b", "pub fn one() {}\n");
+        let other_checkout = wait(other_env, other_args, true);
+        let same_checkout = wait(env.clone(), args.clone(), false);
         let all_waiting =
             (0..2).try_for_each(|_| observed.recv_timeout(std::time::Duration::from_secs(30)));
         // Bounded here: a waiter that kept waiting would sit until the owner
         // releases.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !other_checkout.is_finished() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let completed = completion.recv_timeout(std::time::Duration::from_secs(30));
         released.store(true, std::sync::atomic::Ordering::SeqCst);
         drop(owner.take_discovery_flight());
         // Release before asserting so a failed handshake cannot leave the
         // scoped workers blocked behind the owner's lock during unwinding.
         all_waiting.expect("each checkout must observe the held discovery flight");
 
+        completed.expect("the other checkout should finish while the owner holds the flight");
         let (inputs, held, before_release) = other_checkout.join().unwrap();
         assert!(
             before_release,

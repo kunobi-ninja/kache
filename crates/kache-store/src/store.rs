@@ -1048,6 +1048,61 @@ fn restore_source_writable_if_unshared(source: &Path, blob: &Path) {
     }
 }
 
+/// A build output opened so that no one else can write to it while it is
+/// open: on Windows, a share mode without `FILE_SHARE_WRITE` or
+/// `FILE_SHARE_DELETE`. Writes are refused through every link to the file;
+/// rename and delete are refused only for this name, which therefore names
+/// these bytes for as long as it is held. A reflink or copy of that path taken
+/// meanwhile holds them too, and the put hashes them through this handle while
+/// the page cache still has what the compiler wrote. An ReFS block clone
+/// flushes the source and shares none of its cache, so hashing the clone
+/// instead reads every byte back from disk.
+///
+/// The hold is safe because the put runs synchronously inside the wrapper
+/// process that cargo waits on, so cargo does not touch the output until the
+/// hold has ended.
+///
+/// The open fails while anyone has the output open for writing or mapped
+/// writable; the put then hashes its snapshot. Unix has no open that refuses writers (`flock` is
+/// advisory), so there the put always hashes the snapshot.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct HeldOutput(fs::File);
+
+impl HeldOutput {
+    #[cfg(windows)]
+    fn open(source: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(source)
+            .ok()
+            .map(Self)
+    }
+
+    #[cfg(not(windows))]
+    fn open(_source: &Path) -> Option<Self> {
+        None
+    }
+
+    /// The blake3 hex digest of the held bytes, which must number
+    /// `snapshot_len`: the length of the snapshot taken while held.
+    fn hash(mut self, snapshot_len: u64) -> Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update_reader(&mut self.0)
+            .context("reading the held output")?;
+        anyhow::ensure!(
+            hasher.count() == snapshot_len,
+            "held output has {} bytes but its snapshot has {snapshot_len}",
+            hasher.count()
+        );
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+}
+
 /// A build output whose own inode a hardlinked staging snapshot sealed.
 ///
 /// The output stays sealed only while a store name still is that inode, as
@@ -3722,17 +3777,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         self.refuse_write("store an entry")?;
         let entry_dir = self.entry_dir(cache_key);
 
-        // Phase 1: stage every output into a private snapshot and hash THE
-        // SNAPSHOT — never the live build output — before any committed entry
-        // can reference it. The digest is computed over exactly the bytes
-        // that will be published under it, so a post-build mutator (strip,
-        // codesign, wasm post-processing) changing the file between staging
-        // and hashing cannot store content X under address H(Y) (review
-        // finding #3). No DB writes happen here, so a crash leaves at most an
-        // unpublished staging file (`sweep_stale_staging`) or orphan blob
-        // files (`sweep_orphan_blobs`), never a half-registered entry.
-        // `sources` is kept so Phase 2 can re-materialize a blob if a
-        // concurrent remove unlinks it.
+        // Phase 1: stage every output into a private snapshot and hash the
+        // bytes that snapshot holds before any committed entry can reference
+        // it. Where the output can be held against writers ([`HeldOutput`]),
+        // the snapshot is taken while it is held and the hash reads the held
+        // output; otherwise the hash reads the snapshot. Either way the digest
+        // is computed over exactly the bytes that will be published under it,
+        // so a post-build mutator (strip, codesign, wasm post-processing)
+        // changing the file between staging and hashing cannot store content
+        // X under address H(Y) (review finding #3). No DB writes happen here,
+        // so a crash leaves at most an unpublished staging file
+        // (`sweep_stale_staging`) or orphan blob files (`sweep_orphan_blobs`),
+        // never a half-registered entry. `sources` is kept so Phase 2 can
+        // re-materialize a blob if a concurrent remove unlinks it.
         let mut cached_files = Vec::new();
         let mut sources: Vec<(PathBuf, bool)> = Vec::new();
         let mut seen_output_blobs = std::collections::HashSet::new();
@@ -3749,8 +3806,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             );
             // The mode is read from the compiler's output, never from the
             // staging snapshot taken below. That snapshot is authoritative for
-            // *bytes* — hashing it rather than the live output is the whole
-            // point of #822 — but it is not authoritative for permissions:
+            // *bytes* — the hash covers the bytes the snapshot holds, not the
+            // live output — but it is not authoritative for permissions:
             // `stage_blob_from_source` prefers `try_reflink`, whose Linux
             // implementation creates the temp with `File::create` before the
             // FICLONE ioctl, so a 0o755 binary reads back at the umask on every
@@ -3772,7 +3829,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 source_hardlink_allowed::<P>(allow_source_hardlinks, store_name, executable);
 
             let staging = PutPart::start();
-            let (staged, ingest) = self.stage_blob_from_source(source_path, use_source_hardlink)?;
+            let mut held = HeldOutput::open(source_path);
+            let (staged, ingest) =
+                self.stage_blob_from_source_held(source_path, use_source_hardlink, &mut held)?;
             let mut sealed_output = SealedOutput::new(source_path, &staged, ingest);
             let staged_meta = match fs::metadata(&staged) {
                 Ok(meta) => meta,
@@ -3791,8 +3850,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             total_size += size;
 
             let hashing = PutPart::start();
-            let hash = crate::file_hash::hash_file(&staged)?;
+            let hashed = match held.take() {
+                Some(held) => held.hash(size),
+                None => crate::file_hash::hash_file(&staged),
+            };
             hashing.end(&mut put_result.hash, &mut put_result.lock_wait);
+            let hash = match hashed {
+                Ok(hash) => hash,
+                Err(e) => {
+                    Self::discard_staged_blob(&staged);
+                    return Err(e.context(format!("hashing compiler output for {store_name}")));
+                }
+            };
             sealed_output.held_by(self.blob_path(&hash));
             if seen_output_blobs.insert(hash.clone()) {
                 put_result.output_blobs += 1;
@@ -4828,10 +4897,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Stage one put-phase artifact into a private snapshot under the store.
     ///
-    /// The snapshot — not the live build output — is what gets hashed and
-    /// published, which is what upholds the content-address invariant: a file
-    /// that changes after this point cannot end up stored under another file's
-    /// digest (review finding #3). Ingest order mirrors [`materialize_blob_with_durability`]:
+    /// The snapshot — not the live build output — is what gets published, and
+    /// its bytes are what gets hashed: the snapshot itself, or the output
+    /// through a [`HeldOutput`] taken before the snapshot and still held after
+    /// it. That upholds the content-address invariant: a file that changes
+    /// after this point cannot end up stored under another file's digest
+    /// (review finding #3). Ingest order mirrors [`materialize_blob_with_durability`]:
     /// reflink first, then hardlink where the kind allows inode sharing, then a
     /// real copy. The returned path must be consumed by
     /// [`Self::publish_staged_blob`] or removed by [`discard_staged_blob`].
@@ -4859,6 +4930,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         source: &Path,
         allow_hardlink: bool,
     ) -> Result<(PathBuf, StoreIngest)> {
+        self.stage_blob_from_source_held(source, allow_hardlink, &mut None)
+    }
+
+    /// [`Self::stage_blob_from_source`] while `held` holds the source against
+    /// writers. A hardlink ingest releases it (sets it to `None`): the snapshot
+    /// is then the output's own inode, and flushing it opens that inode for
+    /// writing, which the held handle refuses. Hashing the snapshot reads the
+    /// same cached pages anyway.
+    fn stage_blob_from_source_held(
+        &self,
+        source: &Path,
+        allow_hardlink: bool,
+        held: &mut Option<HeldOutput>,
+    ) -> Result<(PathBuf, StoreIngest)> {
         let dir = self.staging_dir();
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating staging directory {}", dir.display()))?;
@@ -4869,7 +4954,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let tmp = free_staging_path(|nonce| dir.join(format!("stage-{pid}-{nonce}.tmp")))
             .with_context(|| format!("reserving a staging name in {}", dir.display()))?;
 
-        let stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
+        let mut stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
             // Short-circuit: the real reflink is only attempted when no test
             // emulation claimed the staging slot, and never when the
             // force-hardlink seam (test-only) pretends CoW is unavailable so a
@@ -4880,6 +4965,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let ingest = if reflink_ok {
                 StoreIngest::Reflink
             } else if allow_store_hardlink(allow_hardlink, store_hardlink_source(source)) {
+                *held = None;
                 // Refused for symlink sources: hashing followed the link, but a
                 // hardlink would link the symlink itself — a pointer into mutable
                 // external state, never valid for a blob (same rule as

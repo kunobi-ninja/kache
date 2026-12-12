@@ -109,6 +109,10 @@ impl Fixture {
             .current_dir(&self.package)
             .env("RUSTC_WRAPPER", &self.kache)
             .env("CARGO_TARGET_DIR", &self.target)
+            // Whatever the user's Cargo profile sets: backtraces name a frame by its full path only with full debug info,
+            // and the test reads that debug info from the object files the debug map names.
+            .env("CARGO_PROFILE_DEV_DEBUG", "true")
+            .env("CARGO_PROFILE_DEV_SPLIT_DEBUGINFO", "unpacked")
             .env("CARGO_INCREMENTAL", "1")
             .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
             .env("KACHE_LOG", "kache=debug")

@@ -135,6 +135,19 @@ impl RustcCompiler {
     ) -> (Result<String>, KeyOutputs) {
         let (key, mut outputs) =
             compute_cache_key_with_outputs(parsed, ctx.file_hasher, ctx.path_normalizer, env);
+        let build_script_inputs_digest = ctx.build_script_inputs_digest.filter(|_| {
+            crate::build_script_inputs::read_unreported(
+                parsed,
+                outputs
+                    .dep_info
+                    .as_ref()
+                    .map(|closure| closure.source_files.as_slice()),
+            )
+        });
+        let ctx = &KeyCtx {
+            build_script_inputs_digest,
+            ..*ctx
+        };
         // The group `kache explain` names when only declared inputs moved.
         if let (Some(fields), Some(digest)) =
             (outputs.fields.as_mut(), ctx.build_script_inputs_digest)
@@ -2373,5 +2386,56 @@ fi
         let mut others = declared_fields.clone();
         others.remove("build_script_inputs");
         assert_eq!(others, fields, "no other group moves");
+    }
+
+    /// A library that names no crate outside the sysroot keys without its
+    /// build script's declared inputs, unless a source it read can reach the
+    /// assembler.
+    #[test]
+    fn a_library_that_reports_every_read_keys_without_the_declared_inputs() {
+        let _lock = crate::test_support::process_state_test_lock();
+        if std::process::Command::new("rustc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file_hasher = crate::cache_key::FileHasher::new();
+        let path_normalizer = crate::path_normalizer::PathNormalizer::empty();
+        let invocation_env = crate::invocation::InvocationEnv::capture();
+        let env = KeyEnv::capture();
+        let compiler = RustcCompiler::new();
+        let folds = |name: &str, body: &str| {
+            let source = dir.path().join(name);
+            std::fs::write(&source, body).unwrap();
+            let parsed = RustcArgs::parse(&s(&[
+                "rustc",
+                "--crate-name",
+                "k",
+                "--crate-type",
+                "lib",
+                source.to_str().unwrap(),
+                "--emit=dep-info,metadata",
+            ]))
+            .unwrap();
+            let key = |digest| {
+                let ctx = KeyCtx {
+                    invocation_env: &invocation_env,
+                    file_hasher: &file_hasher,
+                    path_normalizer: &path_normalizer,
+                    cache_dir: dir.path(),
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: digest,
+                };
+                compiler.cache_key_in(&parsed, &ctx, &env).0.unwrap()
+            };
+            key(Some("d1")) != key(None)
+        };
+        assert!(!folds("plain.rs", "pub fn f() {}\n"));
+        assert!(folds("asm.rs", "pub fn f() {}\n// global_asm!\n"));
     }
 }

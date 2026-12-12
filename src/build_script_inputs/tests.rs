@@ -1282,3 +1282,79 @@ fn excluded_roots_name_each_spelling() {
         );
     }
 }
+
+/// A library with no crate outside the sysroot reads only what rustc
+/// reports. A link, a test, a dependency, or anything that can load code or
+/// crates rustc does not name keeps the unit in.
+#[test]
+fn only_a_sysroot_only_library_leaves_out_the_declared_inputs() {
+    let lib = ["--crate-type", "lib", "--emit=dep-info,metadata,link"];
+    let reads =
+        |extra: &[&str]| read_unreported(&rustc_args(&[&lib[..], extra].concat()), Some(&[]));
+    assert!(!reads(&[]));
+    assert!(!reads(&["--extern", "std", "--extern", "proc_macro"]));
+    assert!(!reads(&["-L", "dependency=/t/deps", "-Z", "threads=8"]));
+    for (unit, extra) in [
+        ("a test", &["--test"][..]),
+        ("a binary", &["--crate-type", "bin"]),
+        ("a staticlib", &["--crate-type", "lib,staticlib"]),
+        ("an extern", &["--extern", "dep=/t/deps/libdep.rlib"]),
+        ("a crate outside the sysroot", &["--extern", "dep"]),
+        ("a native search directory", &["-L", "native=/t/native"]),
+        ("a crate search directory", &["-L", "/t/crates"]),
+        ("a sysroot", &["--sysroot", "/t/sysroot"]),
+        ("a codegen backend", &["-Zcodegen-backend=/t/backend.so"]),
+        ("an LLVM plugin", &["-Z", "llvm_plugins=/t/plugin.so"]),
+        ("another -Z flag", &["-Zcrate-attr=feature(f)"]),
+    ] {
+        assert!(reads(extra), "{unit}");
+    }
+    let mut no_type = rustc_args(&[]);
+    no_type.emit = vec!["metadata".into()];
+    assert!(
+        read_unreported(&no_type, Some(&[])),
+        "rustc's default is a binary"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let argfile = dir.path().join("args");
+    std::fs::write(&argfile, "--crate-type\nlib\n").unwrap();
+    let at = format!("@{}", argfile.display());
+    assert!(reads(&[at.as_str()]), "an argument file");
+}
+
+/// The assembler reads a file rustc does not report (`.incbin`,
+/// `.include`). A source the key read that can reach it, under any spelling
+/// of an `asm` macro, keeps the unit in, as does one that cannot be read and
+/// an unknown closure.
+#[test]
+fn a_source_that_can_reach_the_assembler_keeps_the_declared_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = rustc_args(&["--crate-type", "lib", "--emit=dep-info,metadata,link"]);
+    let source = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+    let plain = source("plain.rs", "pub const INCLUDED: u8 = 1;\n");
+    assert!(!read_unreported(&lib, Some(std::slice::from_ref(&plain))));
+    assert!(read_unreported(&lib, None));
+    for (name, body) in [
+        (
+            "concat.rs",
+            "core::arch::global_asm!(concat!(\".inc\", \"bin \\\"blob\\\"\"));\n",
+        ),
+        (
+            "alias.rs",
+            "use core::arch::GLOBAL_ASM as emit;\nemit!(\".text\");\n",
+        ),
+    ] {
+        let found = source(name, body);
+        assert!(
+            read_unreported(&lib, Some(&[plain.clone(), found])),
+            "{name}"
+        );
+    }
+    let missing = dir.path().join("missing.rs");
+    assert!(read_unreported(&lib, Some(&[missing])));
+}

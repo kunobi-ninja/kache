@@ -335,6 +335,14 @@ that reaches a unit through a re-export, as Tauri's `generate_context!`
 reaches an app through `tauri`, is covered as well, because the inputs belong
 to the package rather than to the macro.
 
+A library that depends only on the sysroot leaves them out of its key: it is
+not a test, names no crate outside the sysroot and no `--extern` path, and
+takes no `-L` other than `dependency=`, no argument file, no `--sysroot` and
+no `-Z` flag other than `threads`. No proc macro or linker runs, so rustc
+reports everything it reads except what the assembler reads through
+`.incbin` or `.include`. A source that contains `asm` (ignoring case) keeps
+them in.
+
 Kache reads the stdout Cargo recorded for the run, by Cargo's rules,
 including the move to the current `OUT_DIR` when the target directory moved,
 and keys:

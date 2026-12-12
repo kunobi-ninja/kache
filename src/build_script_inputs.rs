@@ -10,6 +10,10 @@
 //! A key that left them out would restore the artifacts built from the old
 //! inputs.
 //!
+//! A unit that cannot read them without rustc reporting it leaves them out
+//! ([`read_unreported`]): everything it reads is in its dep-info,
+//! environment dependencies and arguments, which the key holds.
+//!
 //! The declarations come from the stdout Cargo recorded for the run, read as
 //! Cargo reads it. A path is resolved against the package directory, as
 //! Cargo does, and digested by content; a variable by its value, except one
@@ -122,6 +126,62 @@ pub(crate) fn locate(
         manifest_dir,
         out_dir,
         stdout,
+    })
+}
+
+/// The sysroot's crates, which a library may name by `--extern` without a path.
+const SYSROOT_CRATES: [&str; 5] = ["core", "std", "alloc", "proc_macro", "test"];
+
+/// Whether the unit may read what its build script declared without rustc
+/// reporting it, given the sources its key read (`None` when unknown).
+///
+/// A library that is not a test, names no crate outside the sysroot, and
+/// takes no argument file, crate search directory, sysroot or `-Z` flag
+/// other than `threads` can run no proc macro and runs no linker. What it reads, rustc reports, except a file the assembler reads
+/// (`.incbin`, `.include`), so a source that may reach the assembler counts
+/// as such a read.
+pub(crate) fn read_unreported(args: &RustcArgs, sources: Option<&[PathBuf]>) -> bool {
+    !reports_every_read(args)
+        || sources.is_none_or(|sources| {
+            sources.iter().any(|source| {
+                args.resolve_invocation_path(source)
+                    .is_none_or(|source| may_reach_the_assembler(&source))
+            })
+        })
+}
+
+fn reports_every_read(args: &RustcArgs) -> bool {
+    !args.is_test
+        && !args.crate_types.is_empty()
+        && args
+            .crate_types
+            .iter()
+            .flat_map(|kinds| kinds.split(','))
+            .all(|kind| matches!(kind.trim(), "lib" | "rlib"))
+        && args
+            .externs
+            .iter()
+            .all(|dep| dep.path.is_none() && SYSROOT_CRATES.contains(&dep.name.as_str()))
+        && args
+            .link_search
+            .iter()
+            .all(|dir| dir.starts_with("dependency="))
+        && !args.raw_args().iter().any(|arg| arg.starts_with('@'))
+        && args.sysroot.is_none()
+        && args
+            .unstable_flags
+            .iter()
+            .all(|flag| crate::cache_key::is_threads_unstable_flag(flag))
+}
+
+/// Whether `source` may hand text to the assembler: it contains `asm` in any
+/// case, as every path to `asm!`, `global_asm!` and `naked_asm!` spells it,
+/// aliases included. A source that cannot be read counts.
+fn may_reach_the_assembler(source: &Path) -> bool {
+    std::fs::read(source).map_or(true, |bytes| {
+        bytes
+            .windows(3)
+            .any(|window| window.eq_ignore_ascii_case(b"asm"))
     })
 }
 

@@ -557,6 +557,38 @@ fn index_from_generation_three_gains_the_crate_name_index() {
     assert_eq!(generation, INDEX_SCHEMA_GENERATION);
 }
 
+/// The size check after every upload sums a narrow index of blob sizes
+/// instead of reading every blob row, and the floor query keeps scanning the
+/// table: about two fifths of the blobs match it, so an index would add a
+/// lookup per row. A plan that changed would still return the right numbers,
+/// so the plan itself is what this pins.
+#[test]
+fn blob_size_queries_keep_the_plan_they_were_written_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_index_db(&dir.path().join("index.db")).unwrap();
+    let plan = |sql: &str| -> String {
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "0"));
+        let mut stmt = db.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows.join("; ")
+    };
+
+    let sum = plan(PHYSICAL_SIZE);
+    assert!(
+        sum.contains("INDEX idx_blobs_size"),
+        "the size sum must read idx_blobs_size, plan: {sum}"
+    );
+    let floor = plan(BLOBS_AT_LEAST);
+    assert!(
+        floor.contains("SCAN") && !floor.contains("idx_blobs_size"),
+        "the floor query must scan the table, plan: {floor}"
+    );
+}
+
 /// An index stamped at generation 4 has no unit column; the next open
 /// adds it, its index, and lets the wrapper record units from then on.
 #[test]

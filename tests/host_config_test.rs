@@ -147,3 +147,58 @@ fn a_test_can_opt_into_a_host_file() {
     );
     assert!(detail.contains("cache.input_predictions"), "{detail}");
 }
+
+/// Under a project's `.kache.toml`, the user config sits between the project
+/// file and the host file, and doctor names whichever file overrides each
+/// host key.
+#[test]
+fn doctor_names_the_user_config_that_overrides_a_host_key_under_a_project() {
+    let _env = HostConfigEnv::lock();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let host = dir.path().join("host.toml");
+    std::fs::write(
+        &host,
+        "[cache]\ninput_predictions = true\nrecord_sessions = true\nlocal_only = true\n",
+    )
+    .unwrap();
+    let user = dir.path().join("xdg/kache/config.toml");
+    std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+    std::fs::write(
+        &user,
+        "[cache]\nrecord_sessions = false\nlocal_only = false\n",
+    )
+    .unwrap();
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(".kache.toml"), "[cache]\nlocal_only = true\n").unwrap();
+
+    let mut command = hermetic_command(kache_binary(), &cache, None);
+    command
+        .current_dir(&project)
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env("KACHE_HOST_CONFIG", &host)
+        .env_remove("KACHE_INPUT_PREDICTIONS")
+        .env_remove("KACHE_RECORD_SESSIONS");
+    // Compare with one separator: the user config path kache prints joins
+    // `kache/config.toml` with a forward slash on Windows too.
+    let detail = host_config_detail(command).replace('\\', "/");
+    let user = user.display().to_string().replace('\\', "/");
+
+    assert!(
+        detail.contains("cache.input_predictions,") || detail.ends_with("cache.input_predictions"),
+        "only the host sets it: {detail}"
+    );
+    assert!(
+        detail.contains(&format!("cache.record_sessions (overridden by {user})")),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("cache.local_only (overridden by "),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains(&format!("cache.local_only (overridden by {user})")),
+        "the project file wins over the user config: {detail}"
+    );
+}

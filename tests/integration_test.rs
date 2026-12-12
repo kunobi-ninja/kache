@@ -151,6 +151,7 @@ fn run_cargo_build_with_kache(project: &Path, cache_dir: &Path, target_dir: &Pat
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -170,6 +171,7 @@ fn run_cargo_test_with_kache(project: &Path, cache_dir: &Path, target_dir: &Path
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -257,6 +259,7 @@ fn test_rust_restored_outputs_allow_build_without_wrapper() {
     .current_dir(project.path())
     .env("RUSTC_WRAPPER", "")
     .env("CARGO_TARGET_DIR", &target)
+    .env("CARGO_BUILD_BUILD_DIR", &target)
     .env("CARGO_INCREMENTAL", "0")
     .env("CARGO_TERM_COLOR", "never")
     .output()
@@ -612,6 +615,7 @@ fn test_disabled_passthrough() {
     .env("RUSTC_WRAPPER", kache_binary())
     .env("KACHE_DISABLED", "1")
     .env("CARGO_TARGET_DIR", target_dir.path())
+    .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
     .status()
     .expect("failed to run cargo build with kache disabled");
 
@@ -641,6 +645,7 @@ fn test_wrapper_hello_world() {
     .env("RUSTC_WRAPPER", kache_binary())
     .env("KACHE_EVENT_ROOT", &test_project)
     .env("CARGO_TARGET_DIR", target_dir.path())
+    .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
     .env("KACHE_LOG", "kache=debug")
     .status()
     .expect("failed to run cargo build with kache");
@@ -672,6 +677,7 @@ fn test_wrapper_hello_world() {
         .args(["clean"])
         .current_dir(&test_project)
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .status();
 
     let status = hermetic_command(
@@ -684,6 +690,7 @@ fn test_wrapper_hello_world() {
     .env("RUSTC_WRAPPER", kache_binary())
     .env("KACHE_EVENT_ROOT", &test_project)
     .env("CARGO_TARGET_DIR", target_dir.path())
+    .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
     .env("KACHE_LOG", "kache=debug")
     .status()
     .expect("failed to run second cargo build with kache");
@@ -777,6 +784,7 @@ fn test_rust_compile_with_failed_strip_is_not_stored() {
         .env("RUSTC", &fake_rustc)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_MIN_STORE_COMPILE_MS", "0")
         .output()
@@ -3318,6 +3326,7 @@ native_runtime_warmup = false
         .current_dir(&test_project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()
@@ -3416,6 +3425,7 @@ native_runtime_warmup = false
         .current_dir(test_project.path())
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir.path())
+        .env("CARGO_BUILD_BUILD_DIR", target_dir.path())
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_LOG", "kache=debug")
         .output()

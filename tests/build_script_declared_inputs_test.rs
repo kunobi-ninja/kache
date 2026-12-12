@@ -177,6 +177,7 @@ fn build_units(
         .current_dir(workspace)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_CACHE_EXECUTABLES", "1")
         .env("KACHE_LOG", "kache=debug")

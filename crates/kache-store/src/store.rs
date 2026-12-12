@@ -50,7 +50,8 @@ pub struct StorePutResult {
     pub hash: Duration,
     /// Renaming new blobs into the store.
     pub publish: Duration,
-    /// The index transaction that registers the entry, `meta.json` included.
+    /// The index transaction that registers the entry, `meta.json` included,
+    /// and any index write the caller adds with [`Self::time_index`].
     pub index: Duration,
     /// Waiting for the index write lock (`BEGIN IMMEDIATE`). The other
     /// parts leave this wait out.
@@ -73,6 +74,15 @@ pub struct VerifiedRestoredEntry {
 impl StorePutResult {
     pub fn is_full_dup(self) -> bool {
         self.output_blobs > 0 && self.duplicate_blobs == self.output_blobs
+    }
+
+    /// Run an index write for this entry, charging its time to `index` and
+    /// its `BEGIN IMMEDIATE` waits to `lock_wait`.
+    pub fn time_index<T>(&mut self, write: impl FnOnce() -> T) -> T {
+        let writing = PutPart::start();
+        let written = write();
+        writing.end(&mut self.index, &mut self.lock_wait);
+        written
     }
 
     /// Run a flush of this entry, charging its time to `durability` and its

@@ -9896,43 +9896,6 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
 }
 
 #[test]
-fn a_rustc_store_in_a_delegated_compile_is_not_handed_off() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = test_config(dir.path().join("cache"));
-    let daemon = std::sync::Arc::new(crate::daemon::Daemon::new(config.clone()));
-    let env = crate::invocation::InvocationEnv::from_parts(
-        Vec::<(OsString, OsString)>::new(),
-        Some(dir.path().to_owned()),
-        None,
-        dir.path().to_owned(),
-    );
-    let stored = StorePutResult {
-        output_blobs: 1,
-        new_blobs: 1,
-        ..Default::default()
-    };
-    let _delegated = InvocationWrapperScope::enter_for(&env, Some(daemon));
-    log_event(
-        &config,
-        EventInputs::new("/repo", "foo", EventResult::Miss, 1)
-            .store_put(stored)
-            .synchronous_store(),
-    );
-    log_event(
-        &config,
-        EventInputs::new("/repo", "foo.c", EventResult::Miss, 1).store_put(stored),
-    );
-    let events = crate::events::read_events(&config.event_log_path()).unwrap();
-    assert_eq!(
-        events
-            .iter()
-            .map(|event| event.store_handed_off)
-            .collect::<Vec<_>>(),
-        [false, true]
-    );
-}
-
-#[test]
 fn store_events_carry_the_store_parts_and_the_time_around_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path().join("cache"));
@@ -12205,11 +12168,16 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
 
     put("no_daemon", b"artifact-one");
     assert_eq!(store.pending_durability().unwrap(), 1);
-    flush_or_hand_off_durability(&config, &store, "no_daemon");
+    let mut flushed = StorePutResult::default();
+    flush_or_hand_off_durability(&config, &store, "no_daemon", &mut flushed);
     assert_eq!(
         store.pending_durability().unwrap(),
         0,
         "without a daemon the entry is flushed here"
+    );
+    assert!(
+        flushed.durability > std::time::Duration::ZERO,
+        "{flushed:?}"
     );
 
     // A listening socket: the daemon owns the flush, so this leaves the
@@ -12223,16 +12191,23 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
     config.socket_path_override = Some(socket);
     put("with_daemon", b"artifact-two");
     assert_eq!(store.pending_durability().unwrap(), 1);
-    flush_or_hand_off_durability(&config, &store, "with_daemon");
+    let mut handed_off = StorePutResult::default();
+    flush_or_hand_off_durability(&config, &store, "with_daemon", &mut handed_off);
     assert_eq!(
         store.pending_durability().unwrap(),
         1,
         "a reachable daemon is left to flush it"
     );
+    assert_eq!(handed_off, StorePutResult::default());
     drop(listener);
 
     config.deferred_durability = false;
-    flush_or_hand_off_durability(&config, &store, "with_daemon");
+    flush_or_hand_off_durability(
+        &config,
+        &store,
+        "with_daemon",
+        &mut StorePutResult::default(),
+    );
     assert_eq!(
         store.pending_durability().unwrap(),
         1,

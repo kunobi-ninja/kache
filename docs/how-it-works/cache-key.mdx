@@ -289,9 +289,9 @@ rlib, Kache can reuse it across build directories. It checks that the rlib
 contains the individual objects and keys the library as a link does (described
 next), without its own directory. The restored rlib keeps the other build
 directory's object paths in its member names and debug records. A COFF library
-that digest cannot read is keyed by its exact bytes except member dates.
-Libraries packed whole and unrecognized archive
-formats retain their names and exact bytes in the rlib key. Direct links retain the
+this digest cannot read is keyed by its exact bytes without member dates.
+Libraries packed whole and unrecognized archive formats retain their names and
+exact bytes in the rlib key. Direct links retain the
 archive path in this case. This applies only when Rust path normalization is on,
 the search path and `OUT_DIR` are absolute, and the resolved search directory
 stays inside that `OUT_DIR`. Native links, test binaries, `staticlib` outputs,
@@ -317,11 +317,12 @@ other build directory's object and library paths in its debug information. A
 `staticlib`, or an rlib that packs the library whole, copies it into its
 output, so it keeps the library's path identity, and so does a unit that
 writes one beside a linked output (`crate-type = ["lib", "cdylib"]`). The
-directory is matched as the `-L` path spells it (either separator, any ASCII case), not resolved, so a
-build directory the objects name through another spelling (a `subst` drive, a
-junction or a symlink) keeps the path identity. Paths in other debug records
-stay keyed too: a library compiled from sources inside the checkout or
-generated into its `OUT_DIR` names them, and misses in another checkout.
+directory is matched as the `-L` path spells it (either separator, any ASCII
+case), not resolved, so a build directory the objects name through another
+spelling (a `subst` drive, a junction or a symlink) keeps the path identity.
+Paths in other debug records stay keyed too: a library compiled from sources
+inside the checkout or generated into its `OUT_DIR` names them, and misses in
+another checkout.
 
 ## Debugger source maps
 

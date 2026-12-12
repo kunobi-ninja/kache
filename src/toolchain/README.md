@@ -39,7 +39,7 @@ Toolchains share these files and name none of themselves in them.
 
 ## Members
 
-`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner`, which stay where they are. `go.rs` holds the rows of Go.
+`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner` in `src/`. `go.rs` holds the rows of Go.
 
 ## The rule
 

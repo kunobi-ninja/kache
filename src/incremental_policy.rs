@@ -320,62 +320,6 @@ impl AdaptiveUnit {
         self.try_immediate_at(now_secs())
     }
 
-    /// A changed primary source can select a private compile before dep-info
-    /// discovery. The caller must import a compatible donor or cancel this
-    /// lease with CompileError before running any compiler.
-    pub(crate) fn try_source_changed_seed(&self) -> Option<Lease> {
-        if definitely_missing(&self.state_path) {
-            return None;
-        }
-        let current = self.primary_source_fingerprint()?;
-        let lock = self.lock()?;
-        let previous = match self.load_state() {
-            LoadedState::Valid(state) if !state.in_flight && state.phase == Phase::Learning => {
-                state
-            }
-            _ => return None,
-        };
-        let mut observation = previous.observation.clone()?;
-        if observation.primary_source.as_deref()? == current {
-            return None;
-        }
-        observation.primary_source = Some(current);
-        let now = now_secs();
-        observation.at_secs = now;
-        if !ensure_real_directory(&self.rustc_dir)
-            || !worktree_seed::empty_directory(&self.rustc_dir)
-        {
-            return None;
-        }
-        let busy = DiskState {
-            schema: STATE_SCHEMA,
-            unit_key: self.unit_key.clone(),
-            phase: Phase::Seed,
-            observation: Some(observation.clone()),
-            active_leases: 0,
-            last_used_secs: now,
-            in_flight: true,
-            cached_sources: previous.cached_sources.clone(),
-            last_sources: None,
-        };
-        if !self.store_state(&busy, true) {
-            return None;
-        }
-        Some(Lease {
-            unit: self.clone(),
-            kind: LeaseKind::Seed,
-            completion: Completion::Seed {
-                observation,
-                previous,
-            },
-            worktree_seed_key: None,
-            worktree_seed_donor: None,
-            worktree_bootstrap: false,
-            deferred_graph: None,
-            _lock: lock,
-        })
-    }
-
     fn primary_source_fingerprint(&self) -> Option<String> {
         let mut input = File::open(self.source_file.as_ref()?).ok()?;
         if !input.metadata().ok()?.is_file() {
@@ -3424,66 +3368,6 @@ mod tests {
 
         assert!(unit.reset());
         assert!(!unit.state_path.exists());
-    }
-
-    #[test]
-    fn a_changed_primary_source_can_prepare_only_a_learning_seed() {
-        let (temp, _args, mut unit) = fixture();
-        let source = temp.path().join("edited.rs");
-        fs::write(&source, b"original").unwrap();
-        unit.source_file = Some(source.clone());
-        teach(&unit, 100);
-        let original = fs::read(&unit.state_path).unwrap();
-        assert!(unit.try_source_changed_seed().is_none());
-        fs::write(&source, b"original").unwrap();
-        assert!(unit.try_source_changed_seed().is_none());
-        fs::write(&source, b"edited").unwrap();
-        let lease = unit.try_source_changed_seed().unwrap();
-        assert_eq!(lease.kind(), LeaseKind::Seed);
-        assert!(
-            unit.try_source_changed_seed().is_none(),
-            "receiver lock is held"
-        );
-        assert!(lease.finish(CompileOutcome::CompileError));
-        assert_eq!(fs::read(&unit.state_path).unwrap(), original);
-        let lease = unit.try_source_changed_seed().unwrap();
-        fs::write(unit.rustc_dir.join("graph"), b"imported").unwrap();
-        assert!(lease.finish(CompileOutcome::Success));
-        assert_eq!(read_state(&unit).phase, Phase::Active);
-        assert!(
-            unit.try_source_changed_seed().is_none(),
-            "active lease limits still apply"
-        );
-        assert!(unit.reset());
-        assert!(unit.try_source_changed_seed().is_none(), "no observation");
-    }
-
-    #[test]
-    fn changed_source_cannot_borrow_busy_or_active_state_even_with_an_empty_graph() {
-        for (phase, in_flight) in [
-            (Phase::Learning, true),
-            (Phase::Seed, true),
-            (Phase::Active, false),
-            (Phase::Active, true),
-        ] {
-            let (temp, _args, mut unit) = fixture();
-            let source = temp.path().join("edited.rs");
-            fs::write(&source, b"original").unwrap();
-            unit.source_file = Some(source.clone());
-            teach(&unit, 100);
-            let mut state = read_state(&unit);
-            state.phase = phase;
-            state.in_flight = in_flight;
-            write_state(&unit, &state);
-            fs::create_dir(&unit.rustc_dir).unwrap();
-            fs::write(source, b"edited").unwrap();
-            let before = fs::read(&unit.state_path).unwrap();
-            assert!(
-                unit.try_source_changed_seed().is_none(),
-                "{phase:?}, {in_flight}"
-            );
-            assert_eq!(fs::read(&unit.state_path).unwrap(), before);
-        }
     }
 
     #[test]

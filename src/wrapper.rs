@@ -4276,37 +4276,26 @@ fn run_parsed_rustc(
                 );
             }
         } else if let Some(lease) = adaptive_unit.as_ref().and_then(AdaptiveUnit::try_active) {
-            return adaptive_incremental_with_event(
+            return pre_key_adaptive_lane(
                 config,
+                compiler,
                 args,
-                crate_name,
-                &event_root,
                 start,
+                invocation_start_ns,
+                extra_inputs,
+                (
+                    extra_inputs_hash_stats,
+                    extra_inputs_too_new,
+                    extra_inputs_key_ms,
+                ),
+                extra_inputs_guard_inputs,
+                (workspace_root.as_deref(), current_dir.as_deref()),
+                &key_env,
+                (crate_name, &event_root),
                 lease,
                 "adaptive active",
-                None,
                 key_record,
             );
-        } else if let Some(unit) = adaptive_unit.as_ref()
-            && automatic_seeding_enabled(config, args)
-            && let Some(mut lease) = unit.try_source_changed_seed()
-        {
-            let _ = prepare_worktree_compiler_args(config, args, &mut lease);
-            if lease.worktree_portable() && !lease.needs_worktree_donor() {
-                return adaptive_incremental_with_event(
-                    config,
-                    args,
-                    crate_name,
-                    &event_root,
-                    start,
-                    lease,
-                    "automatic worktree seed",
-                    None,
-                    key_record,
-                );
-            }
-            // No compatible donor: preserve learning and use the usual key.
-            let _ = lease.finish(CompileOutcome::CompileError);
         }
     }
     let rustc_route = volume_route_path_rustc(args);
@@ -4835,7 +4824,7 @@ fn run_parsed_rustc(
             // waiting on this unit's discovery flight would wait for nothing.
             // Release it before the seed waits for a permit and compiles.
             drop(discovery_flight);
-            return adaptive_incremental_with_event(
+            return match adaptive_incremental_compile(
                 config,
                 args,
                 crate_name,
@@ -4845,7 +4834,22 @@ fn run_parsed_rustc(
                 "adaptive seed",
                 Some((&cache_key, key_ms, key_hash_stats, lookup_ms)),
                 key_record,
-            );
+                true,
+            )? {
+                AdaptiveExit::Done(exit_code) => Ok(exit_code),
+                // The key above may be a prediction, which may not store:
+                // key again from the closure the compile emitted.
+                AdaptiveExit::Store(compiled) => store_compiled_before_key(
+                    &compile_first,
+                    compiled.result,
+                    compiled.compile_time_ms,
+                    key_outputs.tree_guard.take(),
+                    guard_inputs,
+                    compiled.key_record,
+                    (key_ms, key_hash_stats),
+                    true,
+                ),
+            };
         }
 
         // Every incremental lane has declined by now.
@@ -5032,6 +5036,9 @@ fn run_parsed_rustc(
     );
     let compile_start = std::time::Instant::now();
     let precompiled_time = precompiled.as_ref().map(|pre| pre.compile_time_ms);
+    // A managed incremental compile stored through this flow keeps the
+    // policy state its lane left; observing it as a plain build would reset it.
+    let precompiled_incremental = precompiled.as_ref().is_some_and(|pre| pre.incremental);
     let mut result = match precompiled.take() {
         // Compiled before keying (deferred discovery); its output was
         // already replayed.
@@ -5116,6 +5123,13 @@ fn run_parsed_rustc(
         config.modified_input_guard,
         key_inputs_changed,
     ) {
+        tracing::debug!(
+            extra_inputs_racy,
+            sources_changed,
+            key_inputs_changed,
+            written = ?written_sources.iter().map(|input| input.path.as_str()).collect::<Vec<_>>(),
+            "not caching {crate_name}: inputs changed during the compile"
+        );
         let elapsed = start.elapsed().as_millis() as u64;
         log_event(
             config,
@@ -5314,7 +5328,9 @@ fn run_parsed_rustc(
         return Ok(result.exit_code);
     }
 
-    if let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref()) {
+    if !precompiled_incremental
+        && let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref())
+    {
         let _ = unit.observe_build(&cache_key, fields);
     }
 
@@ -6814,6 +6830,9 @@ struct Precompiled {
     /// What the deferred key recorded for the event. The keyed flow the
     /// compile re-enters continues this record.
     key_record: KeyEventRecord,
+    /// The compile ran in a managed incremental lane.
+    /// Storing it must leave that unit's policy state as the lane left it.
+    incremental: bool,
 }
 
 /// What a compile that starts before its key needs from the invocation.
@@ -7063,6 +7082,22 @@ fn adaptive_compile_before_key(
     let outcome = compile_outcome(result.exit_code, result.signaled, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     let _ = lease.finish(outcome);
+    if outcome == CompileOutcome::Success {
+        tracing::debug!(
+            "{}: storing what its deferred adaptive seed produced",
+            ctx.crate_name
+        );
+        return store_compiled_before_key(
+            ctx,
+            result,
+            compile_time_ms,
+            tree_guard,
+            guard_inputs,
+            key_record,
+            (key_ms, key_hash_stats),
+            true,
+        );
+    }
     let cache_key = observed.as_ref().map_or("", |(key, _)| key.as_str());
     log_event(
         ctx.config,
@@ -7087,6 +7122,98 @@ fn adaptive_compile_before_key(
         .key_record(key_record),
     );
     Ok(result.exit_code)
+}
+
+/// A lane that compiles before any key: `adaptive active` and `automatic
+/// worktree seed`. The store is opened and the package's build-script inputs
+/// resolved before the compile, so a successful compile is keyed from the
+/// closure it emitted and stored, as a deferred compile is. Without a store
+/// (a secondary invocation, or one that cannot open it) it runs as a plain
+/// adaptive passthrough.
+#[allow(clippy::too_many_arguments)]
+fn pre_key_adaptive_lane(
+    config: &Config,
+    compiler: &RustcCompiler,
+    args: &RustcArgs,
+    start: std::time::Instant,
+    invocation_start_ns: i64,
+    extra_inputs: Option<&crate::extra_inputs::ExtraInputsSnapshot>,
+    (extra_inputs_hash_stats, extra_inputs_too_new, extra_inputs_key_ms): (
+        FileHashStats,
+        bool,
+        u64,
+    ),
+    extra_inputs_guard_inputs: crate::cache_key::GuardedInputs,
+    (workspace_root, current_dir): (Option<&Path>, Option<&Path>),
+    key_env: &KeyEnv,
+    (crate_name, event_root): (&str, &str),
+    lease: Lease,
+    reason: &'static str,
+    key_record: KeyEventRecord,
+) -> Result<i32> {
+    let store = args
+        .is_primary
+        .then(|| {
+            open_primary_and_fallback_for(
+                config,
+                &volume_route_path_rustc(args),
+                args.invocation_env(),
+            )
+            .ok()
+            .map(|(primary, _)| primary)
+        })
+        .flatten();
+    let build_script_inputs = store.as_ref().and_then(|store| {
+        resolve_build_script_inputs(
+            config,
+            args,
+            store,
+            invocation_start_ns,
+            workspace_root,
+            current_dir,
+        )
+        .ok()
+    });
+    let (Some(store), Some(build_script_inputs)) = (store.as_ref(), build_script_inputs.as_ref())
+    else {
+        return adaptive_incremental_with_event(
+            config, args, crate_name, event_root, start, lease, reason, None, key_record,
+        );
+    };
+    match adaptive_incremental_compile(
+        config, args, crate_name, event_root, start, lease, reason, None, key_record, true,
+    )? {
+        AdaptiveExit::Done(exit_code) => Ok(exit_code),
+        AdaptiveExit::Store(compiled) => {
+            let ctx = CompileFirst {
+                config,
+                compiler,
+                args,
+                start,
+                invocation_start_ns,
+                extra_inputs,
+                extra_inputs_hash_stats,
+                extra_inputs_too_new,
+                extra_inputs_key_ms,
+                build_script_inputs,
+                workspace_root,
+                store,
+                key_env,
+                crate_name,
+                event_root,
+            };
+            store_compiled_before_key(
+                &ctx,
+                compiled.result,
+                compiled.compile_time_ms,
+                None,
+                extra_inputs_guard_inputs,
+                compiled.key_record,
+                (0, FileHashStats::default()),
+                true,
+            )
+        }
+    }
 }
 
 /// Compile before the key is known, then key from the dep-info the compile
@@ -7228,6 +7355,46 @@ fn compile_before_key(
         print_progress(crate_name, EventResult::Error, elapsed, 0);
         return Ok(result.exit_code);
     }
+    store_compiled_before_key(
+        ctx,
+        result,
+        compile_time_ms,
+        tree_guard,
+        guard_inputs,
+        key_record,
+        (key_ms, key_hash_stats),
+        false,
+    )
+}
+
+/// Key a successful compile that ran before its key from the dep-info it
+/// emitted, and store it through the keyed flow ([`run_parsed_rustc`] with
+/// the result as [`Precompiled`]). `incremental`: the compile ran in a
+/// managed incremental lane, whose policy state the store must not touch.
+#[allow(clippy::too_many_arguments)]
+fn store_compiled_before_key(
+    ctx: &CompileFirst<'_>,
+    result: crate::compile::CompileResult,
+    compile_time_ms: u64,
+    tree_guard: Option<crate::cache_key::TreeGuard>,
+    guard_inputs: crate::cache_key::GuardedInputs,
+    key_record: KeyEventRecord,
+    (key_ms, key_hash_stats): (u64, FileHashStats),
+    incremental: bool,
+) -> Result<i32> {
+    let CompileFirst {
+        config,
+        compiler,
+        args,
+        start,
+        invocation_start_ns,
+        extra_inputs,
+        extra_inputs_hash_stats,
+        extra_inputs_too_new,
+        extra_inputs_key_ms,
+        crate_name,
+        ..
+    } = *ctx;
     let emitted = args
         .dep_info_path()
         .zip(args.source_file.as_deref())
@@ -7279,6 +7446,7 @@ fn compile_before_key(
             dep_info: Some(dep_info),
             tree_guard,
             key_record,
+            incremental,
         }),
     );
     PRECOMPILED_EXIT.with(|cell| cell.set(None));
@@ -9078,9 +9246,49 @@ fn worktree_donor_profiles(
         .collect()
 }
 
+/// How an adaptive incremental compile ended for its caller.
+enum AdaptiveExit {
+    /// The compile ran and its event is logged: this is the exit code.
+    Done(i32),
+    /// The compile succeeded and is to be stored.
+    /// The store logs its event.
+    Store(Box<AdaptiveCompiled>),
+}
+
+/// A successful managed incremental compile, handed to the store.
+struct AdaptiveCompiled {
+    result: crate::compile::CompileResult,
+    compile_time_ms: u64,
+    key_record: KeyEventRecord,
+}
+
 /// Compile under the private lease; no result enters the artifact cache.
 #[allow(clippy::too_many_arguments)]
 fn adaptive_incremental_with_event<R: Into<String>>(
+    config: &Config,
+    args: &RustcArgs,
+    crate_name: &str,
+    root: &str,
+    start: std::time::Instant,
+    lease: Lease,
+    reason: R,
+    keyed: Option<(&str, u64, FileHashStats, u64)>,
+    key_record: KeyEventRecord,
+) -> Result<i32> {
+    match adaptive_incremental_compile(
+        config, args, crate_name, root, start, lease, reason, keyed, key_record, false,
+    )? {
+        AdaptiveExit::Done(exit_code) => Ok(exit_code),
+        AdaptiveExit::Store(compiled) => Ok(compiled.result.exit_code),
+    }
+}
+
+/// Run a compile under an adaptive lease. With `store_through`, a seed or
+/// active lease that compiled successfully hands its result back to be
+/// stored instead of logging a passthrough; a force-listed (immediate) lease
+/// never does.
+#[allow(clippy::too_many_arguments)]
+fn adaptive_incremental_compile<R: Into<String>>(
     config: &Config,
     args: &RustcArgs,
     crate_name: &str,
@@ -9090,7 +9298,8 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     reason: R,
     keyed: Option<(&str, u64, FileHashStats, u64)>,
     key_record: KeyEventRecord,
-) -> Result<i32> {
+    store_through: bool,
+) -> Result<AdaptiveExit> {
     let reason = reason.into();
     let kind = lease.kind();
     let (mut compiler_args, seed_attempt) =
@@ -9121,7 +9330,8 @@ fn adaptive_incremental_with_event<R: Into<String>>(
                 start,
                 "cannot prepare private bootstrap dep-info",
                 key_record,
-            );
+            )
+            .map(AdaptiveExit::Done);
         }
         compiler_args = lease.compiler_args(args);
         compiler =
@@ -9154,7 +9364,8 @@ fn adaptive_incremental_with_event<R: Into<String>>(
                 start,
                 "cannot retire bootstrap-observing private state",
                 key_record,
-            );
+            )
+            .map(AdaptiveExit::Done);
         }
         compiler_args = lease.compiler_args(args);
         let native =
@@ -9185,7 +9396,8 @@ fn adaptive_incremental_with_event<R: Into<String>>(
                     format!("adaptive compiler spawn failed: {error}"),
                     key_record,
                 )
-            });
+            })
+            .map(AdaptiveExit::Done);
         }
     };
     let compile_time_ms = compile_start.elapsed().as_millis() as u64;
@@ -9205,6 +9417,17 @@ fn adaptive_incremental_with_event<R: Into<String>>(
         kept,
         "adaptive incremental compiler lease finished"
     );
+    if store_through
+        && kind != crate::incremental_policy::LeaseKind::Immediate
+        && outcome == CompileOutcome::Success
+    {
+        tracing::debug!("{crate_name}: storing what its adaptive incremental compile produced");
+        return Ok(AdaptiveExit::Store(Box::new(AdaptiveCompiled {
+            result,
+            compile_time_ms,
+            key_record,
+        })));
+    }
 
     let (cache_key, key_ms, key_hash_stats, lookup_ms) =
         keyed.unwrap_or(("", 0, FileHashStats::default(), 0));
@@ -9226,7 +9449,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
         .exit_code(result.exit_code)
         .key_record(key_record),
     );
-    Ok(result.exit_code)
+    Ok(AdaptiveExit::Done(result.exit_code))
 }
 
 thread_local! {

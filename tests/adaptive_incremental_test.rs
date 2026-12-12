@@ -563,6 +563,48 @@ fn local_source_churn_seeds_from_emitted_dep_info_without_a_pre_pass() {
 }
 
 #[test]
+fn source_churn_under_a_build_script_watched_path_adapts() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let target = project.path().join("target");
+    create_fixture(project.path());
+    // A build script that watches src: every edit also moves the unit's
+    // declared build-script inputs.
+    fs::write(
+        project.path().join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=src\"); }\n",
+    )
+    .unwrap();
+
+    let first_mtime = past_mtime();
+    let mut tick = 0;
+    let mut build = |answer| {
+        let event = build_variant_impl(
+            project.path(),
+            cache.path(),
+            &target,
+            None,
+            first_mtime + tick,
+            answer,
+        );
+        tick += 1;
+        event
+    };
+
+    let first = build(1);
+    assert_eq!(first["result"], "miss", "event: {first:#}");
+    assert!(
+        first["key_fields"]["build_script_inputs"].is_string(),
+        "the watched sources should key the unit; event: {first:#}",
+    );
+    // The second build compiles cold with incremental on either way; only a
+    // seed that qualified leaves the third build adaptive.
+    assert_passthrough(&build(2), "adaptive seed");
+    assert_passthrough(&build(3), "adaptive active");
+}
+
+#[test]
 fn local_learning_cache_hit_discards_the_provisional_graph() {
     let project = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();

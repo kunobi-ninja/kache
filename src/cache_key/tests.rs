@@ -11860,6 +11860,41 @@ fn only_an_rlib_shares_identical_opaque_archive_bytes_across_checkouts() {
     assert!(hash(&right, StaticLibUse::Rlib).starts_with("path-ar-v1:"));
 }
 
+/// An rlib that unpacks an MSVC library `cc` built in another build directory
+/// gets the same loose variant: the library's own directory is left out of
+/// its member and object names. Its raw variant still keys the exact bytes,
+/// and a change to the code changes both.
+#[test]
+fn an_unpacked_msvc_library_keys_its_loose_variant_across_build_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let write = |tree: &str, code: &[u8]| {
+        let out = dir.path().join(tree).join("debug/build/blake3/cf1e/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let lib = out.join("blake3_avx512_assembly.lib");
+        let archive =
+            crate::native_archive::cc_msvc_archive_for_tests(&out.display().to_string(), code);
+        std::fs::write(&lib, archive).unwrap();
+        lib
+    };
+    let left = write("build-a", b"\x48\x31\xc0\xc3");
+    let right = write("other-build-b", b"\x48\x31\xc0\xc3");
+    let changed = write("build-c", b"\x48\x31\xc0\x90");
+    let split = |p: &Path| {
+        let digest = fh.hash_static_lib_for(p, StaticLibUse::LooseCoff).unwrap();
+        let (raw, loose) = digest.split_once('\0').expect("a loose variant");
+        (raw.to_owned(), loose.to_owned())
+    };
+    let (left_raw, left_loose) = split(&left);
+    let (right_raw, right_loose) = split(&right);
+    let (changed_raw, changed_loose) = split(&changed);
+    assert!(left_loose.starts_with("coff-rlib-v2:"), "{left_loose}");
+    assert_eq!(left_loose, right_loose);
+    assert_ne!(left_raw, right_raw);
+    assert_ne!(left_loose, changed_loose);
+    assert_ne!(left_raw, changed_raw);
+}
+
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
 /// directory keys the archive by content; anything else stays resolved.
 #[cfg(unix)]

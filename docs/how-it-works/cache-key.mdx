@@ -279,9 +279,12 @@ An explicit `-L native=` directory inside a unit's own `OUT_DIR` can share an
 `rlib` key across target directory and profile names. Kache retains its path
 below the profile directory and hashes the native archives, including their member names,
 timestamps and contents. When rustc unpacks a Microsoft COFF library into an
-rlib, Kache can reuse it after only the archive member dates change. It checks
-that the rlib contains the individual objects and keys their exact bytes,
-including debug paths. Libraries packed whole and unrecognized archive
+rlib, Kache can reuse it across build directories. It checks that the rlib
+contains the individual objects and keys the library as a link does (described
+next), without its own directory. The restored rlib keeps the other build
+directory's object paths in its member names and debug records. A COFF library
+that digest cannot read is keyed by its exact bytes except member dates.
+Libraries packed whole and unrecognized archive
 formats retain their names and exact bytes in the rlib key. Direct links retain the
 archive path in this case. This applies only when Rust path normalization is on,
 the search path and `OUT_DIR` are absolute, and the resolved search directory
@@ -304,11 +307,11 @@ checksum of a section it dropped a path from, which are derived from that path
 or the clock. Every other byte stays keyed, including a path in a string the
 code can read, so a library rebuilt from the same inputs in a build directory
 of any length hits and any other change misses. The restored output keeps the
-other build directory's object and library paths in its debug information. An
-rlib or `staticlib` copies the library's members into its output, so it keeps
-the library's path identity, and so does a unit that writes one beside a
-linked output (`crate-type = ["lib", "cdylib"]`). The directory is matched as
-the `-L` path spells it (either separator, any ASCII case), not resolved, so a
+other build directory's object and library paths in its debug information. A
+`staticlib`, or an rlib that packs the library whole, copies it into its
+output, so it keeps the library's path identity, and so does a unit that
+writes one beside a linked output (`crate-type = ["lib", "cdylib"]`). The
+directory is matched as the `-L` path spells it (either separator, any ASCII case), not resolved, so a
 build directory the objects name through another spelling (a `subst` drive, a
 junction or a symlink) keeps the path identity. Paths in other debug records
 stay keyed too: a library compiled from sources inside the checkout or

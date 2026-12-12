@@ -90,6 +90,41 @@ pub(crate) fn embedded_checkout(
     Ok(None)
 }
 
+/// Why a managed incremental compile's metadata may not be stored: it names
+/// this unit's build directory, or could not be read to check.
+///
+/// Every compile Kache keys maps the build directory out of its output, and
+/// a managed incremental compile does so through its own lane: Kache's remap,
+/// or `-Zremap-cwd-prefix` for a lane whose build directory lies inside the
+/// working directory. A copy that still names it would hand another
+/// checkout's paths to every checkout that restores it, and dependents keyed
+/// on its bytes would differ from theirs. Only metadata is read: it is what
+/// dependents load and key, it holds the source file names, and a linked
+/// output records its own build paths in places the restore rewrites.
+pub(crate) fn incremental_output_names_build_dir(
+    args: &RustcArgs,
+    artifacts: &ArtifactSet,
+) -> Option<String> {
+    let build_dir = spellings(&args.target_dir()?);
+    artifacts
+        .outputs()
+        .iter()
+        .filter(|artifact| matches!(artifact.kind, ArtifactKind::Metadata))
+        .find_map(
+            |artifact| match file_names_checkout(&artifact.path, &build_dir, &[]) {
+                Ok(false) => None,
+                Ok(true) => Some(format!(
+                    "its incremental metadata `{}` names the build directory",
+                    artifact.store_name
+                )),
+                Err(error) => Some(format!(
+                    "`{}` could not be read to check for the build directory: {error}",
+                    artifact.store_name
+                )),
+            },
+        )
+}
+
 /// Use the same snapshot of the checkout's paths for scanning and keying.
 pub(crate) struct Checkout {
     pub(crate) identity: Vec<u8>,
@@ -474,6 +509,80 @@ mod tests {
         let reason = embedded_checkout(&args, &missing, false).unwrap_err();
         assert!(reason.contains("could not be read"), "{reason}");
         assert!(reason.contains("gone.rlib"), "{reason}");
+    }
+
+    #[test]
+    fn incremental_metadata_naming_the_build_dir_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        let deps = build.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let invocation = kache_config::invocation::InvocationEnv::from_parts(
+            [("CARGO_PRIMARY_PACKAGE", "1")],
+            Some(dir.path().join("checkout")),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec!["rustc".into(), "src/lib.rs".into()];
+            argv.extend(extra.iter().map(|arg| arg.to_string()));
+            RustcArgs::parse_for(&argv, &invocation).unwrap()
+        };
+        let args = parse(&["--out-dir", deps.to_str().unwrap()]);
+        assert_eq!(args.target_dir().as_deref(), Some(build.as_path()));
+        let generated = build.join("debug/build/a-1/out/generated.rs");
+        let generated = generated.to_str().unwrap();
+        let write = |name: &str, path: &str| {
+            let file = deps.join(name);
+            std::fs::write(&file, [b"rust\0".as_slice(), path.as_bytes()].concat()).unwrap();
+            file
+        };
+        let named = write("liba.rmeta", generated);
+        let slashed = write("libb.rmeta", &generated.replace('\\', "/"));
+        let clean = write(
+            "libc.rmeta",
+            "/kache/target/debug/build/a-1/out/generated.rs",
+        );
+        let rlib = write("liba.rlib", generated);
+        let check = |artifacts: Vec<crate::compiler::Artifact>| {
+            incremental_output_names_build_dir(&args, &ArtifactSet::new(artifacts))
+        };
+
+        // Only metadata is read: an rlib names its build paths in debug info.
+        assert_eq!(
+            check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(&rlib, ArtifactKind::Library),
+            ]),
+            None
+        );
+        for file in [&named, &slashed] {
+            let reason = check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(file, ArtifactKind::Metadata),
+            ])
+            .expect("metadata naming the build directory");
+            assert!(reason.contains("names the build directory"), "{reason}");
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(reason.contains(name), "{reason}");
+        }
+        let reason = check(vec![artifact(
+            &deps.join("gone.rmeta"),
+            ArtifactKind::Metadata,
+        )])
+        .expect("an unreadable output");
+        assert!(reason.contains("could not be read"), "{reason}");
+
+        // Outside Cargo's layout there is no build directory to look for.
+        let loose = parse(&[]);
+        assert_eq!(loose.target_dir(), None);
+        assert_eq!(
+            incremental_output_names_build_dir(
+                &loose,
+                &ArtifactSet::new(vec![artifact(&named, ArtifactKind::Metadata)])
+            ),
+            None
+        );
     }
 
     #[test]

@@ -1021,7 +1021,7 @@ impl GuardSkips<'_> {
 
 /// Is `name` one of `excluded`? Compared without ASCII case, as a
 /// case-insensitive filesystem would match it.
-fn names_guard_excluded(name: &OsStr, excluded: &[std::ffi::OsString]) -> bool {
+pub(crate) fn names_guard_excluded(name: &OsStr, excluded: &[std::ffi::OsString]) -> bool {
     excluded.iter().any(|excluded| {
         excluded
             .as_encoded_bytes()
@@ -3512,7 +3512,7 @@ fn workspace_roots_in(
 /// unseen.
 /// Empty when the file is missing or the setting is not a list of plain
 /// names, so the guard then reads the whole tree.
-fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
+pub(crate) fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
     struct Envelope {

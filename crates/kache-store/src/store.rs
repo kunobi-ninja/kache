@@ -2265,6 +2265,10 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_entries_crate_name ON entries(crate_name);
          CREATE INDEX IF NOT EXISTS idx_entries_crate_unit ON entries(crate_name, unit_id);",
     )?;
+    // [`PHYSICAL_SIZE`] runs before every size-pressure decision, which the
+    // daemon makes after each upload. Summing a narrow index of sizes reads a
+    // fraction of the pages the blob rows, with their hex hashes, take.
+    db.execute_batch("CREATE INDEX IF NOT EXISTS idx_blobs_size ON blobs(size);")?;
 
     // Post-eviction demand tracking (kunobi-ninja/kache#594).
     //
@@ -2387,11 +2391,21 @@ fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
 ///    the open also checks for the column.
 /// 16: `cc_header_macros`, checked for the same reason.
 /// 17: `entries.registry_package`, for lockfile-aware eviction order.
+/// 18: `idx_blobs_size`, so the size check stops scanning every blob row.
 ///
 /// A release that finds a higher number leaves it (and skips the DDL): the
 /// stamp only ever goes up. Releases before this rule stamp their own number
 /// back, so a newer one runs its DDL once more after such an open.
-const INDEX_SCHEMA_GENERATION: i64 = 17;
+const INDEX_SCHEMA_GENERATION: i64 = 18;
+
+/// Registered blob bytes, summed over `idx_blobs_size`.
+const PHYSICAL_SIZE: &str = "SELECT COALESCE(SUM(size), 0) FROM blobs";
+
+/// Blobs of at least `?1` bytes, read by a scan of the table. About two
+/// fifths of a store's blobs reach the 64 KiB floor target dedup asks for,
+/// so `idx_blobs_size` would add a lookup per row for each hash: five times
+/// slower on a store of 140,725 blobs.
+const BLOBS_AT_LEAST: &str = "SELECT hash, size FROM blobs NOT INDEXED WHERE size >= ?1";
 
 /// Raise the refcount of every blob `cache_key` maps to at least the
 /// references all mappings hold on it. Run before giving this key's
@@ -5422,20 +5436,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// dir: SQLite, meta.json files, and any blob whose best-effort unlink
     /// was deferred sit outside this sum.
     pub fn physical_size(&self) -> Result<u64> {
-        let size: i64 =
-            self.db
-                .query_row("SELECT COALESCE(SUM(size), 0) FROM blobs", [], |row| {
-                    row.get(0)
-                })?;
+        let size: i64 = self.db.query_row(PHYSICAL_SIZE, [], |row| row.get(0))?;
         Ok(size as u64)
     }
 
     /// Every indexed blob of at least `min_size` bytes, as `(hash, size)`.
     /// One query, where listing the blob directories would stat every file.
     pub fn blobs_at_least(&self, min_size: u64) -> Result<Vec<(String, u64)>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT hash, size FROM blobs WHERE size >= ?1")?;
+        let mut stmt = self.db.prepare(BLOBS_AT_LEAST)?;
         let rows = stmt.query_map([i64::try_from(min_size).unwrap_or(i64::MAX)], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?;

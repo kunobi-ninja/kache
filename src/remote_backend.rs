@@ -31,7 +31,10 @@ use opendal_service_fs::Fs;
 use opendal_service_gcs::Gcs;
 use opendal_service_s3::S3;
 use reqsign_aws_v4::Credential;
-use reqsign_core::{CommandExecute, ProvideCredential, ProvideCredentialChain};
+use reqsign_core::{
+    CommandExecute, Context as SigningContext, FileRead, OsEnv, ProvideCredential,
+    ProvideCredentialChain,
+};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::config::{
@@ -46,6 +49,16 @@ const LIST_PROGRESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// Matches the AWS SDK's former default (`SDK_DEFAULT_CONNECT_TIMEOUT`), so a
 /// black-holed endpoint fails fast instead of stalling a compile.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(3100);
+
+/// Bound on the backend-build credential probe's own HTTP requests (the EC2
+/// metadata endpoint, and the STS/ECS endpoints when those sources are
+/// configured). EC2 metadata answers in milliseconds on its link-local
+/// address, and so do the STS/ECS endpoints from inside AWS; a blackholed
+/// 169.254.169.254 must not cost the S3 connect timeout on every backend
+/// build (the demand path builds the backend inside a 3 s deadline). A
+/// source too slow to answer in time resolves like an absent one; only a
+/// fully empty chain goes anonymous.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Per-read inactivity deadline. Not a total-request timeout: a large pack on a
 /// slow link is legitimate, a stalled socket is not.
@@ -198,6 +211,13 @@ pub trait RemoteBackend: Send + Sync {
     fn credential_source(&self) -> Option<String> {
         None
     }
+
+    /// Whether this backend skips every write without touching the network
+    /// because it has no credentials (anonymous mode). `false` for
+    /// transports that always attempt their writes.
+    fn is_anonymous(&self) -> bool {
+        false
+    }
 }
 
 /// OpenDAL-backed object transport.
@@ -220,6 +240,14 @@ pub struct OpenDalBackend {
     refusal_may_be_absence: bool,
     /// What the S3 credential chain last did, for the S3 backend only.
     credentials: Option<Arc<CredentialStatus>>,
+    /// The credential probe at backend build found nothing to sign with:
+    /// reads go out unsigned and every write returns without touching the
+    /// network (`put` succeeds silently, the conditional writes answer
+    /// `Unsupported`). Set only for S3; the other transports keep `false`.
+    anonymous: bool,
+    /// The first skipped write has been logged; the rest stay `debug!`, so a
+    /// keyless daemon does not warn once per upload.
+    write_skip_reported: AtomicBool,
 }
 
 impl OpenDalBackend {
@@ -234,6 +262,8 @@ impl OpenDalBackend {
             region: None,
             refusal_may_be_absence: true,
             credentials: None,
+            anonymous: false,
+            write_skip_reported: AtomicBool::new(false),
         }
     }
 
@@ -244,6 +274,26 @@ impl OpenDalBackend {
     /// True for the first refused read only, so the explanation is logged once.
     fn first_refusal(&self) -> bool {
         !self.refusal_reported.swap(true, Ordering::Relaxed)
+    }
+
+    /// An anonymous backend skips this write instead of attempting it. The
+    /// first skip logs why; the rest stay at debug level.
+    fn note_write_skipped(&self, operation: &str, key: &str) {
+        if !self.write_skip_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "{}: skipping remote {} of {}: the S3 backend has no credentials, \
+                 so reads are unsigned and writes are skipped",
+                self.root_description,
+                operation,
+                self.describe(key)
+            );
+        }
+        tracing::debug!(
+            "{}: skipping remote {} of {} (anonymous backend)",
+            self.root_description,
+            operation,
+            self.describe(key)
+        );
     }
 
     /// Whether a refused read means the object is absent.
@@ -400,6 +450,16 @@ pub(crate) fn memory_backend() -> OpenDalBackend {
     ensure_rustls_provider();
     let operator = Operator::new(Memory::default()).expect("memory operator");
     OpenDalBackend::new(operator, "memory://test".to_string())
+}
+
+/// An offline backend that skips writes for lack of credentials, for tests
+/// of the anonymous upload path: `HEAD` misses in memory and every write
+/// returns without touching the network.
+#[cfg(test)]
+pub(crate) fn memory_backend_anonymous() -> OpenDalBackend {
+    let mut backend = memory_backend();
+    backend.anonymous = true;
+    backend
 }
 
 #[cfg(test)]
@@ -587,6 +647,10 @@ impl RemoteBackend for OpenDalBackend {
     ) -> Result<ConditionalPut> {
         self.validate_key("PUT", key, false)?;
         self.verify_write_containment(key)?;
+        if self.anonymous {
+            self.note_write_skipped("PUT", key);
+            return Ok(ConditionalPut::Unsupported);
+        }
         let capability = self.operator.info().capability();
         let supported = match expected {
             Some(_) => capability.write_with_if_match,
@@ -616,6 +680,10 @@ impl RemoteBackend for OpenDalBackend {
     async fn put(&self, key: &str, body: bytes::Bytes, content_type: Option<&str>) -> Result<()> {
         self.validate_key("PUT", key, false)?;
         self.verify_write_containment(key)?;
+        if self.anonymous {
+            self.note_write_skipped("PUT", key);
+            return Ok(());
+        }
         let request = self.write_operator().write_with(key, body);
         let result = match content_type {
             Some(content_type) => request.content_type(content_type).await,
@@ -634,6 +702,10 @@ impl RemoteBackend for OpenDalBackend {
     ) -> Result<PutIfAbsentResult> {
         self.validate_key("CREATE", key, false)?;
         self.verify_write_containment(key)?;
+        if self.anonymous {
+            self.note_write_skipped("CREATE", key);
+            return Ok(PutIfAbsentResult::Unsupported);
+        }
         if !self.operator.info().capability().write_with_if_not_exists {
             return Ok(PutIfAbsentResult::Unsupported);
         }
@@ -741,6 +813,10 @@ impl RemoteBackend for OpenDalBackend {
 
     fn credential_source(&self) -> Option<String> {
         self.credentials.as_ref()?.source()
+    }
+
+    fn is_anonymous(&self) -> bool {
+        self.anonymous
     }
 }
 
@@ -1099,6 +1175,20 @@ fn shlex_split(input: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
+/// `reqsign_core::FileRead` over `tokio::fs`, for the backend-build
+/// credential probe: the probe reads the same profile files OpenDAL signs
+/// with, without a new dependency for one call site.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbeFileRead;
+
+impl FileRead for ProbeFileRead {
+    async fn file_read(&self, path: &str) -> reqsign_core::Result<Vec<u8>> {
+        tokio::fs::read(path).await.map_err(|error| {
+            reqsign_core::Error::unexpected("failed to read file").with_source(error)
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct KacheCommandExecute {
     /// `AWS_PROFILE` for the child. `None` keeps the inherited value.
@@ -1170,10 +1260,53 @@ fn kache_s3_keys() -> Option<Credential> {
     }
 }
 
+/// Whether the S3 credential chain is fully empty: no explicit keys, no
+/// selected profile, and no ambient source answers. `true` means a backend
+/// built here stays unsigned (`s3_backend` sets `anonymous` on exactly this
+/// answer). Client spawn guards and the service start check share this
+/// definition with the backend, so "no credentials" can never mean two
+/// different things on the two sides of a daemon socket.
+///
+/// A chain that *stops* (partial environment keys, an unloadable selected
+/// profile) resolves to an error and reads as non-empty here, exactly as in
+/// `s3_backend`: those stay signed and loud instead of going anonymous.
+pub(crate) async fn s3_credential_chain_empty(config: &S3RemoteConfig) -> bool {
+    chain_empty_with(kache_s3_keys(), config.profile.clone(), &config.region).await
+}
+
+async fn chain_empty_with(
+    kache_keys: Option<Credential>,
+    profile: Option<String>,
+    region: &str,
+) -> bool {
+    // Same proviso as `s3_backend`: reqwest is compiled with
+    // rustls-no-provider, so install ring before the probe builds its HTTP
+    // client. Process-wide and idempotent.
+    ensure_rustls_provider();
+    let probe = KacheCredentialProvider::new(
+        kache_keys,
+        profile,
+        s3_credentials::ambient_sources(region),
+        Arc::new(CredentialStatus::default()),
+    );
+    let context = match probe_signing_context() {
+        Ok(context) => context,
+        // Fail open: the backend build (or the first signed request) surfaces
+        // a broken probe louder than a spawn guard can.
+        Err(_) => return false,
+    };
+    matches!(probe.resolve(&context).await, Ok(None))
+}
+
 /// The S3 backend, signing with `kache_keys` when given and otherwise with
-/// the credential chain.
+/// the credential chain. When the chain yields no credential at all the
+/// backend stays unsigned instead: reads go out without a signature (for
+/// buckets whose policy lets anonymous readers do `s3:GetObject`) and writes
+/// are skipped without touching the network. A chain that *stops* (partial
+/// environment keys, an unloadable selected profile) keeps today's behavior:
+/// the operator is built signed and each request surfaces why.
 #[cfg(test)]
-fn s3_backend(
+async fn s3_backend(
     config: &S3RemoteConfig,
     pool_idle_secs: u64,
     kache_keys: Option<Credential>,
@@ -1184,23 +1317,40 @@ fn s3_backend(
         kache_keys,
         crate::config::DEFAULT_REMOTE_UPLOAD_TIMEOUT_SECS,
     )
+    .await
 }
 
-fn s3_backend_with_upload_timeout(
+async fn s3_backend_with_upload_timeout(
     config: &S3RemoteConfig,
     pool_idle_secs: u64,
     kache_keys: Option<Credential>,
     upload_timeout_secs: u64,
 ) -> Result<OpenDalBackend> {
+    // `probe_signing_context` builds a reqwest client: reqwest is compiled with
+    // rustls-no-provider, so install ring first (idempotent).
+    ensure_rustls_provider();
     let status = Arc::new(CredentialStatus::default());
     let credentials = KacheCredentialProvider::new(
-        kache_keys,
+        kache_keys.clone(),
         config.profile.clone(),
         s3_credentials::ambient_sources(&config.region),
         Arc::clone(&status),
     );
+    // Resolve once, outside any request, with the same sources a signed
+    // request would use. The probe gets a throwaway status so it neither logs
+    // a "loaded credentials" line nor names a source before anything is
+    // signed; the operator below keeps the real one. Emptiness shares its
+    // definition with `s3_credential_chain_empty` (the client spawn guards):
+    // both ask the same chain, so a backend and a guard never disagree.
+    let anonymous = chain_empty_with(kache_keys, config.profile.clone(), &config.region).await;
+    if anonymous {
+        tracing::warn!(
+            "no S3 credentials found for s3://{}: reading unsigned, remote writes will be skipped",
+            config.bucket
+        );
+    }
     let mut backend = OpenDalBackend::new(
-        create_s3_operator(config, pool_idle_secs, credentials)?,
+        create_s3_operator(config, pool_idle_secs, anonymous, credentials)?,
         format!("s3://{}", config.bucket),
     );
     // S3 sends response headers after receiving the upload body. Its read
@@ -1213,12 +1363,31 @@ fn s3_backend_with_upload_timeout(
     )?));
     backend.region = Some(config.region.clone());
     backend.credentials = Some(status);
+    backend.anonymous = anonymous;
     Ok(backend)
+}
+
+/// The signing context the backend-build probe resolves credentials with:
+/// the same file and environment sources OpenDAL signs with (so the probe
+/// sees what a request would), but its own short-timeout HTTP client: the
+/// probe must fit inside the demand deadline (see PROBE_CONNECT_TIMEOUT),
+/// while the operator keeps the patient S3 client.
+fn probe_signing_context() -> Result<SigningContext> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(PROBE_CONNECT_TIMEOUT)
+        .build()
+        .context("building the credential probe HTTP client")?;
+    Ok(SigningContext::new()
+        .with_file_read(ProbeFileRead)
+        .with_http_send(HttpTransporter::new(ReqwestTransport::new(client)))
+        .with_env(OsEnv)
+        .with_command_execute(KacheCommandExecute::default()))
 }
 
 fn create_s3_operator(
     config: &S3RemoteConfig,
     pool_idle_secs: u64,
+    anonymous: bool,
     credentials: impl ProvideCredential<Credential = Credential>,
 ) -> Result<Operator> {
     let context = s3_http_context(config, pool_idle_secs, READ_INACTIVITY_TIMEOUT)?;
@@ -1231,6 +1400,13 @@ fn create_s3_operator(
         // while AWS S3 Express One Zone directory buckets reject Content-MD5
         // and require a supported checksum header such as CRC32C.
         .checksum_algorithm(s3_checksum_algorithm(&config.bucket, endpoint.as_deref()));
+    if anonymous {
+        // No credential source answered the probe: send reads unsigned
+        // (buckets whose policy grants anonymous `s3:GetObject`) instead of
+        // failing every request at signing time. Writes never reach the
+        // operator: the backend skips them first.
+        builder = builder.skip_signature();
+    }
     if let Some(endpoint) = endpoint {
         if plain_http_remote_endpoint(&endpoint) {
             tracing::warn!("{endpoint}: {PLAIN_HTTP_ENDPOINT}");
@@ -1366,12 +1542,15 @@ async fn create_backend_with_upload_timeout(
     upload_timeout_secs: u64,
 ) -> Result<Arc<dyn RemoteBackend>> {
     let backend = match &remote.backend {
-        RemoteBackendConfig::S3(config) => s3_backend_with_upload_timeout(
-            config,
-            pool_idle_secs,
-            kache_s3_keys(),
-            upload_timeout_secs,
-        )?,
+        RemoteBackendConfig::S3(config) => {
+            s3_backend_with_upload_timeout(
+                config,
+                pool_idle_secs,
+                kache_s3_keys(),
+                upload_timeout_secs,
+            )
+            .await?
+        }
         RemoteBackendConfig::Gcs(config) => {
             let mut backend = OpenDalBackend::new(
                 create_gcs_operator(config, pool_idle_secs)?,
@@ -1444,12 +1623,9 @@ pub async fn create_backend_for(
             std::env::var("KACHE_PULL_REQUEST_S3_SECRET_KEY").ok(),
         )?
         .or_else(kache_s3_keys);
-        Arc::new(s3_backend_with_upload_timeout(
-            &pr,
-            pool_idle_secs,
-            keys,
-            upload_timeout_secs,
-        )?)
+        Arc::new(
+            s3_backend_with_upload_timeout(&pr, pool_idle_secs, keys, upload_timeout_secs).await?,
+        )
     } else {
         Arc::clone(&backend)
     };
@@ -1602,6 +1778,11 @@ impl RemoteBackend for PullRequestBackend {
 
     fn describe(&self, key: &str) -> String {
         self.reader.describe(key)
+    }
+
+    /// Writes go to the writer, so its anonymity is the wrapper's.
+    fn is_anonymous(&self) -> bool {
+        self.writer.is_anonymous()
     }
 }
 
@@ -2483,7 +2664,9 @@ mod tests {
             profile: Some("team".to_string()),
             user_agent: Some("custom-ua/1.0".to_string()),
         };
-        s3_backend(&config, 30, None).expect("S3 backend builds without network I/O");
+        s3_backend(&config, 30, None)
+            .await
+            .expect("S3 backend builds without network I/O");
     }
 
     #[tokio::test]
@@ -3439,6 +3622,12 @@ mod tests {
             unsafe { std::env::set_var(key, val) };
             Self { key, previous }
         }
+
+        fn remove(key: &'static str) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe { std::env::remove_var(key) };
+            Self { key, previous }
+        }
     }
 
     impl Drop for ScopedEnvVar {
@@ -3452,7 +3641,7 @@ mod tests {
 
     /// An S3 backend whose requests go to `endpoint`, signed with the
     /// `KACHE_S3_*` keys read the way `create_backend` reads them.
-    fn backend_with_kache_keys(endpoint: String, user_agent: Option<&str>) -> OpenDalBackend {
+    async fn backend_with_kache_keys(endpoint: String, user_agent: Option<&str>) -> OpenDalBackend {
         let config = S3RemoteConfig {
             pull_request_bucket: None,
             bucket: "bucket".to_string(),
@@ -3464,13 +3653,18 @@ mod tests {
         let _lock = crate::test_support::process_state_test_lock();
         let _access = ScopedEnvVar::set("KACHE_S3_ACCESS_KEY", "mock-access-key");
         let _secret = ScopedEnvVar::set("KACHE_S3_SECRET_KEY", "mock-secret-key");
-        s3_backend(&config, 30, kache_s3_keys()).unwrap()
+        let backend = s3_backend(&config, 30, kache_s3_keys()).await.unwrap();
+        assert!(
+            !backend.anonymous,
+            "explicit KACHE_S3_* keys must stay on the signed path"
+        );
+        backend
     }
 
     #[tokio::test]
     async fn s3_wire_sends_custom_user_agent() {
         let (endpoint, requests) = mock_http_server(vec![http_response("404 Not Found", "")]).await;
-        let backend = backend_with_kache_keys(endpoint, Some("kache-custom-agent/9.9"));
+        let backend = backend_with_kache_keys(endpoint, Some("kache-custom-agent/9.9")).await;
 
         assert!(
             backend
@@ -3493,7 +3687,7 @@ mod tests {
     #[tokio::test]
     async fn s3_backend_names_the_credentials_it_signed_with() {
         let (endpoint, requests) = mock_http_server(vec![http_response("404 Not Found", "")]).await;
-        let backend = backend_with_kache_keys(endpoint, None);
+        let backend = backend_with_kache_keys(endpoint, None).await;
         assert_eq!(backend.credential_source(), None, "nothing is signed yet");
 
         assert!(backend.get("key", Some(1024)).await.unwrap().is_none());
@@ -3513,6 +3707,185 @@ mod tests {
     fn a_backend_without_a_credential_chain_names_no_source() {
         assert_eq!(GetOnly.credential_source(), None);
         assert_eq!(memory_backend().credential_source(), None);
+    }
+
+    #[test]
+    fn anonymity_reports_whether_writes_are_skipped() {
+        // `GetOnly` keeps the trait default (`false`): it always attempts
+        // its writes. A plain memory backend signs nothing but still
+        // attempts writes, so it is not anonymous either.
+        assert!(!GetOnly.is_anonymous());
+        assert!(!memory_backend().is_anonymous());
+        assert!(memory_backend_anonymous().is_anonymous());
+    }
+
+    /// Hold every S3 credential source empty while the backend builds and
+    /// reads, so the probe finds nothing: explicit keys, the selected
+    /// profile and its files, web identity, ECS, and the EC2 metadata
+    /// endpoint (disabled outright instead of probed over the network).
+    /// Callers must also hold `process_state_test_lock`; the guards restore
+    /// the process environment on drop.
+    fn keyless_env(root: &std::path::Path) -> Vec<ScopedEnvVar> {
+        let missing = root.join("no-such-dir");
+        let mut guards = vec![
+            ScopedEnvVar::remove("KACHE_S3_ACCESS_KEY"),
+            ScopedEnvVar::remove("KACHE_S3_SECRET_KEY"),
+            ScopedEnvVar::remove("AWS_ACCESS_KEY_ID"),
+            ScopedEnvVar::remove("AWS_SECRET_ACCESS_KEY"),
+            ScopedEnvVar::remove("AWS_SESSION_TOKEN"),
+            ScopedEnvVar::remove("AWS_PROFILE"),
+            ScopedEnvVar::remove("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"),
+            ScopedEnvVar::remove("AWS_CONTAINER_CREDENTIALS_FULL_URI"),
+            ScopedEnvVar::remove("AWS_ROLE_ARN"),
+            ScopedEnvVar::remove("AWS_WEB_IDENTITY_TOKEN_FILE"),
+            ScopedEnvVar::remove("AWS_EC2_METADATA_SERVICE_ENDPOINT"),
+            ScopedEnvVar::set("AWS_EC2_METADATA_DISABLED", "true"),
+        ];
+        guards.push(ScopedEnvVar::set(
+            "AWS_CONFIG_FILE",
+            missing.to_str().unwrap(),
+        ));
+        guards.push(ScopedEnvVar::set(
+            "AWS_SHARED_CREDENTIALS_FILE",
+            missing.to_str().unwrap(),
+        ));
+        guards
+    }
+
+    /// A production-path S3 backend with no credential anywhere.
+    async fn keyless_s3_backend(endpoint: String) -> OpenDalBackend {
+        let _lock = crate::test_support::process_state_test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let _env = keyless_env(root.path());
+        let config = S3RemoteConfig {
+            bucket: "bucket".to_string(),
+            endpoint: Some(endpoint),
+            region: "us-east-1".to_string(),
+            profile: None,
+            user_agent: None,
+            pull_request_bucket: None,
+        };
+        // The same call `create_backend` makes for S3, with the same
+        // key lookup: no `KACHE_S3_*` in this environment means `None`.
+        let backend = s3_backend(&config, 30, kache_s3_keys()).await.unwrap();
+        assert!(
+            backend.anonymous,
+            "no credential source may leave the backend signed"
+        );
+        assert_eq!(
+            backend.credential_source(),
+            None,
+            "nothing is signed on an anonymous backend"
+        );
+        backend
+    }
+
+    #[tokio::test]
+    async fn keyless_s3_reads_go_out_unsigned() {
+        let (endpoint, requests) = mock_http_server(vec![http_response("200 OK", "hello")]).await;
+        let backend = keyless_s3_backend(endpoint).await;
+        let object = backend
+            .get("key", Some(1024))
+            .await
+            .unwrap()
+            .expect("the unsigned GET must hit");
+        assert_eq!(&object.body[..], b"hello");
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].starts_with("GET /bucket/key HTTP/1.1\r\n"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            !requests[0].to_ascii_lowercase().contains("authorization:"),
+            "reads without a credential must go out unsigned: {}",
+            requests[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn keyless_s3_writes_are_skipped_without_network() {
+        // No programmed response: any attempted request fails to connect, so
+        // reaching the assertions below proves no write was attempted.
+        let (endpoint, requests) = mock_http_server(vec![]).await;
+        let backend = keyless_s3_backend(endpoint).await;
+        backend
+            .put("probe/missing", b"x".to_vec().into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .put_if_absent("probe/missing", b"x".to_vec().into(), None)
+                .await
+                .unwrap(),
+            PutIfAbsentResult::Unsupported
+        );
+        assert_eq!(
+            backend
+                .put_if_match("probe/missing", b"x".to_vec(), None, None)
+                .await
+                .unwrap(),
+            ConditionalPut::Unsupported
+        );
+        assert!(
+            requests.await.unwrap().is_empty(),
+            "anonymous writes must not touch the network"
+        );
+    }
+
+    fn empty_probe_config() -> S3RemoteConfig {
+        S3RemoteConfig {
+            bucket: "bucket".to_string(),
+            endpoint: Some("http://127.0.0.1:1".to_string()),
+            region: "us-east-1".to_string(),
+            profile: None,
+            user_agent: None,
+            pull_request_bucket: None,
+        }
+    }
+
+    /// The spawn guards share the backend's definition of "no credentials":
+    /// a scrubbed chain probes empty, so a client and its backend agree.
+    #[tokio::test]
+    async fn chain_empty_probe_matches_a_keyless_build() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let _env = keyless_env(root.path());
+        assert!(
+            s3_credential_chain_empty(&empty_probe_config()).await,
+            "a scrubbed chain must probe empty"
+        );
+    }
+
+    /// Explicit `KACHE_S3_*` keys resolve from the environment, so the chain
+    /// is not empty even though every other source is scrubbed.
+    #[tokio::test]
+    async fn chain_empty_probe_sees_explicit_kache_keys() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let _env = keyless_env(root.path());
+        let _access = ScopedEnvVar::set("KACHE_S3_ACCESS_KEY", "mock-access-key");
+        let _secret = ScopedEnvVar::set("KACHE_S3_SECRET_KEY", "mock-secret-key");
+        assert!(
+            !s3_credential_chain_empty(&empty_probe_config()).await,
+            "explicit keys must probe non-empty"
+        );
+    }
+
+    /// A stopped chain (here: half an AWS pair) is loud, not anonymous: the
+    /// probe errors, so the guard reads non-empty and lets the daemon start
+    /// and fail at request time like before.
+    #[tokio::test]
+    async fn chain_empty_probe_stays_signed_on_a_stopped_chain() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let root = tempfile::tempdir().unwrap();
+        let _env = keyless_env(root.path());
+        let _access = ScopedEnvVar::set("AWS_ACCESS_KEY_ID", "mock-access-key");
+        assert!(
+            !s3_credential_chain_empty(&empty_probe_config()).await,
+            "a stopped chain must probe non-empty"
+        );
     }
 
     fn partial_keys() -> CredentialFailure {
@@ -3556,7 +3929,8 @@ mod tests {
             user_agent: None,
         };
         let status = Arc::new(CredentialStatus::default());
-        let operator = create_s3_operator(&config, 30, StoppedChain(Arc::clone(&status))).unwrap();
+        let operator =
+            create_s3_operator(&config, 30, false, StoppedChain(Arc::clone(&status))).unwrap();
         let mut backend = OpenDalBackend::new(operator, "s3://bucket".to_string());
         backend.credentials = Some(status);
 
@@ -3669,6 +4043,7 @@ mod tests {
             }),
             2,
         )
+        .await
         .unwrap();
         // A short read timer would reject the delayed PUT response if writes
         // accidentally reused the download transport.
@@ -3701,6 +4076,7 @@ mod tests {
             }),
             1,
         )
+        .await
         .unwrap();
         let result = tokio::time::timeout(
             Duration::from_millis(1700),
@@ -3786,8 +4162,8 @@ mod tests {
         assert_eq!(explain_opendal_failure(&other_signing, None), None);
     }
 
-    #[test]
-    fn s3_express_operator_rejects_mismatched_region() {
+    #[tokio::test]
+    async fn s3_express_operator_rejects_mismatched_region() {
         let config = S3RemoteConfig {
             pull_request_bucket: None,
             bucket: "kache-cache--use1-az4--x-s3".to_string(),
@@ -3797,6 +4173,7 @@ mod tests {
             user_agent: None,
         };
         let error = s3_backend(&config, 30, None)
+            .await
             .err()
             .expect("directory bucket zone ID must match configured region");
         assert!(
@@ -3916,7 +4293,7 @@ mod tests {
             ])),
             requests: Arc::clone(&requests),
         };
-        let mut backend = s3_backend(&config, 30, static_creds()).unwrap();
+        let mut backend = s3_backend(&config, 30, static_creds()).await.unwrap();
         let ctx = OperationContext::new().with_http_transport(HttpTransporter::new(transport));
         backend.operator = backend.operator.clone().with_context(ctx.clone());
         backend.write_operator = Some(backend.operator.clone().with_context(ctx));
@@ -3981,7 +4358,7 @@ mod tests {
             responses: Mutex::new(VecDeque::from([(403, String::new())])),
             requests: Arc::new(Mutex::new(Vec::new())),
         };
-        let mut denied_backend = s3_backend(&config, 30, static_creds()).unwrap();
+        let mut denied_backend = s3_backend(&config, 30, static_creds()).await.unwrap();
         let denied_ctx =
             OperationContext::new().with_http_transport(HttpTransporter::new(denied_transport));
         denied_backend.operator = denied_backend.operator.clone().with_context(denied_ctx);

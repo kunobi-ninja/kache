@@ -67,6 +67,20 @@ fn ensure_with_lock(config: &Config, force: bool, wait_for_starter: bool) -> Res
             (!health.version.is_empty()).then_some(health.version),
         ));
     }
+    // A client with an empty credential chain never spawns the shared daemon,
+    // explicitly or implicitly: the daemon would run anonymously and skip
+    // every later credentialed client's uploads. The client runs in-process
+    // instead. A running daemon is still used above; only the spawn is
+    // skipped. Explicit commands (`daemon start`, `restart`) add their own
+    // loud error before calling; this stays silent because the wrapper calls
+    // it on every compile.
+    if super::client_credential_chain_empty(config) {
+        tracing::debug!(
+            "not starting a shared daemon: the S3 credential chain is empty; \
+             running in-process instead"
+        );
+        return Ok(Ensured::TimedOut);
+    }
     super::prepare_daemon_socket_dir(config, &socket)?;
     let start_lock = socket.with_extension("lock");
     let lock = if wait_for_starter {
@@ -137,6 +151,7 @@ fn observe(config: &Config, deadline: Instant) -> Result<ObservedOwner> {
                     version: health.build,
                     build_epoch: health.revision,
                     remote_readonly: None,
+                    remote_anonymous: None,
                 })
             } else {
                 ObservedOwner::Pending

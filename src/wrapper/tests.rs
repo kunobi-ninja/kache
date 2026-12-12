@@ -8076,6 +8076,10 @@ fn cc_store_enqueues_an_upload_intent_when_a_writable_remote_is_configured() {
 
     let _lock = crate::config::config_path_lock();
     let _isolated = isolate_daemon_autostart(dir.path());
+    // Explicit credentials: an empty chain skips its own publishes
+    // in-process, so the credentialed path needs keys to reach the spool.
+    let _access = TestEnvGuard::set("KACHE_S3_ACCESS_KEY", "mock-access-key");
+    let _secret = TestEnvGuard::set("KACHE_S3_SECRET_KEY", "mock-secret-key");
     maybe_enqueue_upload(&config, &store, &key, "foo.c", true);
 
     assert_eq!(spool_intent_count(&config), 1);
@@ -8693,6 +8697,11 @@ fn nvcc_remote_absent_daemon_falls_through_to_compile() {
     let _isolated = isolate_daemon_autostart(dir.path());
     let mut config = test_config(dir.path().join("cache"));
     config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
+    // Explicit credentials: an empty chain skips its own publishes
+    // in-process, so the upload path under test needs keys to reach the
+    // fake daemon.
+    let _access = TestEnvGuard::set("KACHE_S3_ACCESS_KEY", "mock-access-key");
+    let _secret = TestEnvGuard::set("KACHE_S3_SECRET_KEY", "mock-secret-key");
 
     // A reachable fake daemon answers the upload send instantly, so
     // no real daemon is auto-started (that path costs ~15s and would

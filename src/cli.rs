@@ -7826,31 +7826,70 @@ pub(crate) struct Check {
 
 /// Doctor's "Remote writes" check. A daemon keeps the write mode it started
 /// with, so it can skip the uploads of a writable process; the daemon is asked
-/// only when this process could upload.
+/// only when this process could upload. An anonymous backend (no credential
+/// anywhere in the chain) skips every write without touching the network, so
+/// the row names that mode instead of claiming read-write.
 fn remote_writes_check(
     forced_reason: Option<String>,
     remote_readonly: bool,
-    daemon_readonly: impl FnOnce() -> Option<bool>,
+    local_anonymous: bool,
+    daemon_uploads: impl FnOnce() -> crate::daemon::DaemonUploadMode,
 ) -> Check {
-    let daemon_skips_uploads = !remote_readonly && daemon_readonly() == Some(true);
-    let detail = if let Some(reason) = forced_reason {
-        format!("read-only — {reason}")
+    // `bool::then` is lazy, so a process that cannot upload never asks the
+    // daemon — same as before, when the closure sat behind `&&`.
+    let daemon = (!remote_readonly).then(daemon_uploads).unwrap_or_default();
+    let (pass, detail, fix) = if let Some(reason) = forced_reason {
+        (true, format!("read-only — {reason}"), None)
     } else if remote_readonly {
-        "read-only (KACHE_REMOTE_READONLY or cache.remote_readonly)".to_string()
-    } else if daemon_skips_uploads {
-        "read-write here, but the daemon is read-only and skips uploads".to_string()
+        (
+            true,
+            "read-only (KACHE_REMOTE_READONLY or cache.remote_readonly)".to_string(),
+            None,
+        )
+    } else if local_anonymous && daemon.anonymous {
+        (
+            true,
+            "anonymous here and on the daemon (no credentials configured) — remote writes are skipped"
+                .to_string(),
+            None,
+        )
+    } else if local_anonymous {
+        let mut detail =
+            "anonymous here (no credentials configured) — this process skips remote writes"
+                .to_string();
+        if daemon.readonly {
+            detail.push_str("; the daemon is read-only and skips uploads too");
+        }
+        (true, detail, None)
+    } else if daemon.readonly {
+        (
+            false,
+            "read-write here, but the daemon is read-only and skips uploads".to_string(),
+            Some(
+                "run `kache daemon restart` from this environment; an installed service takes the \
+                 setting from its own environment and config"
+                    .to_string(),
+            ),
+        )
+    } else if daemon.anonymous {
+        (
+            false,
+            "read-write here, but the daemon is anonymous (no credentials configured) and skips uploads"
+                .to_string(),
+            Some(
+                "run `kache daemon restart` from an environment with credentials; an installed \
+                 service takes them from its own environment and config"
+                    .to_string(),
+            ),
+        )
     } else {
-        "read-write".to_string()
+        (true, "read-write".to_string(), None)
     };
     Check {
         label: "Remote writes",
-        pass: !daemon_skips_uploads,
+        pass,
         detail,
-        fix: daemon_skips_uploads.then(|| {
-            "run `kache daemon restart` from this environment; an installed service takes the \
-             setting from its own environment and config"
-                .to_string()
-        }),
+        fix,
     }
 }
 
@@ -8412,12 +8451,15 @@ pub fn doctor(
             detail: remote.describe(),
             fix: None,
         });
+        // One backend build serves both rows: the writes row reads its
+        // anonymity, the access row probes through it.
+        let (access, local_anonymous) = remote_access_check(remote, cfg.s3_pool_idle_secs);
         checks.push(remote_writes_check(
             crate::policy::forced_remote_readonly().map(|forced| forced.reason),
             cfg.remote_readonly,
-            || crate::daemon::daemon_remote_readonly(cfg),
+            local_anonymous,
+            || crate::daemon::daemon_upload_mode(cfg),
         ));
-        let access = remote_access_check(remote, cfg.s3_pool_idle_secs);
         checks.push(Check {
             label: "Remote access",
             pass: access.pass,
@@ -8868,8 +8910,13 @@ const REMOTE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 
 /// Probe the remote with a GET for a key that is never written. A miss means
 /// the store answered and the credentials were accepted; unlike a HEAD, a
-/// refused GET carries the store's reason.
-fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64) -> RemoteAccess {
+/// refused GET carries the store's reason. Also reports whether the backend
+/// it probed with is anonymous (no credentials configured), so the "Remote
+/// writes" row can share that answer instead of building a second backend.
+fn remote_access_check(
+    remote: &crate::config::RemoteConfig,
+    pool_idle_secs: u64,
+) -> (RemoteAccess, bool) {
     let region = match &remote.backend {
         crate::config::RemoteBackendConfig::S3(s3) => Some(s3.region.clone()),
         crate::config::RemoteBackendConfig::Filesystem(_)
@@ -8878,6 +8925,7 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
     };
     let key = crate::config::join_remote_key(&remote.prefix, "kache-doctor-probe");
     let mut credentials = None;
+    let mut anonymous = false;
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -8885,12 +8933,16 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
         .and_then(|runtime| {
             runtime.block_on(async {
                 let backend = crate::remote_backend::create_backend(remote, pool_idle_secs).await?;
+                anonymous = backend.is_anonymous();
                 let probe = probe_remote(backend.as_ref(), &key, REMOTE_PROBE_TIMEOUT).await;
                 credentials = backend.credential_source();
                 probe
             })
         });
-    remote_access_from(result, region.as_deref(), credentials.as_deref())
+    (
+        remote_access_from(result, region.as_deref(), credentials.as_deref()),
+        anonymous,
+    )
 }
 
 async fn probe_remote(

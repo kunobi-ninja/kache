@@ -2426,6 +2426,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                     version: VERSION.into(),
                     build_epoch: build_epoch(),
                     remote_readonly: None,
+                    remote_anonymous: None,
                 }),
                 ..Response::ok()
             },
@@ -2437,6 +2438,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                     version: "0.0.1".into(),
                     build_epoch: 1,
                     remote_readonly: None,
+                    remote_anonymous: None,
                 }),
                 ..Response::ok()
             },
@@ -2448,6 +2450,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                     version: String::new(),
                     build_epoch: 1,
                     remote_readonly: None,
+                    remote_anonymous: None,
                 }),
                 ..Response::ok()
             },
@@ -2459,6 +2462,7 @@ async fn readiness_requires_a_successful_compatible_health_response() {
                     version: "999.0.0".into(),
                     build_epoch: 1,
                     remote_readonly: None,
+                    remote_anonymous: None,
                 }),
                 ..Response::ok()
             },
@@ -5891,6 +5895,7 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
             version: "v1".into(),
             build_epoch: 7,
             remote_readonly: None,
+            remote_anonymous: None,
         }
     );
     for response in [
@@ -5900,10 +5905,418 @@ fn readiness_reply_requires_success_but_allows_missing_release_metadata() {
         assert_eq!(parse_daemon_health(response).unwrap().build_epoch, 0);
     }
     assert_eq!(
+        parse_daemon_health(
+            r#"{"ok":true,"health":{"version":"v1","build_epoch":7,"remote_anonymous":true}}"#
+        )
+        .unwrap()
+        .remote_anonymous,
+        Some(true),
+        "health from a newer daemon keeps its anonymity report"
+    );
+    assert_eq!(
         serde_json::to_string(&Request::Health).unwrap(),
         r#""health""#
     );
     assert!(!Request::Health.is_build_activity());
+}
+
+#[test]
+fn health_reports_the_memoized_backend_anonymity() {
+    // `handle_health` answers from the memoized backend without touching the
+    // store: anonymous once an anonymous backend was built, signed for a
+    // normal one, unknown before anything built one.
+    let remote_anonymous = |daemon: &Daemon| {
+        daemon
+            .handle_request_sync(&Request::Health)
+            .health
+            .expect("health response carries health")
+            .remote_anonymous
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(test_config(dir.path()));
+    assert_eq!(remote_anonymous(&daemon), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let signed = Daemon::new(test_config(dir.path()));
+    assert!(
+        signed
+            .remote_backend
+            .set(Arc::new(crate::remote_backend::memory_backend()))
+            .is_ok(),
+        "inject mock backend"
+    );
+    assert_eq!(remote_anonymous(&signed), Some(false));
+
+    let dir = tempfile::tempdir().unwrap();
+    let anonymous = Daemon::new(test_config(dir.path()));
+    assert!(
+        anonymous
+            .remote_backend
+            .set(Arc::new(crate::remote_backend::memory_backend_anonymous()))
+            .is_ok(),
+        "inject mock backend"
+    );
+    assert_eq!(remote_anonymous(&anonymous), Some(true));
+}
+
+#[test]
+fn upload_mode_from_health_maps_all_three_states() {
+    // `daemon_upload_mode` reads one health round trip; the mapping itself
+    // is pure, so pin it directly: set means what it says, missing means
+    // "not skipping" (unreachable and predating daemons).
+    let health = |readonly: Option<bool>, anonymous: Option<bool>| DaemonHealth {
+        version: String::new(),
+        build_epoch: 0,
+        remote_readonly: readonly,
+        remote_anonymous: anonymous,
+    };
+    assert_eq!(
+        DaemonUploadMode::from_health(&health(None, None)),
+        DaemonUploadMode::default()
+    );
+    assert_eq!(
+        DaemonUploadMode::from_health(&health(Some(false), Some(false))),
+        DaemonUploadMode::default()
+    );
+    assert_eq!(
+        DaemonUploadMode::from_health(&health(Some(true), Some(false))),
+        DaemonUploadMode {
+            readonly: true,
+            anonymous: false,
+        }
+    );
+    assert_eq!(
+        DaemonUploadMode::from_health(&health(Some(false), Some(true))),
+        DaemonUploadMode {
+            readonly: false,
+            anonymous: true,
+        }
+    );
+}
+
+#[test]
+fn upload_mode_defaults_when_no_daemon_answers() {
+    // Nothing listens on a fresh tempdir socket: no round trip, both flags
+    // false. Synchronous on purpose — the real call never starts a daemon.
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        daemon_upload_mode(&test_config(dir.path())),
+        DaemonUploadMode::default()
+    );
+}
+
+/// Hold every S3 credential source empty while a spawn guard decides, the
+/// same shape as the backend-build probe: explicit keys, profiles and their
+/// files, web identity, ECS, and the EC2 metadata endpoint (disabled
+/// outright, never probed). Callers must hold `config_path_lock`; the guards
+/// restore the process environment on drop. `HOME` points at the scratch dir
+/// too, so a developer's `~/.aws` cannot leak default-profile credentials in.
+fn hold_keyless_env(scratch: &Path) -> Vec<EnvVarForTest> {
+    let missing = scratch.join("no-such-dir");
+    let mut guards = Vec::new();
+    for name in [
+        "KACHE_S3_ACCESS_KEY",
+        "KACHE_S3_SECRET_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_ROLE_ARN",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    ] {
+        guards.push(EnvVarForTest::remove(name));
+    }
+    guards.push(EnvVarForTest::set(
+        "AWS_EC2_METADATA_DISABLED",
+        std::ffi::OsStr::new("true"),
+    ));
+    guards.push(EnvVarForTest::set(
+        "AWS_CONFIG_FILE",
+        missing.join("config").as_os_str(),
+    ));
+    guards.push(EnvVarForTest::set(
+        "AWS_SHARED_CREDENTIALS_FILE",
+        missing.join("credentials").as_os_str(),
+    ));
+    guards.push(EnvVarForTest::set("HOME", scratch.as_os_str()));
+    #[cfg(windows)]
+    guards.push(EnvVarForTest::set("USERPROFILE", scratch.as_os_str()));
+    guards
+}
+
+fn s3_test_config(dir: &Path) -> Config {
+    let mut config = test_config(dir);
+    config.remote = Some(test_remote_config());
+    config
+}
+
+/// A client with an empty credential chain never spawns the shared daemon:
+/// the build hint reaches a running daemon, but with nothing listening no
+/// starter runs and no socket appears. The decision is also cached next to
+/// the socket, so the second call reuses the verdict without probing again.
+#[test]
+fn empty_client_build_hint_never_spawns_a_daemon() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    let config = s3_test_config(dir.path());
+    assert!(
+        client_credential_chain_empty(&config),
+        "a scrubbed chain must read empty"
+    );
+    let request = || BuildStartedRequest {
+        intent: kache_core::BuildIntent::default(),
+        session_id: "keyless-fixture".to_string(),
+        client_epoch: 0,
+        client_version: None,
+    };
+    send_build_started_with(&config, request(), || {
+        panic!("an empty client must not spawn a daemon")
+    });
+    assert!(
+        !config.socket_path().exists(),
+        "no daemon socket may appear without a spawn"
+    );
+    assert!(
+        chain_empty_marker_path(&config).exists(),
+        "the verdict is cached so later compiles skip the probe"
+    );
+    // The cached verdict decides identically without probing again.
+    assert!(client_credential_chain_empty(&config));
+}
+
+/// A credentialed client still spawns: the same hint calls the starter when
+/// the chain is non-empty. (The starter declines here; the assertion is that
+/// it was asked at all.)
+#[test]
+fn credentialed_client_build_hint_still_spawns() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    let _access = EnvVarForTest::set("KACHE_S3_ACCESS_KEY", std::ffi::OsStr::new("mock"));
+    let _secret = EnvVarForTest::set("KACHE_S3_SECRET_KEY", std::ffi::OsStr::new("mock"));
+    let config = s3_test_config(dir.path());
+    assert!(
+        !client_credential_chain_empty(&config),
+        "explicit keys must read non-empty"
+    );
+    let started = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let calls = std::sync::Arc::clone(&started);
+    send_build_started_with(
+        &config,
+        BuildStartedRequest {
+            intent: kache_core::BuildIntent::default(),
+            session_id: "keyed-fixture".to_string(),
+            client_epoch: 0,
+            client_version: None,
+        },
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(false)
+        },
+    );
+    assert_eq!(
+        started.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a credentialed client with no daemon must ask the starter"
+    );
+}
+
+/// The lifecycle itself declines to spawn on an empty chain, whichever entry
+/// reached it: the compiler's start declines without preparing a socket
+/// directory or taking the start lock, and reports that no daemon became
+/// ready.
+#[test]
+fn an_empty_chain_makes_the_lifecycle_decline_to_spawn() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    let config = s3_test_config(dir.path());
+    assert!(client_credential_chain_empty(&config));
+    assert_eq!(
+        start_for_compiler(&config).unwrap(),
+        Ensured::TimedOut,
+        "an empty client must not start a daemon for the compiler"
+    );
+    assert!(
+        !config.socket_path().with_extension("lock").exists(),
+        "declining must happen before the start lock is taken"
+    );
+    assert!(
+        !lifecycle_client::ensure(&config, false).unwrap(),
+        "no daemon is ready after the lifecycle declined"
+    );
+}
+
+/// An empty client skips its own publishes in-process: no durable intent is
+/// persisted (it would outlive the client), no daemon is contacted, and a
+/// garbage key still returns `Ok` because the guard runs before validation.
+#[test]
+fn empty_client_upload_skips_without_intent_or_daemon() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    let config = s3_test_config(dir.path());
+    send_upload_job(&config, "not-a-key", dir.path(), "serde")
+        .expect("an empty client skips uploads in-process");
+    let spool = config.upload_spool_dir();
+    let queued = std::fs::read_dir(&spool)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(queued, 0, "no durable intent may outlive an empty client");
+    assert!(
+        !config.socket_path().exists(),
+        "skipping an upload must not spawn a daemon"
+    );
+}
+
+/// Explicit `kache daemon start` / `restart` fail loud on an empty chain
+/// instead of silently doing nothing; credentialed configs pass.
+#[test]
+fn explicit_start_refuses_an_empty_chain() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    let config = s3_test_config(dir.path());
+    let error = explicit_start_allowed(&config).expect_err("empty chain must refuse");
+    assert!(
+        error.to_string().contains("no S3 credentials"),
+        "the refusal must name the missing credentials: {error:#}"
+    );
+    let _access = EnvVarForTest::set("KACHE_S3_ACCESS_KEY", std::ffi::OsStr::new("mock"));
+    let _secret = EnvVarForTest::set("KACHE_S3_SECRET_KEY", std::ffi::OsStr::new("mock"));
+    explicit_start_allowed(&config).expect("explicit keys must allow a start");
+}
+
+/// Only a *service* daemon (or a stale auto-spawn) must exit on an empty
+/// chain; a hand-started daemon warns and runs.
+#[test]
+fn anonymous_daemon_start_error_names_the_service() {
+    let managed = anonymous_daemon_start_error("bucket", true, false)
+        .expect("an installed service must refuse an empty chain");
+    assert!(
+        managed.contains("service") && managed.contains("bucket"),
+        "the refusal must name the service and the bucket: {managed}"
+    );
+    assert!(
+        anonymous_daemon_start_error("bucket", true, true).is_some(),
+        "a managed auto-spawn refuses either way"
+    );
+    assert!(
+        anonymous_daemon_start_error("bucket", false, true).is_some(),
+        "a stale auto-spawn exits instead of serving anonymously"
+    );
+    assert!(
+        anonymous_daemon_start_error("bucket", false, false).is_none(),
+        "a hand-started daemon warns and runs"
+    );
+}
+
+/// `daemon run` wires the decision through: a stale auto-spawned child exits,
+/// a hand start runs. (No service is installed in tests, so the managed arm
+/// is covered by the matrix above.)
+#[test]
+fn daemon_run_refuses_a_stale_auto_spawn_but_allows_a_hand_start() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    let config = s3_test_config(dir.path());
+    assert!(
+        refuse_anonymous_daemon_start(&config).is_ok(),
+        "a hand start with an empty chain warns and runs"
+    );
+    let _self_spawn = EnvVarForTest::set(
+        crate::platform::SELF_SPAWN_ENV,
+        std::ffi::OsStr::new("daemon"),
+    );
+    assert!(
+        refuse_anonymous_daemon_start(&config).is_err(),
+        "a stale auto-spawned child must exit instead of serving anonymously"
+    );
+}
+
+/// The fast local-evidence check mirrors the chain order: both KACHE halves
+/// together, either AWS half alone, a selected profile, and the
+/// web-identity / ECS selectors.
+#[test]
+fn local_credential_evidence_needs_both_kache_halves() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let _keyless = hold_keyless_env(dir.path());
+    assert!(!local_credential_evidence(&None));
+    let _access = EnvVarForTest::set("KACHE_S3_ACCESS_KEY", std::ffi::OsStr::new("mock"));
+    assert!(
+        !local_credential_evidence(&None),
+        "one KACHE half alone is ignored downstream, so it proves nothing"
+    );
+    let _secret = EnvVarForTest::set("KACHE_S3_SECRET_KEY", std::ffi::OsStr::new("mock"));
+    assert!(local_credential_evidence(&None));
+    drop(_secret);
+    drop(_access);
+    let _aws = EnvVarForTest::set("AWS_ACCESS_KEY_ID", std::ffi::OsStr::new("mock"));
+    assert!(
+        local_credential_evidence(&None),
+        "half an AWS pair stops the chain loud, so it is never empty"
+    );
+    drop(_aws);
+    assert!(local_credential_evidence(&Some("team".to_string())));
+    let _profile = EnvVarForTest::set("AWS_PROFILE", std::ffi::OsStr::new("dev"));
+    assert!(local_credential_evidence(&None));
+    drop(_profile);
+    let _arn = EnvVarForTest::set(
+        "AWS_ROLE_ARN",
+        std::ffi::OsStr::new("arn:aws:iam::1:role/r"),
+    );
+    assert!(
+        !local_credential_evidence(&None),
+        "a role ARN without its token file selects nothing"
+    );
+    let _token = EnvVarForTest::set(
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        std::ffi::OsStr::new("/tmp/token"),
+    );
+    assert!(local_credential_evidence(&None));
+}
+
+/// The marker round-trips the verdict for its fingerprint only: a matching
+/// fingerprint reads back, a foreign one probes again, and an ancient one
+/// expires.
+#[test]
+fn chain_empty_marker_roundtrips_per_fingerprint() {
+    let _lock = crate::config::tests::config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let config = s3_test_config(dir.path());
+    write_chain_empty_marker(&config, "fp-empty", true);
+    assert_eq!(read_chain_empty_marker(&config, "fp-empty"), Some(true));
+    write_chain_empty_marker(&config, "fp-full", false);
+    assert_eq!(read_chain_empty_marker(&config, "fp-full"), Some(false));
+    assert_eq!(
+        read_chain_empty_marker(&config, "fp-other"),
+        None,
+        "a foreign fingerprint must probe again"
+    );
+    let stale = ChainEmptyMarker {
+        fingerprint: "fp-stale".to_string(),
+        empty: true,
+        probed_at_ms: 0,
+    };
+    let path = chain_empty_marker_path(&config);
+    std::fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    assert_eq!(
+        read_chain_empty_marker(&config, "fp-stale"),
+        None,
+        "an ancient verdict must expire"
+    );
+    std::fs::write(&path, b"{not json").unwrap();
+    assert_eq!(
+        read_chain_empty_marker(&config, "fp-stale"),
+        None,
+        "a corrupt marker must probe again"
+    );
 }
 
 #[tokio::test]
@@ -7747,6 +8160,84 @@ async fn test_do_upload_failure_records_v3_transfer_timestamps() {
         1
     );
     assert_v3_transfer_timestamps(&latest_transfer(&daemon));
+}
+
+#[tokio::test]
+async fn test_do_upload_counts_anonymous_skip_as_skipped() {
+    // An anonymous backend skips every write without touching the network,
+    // so do_upload must count the skip where skipped uploads are counted —
+    // not as a completed upload. It records no bytes and no transfer event,
+    // writes nothing remote, and retires the intent. The key cache stays
+    // untouched by construction: the skip returns before `note_key_present`.
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.remote = Some(test_remote_config());
+    let key = test_cache_key("anonymous-upload");
+    seed_store_entry(&config, &key, "serde", dir.path());
+    let entry_dir = config.store_dir().join(&key);
+
+    let client: Arc<dyn crate::remote_backend::RemoteBackend> =
+        Arc::new(crate::remote_backend::memory_backend_anonymous());
+    let daemon = Arc::new(Daemon::new(config));
+    assert!(
+        daemon.remote_backend.set(client.clone()).is_ok(),
+        "inject mock backend"
+    );
+
+    let resp = daemon
+        .do_upload(&UploadJob {
+            key: key.clone(),
+            entry_dir: entry_dir.to_string_lossy().into_owned(),
+            crate_name: "serde".into(),
+            client_epoch: 0,
+            client_version: None,
+        })
+        .await;
+
+    assert!(
+        resp.ok,
+        "an anonymous skip is a terminal no-op ok: {resp:?}"
+    );
+    assert_eq!(
+        daemon
+            .transfer_counters
+            .uploads_skipped
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        daemon
+            .transfer_counters
+            .uploads_completed
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        daemon
+            .transfer_counters
+            .bytes_uploaded
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(
+        daemon
+            .recent_transfers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_empty(),
+        "a skipped upload records no transfer event"
+    );
+    assert!(
+        !client
+            .head(&test_pack_object_key(&key, "serde"))
+            .await
+            .unwrap(),
+        "an anonymous upload must write nothing remote"
+    );
+    assert!(
+        !upload_spool_path(&daemon.config, &key).exists(),
+        "a skipped upload retires its intent"
+    );
 }
 
 #[tokio::test]

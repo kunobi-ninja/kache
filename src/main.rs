@@ -1033,29 +1033,42 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         }) => daemon::run_server(&config, &config_provenance, readiness),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Start { if_idle }),
-        }) => match if if_idle {
-            daemon::start_for_compiler(&config)
-        } else {
-            daemon::start(&config)
-        } {
-            Ok(outcome) => {
-                eprintln!("{}", daemon_start_message(&outcome));
-                if !outcome.is_ready() {
-                    std::process::exit(1);
-                }
-                Ok(())
-            }
-            Err(e) => {
-                eprintln!("failed to start daemon: {e}");
+        }) => {
+            // `--if-idle` is the compiler client's own bootstrap: with an empty
+            // credential chain the lifecycle declines to spawn, silently. A
+            // person who ran `daemon start` is told why nothing starts.
+            if !if_idle && let Err(error) = daemon::explicit_start_allowed(&config) {
+                eprintln!("not starting a shared daemon: {error:#}");
                 std::process::exit(1);
             }
-        },
+            match if if_idle {
+                daemon::start_for_compiler(&config)
+            } else {
+                daemon::start(&config)
+            } {
+                Ok(outcome) => {
+                    eprintln!("{}", daemon_start_message(&outcome));
+                    if !outcome.is_ready() {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("failed to start daemon: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Stop),
         }) => daemon::send_shutdown_request(&config),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Restart),
         }) => {
+            if let Err(error) = daemon::explicit_start_allowed(&config) {
+                eprintln!("not restarting into a shared daemon: {error:#}");
+                std::process::exit(1);
+            }
             let was_running = daemon::is_running(&config)?;
             let ready = daemon::restart(&config)?;
             eprintln!("{}", daemon_restart_message(was_running, ready));

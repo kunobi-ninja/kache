@@ -210,7 +210,10 @@ impl KacheCredentialProvider {
         }
     }
 
-    async fn resolve(
+    /// Resolve once, outside any request. The backend build probes this:
+    /// `Ok(None)` means no credential source answered, so the backend can
+    /// stay unsigned instead of failing every request at signing time.
+    pub(super) async fn resolve(
         &self,
         context: &SigningContext,
     ) -> Result<Option<(Credential, String)>, CredentialFailure> {

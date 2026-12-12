@@ -7067,6 +7067,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 2,
         duplicate_blobs: 2,
         new_blobs: 0,
+        ..Default::default()
     };
     assert!(matches!(event_result_for_store_put(dup), EventResult::Dup));
     // At least one new blob -> Miss.
@@ -7074,6 +7075,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 2,
         duplicate_blobs: 1,
         new_blobs: 1,
+        ..Default::default()
     };
     assert!(matches!(
         event_result_for_store_put(partial),
@@ -7084,6 +7086,7 @@ fn event_result_for_store_put_maps_dup_vs_miss() {
         output_blobs: 0,
         duplicate_blobs: 0,
         new_blobs: 0,
+        ..Default::default()
     };
     assert!(matches!(
         event_result_for_store_put(empty),
@@ -9532,7 +9535,7 @@ fn local_hit_demand_reaches_event_without_remote_wait() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].schema, 29);
+    assert_eq!(events[0].schema, 30);
     let demands = &events[0].demands;
     assert_eq!(demands.len(), 1);
     assert_eq!(demands[0].cache_key, "local-demand-key");
@@ -9552,6 +9555,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
         output_blobs: 3,
         duplicate_blobs: 1,
         new_blobs: 2,
+        ..Default::default()
     };
     let hash_stats = FileHashStats {
         cache_hits: 4,
@@ -9581,7 +9585,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
     assert_eq!(event.compile_time_ms, 20);
     assert_eq!(event.size, 30);
     assert_eq!(event.cache_key, "cache-key");
-    assert_eq!(event.schema, 29);
+    assert_eq!(event.schema, 30);
     assert_eq!(event.key_ms, 40);
     assert_eq!(event.key_hash_hits, 4);
     assert_eq!(event.key_hash_misses, 5);
@@ -9699,7 +9703,7 @@ fn log_event_records_the_wrapper_phase_accumulators() {
 
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     let event = &events[0];
-    assert_eq!(event.schema, 29);
+    assert_eq!(event.schema, 30);
     // Whatever other tests add is real time, far under the next band.
     for (name, value, floor, fed) in [
         ("startup_ms", event.startup_ms, before[0], STARTUP_MS),
@@ -9825,6 +9829,7 @@ fn log_event_persists_same_key_lookup_rejection() {
                 output_blobs: 2,
                 duplicate_blobs: 0,
                 new_blobs: 2,
+                ..Default::default()
             })
             .lookup_rejection(
                 "matching entry lacks dep-info required by this invocation".to_string(),
@@ -9835,7 +9840,7 @@ fn log_event_persists_same_key_lookup_rejection() {
     let event = &events[0];
     assert_eq!(event.result, EventResult::Miss);
     assert_eq!(event.cache_key, "same-key");
-    assert_eq!(event.schema, 29);
+    assert_eq!(event.schema, 30);
     assert_eq!(
         event.lookup_rejection,
         "matching entry lacks dep-info required by this invocation"
@@ -9862,6 +9867,7 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
         output_blobs: 1,
         duplicate_blobs: 0,
         new_blobs: 1,
+        ..Default::default()
     };
     let write = |result, put| {
         log_event(
@@ -9889,6 +9895,86 @@ fn daemon_publications_are_counted_only_for_the_request_that_stored_outputs() {
     assert!(events.iter().all(|event| event.daemon_store_ms == 0));
 }
 
+#[test]
+fn a_rustc_store_in_a_delegated_compile_is_not_handed_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let daemon = std::sync::Arc::new(crate::daemon::Daemon::new(config.clone()));
+    let env = crate::invocation::InvocationEnv::from_parts(
+        Vec::<(OsString, OsString)>::new(),
+        Some(dir.path().to_owned()),
+        None,
+        dir.path().to_owned(),
+    );
+    let stored = StorePutResult {
+        output_blobs: 1,
+        new_blobs: 1,
+        ..Default::default()
+    };
+    let _delegated = InvocationWrapperScope::enter_for(&env, Some(daemon));
+    log_event(
+        &config,
+        EventInputs::new("/repo", "foo", EventResult::Miss, 1)
+            .store_put(stored)
+            .synchronous_store(),
+    );
+    log_event(
+        &config,
+        EventInputs::new("/repo", "foo.c", EventResult::Miss, 1).store_put(stored),
+    );
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event.store_handed_off)
+            .collect::<Vec<_>>(),
+        [false, true]
+    );
+}
+
+#[test]
+fn store_events_carry_the_store_parts_and_the_time_around_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let ms = std::time::Duration::from_millis;
+    log_event(
+        &config,
+        EventInputs::new("/repo", "foo", EventResult::Miss, 200)
+            .store_ms(90)
+            .store_put(StorePutResult {
+                output_blobs: 1,
+                new_blobs: 1,
+                stage: ms(11),
+                hash: ms(12),
+                publish: ms(13),
+                index: ms(14),
+                lock_wait: ms(15),
+                durability: ms(16),
+                ..Default::default()
+            })
+            .store_prepare_ms(7)
+            .debug_bundle_ms(8)
+            .post_store_ms(9),
+    );
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    let event = &events[0];
+    assert_eq!(event.schema, 30);
+    assert_eq!(
+        [
+            event.store_prepare_ms,
+            event.debug_bundle_ms,
+            event.store_stage_ms,
+            event.store_hash_ms,
+            event.store_publish_ms,
+            event.store_index_ms,
+            event.store_lock_wait_ms,
+            event.store_durability_ms,
+            event.post_store_ms,
+        ],
+        [7, 8, 11, 12, 13, 14, 15, 16, 9]
+    );
+}
+
 /// `verify_compare` (schema 16) is read from the hit-qualification stash.
 /// Empty when verify did not run; the class string when it did.
 #[test]
@@ -9905,7 +9991,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
             .keyed("hit-key", 0, FileHashStats::default()),
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
-    assert_eq!(events[0].schema, 29);
+    assert_eq!(events[0].schema, 30);
     assert_eq!(events[0].result, EventResult::LocalHit);
     assert!(
         events[0].verify_compare.is_empty(),
@@ -9923,7 +10009,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[1].schema, 29);
+    assert_eq!(events[1].schema, 30);
     assert_eq!(
         events[1].verify_compare,
         "content: libfoo.rlib (byte mismatch)"
@@ -13041,7 +13127,7 @@ fn a_passthrough_reason_is_classified_on_the_event() {
         EventInputs::new("/repo", "foo.c", EventResult::Passthrough, 10)
             .passthrough_reason("unsupported|cc link mode".to_string()),
     );
-    assert_eq!(event.schema, 29);
+    assert_eq!(event.schema, 30);
     assert_eq!(event.miss_reason, crate::events::MissReason::Unsupported);
     let hit = super::build_event_details(
         &config,
@@ -13368,7 +13454,7 @@ fn rebuilt_event_uses_actual_outputs_for_success_even_without_store() {
                 .store_error("cannot store".into())
                 .rebuilt(true, &artifacts, Some("cargo-package-name".into())),
         );
-        assert_eq!(event.schema, 29);
+        assert_eq!(event.schema, 30);
         assert_eq!(event.rebuilt_package.as_deref(), Some("cargo-package-name"));
         assert_eq!(
             event.rebuilt_fingerprint.as_deref(),
@@ -14672,7 +14758,7 @@ fn cancelled_scheduler_waits_reach_error_events_without_spawning_compilers() {
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.result, EventResult::Error);
-        assert_eq!(event.schema, 29);
+        assert_eq!(event.schema, 30);
         assert_eq!(event.exit_code, None, "there was no compiler exit");
         assert!(event.passthrough_reason.is_empty());
         assert!(

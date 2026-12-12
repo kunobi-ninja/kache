@@ -1684,6 +1684,15 @@ mod tests {
             skip_reason: String::new(),
             store_error: String::new(),
             store_handed_off: false,
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            store_stage_ms: 0,
+            store_hash_ms: 0,
+            store_publish_ms: 0,
+            store_index_ms: 0,
+            store_lock_wait_ms: 0,
+            store_durability_ms: 0,
+            post_store_ms: 0,
             incremental_seed: String::new(),
             incremental_seed_attempt: String::new(),
             daemon_store_ms: 0,
@@ -2054,6 +2063,18 @@ mod tests {
 
         let own = serde_json::to_value(&events[0]).unwrap();
         assert!(own.get("readonly_store").is_none(), "{own}");
+    }
+
+    /// Schema 30: the store parts are zero on every event that stored
+    /// nothing, so they stay off its line.
+    #[test]
+    fn store_part_times_are_written_only_when_measured() {
+        let mut event = BuildEvent::new_for_test("a", EventResult::Miss);
+        let unmeasured = serde_json::to_value(&event).unwrap();
+        assert!(unmeasured.get("store_stage_ms").is_none(), "{unmeasured}");
+        event.store_stage_ms = 3;
+        let measured = serde_json::to_value(&event).unwrap();
+        assert_eq!(measured["store_stage_ms"], 3, "{measured}");
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it

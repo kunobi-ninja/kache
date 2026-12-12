@@ -101,8 +101,9 @@
 //! also key the lexical absolute path.
 //!
 //! A unit that links a recognized MSVC library, or a metadata-only compile
-//! that names one, keys it with [`portable_coff_archive_digest`] instead: the
-//! library is hashed by structure, without the directory it was built in, so
+//! that names one, keys it with [`portable_coff_archive_digest`] instead, and
+//! an rlib that unpacks one uses that digest for its certified loose variant:
+//! the library is hashed by structure, without the directory it was built in, so
 //! the same library built in another build directory keys the same.
 //!
 //! Explicit Windows DEFAULTLIB inputs use a separate closed-container check,

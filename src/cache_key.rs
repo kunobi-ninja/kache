@@ -5630,17 +5630,15 @@ pub enum StaticLibUse {
 }
 
 impl StaticLibUse {
-    /// Memo namespace. The two uses can hash one file differently, so they
-    /// never share a row.
+    /// Memo namespace. Uses can hash one file differently, so they never share
+    /// a row.
     fn memo_namespace(self) -> &'static str {
         match self {
             Self::Rlib => "static-ar-v1-rlib",
-            // v2: the loose digest leaves the library's own directory out (a
-            // v1 row would keep serving the date-only digest).
             Self::LooseCoff => "static-ar-v2-loose-coff",
-            Self::Metadata => "static-ar-v1-metadata",
+            Self::Metadata => "static-ar-v2-metadata",
             Self::Bundled => "static-ar-v8-bundled",
-            Self::Linked => "static-ar-v9",
+            Self::Linked => "static-ar-v10",
             Self::LinkedAndBundled => "static-ar-v9-linked-bundled",
         }
     }
@@ -7822,12 +7820,8 @@ fn compute_static_lib_hash_for(
     hasher.update(&bytes);
     let raw = format!("{prefix}:{}", hasher.finalize().to_hex());
     if usage == StaticLibUse::LooseCoff && is_native_archive_path(path) {
-        // The members rustc unpacks into the rlib carry the paths `cc` wrote
-        // for the objects beside the library, so the variant leaves the
-        // library's own directory out of them, as a linking unit does. The
-        // restored rlib keeps the storing checkout's object paths in those
-        // member names and debug records. A library the directory-free digest
-        // cannot read keeps the digest that leaves out only member dates.
+        // Leave the library's own directory out, as a linking unit does; a
+        // library that digest cannot read keeps the date-free digest.
         let file_name = path
             .file_name()
             .context("missing archive filename")?
@@ -10930,14 +10924,15 @@ impl<'db> FileHasher<'db> {
         // things — `hash` stores plain blake3, this stores a structural or
         // path-bound archive digest). This restores the warm-build fast path the whole-file
         // hasher had: an unchanged large `static=` archive (e.g. rocksdb) is not
-        // re-read on every incremental build. `v8`/`v9`: v1/v2 rows used older
+        // re-read on every incremental build. `v8`-`v10`: v1/v2 rows used older
         // identity definitions, v3 predates the fail-closed ELF gate, v4
         // predates the GCC Mach-O LTO gate, v5 predates admitting
         // DWARF-bearing Mach-O members, and v6 predates accepting the blank
         // `//` header GNU `ar` writes (a v5 or v6 row would keep serving the
         // path-bound digest of an unchanged archive). v7 predates accepting
         // ELF members in BSD archives, v8 predates keying a linked MSVC
-        // library by its content. None may be served
+        // library by its content, and v9 predates reading import libraries.
+        // None may be served
         // after the final archive hardening. Each use gets its own rows
         // because one archive can hash differently for each.
         let key = FileFingerprint {

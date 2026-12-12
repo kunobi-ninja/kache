@@ -11087,8 +11087,12 @@ fn hash_static_lib_ignores_legacy_namespaces() {
         path: format!("static-ar-v8\0{}", fingerprint.path),
         ..fingerprint.clone()
     };
-    let current_key = FileFingerprint {
+    let legacy_v9_key = FileFingerprint {
         path: format!("static-ar-v9\0{}", fingerprint.path),
+        ..fingerprint.clone()
+    };
+    let current_key = FileFingerprint {
+        path: format!("static-ar-v10\0{}", fingerprint.path),
         ..fingerprint
     };
     let cache = fh.cache.as_ref().expect("persistent cache opens");
@@ -11115,6 +11119,9 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     cache
         .put(&legacy_v8_key, "legacy-path-bound-coff-sentinel")
         .unwrap();
+    cache
+        .put(&legacy_v9_key, "legacy-path-bound-import-library-sentinel")
+        .unwrap();
 
     let computed = fh.hash_static_lib(&lib).unwrap();
     assert!(computed.starts_with("gnu-ar-v2:"));
@@ -11126,6 +11133,7 @@ fn hash_static_lib_ignores_legacy_namespaces() {
     assert_ne!(computed, "legacy-path-bound-blank-longname-sentinel");
     assert_ne!(computed, "legacy-path-bound-bsd-elf-sentinel");
     assert_ne!(computed, "legacy-path-bound-coff-sentinel");
+    assert_ne!(computed, "legacy-path-bound-import-library-sentinel");
     fh.flush_memo_as_if_settled();
     assert_eq!(cache.get(&current_key).unwrap(), Some(computed.clone()));
     assert_eq!(fh.hash_static_lib(&lib).unwrap(), computed);
@@ -11240,6 +11248,37 @@ fn an_unpacked_msvc_library_keys_its_loose_variant_across_build_directories() {
     assert_ne!(left_raw, right_raw);
     assert_ne!(left_loose, changed_loose);
     assert_ne!(left_raw, changed_raw);
+}
+
+/// An unpacked MSVC library the directory-free digest cannot read (here an
+/// object with an optional header) keeps the loose variant that leaves out
+/// only member dates.
+#[test]
+fn an_unpacked_msvc_library_the_portable_digest_refuses_keeps_the_date_free_variant() {
+    let dir = tempfile::tempdir().unwrap();
+    let fh = FileHasher::new();
+    let mut bytes = crate::native_archive::indexed_coff_archive_for_tests(b"payload");
+    let object = bytes.windows(2).rposition(|w| w == b"`\n").unwrap() + 2;
+    bytes[object + 16] = 1;
+    let loose = |tree: &str, bytes: &[u8]| {
+        let lib = dir.path().join(tree).join("probe.lib");
+        std::fs::create_dir_all(lib.parent().unwrap()).unwrap();
+        std::fs::write(&lib, bytes).unwrap();
+        let digest = fh
+            .hash_static_lib_for(&lib, StaticLibUse::LooseCoff)
+            .unwrap();
+        digest
+            .split_once('\0')
+            .expect("a loose variant")
+            .1
+            .to_owned()
+    };
+    let first = loose("first", &bytes);
+    assert!(first.starts_with("coff-rlib-v1:"), "{first}");
+    let header = object - 60;
+    assert_ne!(&bytes[header + 16..header + 28], b"1750000000  ");
+    bytes[header + 16..header + 28].copy_from_slice(b"1750000000  ");
+    assert_eq!(loose("redated", &bytes), first);
 }
 
 /// A link through Cargo's `OUT_DIR` symlink into a sealed hermetic
@@ -11529,7 +11568,7 @@ fn hash_static_lib_memo_rows_are_per_use() {
     let cache = fh.cache.as_ref().expect("persistent cache opens");
     for (namespace, expected) in [
         ("static-ar-v8-bundled", &bundled),
-        ("static-ar-v9", &linked),
+        ("static-ar-v10", &linked),
     ] {
         let key = FileFingerprint {
             path: format!("{namespace}\0{}", fingerprint.path),
@@ -11557,7 +11596,7 @@ fn hash_static_lib_memo_threshold_is_exclusive() {
         fh.flush_memo_as_if_settled();
         let fingerprint = FileFingerprint::from_path(&lib).unwrap();
         let key = FileFingerprint {
-            path: format!("static-ar-v9\0{}", fingerprint.path),
+            path: format!("static-ar-v10\0{}", fingerprint.path),
             ..fingerprint
         };
         let expected = memoized.then_some(hash);

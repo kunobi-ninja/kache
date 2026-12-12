@@ -127,7 +127,7 @@ local_max_size = "200GiB"
 - The host file cannot set `ignore_env`. Kache ignores it with a warning, so the host file can never turn environment overrides off. Only the chosen file can; see [Pin file-backed settings](#pin-file-backed-settings).
 - A host file that cannot be read or parsed is ignored with a warning. `kache doctor` reports it, and lists each host key with whatever overrides it.
 - `KACHE_HOST_CONFIG` reads another path instead. An empty value turns the host layer off.
-- Earlier releases read `\etc\kache\config.toml` on Windows too, on the drive of the working directory. While `%ProgramData%\kache\config.toml` does not exist, Kache still reads that file, and warns once per process to move it.
+- On Windows, while `%ProgramData%\kache\config.toml` does not exist, Kache falls back to `\etc\kache\config.toml` on the drive of the working directory, and warns once per process to move it.
 - `kache config` edits the chosen file, never the host file.
 
 ## Core settings

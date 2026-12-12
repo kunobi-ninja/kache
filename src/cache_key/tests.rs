@@ -10531,8 +10531,12 @@ fn a_manifest_input_does_not_key_a_check_of_a_test_target() {
             argv.push(format!("-Clink-arg=/MANIFESTINPUT:{manifest}"));
         }
         let invocation = client_invocation(&workspace, &[]);
+        // Clear the source so no real `--emit=dep-info` pre-pass runs: the
+        // fold under test reads only the argv (see key_of_flags).
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
         compute_cache_key(
-            &RustcArgs::parse_for(&argv, &invocation).unwrap(),
+            &parsed,
             &FileHasher::new().with_invocation_env(&invocation),
             &PathNormalizer::from_invocation(Some(&workspace), &invocation),
             &KeyEnv::from_invocation(&invocation),

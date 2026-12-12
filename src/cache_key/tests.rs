@@ -22883,6 +22883,9 @@ mod build_script_target_paths {
             )
         };
         let ordinary = ["--target=x86_64-pc-windows-msvc", "-lstatic=foo"];
+        // `-bundle`: the rlib carries none of the library, which reaches the
+        // key only through the archive scan.
+        let unbundled = ["--target=x86_64-pc-windows-msvc", "-lstatic:-bundle=foo"];
         let mut original = crate::native_archive::indexed_coff_archive_for_tests(b"original");
         std::fs::write(&path, &original).unwrap();
         // cc-rs creates two names for identical bytes. Both the declared
@@ -22891,6 +22894,8 @@ mod build_script_target_paths {
         std::fs::write(&alias, &original).unwrap();
         let first = make_key(&ordinary);
         let loose = first.1.loose_coff_key.unwrap();
+        let first_unbundled = make_key(&unbundled);
+        let loose_unbundled = first_unbundled.1.loose_coff_key.unwrap();
         original[8 + 16..8 + 28].copy_from_slice(b"1750000000  ");
         for p in [&path, &alias] {
             std::fs::write(p, &original).unwrap();
@@ -22898,6 +22903,19 @@ mod build_script_target_paths {
         let rebuilt = make_key(&ordinary);
         assert_ne!(first.0, rebuilt.0);
         assert_eq!(rebuilt.1.loose_coff_key.as_deref(), Some(loose.as_str()));
+        let rebuilt_unbundled = make_key(&unbundled);
+        assert_ne!(first_unbundled.0, rebuilt_unbundled.0);
+        assert_eq!(
+            rebuilt_unbundled.1.loose_coff_key.as_deref(),
+            Some(loose_unbundled.as_str())
+        );
+        // Nothing named at all: the scanned archives still give the variant.
+        assert!(
+            make_key(&["--target=x86_64-pc-windows-msvc"])
+                .1
+                .loose_coff_key
+                .is_some()
+        );
         for flags in [
             vec![
                 "--target=x86_64-pc-windows-msvc",
@@ -22908,7 +22926,6 @@ mod build_script_target_paths {
                 "-Zpacked-bundled-libs",
                 "-lstatic=foo",
             ],
-            vec!["--target=x86_64-pc-windows-msvc"],
             vec!["--target=x86_64-unknown-linux-gnu", "-lstatic=foo"],
         ] {
             assert!(make_key(&flags).1.loose_coff_key.is_none(), "{flags:?}");

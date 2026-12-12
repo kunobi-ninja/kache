@@ -4803,7 +4803,11 @@ fn compute_key_into(
         file_hasher,
         loose_coff,
     )?;
-    if native_archives.bundled.is_empty() || native_archives.bundled.iter().any(|b| b.packed) {
+    // With nothing bundled (a `-bundle` library, linked only by a later
+    // unit), the archives in the `-L` dirs reach the key only through the
+    // directory scan, and the store keeps the variant only for an rlib that
+    // carries no native member (the wrapper's bundle audit).
+    if native_archives.bundled.iter().any(|b| b.packed) {
         hasher.loose_coff = None;
     }
     // An rlib that bundles an archive the key did not hash is refused at

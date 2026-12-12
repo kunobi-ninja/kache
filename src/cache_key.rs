@@ -4803,10 +4803,8 @@ fn compute_key_into(
         file_hasher,
         loose_coff,
     )?;
-    // With nothing bundled (a `-bundle` library, linked only by a later
-    // unit), the archives in the `-L` dirs reach the key only through the
-    // directory scan, and the store keeps the variant only for an rlib that
-    // carries no native member (the wrapper's bundle audit).
+    // An rlib that bundles nothing keeps the variant: the wrapper's bundle
+    // audit certifies it only when the rlib holds no member besides rustc's own.
     if native_archives.bundled.iter().any(|b| b.packed) {
         hasher.loose_coff = None;
     }

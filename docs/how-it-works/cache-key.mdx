@@ -283,11 +283,11 @@ below the profile directory and hashes the native archives, including their memb
 timestamps and contents. When rustc unpacks a Microsoft COFF library into an
 rlib, Kache can reuse it after only the archive member dates change. It checks
 that the rlib contains the individual objects and keys their exact bytes,
-including debug paths. Libraries packed whole and unrecognized archive
-formats retain their names and exact bytes in the rlib key. Direct links retain the
-archive path in this case. An rlib that holds none of the libraries' objects,
-such as one that links them with `-bundle`, is reused in the same way as one
-that unpacks them. This applies only when Rust path normalization is on,
+including debug paths. An rlib that holds no native objects, such as one that
+links its libraries with `-bundle`, is reused in the same way. Libraries packed
+whole and unrecognized archive formats retain their names and exact bytes in the
+rlib key. Direct links retain the
+archive path in this case. This applies only when Rust path normalization is on,
 the search path and `OUT_DIR` are absolute, and the resolved search directory
 stays inside that `OUT_DIR`. Native links, test binaries, `staticlib` outputs,
 metadata-only outputs, and bare, `all=` or `framework=` search paths keep their existing path

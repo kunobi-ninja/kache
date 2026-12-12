@@ -17764,3 +17764,54 @@ fn index_open_probe_lock_child_fixture() {
     };
     std::fs::write(root.join("lock-result"), result).unwrap();
 }
+
+#[test]
+fn store_put_times_each_part_of_a_new_entry() {
+    let cache_dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(cache_dir.path());
+    config.deferred_durability = false;
+    let store = Store::open(&config).unwrap();
+    let output_file = cache_dir.path().join("output.rlib");
+    std::fs::write(
+        &output_file,
+        b"store-put-part-timings-unique-bytes".repeat(64),
+    )
+    .unwrap();
+
+    let put = store
+        .put(
+            "timed_key",
+            "timedlib",
+            &["lib".to_string()],
+            &[],
+            "host",
+            "dev",
+            &[(output_file, "libtimed.rlib".to_string())],
+            "",
+            "",
+        )
+        .unwrap();
+
+    assert_eq!(put.new_blobs, 1);
+    for (part, time) in [
+        ("stage", put.stage),
+        ("hash", put.hash),
+        ("publish", put.publish),
+        ("index", put.index),
+        ("lock_wait", put.lock_wait),
+        ("durability", put.durability),
+    ] {
+        assert!(time > Duration::ZERO, "{part} was not timed: {put:?}");
+    }
+}
+
+#[test]
+fn a_put_part_charges_index_lock_waits_to_lock_wait_only() {
+    let mut part = Duration::ZERO;
+    let mut lock_wait = Duration::from_millis(1);
+    let timed = PutPart::start();
+    charge_writer_lock_wait(Duration::from_secs(60));
+    timed.end(&mut part, &mut lock_wait);
+    assert_eq!(lock_wait, Duration::from_millis(60_001));
+    assert!(part < Duration::from_secs(60), "{part:?}");
+}

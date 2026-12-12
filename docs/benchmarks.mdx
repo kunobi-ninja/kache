@@ -307,8 +307,9 @@ then records real monotonic intervals under each phase's `kache-phases/`
 directory and merges them into `kache.trace.json`, which Perfetto can open.
 The trace marks prediction decisions and measures prediction reads and
 validation, dependency discovery, file hashing, scheduler waits, compiler
-execution, local lookups, and Rust artifact restoration. Nested spans include
-their children; summing them double-counts that work.
+execution, local lookups, and Rust artifact restoration. A Rust store shows as
+`store_prepare` (with `debug_bundle` inside it), `store` and `post_store`.
+Nested spans include their children; summing them double-counts that work.
 
 To time a compiler probe that passes through, set `KACHE_PHASE_TRACE_DIR` to an
 empty directory and run the probe. In its trace, `cc_preflight` times Kache's

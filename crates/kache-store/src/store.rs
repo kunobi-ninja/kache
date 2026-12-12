@@ -44,6 +44,20 @@ pub struct StorePutResult {
     pub output_blobs: u32,
     pub duplicate_blobs: u32,
     pub new_blobs: u32,
+    /// Snapshotting the outputs into staging: reflink, hardlink or copy.
+    pub stage: Duration,
+    /// Hashing the staged snapshots.
+    pub hash: Duration,
+    /// Renaming new blobs into the store.
+    pub publish: Duration,
+    /// The index transaction that registers the entry, `meta.json` included.
+    pub index: Duration,
+    /// Waiting for the index write lock (`BEGIN IMMEDIATE`). The other
+    /// parts leave this wait out.
+    pub lock_wait: Duration,
+    /// Flushing the entry to disk before the store returns. Zero under
+    /// deferred durability unless the caller adds its own flush.
+    pub durability: Duration,
 }
 
 /// An entry whose remote bytes and declared artifact hashes were verified in
@@ -59,6 +73,52 @@ pub struct VerifiedRestoredEntry {
 impl StorePutResult {
     pub fn is_full_dup(self) -> bool {
         self.output_blobs > 0 && self.duplicate_blobs == self.output_blobs
+    }
+
+    /// Run a flush of this entry, charging its time to `durability` and its
+    /// index write lock waits to `lock_wait`.
+    pub fn time_durability<T>(&mut self, flush: impl FnOnce() -> T) -> T {
+        let flushing = PutPart::start();
+        let flushed = flush();
+        flushing.end(&mut self.durability, &mut self.lock_wait);
+        flushed
+    }
+}
+
+thread_local! {
+    /// This thread's total wait for the index write lock, so a put can
+    /// charge the waits inside each of its parts to `lock_wait`.
+    static WRITER_LOCK_WAIT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+fn writer_lock_wait() -> Duration {
+    WRITER_LOCK_WAIT.with(std::cell::Cell::get)
+}
+
+fn charge_writer_lock_wait(waited: Duration) {
+    WRITER_LOCK_WAIT.with(|total| total.set(total.get() + waited));
+}
+
+/// The start of one timed part of a put. The part's time leaves out the
+/// index write lock waits inside it; [`Self::end`] charges those to
+/// `lock_wait` instead.
+struct PutPart {
+    started: std::time::Instant,
+    lock_wait_before: Duration,
+}
+
+impl PutPart {
+    fn start() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            lock_wait_before: writer_lock_wait(),
+        }
+    }
+
+    fn end(self, part: &mut Duration, lock_wait: &mut Duration) {
+        let waited = writer_lock_wait().saturating_sub(self.lock_wait_before);
+        *part += self.started.elapsed().saturating_sub(waited);
+        *lock_wait += waited;
     }
 }
 
@@ -3643,6 +3703,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let use_source_hardlink =
                 source_hardlink_allowed::<P>(allow_source_hardlinks, store_name, executable);
 
+            let staging = PutPart::start();
             let (staged, ingest) = self.stage_blob_from_source(source_path, use_source_hardlink)?;
             let mut sealed_output = SealedOutput::new(source_path, &staged, ingest);
             let staged_meta = match fs::metadata(&staged) {
@@ -3653,6 +3714,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         .context(format!("stating staged blob for {store_name}")));
                 }
             };
+            staging.end(&mut put_result.stage, &mut put_result.lock_wait);
             let size = staged_meta.len();
             if size == 0 && !zero_byte_is_valid_output::<P>(store_name, crate_types) {
                 Self::discard_staged_blob(&staged);
@@ -3660,7 +3722,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             total_size += size;
 
+            let hashing = PutPart::start();
             let hash = crate::file_hash::hash_file(&staged)?;
+            hashing.end(&mut put_result.hash, &mut put_result.lock_wait);
             sealed_output.held_by(self.blob_path(&hash));
             if seen_output_blobs.insert(hash.clone()) {
                 put_result.output_blobs += 1;
@@ -3671,7 +3735,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 }
             }
 
+            let publishing = PutPart::start();
             self.publish_staged_blob(&staged, ingest, &hash, size)?;
+            publishing.end(&mut put_result.publish, &mut put_result.lock_wait);
 
             cached_files.push(CachedFile {
                 name: store_name.clone(),
@@ -3736,6 +3802,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // calling the busy handler. The lock is then held across blob
         // rematerialization, so a queue of compile stores can outlast one
         // busy_timeout window.
+        let indexing = PutPart::start();
         let tx = self.begin_immediate_writer()?;
         // A prior generation of this cache_key may still hold blob
         // references, most commonly a stranded row whose removal was
@@ -3787,7 +3854,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             params![cache_key, crate_name, crate_type_str, profile, num_features, total_size as i64, content_hash, compile_time_ms as i64, kache_format::CACHE_KEY_VERSION, false, meta.rustc_version],
         )?;
         tx.commit()?;
-        self.finish_strict_durability(cache_key)?;
+        indexing.end(&mut put_result.index, &mut put_result.lock_wait);
+        put_result.time_durability(|| self.finish_strict_durability(cache_key))?;
 
         // Both ingest phases may hardlink a compiler output to the immutable
         // blob and mark the shared inode read-only, changing ctime. Seed only
@@ -5128,13 +5196,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// outlast one `busy_timeout` window (5s). Each attempt waits out that
     /// window. A lock that stays taken still fails the put.
     fn begin_immediate_writer(&self) -> Result<rusqlite::Transaction<'_>> {
+        let started = std::time::Instant::now();
         let mut attempt = 1u32;
         loop {
             match rusqlite::Transaction::new_unchecked(
                 &self.db,
                 rusqlite::TransactionBehavior::Immediate,
             ) {
-                Ok(tx) => return Ok(tx),
+                Ok(tx) => {
+                    charge_writer_lock_wait(started.elapsed());
+                    return Ok(tx);
+                }
                 Err(err) => {
                     let err = anyhow::Error::from(err);
                     if attempt < COMPILE_STORE_LOCK_ATTEMPTS && is_sqlite_contention(&err) {
@@ -5145,6 +5217,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         attempt += 1;
                         continue;
                     }
+                    charge_writer_lock_wait(started.elapsed());
                     return Err(err);
                 }
             }

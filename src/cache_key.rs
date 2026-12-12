@@ -5607,6 +5607,11 @@ pub enum StaticLibUse {
     Rlib,
     /// Probe the member-wise digest of an unpacked MSVC archive.
     LooseCoff,
+    /// A metadata-only compile (`--emit=metadata`, a check) of a unit that
+    /// would otherwise bundle the archive. It neither bundles nor links it.
+    /// Hashed as [`Self::Bundled`], except that a recognized MSVC library
+    /// keys without the directory it was built in.
+    Metadata,
     /// The archive's path never reaches the output: rustc bundles it into its
     /// rlib (or staticlib) output, or ld64 strips it through the
     /// `-oso_prefix` kache injects. A later cached debug link names rlib
@@ -5617,6 +5622,11 @@ pub enum StaticLibUse {
     /// proc-macro). ld64 writes the archive's absolute path into the `N_OSO`
     /// entry of every DWARF-bearing member.
     Linked,
+    /// [`Self::Linked`] by a unit that also writes an rlib or staticlib
+    /// (`--crate-type lib --crate-type cdylib`, say), which copies the
+    /// archive's members into its output. Hashed as [`Self::Linked`], except
+    /// that an MSVC library stays bound to its path.
+    LinkedAndBundled,
 }
 
 impl StaticLibUse {
@@ -5626,8 +5636,10 @@ impl StaticLibUse {
         match self {
             Self::Rlib => "static-ar-v1-rlib",
             Self::LooseCoff => "static-ar-v1-loose-coff",
+            Self::Metadata => "static-ar-v1-metadata",
             Self::Bundled => "static-ar-v8-bundled",
-            Self::Linked => "static-ar-v8",
+            Self::Linked => "static-ar-v9",
+            Self::LinkedAndBundled => "static-ar-v9-linked-bundled",
         }
     }
 }
@@ -5673,16 +5685,26 @@ fn oso_archive_use(
     }
 }
 
-/// How this invocation uses `archive`. A unit that does not link bundles it.
-/// A link keeps the archive's path in its debug map unless the `-oso_prefix`
-/// kache injects (`oso_root`, from
-/// [`crate::compiler::rustc::oso_prefix_root_for_key`]) strips it.
+/// How this invocation uses `archive`. A unit that does not link bundles it,
+/// or only names it when it emits no linked output. A link keeps the
+/// archive's path in its debug map unless the `-oso_prefix` kache injects
+/// (`oso_root`, from [`crate::compiler::rustc::oso_prefix_root_for_key`])
+/// strips it.
 fn linked_archive_use(args: &RustcArgs, archive: &Path, oso_root: Option<&Path>) -> StaticLibUse {
     if !args.is_test && args.emits_rlib() && !args.links_native_closure() {
         StaticLibUse::Rlib
     } else if !args.is_executable_output() || oso_root.is_some_and(|root| archive.starts_with(root))
     {
-        StaticLibUse::Bundled
+        if args.emits_link() {
+            StaticLibUse::Bundled
+        } else {
+            StaticLibUse::Metadata
+        }
+    } else if !args.is_test
+        && (args.emits_rlib()
+            || (args.emits_link() && args.has_crate_type(|kind| kind == "staticlib")))
+    {
+        StaticLibUse::LinkedAndBundled
     } else {
         StaticLibUse::Linked
     }
@@ -6321,10 +6343,11 @@ fn native_scan_dirs(
 /// The scan keys a linked output to every archive its scanned `-L` dirs
 /// hold, so an archive a build script rebuilds with different bytes each run
 /// (a build date, say) re-keys every linked unit downstream, as its output
-/// changes too. An archive whose members the portable digest does not admit
-/// (wasm or COFF objects, LTO bitcode) keys with its path, so a linked output
-/// that finds one in a build-tree dir hits only in the checkout that stored
-/// it.
+/// changes too. A recognized MSVC library keys by its content without the
+/// directory it was built in. An archive whose members no portable digest
+/// admits (wasm objects, LTO bitcode, a COFF library without linker indexes)
+/// keys with its path, so a linked output that finds one in a build-tree dir
+/// hits only in the checkout that stored it.
 ///
 /// Not keyed: a library a dependency's metadata names and the linker finds
 /// only in its default dirs, which no argv of this unit shows, and the
@@ -7711,11 +7734,15 @@ fn skip_ident_bytes(bytes: &[u8], mut i: usize) -> usize {
 
 /// Compute a linked `static=` archive's cache-key digest. A proven GNU/BSD
 /// archive gets the structural member-identity hash, unless the invocation
-/// links an archive with DWARF-bearing Mach-O members itself. The fallback
-/// hashes the raw bytes and filename for a regular archive bundled by an
-/// rlib-only compile. Other uses retain the lexical absolute path because
-/// linkers can expose `archive-path(member)`. Thin archives have external
-/// members and are uncacheable.
+/// links an archive with DWARF-bearing Mach-O members itself. A recognized
+/// MSVC library that a unit links without copying it into an rlib or
+/// staticlib, or only names in a metadata-only compile, gets
+/// [`crate::native_archive::portable_coff_archive_digest`], which leaves out
+/// the directory it was built in. The fallback hashes the raw bytes and
+/// filename for a regular archive bundled by an rlib-only compile. Other uses
+/// retain the lexical absolute path because linkers can expose
+/// `archive-path(member)`. Thin archives have external members and are
+/// uncacheable.
 fn compute_static_lib_hash_for(
     path: &Path,
     usage: StaticLibUse,
@@ -7734,9 +7761,34 @@ fn compute_static_lib_hash_for(
         );
     }
     if let Some(identity) = crate::native_archive::portable_static_archive_identity(&bytes)
-        && !(usage == StaticLibUse::Linked && identity.macho_dwarf_members)
+        && !(matches!(usage, StaticLibUse::Linked | StaticLibUse::LinkedAndBundled)
+            && identity.macho_dwarf_members)
     {
         return Ok(identity.digest);
+    }
+
+    // LINK reads an MSVC library's members, not its path, and a metadata-only
+    // compile reads neither. `cc` writes the directory it built the objects
+    // in into them, so the digest leaves that directory out. An rlib or
+    // staticlib copies those members, paths included, into its output, so a
+    // unit that writes one stays bound to them.
+    if matches!(usage, StaticLibUse::Linked | StaticLibUse::Metadata)
+        && let Some(dir) = path.parent()
+        && let Some(digest) = crate::native_archive::portable_coff_archive_digest(
+            &bytes,
+            dir.as_os_str().as_encoded_bytes(),
+        )
+    {
+        let mut hasher = blake3::Hasher::new();
+        fold_field(
+            &mut hasher,
+            b"coff-dir-free-members.v1",
+            path.file_name()
+                .context("missing archive filename")?
+                .as_encoded_bytes(),
+        );
+        hasher.update(digest.as_bytes());
+        return Ok(format!("coff-ar-v1:{}", hasher.finalize().to_hex()));
     }
 
     // The ordered search paths are already keyed. Preserve the basename too:
@@ -10862,15 +10914,16 @@ impl<'db> FileHasher<'db> {
         // things — `hash` stores plain blake3, this stores a structural or
         // path-bound archive digest). This restores the warm-build fast path the whole-file
         // hasher had: an unchanged large `static=` archive (e.g. rocksdb) is not
-        // re-read on every incremental build. `v8`: v1/v2 rows used older
+        // re-read on every incremental build. `v8`/`v9`: v1/v2 rows used older
         // identity definitions, v3 predates the fail-closed ELF gate, v4
         // predates the GCC Mach-O LTO gate, v5 predates admitting
         // DWARF-bearing Mach-O members, and v6 predates accepting the blank
         // `//` header GNU `ar` writes (a v5 or v6 row would keep serving the
         // path-bound digest of an unchanged archive). v7 predates accepting
-        // ELF members in BSD archives. None may be served
-        // after the final archive hardening. Bundled and linked uses get
-        // separate rows because a DWARF archive hashes differently for each.
+        // ELF members in BSD archives, v8 predates keying a linked MSVC
+        // library by its content. None may be served
+        // after the final archive hardening. Each use gets its own rows
+        // because one archive can hash differently for each.
         let key = FileFingerprint {
             path: format!("{}\0{}", usage.memo_namespace(), fingerprint.path),
             size: fingerprint.size,

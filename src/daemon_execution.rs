@@ -1097,7 +1097,6 @@ mod tests {
             &crate::config::ConfigFileProvenance {
                 path: root.path().join("config.toml"),
                 fingerprint: "fixture".to_owned(),
-                host_path: None,
             },
             capacity,
         ));

@@ -7201,6 +7201,7 @@ impl Daemon {
 pub fn run_server(
     config: &Config,
     provenance: &crate::config::ConfigFileProvenance,
+    invocation: &crate::invocation::InvocationEnv,
     readiness: Option<kunobi_daemon::readiness::channel::Notifier>,
 ) -> Result<()> {
     // Acquire an exclusive file lock to guarantee only one daemon process runs
@@ -7265,6 +7266,7 @@ pub fn run_server(
         server_main(
             config,
             provenance,
+            crate::config::config_file_watcher_for(provenance, invocation),
             coord,
             readiness,
             manifest_path,
@@ -7494,6 +7496,7 @@ async fn reload_when_config_changes(
 async fn server_main(
     config: &Config,
     provenance: &crate::config::ConfigFileProvenance,
+    config_changed: impl Fn() -> bool + Send + 'static,
     mut coord: DaemonCoordFile,
     readiness: Option<kunobi_daemon::readiness::channel::Notifier>,
     manifest_path: PathBuf,
@@ -7801,11 +7804,10 @@ async fn server_main(
     // brings the daemon back up with the new config. A compile that is running
     // finishes first. This watches only the file the daemon itself resolved and
     // sends no per-client signal, so it can't thrash across projects.
-    let config_provenance = provenance.clone();
     let config_watch_handle = tokio::spawn(reload_when_config_changes(
         Arc::clone(&lifecycle),
         DAEMON_CONFIG_WATCH_INTERVAL,
-        move || crate::config::config_file_has_changed(&config_provenance),
+        config_changed,
     ));
 
     // Idle watchdog: exit if no connections received for this duration.

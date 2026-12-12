@@ -3029,8 +3029,7 @@ impl Config {
         invocation: &InvocationEnv,
         config_path: PathBuf,
     ) -> (Result<FileConfig>, ConfigFileProvenance) {
-        let host_path = resolve_host_config_path_for(invocation);
-        let host = host_path.clone().and_then(read_host_config_snapshot_at);
+        let host = read_host_config_snapshot_for(invocation);
         let host_layer = host_config_layer(host.as_ref());
         match std::fs::read(&config_path) {
             Ok(bytes) => {
@@ -3038,7 +3037,6 @@ impl Config {
                     config_path,
                     ConfigFileState::Present,
                     &bytes,
-                    host_path,
                     host.as_ref(),
                 );
                 let parsed = std::str::from_utf8(&bytes)
@@ -3058,7 +3056,6 @@ impl Config {
                     config_path,
                     ConfigFileState::Absent,
                     &[],
-                    host_path,
                     host.as_ref(),
                 );
                 // With no chosen file, the host layer is the whole file config.
@@ -3076,7 +3073,6 @@ impl Config {
                     config_path,
                     ConfigFileState::Unreadable,
                     &[],
-                    host_path,
                     host.as_ref(),
                 );
                 (Err(error).context("reading kache config file"), provenance)
@@ -4839,7 +4835,7 @@ fn read_host_config_snapshot_for(invocation: &InvocationEnv) -> Option<HostConfi
 }
 
 /// The host file for `invocation` as an absolute path, or `None` when the
-/// layer is off. A load records it in its [`ConfigFileProvenance`] because it
+/// layer is off. The watcher saves this path because it
 /// can depend on the working directory: on Windows the default
 /// [`HOST_CONFIG_PATH`] has no drive, so it names a file on the working
 /// directory's drive, and `KACHE_HOST_CONFIG` may be relative.
@@ -5282,11 +5278,6 @@ fn env_override_for(path: &[String], ignore_env: bool) -> Option<&'static str> {
 pub struct ConfigFileProvenance {
     pub path: PathBuf,
     pub fingerprint: String,
-    /// The host file the load looked for, absolute, whether or not it
-    /// existed; `None` when the host layer is off. The watcher reads this
-    /// file instead of resolving the host path again: the daemon moves its
-    /// working directory after it loads its config.
-    pub host_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5301,7 +5292,6 @@ impl ConfigFileProvenance {
         path: PathBuf,
         state: ConfigFileState,
         bytes: &[u8],
-        host_path: Option<PathBuf>,
         host: Option<&HostConfigSnapshot>,
     ) -> Self {
         let mut hasher = blake3::Hasher::new();
@@ -5323,7 +5313,6 @@ impl ConfigFileProvenance {
         Self {
             path,
             fingerprint: hasher.finalize().to_hex().to_string(),
-            host_path,
         }
     }
 
@@ -5366,35 +5355,35 @@ fn config_file_provenance_with_host(
     path: PathBuf,
     host_path: Option<PathBuf>,
 ) -> ConfigFileProvenance {
-    let host = host_path.clone().and_then(read_host_config_snapshot_at);
+    let host = host_path.and_then(read_host_config_snapshot_at);
     let host = host.as_ref();
     match std::fs::read(&path) {
-        Ok(bytes) => ConfigFileProvenance::from_snapshot(
-            path,
-            ConfigFileState::Present,
-            &bytes,
-            host_path,
-            host,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host_path, host)
+        Ok(bytes) => {
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Present, &bytes, host)
         }
-        Err(_) => ConfigFileProvenance::from_snapshot(
-            path,
-            ConfigFileState::Unreadable,
-            &[],
-            host_path,
-            host,
-        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host)
+        }
+        Err(_) => ConfigFileProvenance::from_snapshot(path, ConfigFileState::Unreadable, &[], host),
     }
 }
 
-/// Whether the files `provenance` was taken from changed since. Reads the
-/// same two files the load read, whatever the working directory is now.
+/// Watch the files selected by the loading invocation, even if the daemon
+/// later changes directory. Keep the path even when the host file is absent.
+pub fn config_file_watcher_for(
+    provenance: &ConfigFileProvenance,
+    invocation: &InvocationEnv,
+) -> impl Fn() -> bool + Send + 'static + use<> {
+    let host_path = resolve_host_config_path_for(invocation);
+    let baseline = provenance.clone();
+    move || {
+        config_file_provenance_with_host(baseline.path.clone(), host_path.clone()).fingerprint
+            != baseline.fingerprint
+    }
+}
+
 pub fn config_file_has_changed(provenance: &ConfigFileProvenance) -> bool {
-    config_file_provenance_with_host(provenance.path.clone(), provenance.host_path.clone())
-        .fingerprint
-        != provenance.fingerprint
+    config_file_provenance_at(provenance.path.clone()).fingerprint != provenance.fingerprint
 }
 
 /// Resolve the config file path to actually load from.

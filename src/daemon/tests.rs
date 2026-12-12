@@ -2288,7 +2288,15 @@ fn foreground_startup_rejects_a_file_in_place_of_the_runtime_directory() {
     config.runtime_dir = dir.path().join("runtime");
     fs::write(&config.runtime_dir, b"not a directory").unwrap();
     let provenance = crate::config::config_file_provenance_at(dir.path().join("config.toml"));
-    assert!(run_server(&config, &provenance, None).is_err());
+    assert!(
+        run_server(
+            &config,
+            &provenance,
+            &crate::invocation::InvocationEnv::capture(),
+            None
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2315,6 +2323,10 @@ async fn server_main_binds_socket_and_handles_shutdown() {
         server_main(
             &server_config,
             &provenance,
+            crate::config::config_file_watcher_for(
+                &provenance,
+                &crate::invocation::InvocationEnv::capture(),
+            ),
             coord,
             None,
             PathBuf::from("Cargo.lock"),
@@ -4928,7 +4940,6 @@ fn stats_carry_the_daemon_write_mode() {
     let provenance = crate::config::ConfigFileProvenance {
         path: dir.path().join("config.toml"),
         fingerprint: "fingerprint".to_string(),
-        host_path: None,
     };
     let mut config = test_config(dir.path());
     for readonly in [true, false] {

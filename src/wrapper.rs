@@ -5269,7 +5269,7 @@ fn run_parsed_rustc(
         }
         Err(reason) => Some(reason),
     };
-    // A managed incremental compile ran outside the keyed flow's remap.
+    // A managed incremental compile may have run without Kache's remap.
     let names_build_dir = || {
         precompiled_incremental
             .then(|| {

@@ -237,7 +237,8 @@ fn portable_key(
 /// against, and the build directory differs per checkout, so no donor's state
 /// would ever be accepted. Such a unit keeps Kache's own path remap and its
 /// own checkout's incremental state. An `OUT_DIR` inside `cwd` is mapped
-/// with it, and a unit without a build script has none.
+/// with it, and a unit without a build script has none. The match is
+/// component-wise and uncanonicalized on purpose, as rustc matches a remap.
 fn out_dir_outside(args: &RustcArgs, cwd: &Path) -> bool {
     args.invocation_env()
         .var_os("OUT_DIR")

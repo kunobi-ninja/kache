@@ -8,8 +8,8 @@
 //! A managed incremental compile whose metadata still names the build
 //! directory is not stored.
 //!
-//! One test drives four fixture packages through one daemon and store, each
-//! in its own thread: the store-up cost of a fresh cache is paid once, and the
+//! One test drives each fixture package through one daemon and store, in
+//! its own thread: the store-up cost of a fresh cache is paid once, and the
 //! phases overlap.
 
 use serde_json::Value;
@@ -65,11 +65,10 @@ impl Fixture<'_> {
     /// outside the checkout, as `build.build-dir` puts it.
     fn with_generated_source_outside(mut self, root: &Path) -> Self {
         self.build_dir = root.join(format!("{}-build", self.package));
-        // Written once: a generated file newer than the build would keep
-        // the compile out of the store.
+        // Run once: an edit of the library does not rerun it.
         fs::write(
             self.project.join("build.rs"),
-            "fn main() {\n    let generated = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"generated.rs\");\n    if !generated.exists() {\n        std::fs::write(generated, \"pub fn generated() -> u64 { 7 }\\n\").unwrap();\n    }\n}\n",
+            "fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n    let generated = std::path::Path::new(&std::env::var(\"OUT_DIR\").unwrap()).join(\"generated.rs\");\n    std::fs::write(generated, \"pub fn generated() -> u64 { 7 }\\n\").unwrap();\n}\n",
         )
         .unwrap();
         self.prelude = "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n";
@@ -105,8 +104,8 @@ impl Fixture<'_> {
 
     /// Build the variant answering `answer` and return its one event and the
     /// wrapper's debug log. The source keeps an mtime before the build, as
-    /// an edit has, and Cargo's fingerprint is cleared so it runs the
-    /// compiler for every variant.
+    /// an edit has, and the library's Cargo fingerprint is cleared so it runs
+    /// the compiler for every variant; a build script's stays.
     fn build(&self, tick: i64, answer: u64) -> (Value, String) {
         let source = self.project.join("src/lib.rs");
         fs::write(
@@ -121,7 +120,18 @@ impl Fixture<'_> {
             - 3_600
             + tick;
         filetime::set_file_mtime(&source, filetime::FileTime::from_unix_time(mtime, 0)).unwrap();
-        for fingerprint in common::cargo_fingerprints(&self.build_dir.join("debug"), self.package) {
+        let library = |dir: &Path| {
+            fs::read_dir(dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("lib-")
+            })
+        };
+        for fingerprint in common::cargo_fingerprints(&self.build_dir.join("debug"), self.package)
+            .filter(|dir| library(dir))
+        {
             fs::remove_dir_all(fingerprint).unwrap();
         }
         let before = self.events().len();
@@ -240,8 +250,15 @@ fn generated_source_outside_the_checkout(fixture: &Fixture<'_>) {
     let stored = fixture.build(1, 2);
     assert_stored_incremental(&stored);
     let metadata = fixture.stored_metadata(&stored.0);
+    // macOS spells a temporary directory under `/private` once resolved.
+    let canonical = fs::canonicalize(&fixture.build_dir).unwrap();
+    let canonical = canonical.to_str().unwrap();
+    let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(canonical);
     let build_dir = fixture.build_dir.to_str().unwrap();
-    for spelling in [build_dir.to_owned(), build_dir.replace('\\', "/")] {
+    for spelling in [build_dir, canonical]
+        .into_iter()
+        .flat_map(|path| [path.to_owned(), path.replace('\\', "/")])
+    {
         assert!(
             memchr::memmem::find(&metadata, spelling.as_bytes()).is_none(),
             "the stored metadata names the build directory {spelling}"

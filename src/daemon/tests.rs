@@ -1308,9 +1308,10 @@ async fn config_change_restarts_only_after_running_requests_finish() {
     let lifecycle = Arc::new(Lifecycle::default());
     let compile = lifecycle.begin().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
-    let watcher = tokio::spawn(reload_when_config_changes(
+    let watcher = tokio::spawn(exit_when(
         Arc::clone(&lifecycle),
         CONFIG_WATCH_TICK,
+        CONFIG_CHANGED,
         counted_config_check(&calls, true),
     ));
 
@@ -1338,9 +1339,10 @@ async fn config_change_restarts_only_after_running_requests_finish() {
 #[tokio::test]
 async fn config_change_restarts_an_idle_daemon() {
     let lifecycle = Arc::new(Lifecycle::default());
-    let watcher = tokio::spawn(reload_when_config_changes(
+    let watcher = tokio::spawn(exit_when(
         Arc::clone(&lifecycle),
         CONFIG_WATCH_TICK,
+        CONFIG_CHANGED,
         || true,
     ));
     tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
@@ -1354,9 +1356,10 @@ async fn config_change_restarts_an_idle_daemon() {
 async fn unchanged_config_keeps_the_daemon_running() {
     let lifecycle = Arc::new(Lifecycle::default());
     let calls = Arc::new(AtomicUsize::new(0));
-    let watcher = tokio::spawn(reload_when_config_changes(
+    let watcher = tokio::spawn(exit_when(
         Arc::clone(&lifecycle),
         CONFIG_WATCH_TICK,
+        CONFIG_CHANGED,
         counted_config_check(&calls, false),
     ));
 
@@ -1375,9 +1378,10 @@ async fn config_watcher_stops_when_the_daemon_drains_for_another_reason() {
         let lifecycle = Arc::new(Lifecycle::default());
         let _compile = lifecycle.begin().unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let watcher = tokio::spawn(reload_when_config_changes(
+        let watcher = tokio::spawn(exit_when(
             Arc::clone(&lifecycle),
             CONFIG_WATCH_TICK,
+            CONFIG_CHANGED,
             counted_config_check(&calls, change),
         ));
 
@@ -1397,9 +1401,10 @@ async fn config_watcher_stops_when_the_daemon_drains_for_another_reason() {
 async fn config_watcher_skips_its_first_tick() {
     let lifecycle = Arc::new(Lifecycle::default());
     let calls = Arc::new(AtomicUsize::new(0));
-    let watcher = tokio::spawn(reload_when_config_changes(
+    let watcher = tokio::spawn(exit_when(
         Arc::clone(&lifecycle),
         Duration::from_secs(3600),
+        CONFIG_CHANGED,
         counted_config_check(&calls, true),
     ));
 
@@ -1412,6 +1417,32 @@ async fn config_watcher_skips_its_first_tick() {
     );
     assert!(lifecycle.accepting_calls());
     watcher.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bound_socket_stops_being_current_once_replaced_or_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let bound = BoundSocket::capture(&path).unwrap();
+    assert!(bound.is_current(), "the socket this daemon bound");
+
+    // A path that cannot be read is not shown to be gone.
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = bound.is_current();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(unreadable, "a socket whose directory cannot be searched");
+
+    // Bound beside it first, so the replacement cannot reuse the inode.
+    let other = dir.path().join("other.sock");
+    let _replacement = std::os::unix::net::UnixListener::bind(&other).unwrap();
+    fs::rename(&other, &path).unwrap();
+    assert!(!bound.is_current(), "another socket at the same path");
+
+    fs::remove_file(&path).unwrap();
+    assert!(!bound.is_current(), "a removed socket");
 }
 
 struct GatedMissBackend {

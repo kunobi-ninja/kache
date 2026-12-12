@@ -5922,6 +5922,114 @@ fn same_release_copy_keeps_the_running_daemon() {
     assert_eq!(before, after, "same release must retain the daemon PID");
 }
 
+/// Clients reach the daemon only through its socket path, so a daemon whose
+/// socket file is gone can never be reached again, and the next build starts
+/// another daemon beside it. Deleting the runtime directory (a test's temp dir,
+/// a cleaned cache) removes the socket under a live daemon; it must then exit
+/// instead of running unreachable for good.
+#[cfg(unix)]
+#[test]
+fn a_daemon_exits_once_its_socket_is_removed() {
+    let e = env();
+    e.cmd().args(["daemon", "start"]).assert().success();
+    let pid = daemon_pid(&e.socket());
+
+    std::fs::remove_file(e.socket()).unwrap();
+
+    wait_for_daemon_exit(pid, "its socket was removed");
+}
+
+/// Deleting a daemon's whole runtime directory under it must not only stop the
+/// daemon: until it exits, nothing it writes may bring the directory back, or
+/// a half-recreated tree is left behind for good.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_runtime_dir_is_removed_exits_and_leaves_it_removed() {
+    let e = env();
+    e.cmd().args(["daemon", "start"]).assert().success();
+    let pid = daemon_pid(&e.socket());
+
+    remove_under_daemon(&e.cache);
+
+    wait_for_daemon_exit(pid, "its runtime dir was removed");
+    assert!(
+        !e.cache.exists(),
+        "the daemon recreated its removed runtime dir: {:?}",
+        tree(&e.cache)
+    );
+}
+
+/// With a runtime directory of its own, a daemon whose cache directory is
+/// removed can still be reached, but it cannot open its store, which it does
+/// not create again. It must exit, so that the next build starts one that does.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_cache_dir_is_removed_exits_and_leaves_it_removed() {
+    let e = env();
+    let runtime = TempDir::new().unwrap();
+    e.cmd()
+        .env("KACHE_RUNTIME_DIR", runtime.path())
+        .args(["daemon", "start"])
+        .assert()
+        .success();
+    let socket = kache_config::config::default_daemon_socket(&e.cache, runtime.path(), None);
+    let pid = daemon_pid(&socket);
+
+    remove_under_daemon(&e.cache);
+
+    wait_for_daemon_exit(pid, "its cache dir was removed");
+    assert!(
+        !e.cache.exists(),
+        "the daemon recreated its removed cache dir: {:?}",
+        tree(&e.cache)
+    );
+}
+
+/// The PID in the state record of the daemon listening on `socket`.
+#[cfg(unix)]
+fn daemon_pid(socket: &Path) -> libc::pid_t {
+    let state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(socket.with_extension("state.json")).unwrap())
+            .unwrap();
+    libc::pid_t::try_from(state["pid"].as_u64().unwrap()).unwrap()
+}
+
+/// Removes `dir` while a daemon may still write into it.
+#[cfg(unix)]
+fn remove_under_daemon(dir: &Path) {
+    // The daemon can add a file between the walk and the last rmdir.
+    let removed = (0..3).any(|_| std::fs::remove_dir_all(dir).is_ok());
+    assert!(removed, "could not remove {}", dir.display());
+}
+
+/// Every path under `dir`, for a failure message.
+#[cfg(unix)]
+fn tree(dir: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            let below = tree(&path);
+            std::iter::once(path).chain(below)
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+fn wait_for_daemon_exit(pid: libc::pid_t, after: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // SAFETY: signal 0 only checks that the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon {pid} kept running after {after}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() {
     let e = env();
@@ -5967,6 +6075,91 @@ fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() 
         !e.cache.join("events.jsonl").exists(),
         "probe events remain isolated"
     );
+}
+
+/// `doctor --probe` compiles through a daemon in a temporary cache of its own.
+/// It must stop that daemon before it removes the cache, so the daemon is gone
+/// when `doctor` returns rather than lingering until it notices its socket is
+/// gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn doctor_probe_leaves_no_daemon_or_temporary_cache_behind() {
+    let e = env();
+    // Not below the default temp dir: on macOS the probe's socket path would
+    // pass the Unix limit there, and the probe would run without a daemon.
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap().join(".rustup"));
+    let output = e
+        .cmd()
+        .env("RUSTUP_HOME", rustup_home)
+        .env("TMPDIR", &tmp_path)
+        .args(["--json", "doctor", "--probe"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let left: Vec<_> = std::fs::read_dir(&tmp_path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("kache-doctor-"))
+        .collect();
+    assert!(left.is_empty(), "the probe left its cache behind: {left:?}");
+    // A stopped daemon has released its run lock, so it exits within moments.
+    // An unstopped one runs on until it next checks its socket.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        let running = daemons_mentioning(&tmp_path);
+        if running.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the probe's daemon is still running: PIDs {running:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// PIDs of this user's kache daemons whose environment mentions `path`.
+#[cfg(target_os = "linux")]
+fn daemons_mentioning(path: &Path) -> Vec<String> {
+    let needles = [
+        path.as_os_str().as_encoded_bytes(),
+        b"KACHE_SELF_SPAWN=daemon".as_slice(),
+    ];
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            std::fs::read(entry.path().join("environ")).is_ok_and(|environ| {
+                needles
+                    .iter()
+                    .all(|needle| environ.windows(needle.len()).any(|bytes| bytes == *needle))
+            })
+        })
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// PIDs of this user's kache daemons whose environment mentions `path`.
+#[cfg(target_os = "macos")]
+fn daemons_mentioning(path: &Path) -> Vec<String> {
+    // `-E` appends each process's environment to its command.
+    let output = std::process::Command::new("ps")
+        .args(["-ww", "-E", "-x", "-o", "pid=,command="])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "ps failed: {}", output.status);
+    let path = path.to_str().unwrap();
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.contains(path) && line.contains("KACHE_SELF_SPAWN=daemon"))
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]

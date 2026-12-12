@@ -8,6 +8,7 @@ use rusqlite::{Connection, Error as SqlError, ErrorCode, OptionalExtension, para
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -520,7 +521,7 @@ fn materialize_blob_with_durability(
         set_blob_readonly(blob);
         return Ok(false);
     }
-    fs::create_dir_all(blob.parent().unwrap()).context("creating blob shard directory")?;
+    create_cache_dir_all(blob.parent().unwrap()).context("creating blob shard directory")?;
     let bytes = fs::metadata(source).map(|m| m.len()).unwrap_or(0);
     let ingest = std::cell::Cell::new(StoreIngest::Copy(StoreCopyReason::Other));
     let ro_failed = std::cell::Cell::new(false);
@@ -1284,7 +1285,7 @@ impl EvictedTrash {
             Ok(_) => {}
         }
         if !self.made {
-            if fs::create_dir_all(&self.dir).is_err() {
+            if create_cache_dir_all(&self.dir).is_err() {
                 return false;
             }
             self.made = true;
@@ -1758,7 +1759,7 @@ impl StoreLock {
         let parent = path
             .parent()
             .ok_or_else(|| anyhow::anyhow!("lock file has no parent: {}", path.display()))?;
-        fs::create_dir_all(parent)?;
+        create_cache_dir_all(parent)?;
         Ok(fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -2872,6 +2873,48 @@ pub struct CrateHistoryEntry {
     pub size_bytes: Option<u64>,
 }
 
+/// The cache directory this process no longer creates: see
+/// [`stop_recreating_cache_dir`].
+static NOT_RECREATED: OnceLock<PathBuf> = OnceLock::new();
+
+/// From now on, the store at `cache_dir` in this process needs the directory
+/// to exist instead of creating it: opening it, or creating a directory or lock
+/// inside it, fails once it is gone. A long-running process, the
+/// daemon, calls this once it has created the directory. If the directory is
+/// then deleted under it, as with a test's temporary directory or a cache the
+/// user removed, its background work fails to open the store instead of
+/// bringing back a partial tree that nothing removes again. Only the first
+/// call has an effect.
+pub fn stop_recreating_cache_dir(cache_dir: &Path) {
+    let _ = NOT_RECREATED.set(cache_dir.to_owned());
+}
+
+/// `fs::create_dir_all` for the store's directories, except that it never
+/// creates the cache directory named to [`stop_recreating_cache_dir`]. Below
+/// that directory each missing one is created on its own, so a cache directory
+/// removed in the meantime fails the first of them instead of coming back.
+fn create_cache_dir_all(dir: impl AsRef<Path>) -> std::io::Result<()> {
+    let dir = dir.as_ref();
+    let Some((kept, below)) = NOT_RECREATED
+        .get()
+        .and_then(|kept| Some((kept, dir.strip_prefix(kept).ok()?)))
+    else {
+        return fs::create_dir_all(dir);
+    };
+    if !kept.is_dir() {
+        return Err(std::io::ErrorKind::NotFound.into());
+    }
+    let mut path = kept.clone();
+    for component in below.components() {
+        path.push(component);
+        match fs::create_dir(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A non-positive SQLite column value means "not recorded", not "zero".
 fn positive_or_none(value: i64) -> Option<u64> {
     (value > 0).then_some(value as u64)
@@ -2887,10 +2930,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     pub fn open_with_options(config: impl Into<Config>, options: StoreOptions) -> Result<Self> {
         let config = config.into();
-        fs::create_dir_all(&config.cache_dir)
+        create_cache_dir_all(&config.cache_dir)
             .with_context(|| format!("creating cache directory {}", config.cache_dir.display()))?;
         let store_dir = config.store_dir();
-        fs::create_dir_all(&store_dir)
+        create_cache_dir_all(&store_dir)
             .with_context(|| format!("creating store directory {}", store_dir.display()))?;
 
         let db_path = config.index_db_path();
@@ -3778,7 +3821,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // no reader — locked or not — can ever observe a truncated or
         // partially written meta.json, and the rename's parent-directory
         // fsync makes the new name durable alongside the contents.
-        fs::create_dir_all(&entry_dir).context("creating entry directory")?;
+        create_cache_dir_all(&entry_dir).context("creating entry directory")?;
         let durable = self.durable_writes();
         crate::atomic::atomic_replace_deferrable(&meta_path, meta_json.as_bytes(), durable)
             .context("writing entry metadata")?;
@@ -4041,7 +4084,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             if !artifact.is_file() {
                 anyhow::bail!("verified restored blob vanished during batch import");
             }
-            fs::create_dir_all(blob.parent().expect("blob path has a parent"))?;
+            create_cache_dir_all(blob.parent().expect("blob path has a parent"))?;
             fs::rename(&artifact, &blob)?;
             set_blob_readonly(&blob);
             return Ok(true);
@@ -4724,7 +4767,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         allow_hardlink: bool,
     ) -> Result<(PathBuf, StoreIngest)> {
         let dir = self.staging_dir();
-        fs::create_dir_all(&dir)
+        create_cache_dir_all(&dir)
             .with_context(|| format!("creating staging directory {}", dir.display()))?;
 
         // Unique by construction (pid + process-wide nonce), so the path can
@@ -4900,7 +4943,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             Self::discard_staged_blob(staged);
             return Ok(PublishRename::LostRace);
         }
-        fs::create_dir_all(blob.parent().unwrap()).context("creating blob shard directory")?;
+        create_cache_dir_all(blob.parent().unwrap()).context("creating blob shard directory")?;
         // Keep SQLite's writer lock from this final existence check through
         // the rename. Plain rename would otherwise overwrite a
         // newly published inode on Unix and undo another entry's flush.
@@ -7839,7 +7882,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 }
                 let blob = self.blob_path(&cached_file.hash);
                 let blob_dir = blob.parent().unwrap();
-                fs::create_dir_all(blob_dir)?;
+                create_cache_dir_all(blob_dir)?;
 
                 if blob.is_file() {
                     // An unindexed blob can already belong to a publisher. Keep

@@ -142,3 +142,21 @@ See [Read-only store](/docs/getting-started/configuration#read-only-store).
 Kache does not prune remote objects when it runs local GC. Configure bucket,
 registry, or shared-folder retention separately with
 [Bounding storage](/docs/remote-cache/bounding).
+
+## Multi-disk and multi-volume caches
+
+Hardlinks and copy-on-write clones (`clonefile` on APFS, `FICLONE` on btrfs/XFS)
+cannot cross filesystem boundaries. When your main cache lives on `/` (or your
+home volume) and builds run on a separate NVMe drive or external disk, configure
+a volume-local store pool so Kache automatically picks the store on the build's
+device:
+
+```toml title="~/.config/kache/config.toml"
+[cache]
+local_stores = ["/mnt/nvme/kache-store", "/Volumes/Work/kache-store"]
+```
+
+On Linux, where mount roots like `/mnt/data` are often owned by `root`, create a
+user-writable subdirectory and add it to `local_stores`. See
+[Volume shards](/docs/getting-started/configuration#volume-shards) for routing
+precedence and per-shard GC budgets.

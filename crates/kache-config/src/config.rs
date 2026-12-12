@@ -202,6 +202,10 @@ pub struct Config {
     /// unconfigured). The wrapper opens the matching shard as `cache_dir`
     /// so ingest and restore stay on that volume.
     pub volume_stores: Vec<VolumeStore>,
+    /// Candidate volume-local store directories from `[cache] local_stores`.
+    /// Matched to build outputs by filesystem device identity (`st_dev` /
+    /// volume serial), without requiring static mount-prefix mappings.
+    pub local_stores: Vec<PathBuf>,
     pub max_size: u64,
     /// Explicit `KACHE_MAX_SHARE` / `[cache] local_max_share`: the percent of
     /// its volume a store may use when no explicit size is set. `None` is
@@ -1068,6 +1072,9 @@ pub struct CacheFileConfig {
     /// Volume-local store shards. See [`Config::volume_stores`]: keys are
     /// volume roots (`"D:"`, `"/mnt/biglake"`), values shard store dirs.
     pub volumes: Option<HashMap<String, String>>,
+    /// Candidate store directories matched by device identity. See
+    /// [`Config::local_stores`].
+    pub local_stores: Option<Vec<String>>,
     /// Read-only remote consumer mode. See [`Config::remote_readonly`].
     pub remote_readonly: Option<bool>,
     /// Additional GitHub Actions events allowed to write the shared remote cache.
@@ -2698,6 +2705,10 @@ impl Config {
         for shard in &mut volume_stores {
             shard.store = resolve_invocation_path(invocation, &shard.store)?;
         }
+        let mut local_stores = Self::load_local_stores(&file_config);
+        for store in &mut local_stores {
+            *store = resolve_invocation_path(invocation, store)?;
+        }
         let heartbeat_secs = env_or_ignored_for(invocation, "KACHE_HEARTBEAT_SECS", ignore_env)
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
@@ -2848,6 +2859,7 @@ impl Config {
             held_bytes_budget,
             storage_layout_advice,
             volume_stores,
+            local_stores,
             heartbeat_secs,
             explain_miss,
             scheduler,
@@ -4214,18 +4226,69 @@ impl Config {
         self.cache_dir.join("store")
     }
 
-    /// Shard store dir serving `path`, if its volume is mapped in
-    /// `[cache.volumes]`. Longest normalized-prefix match, so `/mnt` and
-    /// `/mnt/biglake` can coexist with the tighter root winning. `None`
-    /// means the main store (plus the cross-volume advisory on a real
-    /// cross-mount build). Relative `path`s are joined onto the process cwd
-    /// before matching; Unix keys only match absolute roots.
+    /// Shard store dir serving `path`, combining explicit `[cache.volumes]`
+    /// mappings and the `[cache] local_stores` pool via filesystem device
+    /// identity (`st_dev` on Unix, volume serial on Windows).
+    ///
+    /// Precedence:
+    /// 1. Longest normalized-prefix match in `[cache.volumes]`, verified to
+    ///    share the build path's device when both device IDs are observable
+    ///    (prevents writing a shard onto `/` when a mount is absent).
+    /// 2. Device-ID match: if the main store already lives on the build path's
+    ///    device, return `None` (use the main store). Otherwise check
+    ///    `[cache.volumes]` shards (catching symlinks and bind mounts), then
+    ///    `[cache] local_stores` in configured order.
+    /// 3. `None` (caller falls back to the main store, or auto-volumes when
+    ///    enabled).
+    pub fn select_store_for_path_with(
+        &self,
+        path: &Path,
+        device_of: impl Fn(&Path) -> Option<u64>,
+    ) -> Option<&Path> {
+        let build_dev = device_of(path);
+
+        if let Some(store) = Self::match_volume_store(&self.volume_stores, path) {
+            match (build_dev, device_of(store)) {
+                (Some(bdev), Some(sdev)) if bdev != sdev => {
+                    tracing::warn!(
+                        store = %store.display(),
+                        target = %path.display(),
+                        "skipping [cache.volumes] shard on a different device than build output"
+                    );
+                }
+                _ => return Some(store),
+            }
+        }
+
+        let bdev = build_dev?;
+        if device_of(&self.cache_dir) == Some(bdev) {
+            return None;
+        }
+        if let Some(shard) = self
+            .volume_stores
+            .iter()
+            .find(|shard| device_of(&shard.store) == Some(bdev))
+        {
+            return Some(shard.store.as_path());
+        }
+        self.local_stores
+            .iter()
+            .find(|store| device_of(store) == Some(bdev))
+            .map(PathBuf::as_path)
+    }
+
+    /// Shard store dir serving `path`, if a configured volume shard or
+    /// `local_stores` pool entry matches its mount/device. Relative `path`s
+    /// are joined onto the process cwd before matching; Unix `[cache.volumes]`
+    /// keys only match absolute roots.
     pub fn volume_store_for(&self, path: &Path) -> Option<&Path> {
-        Self::match_volume_store(&self.volume_stores, &absolutize_volume_path(path))
+        let resolved = absolutize_volume_path(path);
+        self.select_store_for_path_with(&resolved, kache_fs::volume::device_id)
     }
 
     pub fn volume_store_for_invocation(&self, path: &Path, env: &InvocationEnv) -> Option<&Path> {
-        Self::match_volume_store(&self.volume_stores, &env.resolve(path)?)
+        let resolved = env.resolve(path)?;
+        self.select_store_for_path_with(&resolved, kache_fs::volume::device_id)
     }
 
     /// Cache dir the wrapper should open for artifacts produced at `path`.
@@ -4243,12 +4306,33 @@ impl Config {
 
     pub fn routed_for_path_for(&self, path: &Path, invocation: &InvocationEnv) -> Config {
         let mut routed = self.clone();
-        if let Some(path) = invocation.resolve(path)
-            && let Some(store) = Self::match_volume_store(&self.volume_stores, &path)
-        {
+        if let Some(store) = self.volume_store_for_invocation(path, invocation) {
             routed.cache_dir = store.to_owned();
         }
         routed
+    }
+
+    /// All configured non-main shards: `[cache.volumes]` entries followed by
+    /// `[cache] local_stores` pool entries, deduplicated by store path.
+    pub fn configured_shards(&self) -> Vec<VolumeStore> {
+        let mut seen = std::collections::BTreeSet::from([self.cache_dir.clone()]);
+        let mut out = Vec::with_capacity(self.volume_stores.len() + self.local_stores.len());
+        for shard in &self.volume_stores {
+            if seen.insert(shard.store.clone()) {
+                out.push(shard.clone());
+            }
+        }
+        let explicit_max_size = self.volume_stores.first().and_then(|s| s.max_size);
+        for store in &self.local_stores {
+            if seen.insert(store.clone()) {
+                out.push(VolumeStore {
+                    volume: store.display().to_string(),
+                    store: store.clone(),
+                    max_size: explicit_max_size,
+                });
+            }
+        }
+        out
     }
 
     /// Config GC uses to sweep `shard`: the shard as `cache_dir`, and its
@@ -4270,20 +4354,29 @@ impl Config {
     }
 
     /// Config GC uses for the store at `cache_dir`: the shard's own when
-    /// `cache_dir` is a `[cache.volumes]` shard, the main config otherwise.
+    /// `cache_dir` is a configured shard (`[cache.volumes]` or `local_stores`),
+    /// the main config otherwise.
     pub fn for_store_dir(
         &self,
         cache_dir: &Path,
         filesystem_bytes: impl FnOnce(&Path) -> Option<u64>,
     ) -> Config {
-        match self
+        if let Some(shard) = self
             .volume_stores
             .iter()
             .find(|shard| shard.store == cache_dir)
         {
-            Some(shard) => self.for_volume_store(shard, filesystem_bytes),
-            None => self.clone(),
+            return self.for_volume_store(shard, filesystem_bytes);
         }
+        if self.local_stores.iter().any(|store| store == cache_dir) {
+            let shard = VolumeStore {
+                volume: cache_dir.display().to_string(),
+                store: cache_dir.to_path_buf(),
+                max_size: None,
+            };
+            return self.for_volume_store(&shard, filesystem_bytes);
+        }
+        self.clone()
     }
 
     /// Append `sep` unless already there. Pure and platform-neutral so the
@@ -4387,6 +4480,34 @@ impl Config {
             }
         }
         deduped
+    }
+
+    /// Parse `[cache] local_stores` into a deduplicated list of candidate
+    /// store directories, preserving configured order. Empty entries are
+    /// skipped with a warning.
+    fn load_local_stores(file_config: &Result<FileConfig>) -> Vec<PathBuf> {
+        let Some(entries) = file_config
+            .as_ref()
+            .ok()
+            .and_then(|c| c.cache.as_ref())
+            .and_then(|c| c.local_stores.as_ref())
+        else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stores = Vec::with_capacity(entries.len());
+        for raw in entries {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                tracing::warn!("[cache] local_stores contains an empty entry; ignoring");
+                continue;
+            }
+            let path = PathBuf::from(trimmed);
+            if seen.insert(path.clone()) {
+                stores.push(path);
+            }
+        }
+        stores
     }
 
     /// Queued uploads. A pull request job queues under its own name, so a

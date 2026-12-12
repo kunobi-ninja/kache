@@ -3524,11 +3524,11 @@ impl Daemon {
     /// does, so a sweep of slow writes never holds the mutex a lookup needs.
     fn flush_pending_durability(&self) {
         Self::flush_store_durability(&self.config);
-        for shard in &self.config.volume_stores {
+        for shard in self.config.configured_shards() {
             // Opening a shard without an index would create it on a volume
             // that may not be mounted.
             if crate::volume_gc::shard_has_index(&shard.store) {
-                Self::flush_store_durability(&self.config.for_volume_store(shard, |_| None));
+                Self::flush_store_durability(&self.config.for_volume_store(&shard, |_| None));
             }
         }
     }
@@ -4288,14 +4288,13 @@ impl Daemon {
         if !crate::cache_key::is_valid_crate_name(&req.crate_name) {
             return Response::err("invalid crate name");
         }
-        let cache_dir = match remote_check_cache_dir(
-            &self.config.cache_dir,
-            &self.config.volume_stores,
-            req.shard_dir.as_deref(),
-        ) {
-            Ok(dir) => dir,
-            Err(msg) => return Response::err(msg),
-        };
+        let shards = self.config.configured_shards();
+        let cache_dir =
+            match remote_check_cache_dir(&self.config.cache_dir, &shards, req.shard_dir.as_deref())
+            {
+                Ok(dir) => dir,
+                Err(msg) => return Response::err(msg),
+            };
         let expected_entry_dir = remote_check_entry_dir(cache_dir, &req.key);
         if Path::new(&req.entry_dir) != expected_entry_dir {
             return Response::err("remote-check entry directory does not match daemon store");
@@ -4341,14 +4340,13 @@ impl Daemon {
         req: &RemoteCheckRequest,
         deadline: RemoteDeadline,
     ) -> Response {
-        let cache_dir = match remote_check_cache_dir(
-            &self.config.cache_dir,
-            &self.config.volume_stores,
-            req.shard_dir.as_deref(),
-        ) {
-            Ok(dir) => dir.to_path_buf(),
-            Err(msg) => return Response::err(msg),
-        };
+        let shards = self.config.configured_shards();
+        let cache_dir =
+            match remote_check_cache_dir(&self.config.cache_dir, &shards, req.shard_dir.as_deref())
+            {
+                Ok(dir) => dir.to_path_buf(),
+                Err(msg) => return Response::err(msg),
+            };
         let Some(_) = &self.config.remote else {
             return Response::err("no remote configured");
         };
@@ -6828,10 +6826,14 @@ impl Daemon {
     fn periodic_gc(&self, pending: Option<Vec<PathBuf>>) -> Vec<PathBuf> {
         let stores = pending.unwrap_or_else(|| {
             let mut seen = HashSet::new();
-            std::iter::once(&self.config.cache_dir)
-                .chain(self.config.volume_stores.iter().map(|shard| &shard.store))
-                .filter(|path| seen.insert(*path))
-                .cloned()
+            std::iter::once(self.config.cache_dir.clone())
+                .chain(
+                    self.config
+                        .configured_shards()
+                        .into_iter()
+                        .map(|shard| shard.store),
+                )
+                .filter(|path| seen.insert(path.clone()))
                 .collect()
         });
         let policy = GcPolicy::Automatic {

@@ -260,6 +260,9 @@ fn cargo(workspace: &Path, cache: &Path, args: &[&str], envs: &[(&str, &Path)]) 
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", workspace.join("target"))
         .env("CARGO_BUILD_BUILD_DIR", workspace.join("target"))
+        // The debug level the fixture gives build dependencies, whatever the user's
+        // Cargo profile sets, so a lib that a proc macro and a bin both link is one unit.
+        .env("CARGO_PROFILE_DEV_DEBUG", "true")
         .env("CARGO_INCREMENTAL", "0")
         .env("CARGO_TERM_COLOR", "never")
         .env("KACHE_BASE_DIR", workspace)

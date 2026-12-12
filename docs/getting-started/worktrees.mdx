@@ -44,6 +44,9 @@ for the retry window and idle timeout.
 
 With supported rustc 1.98+ layouts, `cache.seed_incremental` lets a managed
 incremental compile import a compatible finalized session from another checkout.
+When no other checkout is reachable, as in containers or sandboxes that each
+build at the same path, it imports the session Kache last kept for that crate
+under the cache directory.
 Each receiver gets independent files or copy-on-write clones, never writable
 hardlinks to the donor. Compiler feature probing and bootstrap behavior are
 documented in

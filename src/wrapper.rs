@@ -8996,13 +8996,20 @@ fn prepare_worktree_compiler_args(
         )
     } else {
         let looked = lease.needs_worktree_donor();
+        let store = crate::incremental_policy::seed_store_profile(&config.cache_dir);
         let donors = if let Some(profile) = &config.incremental_seed_from {
             vec![profile.clone()]
         } else if looked {
-            automatic_worktree_donors(config, args)
+            // The seed store is the last resort: a checkout donor is fresher.
+            let mut donors = automatic_worktree_donors(config, args);
+            donors.extend(store.clone());
+            donors
         } else {
             Vec::new()
         };
+        if let Some(store) = store {
+            lease.keep_seed_in(store);
+        }
         (
             lease.worktree_compiler_args_from(args, &donors, true),
             looked,

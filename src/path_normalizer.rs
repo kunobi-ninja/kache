@@ -1504,6 +1504,12 @@ fn push_path_rule_aliases(
     let lexical = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     source_restore_roots.push((source_sentinel.to_string(), lexical.clone()));
     let mut spellings = os_path_spellings(&lexical);
+    // `absolute` can respell the root: it turns `/` into `\` on Windows and
+    // drops a repeated separator on Unix. Dep-info spells sources under the
+    // root the way Cargo passed it, so that spelling is a rule as well.
+    if path.is_absolute() && path.as_os_str() != lexical.as_os_str() {
+        spellings.extend(os_path_spellings(path));
+    }
     if let Ok(canonical) = path.canonicalize()
         && canonical != lexical
     {
@@ -3433,6 +3439,89 @@ mod tests {
             assert_eq!(roots[0].depinfo_sentinel, "__kache_profile__/");
         }
         assert_eq!(identities[0], identities[1]);
+    }
+
+    // Cargo passes the profile directory in a spelling that
+    // `std::path::absolute` rewrites: on Windows a `build.build-dir`
+    // written with `/` and joined to Cargo's `\` layout, on Unix a
+    // repeated separator. Dep-info names a generated source in Cargo's
+    // spelling, so the key, rustc's remap and the stored `.d` must all give
+    // it to the profile root.
+    #[test]
+    fn profile_dir_owns_generated_sources_in_cargos_own_spelling() {
+        let dir = TempDir::new().unwrap();
+        let workspace = canonical_string(dir.path()).unwrap();
+        let (target, profile_dir, rest) = if cfg!(windows) {
+            (
+                format!("{workspace}/target/build"),
+                format!(r"{workspace}/target/build\debug"),
+                r"\build\demo-0123456789abcdef\out/gen.rs",
+            )
+        } else {
+            (
+                format!("{workspace}//target/build"),
+                format!("{workspace}//target/build/debug"),
+                "/build/demo-0123456789abcdef/out/gen.rs",
+            )
+        };
+        assert_ne!(
+            std::path::absolute(&profile_dir).unwrap().as_os_str(),
+            profile_dir.as_str(),
+            "the spelling must be one that absolute() rewrites"
+        );
+        let source = format!("{profile_dir}{rest}");
+        fs::create_dir_all(Path::new(&source).parent().unwrap()).unwrap();
+        let normalizer = pn_with_rules(vec![(&workspace, "<WORKSPACE>")])
+            .with_target_dir(Some(Path::new(&target)))
+            .with_profile_dir(Some(Path::new(&profile_dir)));
+
+        assert_eq!(
+            normalizer.source_path_identity(Path::new(&source)),
+            Some(format!("<PROFILE>{}", rest.replacen('\\', "/", 1)).into_bytes())
+        );
+        assert_eq!(
+            apply_last_match(&normalizer.remap_args(), &source),
+            format!("/kache/profile{rest}")
+        );
+
+        let roots = normalizer
+            .depinfo_source_roots()
+            .into_iter()
+            .map(|root| (root.root, root.depinfo_sentinel, root.priority))
+            .collect::<Vec<_>>();
+        let raw = format!(
+            "{profile_dir}/deps/demo.d: {}\n",
+            source.replace(' ', "\\ ")
+        );
+        let stored = crate::link::rewrite_rustc_depinfo_content_with_configured_roots(
+            &raw,
+            Path::new(&target),
+            Path::new(&workspace),
+            Some(Path::new(&workspace)),
+            &roots,
+            crate::link::DepInfoMode::Relativize,
+        );
+        assert!(
+            stored.contains(": __kache_profile__/build/demo-0123456789abcdef/out/gen.rs"),
+            "{stored}"
+        );
+    }
+
+    // A relative root is matched through its absolute spelling only.
+    #[test]
+    fn a_relative_root_adds_no_relative_rule() {
+        let mut rules = Vec::new();
+        push_path_rule_aliases(
+            &mut rules,
+            &mut Vec::new(),
+            Path::new("target/debug"),
+            PROFILE_SENTINEL,
+            PROFILE_SENTINEL,
+        );
+        assert!(!rules.is_empty());
+        for rule in &rules {
+            assert!(Path::new(&rule.prefix).is_absolute(), "{}", rule.prefix);
+        }
     }
 
     #[test]

@@ -474,7 +474,8 @@ pub(crate) fn validate_closed_windows_runtime_archive(bytes: &[u8]) -> Option<()
 /// Digest of an MSVC archive with both linker indexes. The only bytes omitted
 /// are the twelve date bytes of each ar header. In particular, timestamps
 /// inside a COFF object, symbol tables, filenames and padding remain keyed.
-/// Only an rlib that demonstrably copied loose members may use this digest.
+/// An rlib can use this digest after the bundle audit proves that it copied
+/// loose objects or contains only rustc output.
 pub(crate) fn loose_coff_digest(bytes: &[u8]) -> Option<blake3::Hash> {
     let mut hasher = blake3::Hasher::new();
     let mut from = 0;

@@ -14886,6 +14886,23 @@ fn an_rlib_that_bundles_nothing_is_certified_only_without_native_members() {
         (audit, loose)
     };
     assert_eq!(check(&unbundled, &[("lib.rmeta", b"xx")]), (None, true));
+    assert_eq!(
+        check(&unbundled, &[("lib.rmeta", b"xx"), ("unit.rcgu.o", b"xx")]),
+        (None, true)
+    );
+    // The ordinary audit filters these names as DLL imports. That cannot
+    // prove the rlib contains only rustc output.
+    assert_eq!(
+        check(
+            &unbundled,
+            &[("lua.dll", b"\0\0\xff\xff"), ("lua.dll", b"xx")]
+        ),
+        (None, false)
+    );
+    assert_eq!(
+        check(&unbundled, &[("lua.lib", b"!<arch>\n")]),
+        (None, false)
+    );
     // A member the scanned archive could have supplied keeps the raw key.
     assert_eq!(
         check(&unbundled, &[("lib.rmeta", b"xx"), ("lapi.obj", b"xx")]),

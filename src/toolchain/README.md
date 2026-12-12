@@ -33,7 +33,7 @@ Toolchains share these files and name none of themselves in them.
 
 ## Members
 
-`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner`, which stay where they are.
+`rust.rs` holds the rows of Rust. It points at `cargo_proxy` and `test_runner` in `src/`.
 
 ## The rule
 

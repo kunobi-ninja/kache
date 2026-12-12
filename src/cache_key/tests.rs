@@ -7228,7 +7228,7 @@ fn a_build_script_compile_leaves_out_the_whole_target_directory() {
 }
 
 #[test]
-fn a_linker_or_search_path_in_the_checkout_does_not_split_the_identity() {
+fn a_linker_link_argument_or_search_path_in_the_checkout_does_not_split_the_identity() {
     let dir = tempfile::tempdir().unwrap();
     let identity = |name: &str, extra: &[String]| {
         let (root, mut args) = workspace_invocation(dir.path(), name, "kt");
@@ -7246,6 +7246,14 @@ fn a_linker_or_search_path_in_the_checkout_does_not_split_the_identity() {
     assert_eq!(identity("a", &linker), identity("b", &linker));
     let joined = strings(&["-Clinker=ROOT/build/cargo-linker"]);
     assert_eq!(identity("a", &joined), identity("b", &joined));
+    let manifest = strings(&["-C", "link-arg=/MANIFESTINPUT:ROOT/kt/app.xml"]);
+    assert_eq!(identity("a", &manifest), identity("b", &manifest));
+    let other = strings(&["-C", "link-arg=/MANIFESTINPUT:ROOT/kt/other.xml"]);
+    assert_ne!(
+        identity("a", &manifest),
+        identity("a", &other),
+        "another manifest"
+    );
     let search = strings(&["-L", "native=ROOT/lib"]);
     assert_ne!(
         identity("a", &search),
@@ -7412,6 +7420,50 @@ fn only_linker_paths_under_the_root_are_made_neutral() {
         "-C",
         "linker=/w/../outside",
         "linker=/w/l",
+    ]);
+    assert!(
+        workspace_neutral_link_args(&kept, &roots)
+            .iter()
+            .all(Option::is_none)
+    );
+}
+
+#[test]
+fn link_argument_paths_under_the_root_are_made_neutral() {
+    let roots = workspace_test_roots();
+    let args = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+    let some = |arg: &str| Some(arg.to_string());
+    assert_eq!(
+        workspace_neutral_link_args(
+            &args(&[
+                "-C",
+                "link-arg=/MANIFESTINPUT:/w/app/app.xml",
+                "-Clink-arg=/private/w/app.res",
+                "--codegen=link-arg=-Wl,-rpath,/w/lib",
+                "--codegen",
+                "link-arg=-Wl,--version-script=/w/v.map",
+            ]),
+            &roots
+        ),
+        vec![
+            None,
+            some("link-arg=/MANIFESTINPUT:kache-workspace:/app/app.xml"),
+            some("-Clink-arg=kache-workspace:/app.res"),
+            some("--codegen=link-arg=-Wl,-rpath,kache-workspace:/lib"),
+            None,
+            some("link-arg=-Wl,--version-script=kache-workspace:/v.map"),
+        ]
+    );
+    let kept = args(&[
+        "-C",
+        "link-arg=/MANIFESTINPUT:/w2/app.xml",
+        "-C",
+        "link-arg=/w/../outside.res",
+        "-C",
+        "link-args=/MANIFESTINPUT:/w/app.xml",
+        "-C",
+        "profile-use=/w/merged.profdata",
+        "link-arg=/w/app.res",
     ]);
     assert!(
         workspace_neutral_link_args(&kept, &roots)

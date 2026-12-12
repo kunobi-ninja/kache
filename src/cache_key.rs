@@ -3358,14 +3358,17 @@ fn workspace_key_inputs(
 }
 
 /// For each of `args`, the argument with the workspace root in a linker path
-/// (`-C linker=`) written relative to it, or `None` where there is none. The
-/// linker does not change which files rustc reads to build the crate, so two
-/// checkouts that differ only there share a record; the cache key itself
-/// still sees the argument as it is. Firefox points Cargo's linker at
-/// `<checkout>/build/cargo-linker`, which otherwise kept every unit's record
-/// to its own checkout. Anything else naming the checkout (an `--extern`
-/// outside the target directory, or a `-L` search path, which can change
-/// which library resolves) still keeps two checkouts apart.
+/// (`-C linker=`) or a link argument's path (`-C link-arg=`, where the path
+/// starts the value or follows a `:`, `=` or `,`) written relative to it,
+/// or `None` where there is none. Neither changes which files rustc reads to
+/// build the crate, so two checkouts that differ only there share a record;
+/// the cache key itself still sees the argument as it is. Firefox points
+/// Cargo's linker at `<checkout>/build/cargo-linker`, which otherwise kept
+/// every unit's record to its own checkout, as did a build script's
+/// `/MANIFESTINPUT:<checkout>/app.xml`. Anything else naming the checkout
+/// (an `--extern` outside the target directory, a `-L` search path, which
+/// can change which library resolves, or a `-C link-args` list) still keeps
+/// two checkouts apart.
 fn workspace_neutral_link_args(args: &[String], workspace: &WorkspaceRoots) -> Vec<Option<String>> {
     let neutral = |path: &str| {
         [&workspace.root, &workspace.canonical_root]
@@ -3373,21 +3376,22 @@ fn workspace_neutral_link_args(args: &[String], workspace: &WorkspaceRoots) -> V
             .find_map(|root| suffix_within(std::ffi::OsStr::new(path), root, 0))
             .map(|relative| format!("kache-workspace:{relative}"))
     };
+    let codegen = |option: &str| match option.strip_prefix("linker=") {
+        Some(path) => Some(format!("linker={}", neutral(path)?)),
+        None if option.starts_with("link-arg=") => option
+            .match_indices([':', '=', ','])
+            .find_map(|(at, _)| Some(format!("{}{}", &option[..=at], neutral(&option[at + 1..])?))),
+        None => None,
+    };
     let mut previous: Option<&str> = None;
     args.iter()
         .map(|arg| {
             let flag = previous.replace(arg.as_str());
             match flag {
-                Some("-C" | "--codegen") => arg
-                    .strip_prefix("linker=")
-                    .and_then(neutral)
-                    .map(|path| format!("linker={path}")),
-                _ => ["-Clinker=", "--codegen=linker="]
-                    .iter()
-                    .find_map(|prefix| {
-                        let path = arg.strip_prefix(prefix)?;
-                        Some(format!("{prefix}{}", neutral(path)?))
-                    }),
+                Some("-C" | "--codegen") => codegen(arg),
+                _ => ["-C", "--codegen="].iter().find_map(|prefix| {
+                    Some(format!("{prefix}{}", codegen(arg.strip_prefix(prefix)?)?))
+                }),
             }
         })
         .collect()
@@ -3573,7 +3577,7 @@ fn workspace_prediction_identity(
     let current_dir = format!("kache-workspace:{}", workspace.cwd);
     let raw_args = closure_shaping_args(source, &args.all_args);
     let mut closure_args = shared_prediction_args(&raw_args, &workspace.target);
-    // A linker in the checkout, under its own tag.
+    // A linker or link argument in the checkout, under its own tag.
     for (arg, neutral) in closure_args
         .iter_mut()
         .zip(workspace_neutral_link_args(&raw_args, workspace))

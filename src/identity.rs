@@ -227,6 +227,20 @@ pub fn manifest_lookup_keys(identity: Option<&str>) -> Vec<String> {
     manifest_lookup_keys_with(identity, &[])
 }
 
+/// Keys to fetch, most specific first. A trimmed non-empty `explicit` key
+/// (e.g. from `BuildIntent.manifest_key`) wins alone over daemon env,
+/// `identity`, `previous`, and the legacy host triple.
+pub fn manifest_lookup_keys_for(
+    explicit: Option<&str>,
+    identity: Option<&str>,
+    previous: &[String],
+) -> Vec<String> {
+    if let Some(explicit) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
+        return vec![explicit.to_string()];
+    }
+    manifest_lookup_keys_with(identity, previous)
+}
+
 /// [`manifest_lookup_keys`], trying `previous` identity keys (earlier
 /// lockfiles) after the current one and before the host triple.
 pub fn manifest_lookup_keys_with(identity: Option<&str>, previous: &[String]) -> Vec<String> {
@@ -727,5 +741,38 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(profile_from_rustc_args(&unknown), "unknown");
+    }
+
+    #[test]
+    fn manifest_lookup_keys_for_precedence() {
+        let _lock = crate::config::config_path_lock();
+        let previous = vec!["id/prev".to_string()];
+        let legacy = host_target_triple();
+
+        {
+            let _guard = set_env("KACHE_MANIFEST_KEY", Some("env-key"));
+            assert_eq!(
+                manifest_lookup_keys_for(Some("  intent-key  "), Some("id/now"), &previous),
+                vec!["intent-key".to_string()]
+            );
+            assert_eq!(
+                manifest_lookup_keys_for(Some("   "), Some("id/now"), &previous),
+                vec!["env-key".to_string()]
+            );
+            assert_eq!(
+                manifest_lookup_keys_for(None, Some("id/now"), &previous),
+                vec!["env-key".to_string()]
+            );
+        }
+
+        let _clear = set_env("KACHE_MANIFEST_KEY", None);
+        assert_eq!(
+            manifest_lookup_keys_for(Some("intent-key"), None, &[]),
+            vec!["intent-key".to_string()]
+        );
+        assert_eq!(
+            manifest_lookup_keys_for(Some("   "), Some("id/now"), &previous),
+            vec!["id/now".to_string(), "id/prev".to_string(), legacy]
+        );
     }
 }

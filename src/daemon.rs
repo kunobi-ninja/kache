@@ -1097,10 +1097,14 @@ impl PackPrefetchContext {
 
     fn from_intent(intent: &kache_core::BuildIntent) -> Option<Self> {
         let namespace = intent.namespace.as_deref()?;
-        let manifest_key = crate::identity::manifest_lookup_keys(intent.identity_key.as_deref())
-            .into_iter()
-            .next()
-            .unwrap_or_else(crate::identity::host_target_triple);
+        let manifest_key = crate::identity::manifest_lookup_keys_for(
+            intent.manifest_key.as_deref(),
+            intent.identity_key.as_deref(),
+            &[],
+        )
+        .into_iter()
+        .next()
+        .unwrap_or_else(crate::identity::host_target_triple);
         Self::from_deps(manifest_key, namespace, &intent.cargo_lock_deps).ok()
     }
 }

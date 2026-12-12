@@ -23,15 +23,34 @@ pub(crate) enum SpeculativeIdentityOutcome {
 pub(crate) async fn retry_identity_with_ordinary_admission(
     intent: &BuildIntent,
 ) -> SpeculativeIdentityOutcome {
+    let lookup_keys = intent_lookup_keys(intent).await;
+    if lookup_keys.is_empty() {
+        return SpeculativeIdentityOutcome::Resolved(Vec::new());
+    }
+    SpeculativeIdentityOutcome::NotAdmitted(lookup_keys)
+}
+
+/// Manifest keys for `intent`: an explicit per-build `manifest_key` wins
+/// alone (without lockfile history or daemon env); otherwise `identity_key`
+/// follows the normal lookup order.
+async fn intent_lookup_keys(intent: &BuildIntent) -> Vec<String> {
+    if let Some(explicit) = intent
+        .manifest_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return vec![explicit.to_string()];
+    }
     let Some(identity_key) = intent
         .identity_key
         .as_deref()
         .map(str::trim)
         .filter(|key| !key.is_empty())
     else {
-        return SpeculativeIdentityOutcome::Resolved(Vec::new());
+        return Vec::new();
     };
-    SpeculativeIdentityOutcome::NotAdmitted(identity_lookup_keys(intent, identity_key).await)
+    identity_lookup_keys(intent, identity_key).await
 }
 
 /// Manifest keys to try for this build: its identity, then the identities of
@@ -54,16 +73,7 @@ pub async fn resolve_identity_candidates_speculative(
     daemon: &Arc<Daemon>,
     intent: &BuildIntent,
 ) -> SpeculativeIdentityOutcome {
-    let Some(identity_key) = intent
-        .identity_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-    else {
-        return SpeculativeIdentityOutcome::Resolved(Vec::new());
-    };
-
-    let lookup_keys = identity_lookup_keys(intent, identity_key).await;
+    let lookup_keys = intent_lookup_keys(intent).await;
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
     let mut retryable_failures: Vec<(String, RemoteErrorClass)> = Vec::new();
@@ -143,6 +153,7 @@ pub async fn build_prefetch_plan_with_identity(
             daemon,
             identity_candidates,
             identity_lookup_keys,
+            explicit_manifest_key: intent.manifest_key.as_deref(),
         },
         intent,
         "fallback",
@@ -195,6 +206,7 @@ struct LocalPlannerSource<'a> {
     daemon: &'a Arc<Daemon>,
     identity_candidates: Option<Vec<PrefetchCandidate>>,
     identity_lookup_keys: Option<Vec<String>>,
+    explicit_manifest_key: Option<&'a str>,
 }
 
 fn manifest_entry_candidate(
@@ -306,10 +318,13 @@ impl PlannerDataSource for LocalPlannerSource<'_> {
 
         let mut candidates = Vec::new();
         let mut seen = HashSet::new();
-        let lookup_keys = self
-            .identity_lookup_keys
-            .clone()
-            .unwrap_or_else(|| crate::identity::manifest_lookup_keys(Some(identity_key)));
+        let lookup_keys = self.identity_lookup_keys.clone().unwrap_or_else(|| {
+            crate::identity::manifest_lookup_keys_for(
+                self.explicit_manifest_key,
+                Some(identity_key),
+                &[],
+            )
+        });
         for key in lookup_keys {
             match self.daemon.download_planner_manifest(&key).await {
                 Ok(Some(manifest)) => {
@@ -638,6 +653,7 @@ mod tests {
             daemon: &daemon,
             identity_candidates: None,
             identity_lookup_keys: None,
+            explicit_manifest_key: None,
         };
 
         let candidates = source
@@ -665,6 +681,7 @@ mod tests {
             daemon: &daemon,
             identity_candidates: None,
             identity_lookup_keys: None,
+            explicit_manifest_key: None,
         };
 
         let err = source
@@ -707,6 +724,7 @@ mod tests {
             daemon: &daemon,
             identity_candidates: None,
             identity_lookup_keys: None,
+            explicit_manifest_key: None,
         };
 
         let candidates = source.identity_candidates("id/test").await.unwrap();
@@ -884,9 +902,132 @@ mod tests {
             daemon: &daemon,
             identity_candidates: None,
             identity_lookup_keys: None,
+            explicit_manifest_key: None,
         };
 
         let keys = source.key_cache_keys_for_crate("serde").await.unwrap();
         assert!(keys.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn intent_manifest_key_wins_alone_in_speculative_and_ordinary_lookup() {
+        let _lock = crate::config::config_path_lock();
+        let _manifest_key = set_env("KACHE_MANIFEST_KEY", Some("env-key"));
+        let dir = tempfile::tempdir().unwrap();
+        let remote = crate::config::RemoteConfig::test_s3("bucket", "prefix");
+        let config = test_config(dir.path().join("cache"), Some(remote));
+        let backend: Arc<dyn crate::remote_backend::RemoteBackend> =
+            Arc::new(crate::remote_backend::memory_backend());
+        let legacy = crate::identity::host_target_triple();
+        let upload = |key: &str, ch: char| {
+            let backend = backend.clone();
+            let key = key.to_string();
+            let cache_key = ch.to_string().repeat(64);
+            async move {
+                let manifest = crate::remote::BuildManifest {
+                    version: 3,
+                    created: "2026-08-31T00:00:00Z".into(),
+                    manifest_key: key.clone(),
+                    entries: vec![crate::remote::ManifestEntry {
+                        cache_key,
+                        crate_name: "serde".into(),
+                        compile_time_ms: 1200,
+                        artifact_size: 4096,
+                    }],
+                };
+                crate::remote::upload_manifest(backend.as_ref(), "prefix", &key, &manifest, None)
+                    .await
+                    .unwrap();
+            }
+        };
+        upload("env-key", 'a').await;
+        upload("id/ignored", 'b').await;
+        upload(&legacy, 'c').await;
+        upload("intent-key", 'd').await;
+        let daemon = Arc::new(Daemon::new(config));
+        daemon.set_remote_backend_for_test(backend);
+
+        // Explicit intent.manifest_key works even when identity_key is None.
+        let intent_only = BuildIntent {
+            crate_names: vec!["serde".into()],
+            manifest_key: Some("  intent-key  ".into()),
+            identity_key: None,
+            lock_path: Some("/nonexistent/Cargo.lock".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            retry_identity_with_ordinary_admission(&intent_only).await,
+            SpeculativeIdentityOutcome::NotAdmitted(vec!["intent-key".into()])
+        );
+        let resolved = resolve_identity_candidates_speculative(&daemon, &intent_only).await;
+        assert!(matches!(
+            resolved,
+            SpeculativeIdentityOutcome::Resolved(candidates)
+                if candidates.len() == 1 && candidates[0].cache_key == "d".repeat(64)
+        ));
+        let plan = build_prefetch_plan_with_identity(
+            &daemon,
+            &intent_only,
+            SpeculativeIdentityOutcome::NotAdmitted(vec!["intent-key".into()]),
+        )
+        .await
+        .expect(
+            "ordinary fallback planning must honor intent.manifest_key when identity_key is None",
+        );
+        assert_eq!(plan.candidates.len(), 1);
+        assert_eq!(plan.candidates[0].cache_key, "d".repeat(64));
+
+        // Missing explicit intent.manifest_key must NOT fall back to env, identity, or legacy.
+        let missing_explicit = BuildIntent {
+            manifest_key: Some("missing-intent-key".into()),
+            identity_key: Some("id/ignored".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            retry_identity_with_ordinary_admission(&missing_explicit).await,
+            SpeculativeIdentityOutcome::NotAdmitted(vec!["missing-intent-key".into()])
+        );
+        assert_eq!(
+            resolve_identity_candidates_speculative(&daemon, &missing_explicit).await,
+            SpeculativeIdentityOutcome::Resolved(Vec::new())
+        );
+
+        // Blank manifest_key with no identity_key resolves empty without fetching.
+        let blank_no_identity = BuildIntent {
+            manifest_key: Some("   ".into()),
+            identity_key: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            retry_identity_with_ordinary_admission(&blank_no_identity).await,
+            SpeculativeIdentityOutcome::Resolved(Vec::new())
+        );
+        assert_eq!(
+            resolve_identity_candidates_speculative(&daemon, &blank_no_identity).await,
+            SpeculativeIdentityOutcome::Resolved(Vec::new())
+        );
+
+        // Blank manifest_key with identity_key falls back to existing daemon-env/identity path.
+        let blank_with_identity = BuildIntent {
+            manifest_key: Some("   ".into()),
+            identity_key: Some("id/ignored".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            retry_identity_with_ordinary_admission(&blank_with_identity).await,
+            SpeculativeIdentityOutcome::NotAdmitted(vec!["env-key".into()])
+        );
+
+        // LocalPlannerSource::identity_candidates honors explicit_manifest_key over daemon env.
+        let source = LocalPlannerSource {
+            daemon: &daemon,
+            identity_candidates: None,
+            identity_lookup_keys: None,
+            explicit_manifest_key: Some("intent-key"),
+        };
+        let candidates = source.identity_candidates("id/ignored").await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].cache_key, "d".repeat(64));
     }
 }

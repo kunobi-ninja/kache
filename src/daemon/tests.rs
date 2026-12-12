@@ -6306,6 +6306,7 @@ async fn test_socket_build_started_roundtrip_without_remote() {
                 namespace: Some("ns".into()),
                 cargo_lock_deps: vec![],
                 identity_key: None,
+                manifest_key: None,
                 lock_path: None,
             },
             client_epoch: 0,
@@ -7773,6 +7774,7 @@ async fn test_handle_build_started_falls_back_to_local_planning() {
             namespace: None,
             cargo_lock_deps: vec![],
             identity_key: Some("id/cold-build".into()),
+            manifest_key: None,
             lock_path: None,
         },
         client_epoch: 0,
@@ -7997,6 +7999,7 @@ fn packed_prefetch_context_is_derived_from_a_complete_build_intent() {
         namespace: Some("linux/toolchain/release".into()),
         cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
         identity_key: None,
+        manifest_key: None,
         lock_path: None,
     };
     let context = PackPrefetchContext::from_intent(&intent)
@@ -15686,6 +15689,7 @@ fn test_build_started_request_serde() {
             namespace: Some("x86_64/hash/release".into()),
             cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
             identity_key: None,
+            manifest_key: None,
             lock_path: None,
         },
         client_epoch: 0,
@@ -19598,4 +19602,73 @@ fn heartbeat_file_work_never_holds_a_runtime_worker() {
             "the heartbeat returned while a beat's state write was still running"
         );
     });
+}
+
+#[test]
+fn packed_prefetch_context_prefers_intent_manifest_key_over_identity_and_env() {
+    let _lock = crate::config::config_path_lock();
+    let _env_key = EnvVarForTest::set(
+        "KACHE_MANIFEST_KEY",
+        std::ffi::OsStr::new("env-manifest-key"),
+    );
+    let intent = kache_core::BuildIntent {
+        crate_names: vec!["serde".into()],
+        namespace: Some("linux/toolchain/release".into()),
+        cargo_lock_deps: vec![("serde".into(), "1.0.0".into())],
+        identity_key: Some("id/ignored".into()),
+        manifest_key: Some("  intent-manifest-key  ".into()),
+        lock_path: None,
+    };
+    let context = PackPrefetchContext::from_intent(&intent)
+        .expect("intent with manifest_key should produce a pack context");
+    assert_eq!(context.manifest_key, "intent-manifest-key");
+
+    let blank_manifest_intent = kache_core::BuildIntent {
+        manifest_key: Some("   ".into()),
+        ..intent
+    };
+    let fallback_context = PackPrefetchContext::from_intent(&blank_manifest_intent)
+        .expect("blank manifest_key should fall back to daemon env");
+    assert_eq!(fallback_context.manifest_key, "env-manifest-key");
+}
+
+#[test]
+fn active_session_keeps_identity_key_separate_from_manifest_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let daemon = Daemon::new(config);
+
+    // Read-only callers strip identity_key; manifest_key must not populate plan.identity_key.
+    let readonly_req = BuildStartedRequest {
+        intent: kache_core::BuildIntent {
+            identity_key: None,
+            manifest_key: Some("ci/shared-manifest".into()),
+            ..Default::default()
+        },
+        client_epoch: 0,
+        client_version: None,
+        session_id: "session-readonly".into(),
+    };
+    daemon.ensure_active_session(&readonly_req);
+    {
+        let plan = daemon.active_plan.lock().unwrap();
+        let plan = plan.as_ref().unwrap();
+        assert_eq!(plan.identity_key, None);
+    }
+
+    // Writable callers keep their own workspace identity_key, not the shared manifest_key.
+    let writable_req = BuildStartedRequest {
+        intent: kache_core::BuildIntent {
+            identity_key: Some("id/workspace".into()),
+            manifest_key: Some("ci/shared-manifest".into()),
+            ..Default::default()
+        },
+        client_epoch: 0,
+        client_version: None,
+        session_id: "session-writable".into(),
+    };
+    daemon.ensure_active_session(&writable_req);
+    let plan = daemon.active_plan.lock().unwrap();
+    let plan = plan.as_ref().unwrap();
+    assert_eq!(plan.identity_key.as_deref(), Some("id/workspace"));
 }

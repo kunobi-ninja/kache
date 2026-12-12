@@ -8991,7 +8991,12 @@ fn prepare_worktree_compiler_args(
         let donor = config.incremental_seed_from.as_deref();
         let looked = config.unstable && donor.is_some() && lease.needs_worktree_donor();
         (
-            lease.worktree_compiler_args(args, donor, config.unstable),
+            lease.worktree_compiler_args(
+                args,
+                donor,
+                config.unstable,
+                config.incremental_seed_max_size,
+            ),
             looked,
         )
     } else {
@@ -9004,7 +9009,12 @@ fn prepare_worktree_compiler_args(
             Vec::new()
         };
         (
-            lease.worktree_compiler_args_from(args, &donors, true),
+            lease.worktree_compiler_args_from(
+                args,
+                &donors,
+                true,
+                config.incremental_seed_max_size,
+            ),
             looked,
         )
     };

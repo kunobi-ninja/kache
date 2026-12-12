@@ -831,7 +831,12 @@ fn spawn_auto_gc_worker(config: &Config) {
 /// entry is flushed here and now. That costs what an inline fsync always
 /// cost, and it keeps a store that never sees a daemon from accumulating
 /// entries whose every hit re-reads them to verify.
-fn flush_or_hand_off_durability(config: &Config, store: &Store, cache_key: &str) {
+fn flush_or_hand_off_durability(
+    config: &Config,
+    store: &Store,
+    cache_key: &str,
+    put: &mut StorePutResult,
+) {
     let _trace = crate::phase_trace::phase("durability_flush");
     if !config.deferred_durability {
         return;
@@ -839,7 +844,7 @@ fn flush_or_hand_off_durability(config: &Config, store: &Store, cache_key: &str)
     if crate::transport::is_reachable(&config.socket_path()) {
         return;
     }
-    if let Err(error) = store.flush_entry_durability(cache_key) {
+    if let Err(error) = put.time_durability(|| store.flush_entry_durability(cache_key)) {
         tracing::debug!("durability flush failed for {cache_key}: {error:#}");
     }
 }
@@ -1749,7 +1754,7 @@ pub(crate) fn run_nvcc_for(
                 match put {
                     Ok(put) => {
                         store_put = put;
-                        flush_or_hand_off_durability(config, &store, &cache_key);
+                        flush_or_hand_off_durability(config, &store, &cache_key, &mut store_put);
                         maybe_enqueue_upload(config, &store, &cache_key, &crate_name, true);
                     }
                     Err(e) => {
@@ -2819,7 +2824,7 @@ fn run_cc_with_store(
                 match put {
                     Ok(result) => {
                         store_put = result;
-                        flush_or_hand_off_durability(config, store, &cache_key);
+                        flush_or_hand_off_durability(config, store, &cache_key, &mut store_put);
                         maybe_enqueue_upload(
                             config,
                             store,
@@ -5503,7 +5508,9 @@ fn run_parsed_rustc(
             store_put = result;
             let unit = args.get_codegen_opt("metadata").unwrap_or_default();
             let package = registry_package(args.invocation_env());
-            if let Err(e) = store.record_entry_unit(&entry_key.key, unit, package.as_deref()) {
+            if let Err(e) = store_put
+                .time_index(|| store.record_entry_unit(&entry_key.key, unit, package.as_deref()))
+            {
                 tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
             }
             // A large executable just stored is the next build's restore.
@@ -5517,9 +5524,7 @@ fn run_parsed_rustc(
                 );
                 remember_prestaged_executables(config, compiler, args, &output_dir, shared, &meta);
             }
-            store_put.time_durability(|| {
-                flush_or_hand_off_durability(config, &store, &entry_key.key);
-            });
+            flush_or_hand_off_durability(config, &store, &entry_key.key, &mut store_put);
         }
         // Name the crate, as the cc path already does: a failed store leaves that
         // unit re-compiling on every build while the aggregate hit rate barely
@@ -5569,7 +5574,6 @@ fn run_parsed_rustc(
             .lookup_ms(lookup_ms)
             .store_ms(store_ms)
             .store_put(store_put)
-            .synchronous_store()
             .store_prepare_ms(store_prepare_ms)
             .debug_bundle_ms(debug_bundle.as_millis() as u64)
             .post_store_ms(post_store_ms)
@@ -9772,7 +9776,6 @@ pub(crate) struct EventInputs<'a> {
     restore_ms: u64,
     store_ms: u64,
     store_put: StorePutResult,
-    synchronous_store: bool,
     store_prepare_ms: u64,
     debug_bundle_ms: u64,
     post_store_ms: u64,
@@ -9813,7 +9816,6 @@ impl<'a> EventInputs<'a> {
             restore_ms: 0,
             store_ms: 0,
             store_put: StorePutResult::default(),
-            synchronous_store: false,
             store_prepare_ms: 0,
             debug_bundle_ms: 0,
             post_store_ms: 0,
@@ -9916,13 +9918,6 @@ impl<'a> EventInputs<'a> {
 
     pub(crate) fn store_put(mut self, store_put: StorePutResult) -> Self {
         self.store_put = store_put;
-        self
-    }
-
-    /// The store ran before the compile returned, so it was not handed off,
-    /// even inside a delegated compile.
-    fn synchronous_store(mut self) -> Self {
-        self.synchronous_store = true;
         self
     }
 
@@ -10164,7 +10159,6 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         restore_ms,
         store_ms,
         store_put,
-        synchronous_store,
         store_prepare_ms,
         debug_bundle_ms,
         post_store_ms,
@@ -10316,8 +10310,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         package,
         readonly_store,
         store_error,
-        store_handed_off: !synchronous_store
-            && store_put.output_blobs != 0
+        store_handed_off: store_put.output_blobs != 0
             && INVOCATION_SETTINGS.with(|slot| {
                 slot.borrow()
                     .as_ref()

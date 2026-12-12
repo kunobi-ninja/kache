@@ -44,8 +44,7 @@ handoff within 25 ms, the engine publishes locally. Local execution using a
 Report JSON marks daemon-owned publication with `store_handed_off`. Queued
 publication records its background time in `daemon_store_ms`, separately from
 `store_ms`. A delegated pipeline that stores directly has no queued background
-time. A Rust compile's store finishes before the compile returns, so its event
-never sets `store_handed_off`, even when the daemon ran the compile. A daemon crash can lose queued cache entries; the compiler outputs remain
+time. A daemon crash can lose queued cache entries; the compiler outputs remain
 available to the build.
 
 Set `cache.prefetch_enabled = false` or `KACHE_PREFETCH_ENABLED=0` to disable speculative prefetch while retaining exact remote checks and uploads.

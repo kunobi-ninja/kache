@@ -178,8 +178,10 @@ pub struct BuildEvent {
     /// Part of `store_ms`: renaming new blobs into the store (ms). Schema 30.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_publish_ms: u64,
-    /// Part of `store_ms`: the index transaction that registers the entry
-    /// (ms). Schema 30.
+    /// Part of `store_ms`: the index writes that register the entry and
+    /// record its unit (ms). A commit can run SQLite's automatic WAL
+    /// checkpoint, so a flush of the index can show up here. The unit
+    /// record's wait for the write lock counts here too. Schema 30.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_index_ms: u64,
     /// Part of `store_ms`: waiting for the index write lock (ms). The other
@@ -187,8 +189,8 @@ pub struct BuildEvent {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_lock_wait_ms: u64,
     /// Part of `store_ms`: flushing the entry to disk (ms). Under deferred
-    /// durability a rustc store flushes after the put unless the daemon
-    /// will. Schema 30.
+    /// durability the wrapper flushes after the put unless the daemon will.
+    /// Schema 30.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_durability_ms: u64,
     /// After a rustc store (ms): queueing the upload, recording the input
@@ -346,8 +348,7 @@ pub struct BuildEvent {
     pub store_error: String,
     /// The store put ran in the daemon, either after a publication handoff
     /// or inside a delegated compile. The store counters describe that put.
-    /// A rustc store finishes before its compile returns, so it is never
-    /// marked. Schema 20.
+    /// Schema 20.
     #[serde(default, skip_serializing_if = "is_false")]
     pub store_handed_off: bool,
     /// Background publication time; excluded from wrapper phase totals.

@@ -192,7 +192,7 @@ cargo build --locked
 kache daemon stop
 ```
 
-Kache reads `KACHE_CONFIG` if set. Otherwise it reads the nearest `.kache.toml` in or above the working directory laid over `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`, so the remote written above applies unless the repository's `.kache.toml` declares its own `[cache.remote]`. To make the file you write win over the repository's, point `KACHE_CONFIG` at it (it then replaces the repository's file for this job). The runner's `/etc/kache/config.toml` (`%ProgramData%\kache\config.toml` on Windows) also works; it applies when neither file declares a `[cache.remote]`. See [Config file](/docs/getting-started/configuration#config-file).
+Kache reads `KACHE_CONFIG` if set. Otherwise it reads the nearest `.kache.toml` in or above the working directory laid over `$XDG_CONFIG_HOME/kache/config.toml` or `~/.config/kache/config.toml`, so the remote written above applies unless the repository's `.kache.toml` declares its own `[cache.remote]`. To use the file you write instead of the repository's `.kache.toml` for this job, point `KACHE_CONFIG` at it. The runner's `/etc/kache/config.toml` (`%ProgramData%\kache\config.toml` on Windows) also works; it applies when neither file declares a `[cache.remote]`. See [Config file](/docs/getting-started/configuration#config-file).
 
 `--no-service` keeps the daemon out of a login service. Without it, `init` installs one on macOS, on Windows and on Linux hosts with a systemd user session, and that daemon runs with the service's environment instead of the job's credentials.
 

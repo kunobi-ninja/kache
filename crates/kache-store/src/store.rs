@@ -1376,6 +1376,10 @@ pub struct RemovalReclaim {
     pub freed_bytes: u64,
     pub blobs_unlinked: usize,
     pub disk_bytes_reclaimed: u64,
+    /// How long the removal held the index's write lock: from the moment its
+    /// transaction had the lock to its commit. Not the wait for the lock,
+    /// nor the files it removed once it had let go.
+    pub write_lock_held: Duration,
 }
 
 /// What a removal read at `meta.json` before taking the write lock. Under the
@@ -1607,6 +1611,11 @@ pub const EVICTION_WRITE_SLICE: Duration = Duration::from_millis(50);
 /// writer polls at least once while the lock is free.
 pub const EVICTION_WRITE_PAUSE: Duration = Duration::from_millis(150);
 
+/// How far past its cap a spool of upload intents may be found. Publishers
+/// count the spool and add to it without a lock between them, so those at work
+/// together can pass the cap by one each, and each has a temporary file there.
+const UPLOAD_SPOOL_OVERSHOOT: usize = 1024;
+
 /// Paces an eviction sweep's writes so build processes waiting on the index
 /// write lock get it between slices.
 #[derive(Debug)]
@@ -1634,6 +1643,22 @@ impl EvictionWritePacer {
         }
         self.held = Duration::ZERO;
         Some(self.pause)
+    }
+
+    /// [`Self::after_write`] for a removal that took `took` in all.
+    ///
+    /// Every removal that returns Ok held the index write lock, also when it
+    /// kept the entry (pinned, or still linked into a target directory), so
+    /// each one counts toward the write slice. Only the time it held it: a
+    /// removal also waits for the lock, and removes its files once it has
+    /// let go of it, most of its time on a busy disk. Counted in full, a
+    /// sweep paused after nearly every removal. A removal that kept its
+    /// entry does not say how long it held the lock, and counts in full.
+    fn after_removal(&mut self, removal: &GuardedRemoval, took: Duration) -> Option<Duration> {
+        self.after_write(match removal {
+            GuardedRemoval::Reclaimed(reclaim) => reclaim.write_lock_held,
+            GuardedRemoval::Skipped | GuardedRemoval::Unreclaimable => took,
+        })
     }
 
     /// Another writer holds the lock: stand off for a full pause.
@@ -3401,12 +3426,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         StoreLock::try_acquire(&self.config.store_dir().join("durability.lock"))
     }
 
-    /// Block until the cross-process GC lock is held.
-    ///
-    /// Durable upload-intent publication uses the same lock as every
-    /// production GC driver: either GC finishes first and publication
-    /// revalidates that the payload survived, or the intent becomes durable
-    /// before GC snapshots its protected keys.
+    /// Block until the cross-process GC lock is held: for a sweep a person
+    /// asked for. Nothing a build does may wait here, as a sweep holds the
+    /// lock for as long as it ranks and evicts. Upload intents take no lock:
+    /// a sweep looks for one right before it removes an entry.
     pub fn acquire_gc_lock(&self) -> Result<GcLock> {
         self.refuse_write("acquire a GC lock")?;
         StoreLock::acquire(&self.config.store_dir().join("gc.lock"))
@@ -6014,6 +6037,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         Ok(keys)
     }
 
+    /// Whether a spool among `spools` holds an intent for `key` right now.
+    fn upload_intent_exists(spools: &[PathBuf], key: &str) -> bool {
+        let name = format!("{key}.json");
+        spools.iter().any(|dir| dir.join(&name).exists())
+    }
+
     /// The unscoped spool and every scoped `upload-queue-*` directory beside
     /// it. A missing cache directory has only the unscoped one, which is then
     /// missing too; any other read error fails closed.
@@ -6056,7 +6085,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         };
         Self::durable_upload_keys_from_names(
             entries.map(|entry| entry.map(|entry| entry.file_name())),
-            self.config.upload_spool_max_jobs,
+            self.config
+                .upload_spool_max_jobs
+                .saturating_add(UPLOAD_SPOOL_OVERSHOOT),
         )
         .with_context(|| format!("reading {}", dir.display()))
     }
@@ -6119,6 +6150,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut held_released = 0u64;
         // The shadow's victims are stamped with the sweep's start, so the
         // sweep's own tombstones are never older than them.
+        // Where intents published while the walk runs land: publishing one
+        // takes no lock, so the walk looks for it right before each removal.
+        let spools = self
+            .upload_spool_dirs()
+            .unwrap_or_else(|_| vec![self.config.upload_spool_dir()]);
         let swept_at: Option<String> = shadow.and_then(|_| {
             self.db
                 .query_row("SELECT datetime('now')", [], |row| row.get(0))
@@ -6134,7 +6170,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             {
                 break;
             }
-            if durable_upload_keys.contains(key) {
+            // An intent published since the sweep read the spool counts too.
+            // One published between this look and the removal finds its entry
+            // gone, and the upload gives up on it.
+            if durable_upload_keys.contains(key) || Self::upload_intent_exists(&spools, key) {
                 stats.entries_pinned += 1;
                 tracing::debug!(
                     key = key.as_str(),
@@ -6162,11 +6201,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let removal = self.remove_entry_guarded(key, Some(EVICTION_IDLE_GRACE));
             let took = write_started.elapsed();
             eviction_writes += took;
-            // Every removal that returns Ok held the index write lock, also
-            // when it kept the entry (pinned, or still linked into a target
-            // directory), so each one counts toward the write slice.
-            if removal.is_ok()
-                && let Some(pause) = pacer.after_write(took)
+            if let Ok(outcome) = &removal
+                && let Some(pause) = pacer.after_removal(outcome, took)
             {
                 std::thread::sleep(pause);
             }
@@ -7384,6 +7420,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             &self.db,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        let locked_at = std::time::Instant::now();
 
         // Active-pin guard (kunobi-ninja/kache#326, #182): bail out — under
         // the write lock, before any decrement or unlink — if the entry was
@@ -7511,6 +7548,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // rebuild reclaims it) or orphaned blob files (the orphan sweep
         // reclaims those), never a live row without its files.
         tx.commit()?;
+        reclaim.write_lock_held = locked_at.elapsed();
 
         // Cleanup pass: a second short transaction whose only purpose is the
         // write lock. Serializing the filesystem deletions against same-key

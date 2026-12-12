@@ -759,6 +759,14 @@ where
 /// Persist an upload intent before acknowledging/sending it. The file name is
 /// the already-validated content key, and the entry directory is re-derived
 /// from daemon/client config rather than trusting serialized path text.
+///
+/// Takes no `gc.lock`: a sweep holds that for as long as it ranks and
+/// evicts, and what waits here may hold up compiles (the daemon's publish
+/// worker holds the key locks of what it stored). The intent goes first and
+/// the entry is looked at once more behind it, as a sweep looks for the
+/// intent right before it removes an entry. The one order left over is an
+/// entry removed just after that second look, and it costs an upload that
+/// finds nothing to send and gives up, as any failed upload does.
 fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     let normalized = normalize_upload_job(config, job)?;
     let dir = config.upload_spool_dir();
@@ -776,18 +784,6 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     }
 
     let store = Store::open(config).context("opening store for upload intent publication")?;
-    let _gc_lock = store
-        .acquire_gc_lock()
-        .context("locking GC for upload intent publication")?;
-    // Another publisher may have won while this process waited for GC.
-    if let Some(mut existing) = existing_upload_job(config, &normalized.key)? {
-        existing.client_epoch = normalized.client_epoch;
-        existing.client_version = normalized.client_version.clone();
-        return Ok(existing);
-    }
-    // This check and the first durable publication are one critical section
-    // with every production GC sweep. A GC that won first may have removed the
-    // entry; never leave behind an unreplayable intent in that case.
     if !store.contains(&normalized.key) {
         anyhow::bail!("local cache entry missing before upload intent publication");
     }
@@ -805,6 +801,12 @@ fn persist_upload_job(config: &Config, job: &UploadJob) -> Result<UploadJob> {
     }
     let path = upload_spool_path(config, &normalized.key);
     if publish_upload_job_create_only(&path, &bytes)? {
+        // A sweep that removed the entry before this intent was there to see
+        // leaves an intent with nothing to replay: take it back.
+        if !store.contains(&normalized.key) {
+            let _ = unlink_upload_job(config, &normalized.key);
+            anyhow::bail!("local cache entry removed during upload intent publication");
+        }
         Ok(normalized)
     } else {
         let mut existing = existing_upload_job(config, &normalized.key)?
@@ -1937,6 +1939,8 @@ pub(crate) struct Daemon {
     pending_uploads: Arc<RwLock<HashSet<String>>>,
     /// Finished cc compiles handed off by wrappers, waiting to be stored.
     publish_queue: crate::daemon_publish::PublishQueue,
+    /// Uploads of what the publish worker stored, waiting for their intents.
+    upload_intake: Arc<crate::upload_intake::UploadIntake>,
     /// Keys with an in-flight download, each mapped to the per-key [`Notify`]
     /// that wakes waiters when the leader's [`DownloadingGuard`] drops.
     /// Claiming is an atomic insert-if-absent (see [`claim_download`]).
@@ -2554,6 +2558,9 @@ impl Daemon {
             upload_queue_closed: AtomicBool::new(false),
             pending_uploads: Arc::new(RwLock::new(HashSet::new())),
             publish_queue: crate::daemon_publish::PublishQueue::new(),
+            upload_intake: crate::upload_intake::UploadIntake::new(
+                crate::upload_intake::UPLOAD_INTAKE_CAPACITY,
+            ),
             downloading: Arc::new(RwLock::new(HashMap::new())),
             warming_tx,
             prefetched_keys: Arc::new(RwLock::new(HashSet::new())),
@@ -3236,6 +3243,10 @@ impl Daemon {
         &self.config
     }
 
+    pub(crate) fn upload_intake(&self) -> &Arc<crate::upload_intake::UploadIntake> {
+        &self.upload_intake
+    }
+
     pub(crate) fn publish_queue(&self) -> &crate::daemon_publish::PublishQueue {
         &self.publish_queue
     }
@@ -3831,10 +3842,9 @@ impl Daemon {
         if self.config.remote.is_none() {
             return Response::err("no remote configured");
         }
-        // Intent publication blocks on the cross-process GC lock (a
-        // concurrent sweep can hold it for seconds) plus store open and
-        // `std::fs` work — park it on the blocking pool like the other
-        // store-touching handlers (#281) instead of an async worker.
+        // Intent publication opens the store and flushes files — park it on
+        // the blocking pool like the other store-touching handlers (#281)
+        // instead of an async worker.
         let normalized_job = match persist_upload_job_async(&self.config, job).await {
             Ok(job) => job,
             Err(error) => {
@@ -7412,6 +7422,18 @@ fn publish_drain_warning(unpublished: usize) -> Option<String> {
     })
 }
 
+/// How long shutdown waits for the uploads still in memory to become intents
+/// on disk.
+const UPLOAD_INTAKE_DRAIN: Duration = Duration::from_secs(5);
+
+/// The shutdown warning for `unqueued` uploads whose intents were never
+/// written, or `None` when every one was.
+fn upload_intake_drain_warning(unqueued: usize) -> Option<String> {
+    (unqueued > 0).then(|| {
+        format!("{unqueued} uploads were not queued before shutdown; their entries stay local")
+    })
+}
+
 /// Drain accepted publications until the worker finishes or stops making
 /// progress, then close the upload queue.
 ///
@@ -7433,6 +7455,12 @@ pub(crate) async fn drain_publications_then_close_uploads(
     )
     .await;
     if let Some(warning) = publish_drain_warning(unpublished) {
+        tracing::warn!("{warning}");
+    }
+    // What the worker stored is queued in memory until its intent is
+    // written; write the rest before uploads close.
+    let unqueued = daemon.upload_intake().drain(UPLOAD_INTAKE_DRAIN).await;
+    if let Some(warning) = upload_intake_drain_warning(unqueued) {
         tracing::warn!("{warning}");
     }
     // Graceful shutdown: drop the daemon's sender to close the unbounded buffer.

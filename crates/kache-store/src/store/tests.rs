@@ -6180,6 +6180,43 @@ fn every_upload_spool_of_the_store_pins_its_entries_against_eviction() {
     assert!(!store.contains(&key), "a retired intent no longer pins");
 }
 
+/// Publishing an intent takes no lock, so one can land after a sweep read the
+/// spools: the walk looks again right before it removes the entry, in every
+/// spool of the store.
+#[test]
+fn an_intent_published_during_a_sweep_pins_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, config) = store_with_one_evictable_entry(dir.path(), &key);
+    let sweep = |store: &Store| {
+        store.apply_eviction(
+            std::slice::from_ref(&key),
+            &std::collections::HashMap::new(),
+            "test",
+            None,
+            None,
+            // What the sweep read before the intent was published.
+            &std::collections::HashSet::new(),
+            &HeldByLiveFiles::default(),
+            &mut || false,
+        )
+    };
+    for spool in [
+        config.upload_spool_dir(),
+        dir.path().join("upload-queue-pr-0123abcd"),
+    ] {
+        fs::create_dir_all(&spool).unwrap();
+        let intent = spool.join(format!("{key}.json"));
+        fs::write(&intent, b"{}").unwrap();
+        let stats = sweep(&store);
+        assert_eq!(stats.entries_pinned, 1, "{}", spool.display());
+        assert!(store.contains(&key));
+        fs::remove_file(intent).unwrap();
+    }
+    assert_eq!(sweep(&store).entries_evicted, 1);
+    assert!(!store.contains(&key));
+}
+
 #[test]
 fn listing_upload_spools_tolerates_only_a_missing_cache_directory() {
     let dir = tempfile::tempdir().unwrap();
@@ -15603,6 +15640,53 @@ fn ineligible_ingest_records_ineligible_reason() {
         crate::opcounts::store_copy_ineligible_bytes() >= before + bytes,
         "policy refusal must record the ineligible reason"
     );
+}
+
+/// A removal counts toward the write slice for as long as it held the lock,
+/// not for what it waited for it or did once it had let go: a sweep on a busy
+/// index used to pause after nearly every removal.
+#[test]
+fn eviction_write_pacer_counts_the_time_a_removal_held_the_lock() {
+    let (slice, pause) = (EVICTION_WRITE_SLICE, EVICTION_WRITE_PAUSE);
+    let took = Duration::from_secs(1);
+    let reclaimed = |write_lock_held| {
+        GuardedRemoval::Reclaimed(RemovalReclaim {
+            write_lock_held,
+            ..RemovalReclaim::default()
+        })
+    };
+    let mut pacer = EvictionWritePacer::new(slice, pause);
+    assert_eq!(pacer.after_removal(&reclaimed(slice / 2), took), None);
+    assert_eq!(
+        pacer.after_removal(&reclaimed(slice / 2), took),
+        Some(pause)
+    );
+    // One that kept its entry held it too, and does not say how long.
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Skipped, took),
+        Some(pause)
+    );
+    assert_eq!(
+        pacer.after_removal(&GuardedRemoval::Unreclaimable, took),
+        Some(pause)
+    );
+}
+
+/// A reclaimed entry says how long its removal held the write lock, and that
+/// is part of the removal's own time.
+#[test]
+fn a_removal_reports_how_long_it_held_the_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "d".repeat(64);
+    let (store, _config) = store_with_one_evictable_entry(dir.path(), &key);
+    let started = std::time::Instant::now();
+    let removal = store.remove_entry_guarded(&key, None).unwrap();
+    let took = started.elapsed();
+    let GuardedRemoval::Reclaimed(reclaim) = removal else {
+        panic!("the entry is removed: {removal:?}");
+    };
+    assert!(reclaim.write_lock_held > Duration::ZERO);
+    assert!(reclaim.write_lock_held <= took);
 }
 
 #[test]

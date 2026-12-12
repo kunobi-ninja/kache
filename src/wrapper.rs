@@ -6616,7 +6616,13 @@ fn audit_native_bundle(
         *proof = !rlib_members
             .iter()
             .any(|member| crate::cache_key::is_native_archive_path(Path::new(&member.name)))
-            && certifies_loose_coff(&members, &keyed);
+            && if keyed.is_empty() {
+                // Nothing bundled: the archives the key scanned left no
+                // bytes in this rlib.
+                unkeyed_rlib_members(&members, &keyed).is_empty()
+            } else {
+                certifies_loose_coff(&members, &keyed)
+            };
     }
     if unkeyed_rlib_members(&members, &keyed).is_empty() {
         return Ok(None);

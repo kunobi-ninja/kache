@@ -109,6 +109,7 @@ impl Env {
         .env("HOME", &self.home)
         .env("KACHE_DAEMON_IDLE_TIMEOUT", DAEMON_IDLE_BACKSTOP_SECS)
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .output()
         .expect("run cargo build with kache wrapper")

@@ -642,6 +642,7 @@ fn cargo_dependency_hits_between_terminal_widths_and_pipes() {
             .env("KACHE_UNDER_TEST", kache_binary())
             .env("WIDTH_ARGV_LOG", &log)
             .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
             .env("CARGO_INCREMENTAL", "0")
             .env("CARGO_TERM_PROGRESS_WHEN", "never")
             .env("KACHE_ADAPTIVE_INCREMENTAL", "0")

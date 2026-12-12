@@ -66,6 +66,7 @@ fn cargo_test(project: &Path, cache_dir: &Path, target_dir: &Path) -> std::proce
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "0")
         .env("KACHE_CACHE_EXECUTABLES", "1")
         .output()

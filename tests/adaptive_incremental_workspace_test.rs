@@ -143,6 +143,7 @@ fn build_command(project: &Path, cache_dir: &Path, target_dir: &Path, package: &
         .current_dir(project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_LOCAL_ONLY", "1");
     for name in [

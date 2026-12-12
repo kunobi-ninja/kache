@@ -90,6 +90,7 @@ fn build(workspace: &Path, target: &Path, cache: &Path, mode: &str) -> Vec<serde
         .current_dir(workspace)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
         .env("CARGO_INCREMENTAL", "0")
         .env("RUSTFLAGS", "-C debuginfo=0")
         .env("DECLARATION_MODE", mode)

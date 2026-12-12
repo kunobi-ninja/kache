@@ -469,6 +469,11 @@ exclude_re = [
     # `#[cfg(windows)]`, never compiled in this Linux lane, so a mutant
     # inside it changes nothing that runs here.
     "delete ! in fsync_published_blob",
+    # `HeldOutput::open` has two cfg-selected bodies. The Windows body, the
+    # only one that holds anything, is not compiled in this lane, and the
+    # other body already returns None, so replacing it with None is
+    # value-identical here. The Windows test job covers the share-mode open.
+    "replace HeldOutput::open -> Option<Self> with None",
     # The Windows sender of a cc hand-off is `#[cfg(windows)]` and never built
     # here. The Unix sender next to it stays in scope and is tested against a
     # stalled daemon, a complete reply and an early close.

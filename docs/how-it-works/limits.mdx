@@ -114,7 +114,7 @@ Nothing then runs with extra slots or without a permit because it waited.
 
 A permit or lease is a file lock held by a live process. The kernel drops the lock when the process exits for any reason, `kill -9` included. A holder that is alive but makes no progress stalls every waiter on the machine until it resumes or exits. Typical holders:
 
-- a job suspended with Ctrl-Z, which keeps its slots until `fg` or a kill (usually one forgotten in another terminal or tmux pane)
+- a job suspended with Ctrl-Z, which keeps its slots until `fg` or a kill
 - a compiler or test binary paused in a debugger
 - a deadlocked test run without a timeout
 - a hung compiler, or a hung holder of a same-key flight

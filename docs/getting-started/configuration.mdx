@@ -736,7 +736,7 @@ Kache checks the whole workspace before it reuses a workspace crate's recorded i
 guard_max_entries = 50000
 ```
 
-The check stats every entry up to once per crate; crates checked at the same time share one walk. A walk takes roughly 0.3 s per 100,000 entries on macOS and about a second on a Windows Dev Drive, more on NTFS with real-time antivirus. Dependency discovery takes from a fraction of a second for a small crate to tens of seconds for a large one. Raise the limit while the check stays well below your crates' dependency discovery time. The value must be a positive whole number; Kache ignores any other value and keeps 20,000.
+The check stats every entry up to once per crate. A walk takes roughly 0.3 s per 100,000 entries on macOS and about a second on a Windows Dev Drive, more on NTFS with real-time antivirus. Dependency discovery takes from a fraction of a second for a small crate to tens of seconds for a large one. Raise the limit while the check stays well below your crates' dependency discovery time. The value must be a positive whole number; Kache ignores any other value and keeps 20,000.
 
 ## Remote settings
 

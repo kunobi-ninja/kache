@@ -11,7 +11,7 @@
 //! inputs.
 //!
 //! A unit that cannot read them without rustc reporting it leaves them out
-//! ([`read_unreported`]): everything it reads is in its dep-info,
+//! ([`leaves_out_declared_inputs`]): everything it reads is in its dep-info,
 //! environment dependencies and arguments, which the key holds.
 //!
 //! The declarations come from the stdout Cargo recorded for the run, read as
@@ -132,46 +132,56 @@ pub(crate) fn locate(
 /// The sysroot's crates, which a library may name by `--extern` without a path.
 const SYSROOT_CRATES: [&str; 5] = ["core", "std", "alloc", "proc_macro", "test"];
 
-/// Whether the unit may read what its build script declared without rustc
-/// reporting it, given the sources its key read (`None` when unknown).
-///
-/// A library that is not a test, names no crate outside the sysroot, and
-/// takes no argument file, crate search directory, sysroot or `-Z` flag
-/// other than `threads` can run no proc macro and runs no linker. What it reads, rustc reports, except a file the assembler reads
-/// (`.incbin`, `.include`), so a source that may reach the assembler counts
-/// as such a read.
-pub(crate) fn read_unreported(args: &RustcArgs, sources: Option<&[PathBuf]>) -> bool {
-    !reports_every_read(args)
-        || sources.is_none_or(|sources| {
-            sources.iter().any(|source| {
-                args.resolve_invocation_path(source)
-                    .is_none_or(|source| may_reach_the_assembler(&source))
-            })
-        })
+/// Whether the unit's key leaves out what its build script declared, given
+/// the sources the key read (`None` when unknown).
+pub(crate) fn leaves_out_declared_inputs(args: &RustcArgs, sources: Option<&[PathBuf]>) -> bool {
+    // A test, or any crate type but a library, links, and the linker reads
+    // files rustc does not report.
+    if args.is_test || !is_library(args) {
+        return false;
+    }
+    // A crate from outside the sysroot may be a proc macro.
+    if !args.externs.iter().all(is_sysroot_crate) {
+        return false;
+    }
+    // An argument file, a crate search directory, another sysroot or an
+    // unstable flag can bring in files or code rustc does not report.
+    let argument_file = args.raw_args().iter().any(|arg| arg.starts_with('@'));
+    let crate_search = args
+        .link_search
+        .iter()
+        .any(|dir| !dir.starts_with("dependency="));
+    let unstable = args
+        .unstable_flags
+        .iter()
+        .any(|flag| !crate::cache_key::is_threads_unstable_flag(flag));
+    if argument_file || crate_search || args.sysroot.is_some() || unstable {
+        return false;
+    }
+    // Without the sources, nothing shows that the assembler is not reached.
+    let Some(sources) = sources else {
+        return false;
+    };
+    // The assembler reads files rustc does not report (`.incbin`, `.include`).
+    sources.iter().all(|source| {
+        args.resolve_invocation_path(source)
+            .is_some_and(|source| !may_reach_the_assembler(&source))
+    })
 }
 
-fn reports_every_read(args: &RustcArgs) -> bool {
-    !args.is_test
-        && !args.crate_types.is_empty()
+/// Whether every crate type is `lib` or `rlib`. With none given, rustc
+/// builds a binary.
+fn is_library(args: &RustcArgs) -> bool {
+    !args.crate_types.is_empty()
         && args
             .crate_types
             .iter()
             .flat_map(|kinds| kinds.split(','))
             .all(|kind| matches!(kind.trim(), "lib" | "rlib"))
-        && args
-            .externs
-            .iter()
-            .all(|dep| dep.path.is_none() && SYSROOT_CRATES.contains(&dep.name.as_str()))
-        && args
-            .link_search
-            .iter()
-            .all(|dir| dir.starts_with("dependency="))
-        && !args.raw_args().iter().any(|arg| arg.starts_with('@'))
-        && args.sysroot.is_none()
-        && args
-            .unstable_flags
-            .iter()
-            .all(|flag| crate::cache_key::is_threads_unstable_flag(flag))
+}
+
+fn is_sysroot_crate(dep: &crate::args::ExternDep) -> bool {
+    dep.path.is_none() && SYSROOT_CRATES.contains(&dep.name.as_str())
 }
 
 /// Whether `source` may hand text to the assembler: it contains `asm` in any

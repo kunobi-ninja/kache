@@ -1289,11 +1289,12 @@ fn excluded_roots_name_each_spelling() {
 #[test]
 fn only_a_sysroot_only_library_leaves_out_the_declared_inputs() {
     let lib = ["--crate-type", "lib", "--emit=dep-info,metadata,link"];
-    let reads =
-        |extra: &[&str]| read_unreported(&rustc_args(&[&lib[..], extra].concat()), Some(&[]));
-    assert!(!reads(&[]));
-    assert!(!reads(&["--extern", "std", "--extern", "proc_macro"]));
-    assert!(!reads(&["-L", "dependency=/t/deps", "-Z", "threads=8"]));
+    let keeps = |extra: &[&str]| {
+        !leaves_out_declared_inputs(&rustc_args(&[&lib[..], extra].concat()), Some(&[]))
+    };
+    assert!(!keeps(&[]));
+    assert!(!keeps(&["--extern", "std", "--extern", "proc_macro"]));
+    assert!(!keeps(&["-L", "dependency=/t/deps", "-Z", "threads=8"]));
     for (unit, extra) in [
         ("a test", &["--test"][..]),
         ("a binary", &["--crate-type", "bin"]),
@@ -1307,12 +1308,12 @@ fn only_a_sysroot_only_library_leaves_out_the_declared_inputs() {
         ("an LLVM plugin", &["-Z", "llvm_plugins=/t/plugin.so"]),
         ("another -Z flag", &["-Zcrate-attr=feature(f)"]),
     ] {
-        assert!(reads(extra), "{unit}");
+        assert!(keeps(extra), "{unit}");
     }
     let mut no_type = rustc_args(&[]);
     no_type.emit = vec!["metadata".into()];
     assert!(
-        read_unreported(&no_type, Some(&[])),
+        !leaves_out_declared_inputs(&no_type, Some(&[])),
         "rustc's default is a binary"
     );
 
@@ -1320,7 +1321,7 @@ fn only_a_sysroot_only_library_leaves_out_the_declared_inputs() {
     let argfile = dir.path().join("args");
     std::fs::write(&argfile, "--crate-type\nlib\n").unwrap();
     let at = format!("@{}", argfile.display());
-    assert!(reads(&[at.as_str()]), "an argument file");
+    assert!(keeps(&[at.as_str()]), "an argument file");
 }
 
 /// The assembler reads a file rustc does not report (`.incbin`,
@@ -1337,8 +1338,11 @@ fn a_source_that_can_reach_the_assembler_keeps_the_declared_inputs() {
         path
     };
     let plain = source("plain.rs", "pub const INCLUDED: u8 = 1;\n");
-    assert!(!read_unreported(&lib, Some(std::slice::from_ref(&plain))));
-    assert!(read_unreported(&lib, None));
+    assert!(leaves_out_declared_inputs(
+        &lib,
+        Some(std::slice::from_ref(&plain))
+    ));
+    assert!(!leaves_out_declared_inputs(&lib, None));
     for (name, body) in [
         (
             "concat.rs",
@@ -1351,10 +1355,10 @@ fn a_source_that_can_reach_the_assembler_keeps_the_declared_inputs() {
     ] {
         let found = source(name, body);
         assert!(
-            read_unreported(&lib, Some(&[plain.clone(), found])),
+            !leaves_out_declared_inputs(&lib, Some(&[plain.clone(), found])),
             "{name}"
         );
     }
     let missing = dir.path().join("missing.rs");
-    assert!(read_unreported(&lib, Some(&[missing])));
+    assert!(!leaves_out_declared_inputs(&lib, Some(&[missing])));
 }

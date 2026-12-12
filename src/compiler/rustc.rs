@@ -136,7 +136,7 @@ impl RustcCompiler {
         let (key, mut outputs) =
             compute_cache_key_with_outputs(parsed, ctx.file_hasher, ctx.path_normalizer, env);
         let build_script_inputs_digest = ctx.build_script_inputs_digest.filter(|_| {
-            crate::build_script_inputs::read_unreported(
+            !crate::build_script_inputs::leaves_out_declared_inputs(
                 parsed,
                 outputs
                     .dep_info

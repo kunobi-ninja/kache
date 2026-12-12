@@ -545,7 +545,8 @@ const COFF_SYM_CLASS_STATIC: u8 = 3;
 /// that does not parse is hashed as it is. A path anywhere else (a string in
 /// `.rdata`, another debug record) and a name below another directory stay
 /// keyed, so a library built from the same inputs in another build directory
-/// keys the same and any other change keys differently.
+/// keys the same and any other change keys differently. The short import
+/// members of an import library carry no path and are hashed as they are.
 pub(crate) fn portable_coff_archive_digest(
     bytes: &[u8],
     archive_dir: &[u8],
@@ -558,6 +559,11 @@ pub(crate) fn portable_coff_archive_digest(
     let indexes = visit_coff_archive(
         bytes,
         |object| {
+            // An import library's short import members name a symbol and
+            // its DLL; no path of the build is in them.
+            if object.starts_with(&SHORT_IMPORT_SIGNATURE) {
+                return validate_closed_coff_member(object);
+            }
             let header = object.get(..20)?;
             supported_runtime_coff_machine(u16::from_le_bytes([header[0], header[1]])).then_some(())
         },
@@ -605,13 +611,18 @@ pub(crate) fn portable_coff_archive_digest(
                 hasher.update(b"L");
             }
             _ => {
-                hasher.update(b"O");
+                let short_import = data.starts_with(&SHORT_IMPORT_SIGNATURE);
+                hasher.update(if short_import { b"S" } else { b"O" });
                 let name = match field.strip_prefix('/') {
                     Some(offset) => runtime_longname(longnames, offset)?,
                     None => field.strip_suffix('/').unwrap_or(field),
                 };
                 hash_dir_free_path(&mut hasher, name.as_bytes(), archive_dir);
-                hash_coff_object(&mut hasher, data, archive_dir)?;
+                if short_import {
+                    update_framed(&mut hasher, data);
+                } else {
+                    hash_coff_object(&mut hasher, data, archive_dir)?;
+                }
             }
         }
     }
@@ -982,9 +993,13 @@ fn runtime_archive_name(bytes: &[u8]) -> Option<&str> {
 fn validate_runtime_longnames(bytes: &[u8]) -> Option<()> {
     let mut entries = bytes.split_inclusive(|&byte| byte == 0 || byte == b'\n');
     while let Some(entry) = entries.next() {
-        // COFF librarians may pad their string table with NUL bytes.
-        if entry == b"\0" {
-            return entries.all(|padding| padding == b"\0").then_some(());
+        // COFF librarians may pad their string table with NUL bytes, or
+        // end it with a newline after the last NUL-terminated name, as the
+        // prebuilt libraries in webview2-com-sys do.
+        if entry == b"\0" || entry == b"\n" {
+            return entries
+                .all(|padding| padding == b"\0" || padding == b"\n")
+                .then_some(());
         }
         runtime_archive_name(entry)?;
     }
@@ -2694,6 +2709,35 @@ mod tests {
                 "byte {offset}"
             );
         }
+    }
+
+    /// Prebuilt libraries (webview2-com-sys copies them into its OUT_DIR)
+    /// end their `//` table with a newline, and an import library holds
+    /// short import members. Both are read, and keyed by content only.
+    #[test]
+    fn coff_digest_reads_import_libraries_and_newline_ended_name_tables() {
+        let names = b"WebView2Loader.dll\0\n";
+        let short = runtime_short_import();
+        let import = indexed_archive_with_names(names, &[("/0", &short)], &[0]);
+        let a = portable_coff_archive_digest(&import, DIR_A.as_bytes()).expect("import library");
+        assert_eq!(
+            Some(a),
+            portable_coff_archive_digest(&import, DIR_B.as_bytes())
+        );
+        let mut other = runtime_short_import();
+        other[20] = b'R';
+        let other = indexed_archive_with_names(names, &[("/0", &other)], &[0]);
+        assert_ne!(
+            Some(a),
+            portable_coff_archive_digest(&other, DIR_A.as_bytes())
+        );
+
+        let object = cc_coff_object(&library_in(DIR_A), b"obj/loader.obj");
+        let prebuilt = indexed_archive_with_names(b"obj/loader.obj\0\n", &[("/0", &object)], &[0]);
+        assert!(portable_coff_archive_digest(&prebuilt, DIR_A.as_bytes()).is_some());
+        // A name after the newline is not padding.
+        let tail = indexed_archive_with_names(b"obj/loader.obj\0\nx\0", &[("/0", &object)], &[0]);
+        assert!(portable_coff_archive_digest(&tail, DIR_A.as_bytes()).is_none());
     }
 
     #[test]

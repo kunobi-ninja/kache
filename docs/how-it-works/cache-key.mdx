@@ -265,7 +265,7 @@ Do not choose an overly broad base directory. Normalization merges path identiti
 
 ### Checkout paths left in a key
 
-After normalization, kache looks for the invocation's own checkout roots in the bytes each key input group hashes: the base directories, the working directory, the workspace, the target and profile directories, and `OUT_DIR` when it is inside one of those. Roots inside the Cargo home are not checkout roots. A key that still holds one differs in every checkout, so another worktree of the same commit misses it. Base directories count because kache maps them for the same reason; a base directory every checkout on the machine shares, such as an SDK, is reported too, though only a machine that has it elsewhere misses on it.
+After normalization, kache looks for the invocation's own checkout roots in the bytes each key input group hashes: the base directories, the working directory, the workspace, the target and profile directories, and `OUT_DIR` when it is inside one of those. Roots inside the Cargo home are not checkout roots. A key that still holds one differs in every checkout, so another worktree of the same commit misses it. A base directory every checkout on the machine shares, such as an SDK, is reported too, though only a machine that has it elsewhere misses on it.
 
 Each path found falls in one of three classes.
 
@@ -277,7 +277,7 @@ The other two classes are environment values rustc tracks, such as an `env!("VAR
 
 | Reason | Meaning |
 | --- | --- |
-| `manifest_dir` | `CARGO_MANIFEST_DIR`, which kache never maps (see [#167](https://github.com/kunobi-ninja/kache/issues/167)), for example through `env!("CARGO_MANIFEST_DIR")` or `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"))`. `path_only_env_vars` refuses it. A path relative to the source file, as in `include_str!("../data.txt")`, avoids it. |
+| `manifest_dir` | `CARGO_MANIFEST_DIR`, which kache never maps, for example through `env!("CARGO_MANIFEST_DIR")` or `include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"))`. `path_only_env_vars` refuses it. A path relative to the source file, as in `include_str!("../data.txt")`, avoids it. |
 | `runtime_use` | A source uses the value outside an include argument, so the crate builds the path into its output. |
 
 **Kept without proof.** Kache has no proof that the crate does not build the value in. Whether the crate uses the value decides the remedy: a variable used only to locate an included file can be mapped, as the table says. A crate that uses the value, such as an integration test that runs its binary through `env!("CARGO_BIN_EXE_<name>")`, builds the path in, so each checkout needs its own key, and any fix is in the crate.

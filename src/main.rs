@@ -860,7 +860,8 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         _ => {}
     }
 
-    let (config, config_provenance) = config::Config::load_with_provenance()?;
+    let config_invocation = invocation::InvocationEnv::capture();
+    let (config, config_provenance) = config::Config::load_with_provenance_for(&config_invocation)?;
     // Doctor reports this as a failing check, and the editor refuses to open.
     if !matches!(
         cli.command,
@@ -1030,7 +1031,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
         }) => service::status(json),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Run),
-        }) => daemon::run_server(&config, &config_provenance, readiness),
+        }) => daemon::run_server(&config, &config_provenance, &config_invocation, readiness),
         Some(Commands::Daemon {
             command: Some(DaemonCommands::Start { if_idle }),
         }) => match if if_idle {

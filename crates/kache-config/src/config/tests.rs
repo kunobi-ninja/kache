@@ -7589,3 +7589,53 @@ fn check_targets_default_on_with_file_and_environment_opt_out() {
     assert!(load(&[]));
     assert!(!load(&[("KACHE_SEPARATE_CHECK_TARGETS", "false")]));
 }
+
+/// The daemon loads its config in the directory it was started from, then
+/// (on Windows) moves to its runtime directory, and its watcher polls from
+/// there. The host path can depend on the working directory: the default
+/// `/etc/kache/config.toml` has no drive on Windows, and `KACHE_HOST_CONFIG`
+/// may be relative. So the watcher must read the host file the load read. A
+/// watcher that resolved the path again found another file, or none, on
+/// every poll, and the daemon restarted on every poll.
+#[test]
+fn the_watcher_reads_the_host_file_the_load_resolved() {
+    let started_in = tempfile::tempdir().unwrap();
+    let chosen = started_in.path().join("chosen.toml");
+    std::fs::write(&chosen, "[cache]\nlocal_max_size = \"10GiB\"\n").unwrap();
+    let host = started_in.path().join("etc/kache/config.toml");
+    // This test process has another working directory and its host layer
+    // off, as the daemon has after it moved.
+    let invocation = InvocationEnv::from_parts(
+        [
+            ("KACHE_CONFIG", chosen.as_os_str()),
+            (
+                "KACHE_HOST_CONFIG",
+                std::ffi::OsStr::new("etc/kache/config.toml"),
+            ),
+        ],
+        Some(started_in.path().to_owned()),
+        Some(started_in.path().to_owned()),
+        started_in.path().to_owned(),
+    );
+
+    std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+    std::fs::write(&host, "[cache]\ninput_predictions = true\n").unwrap();
+    let (_, with_host) = Config::load_with_provenance_for(&invocation).unwrap();
+    let changed = config_file_watcher_for(&with_host, &invocation);
+    assert!(
+        !changed(),
+        "a working directory with no host file must not read as a change"
+    );
+    std::fs::write(&host, "[cache]\ninput_predictions = false\n").unwrap();
+    assert!(changed(), "host edit");
+
+    std::fs::remove_file(&host).unwrap();
+    let (_, without_host) = Config::load_with_provenance_for(&invocation).unwrap();
+    let changed = config_file_watcher_for(&without_host, &invocation);
+    assert!(!changed());
+    std::fs::write(&host, "[cache]\ninput_predictions = true\n").unwrap();
+    assert!(
+        changed(),
+        "creating the host file the load looked for is a change"
+    );
+}

@@ -4831,7 +4831,19 @@ fn read_host_config_snapshot() -> Option<HostConfigSnapshot> {
 }
 
 fn read_host_config_snapshot_for(invocation: &InvocationEnv) -> Option<HostConfigSnapshot> {
-    let path = invocation.resolve(&host_config_path_for(invocation)?)?;
+    read_host_config_snapshot_at(resolve_host_config_path_for(invocation)?)
+}
+
+/// The host file for `invocation` as an absolute path, or `None` when the
+/// layer is off. The watcher saves this path because it
+/// can depend on the working directory: on Windows the default
+/// [`HOST_CONFIG_PATH`] has no drive, so it names a file on the working
+/// directory's drive, and `KACHE_HOST_CONFIG` may be relative.
+fn resolve_host_config_path_for(invocation: &InvocationEnv) -> Option<PathBuf> {
+    invocation.resolve(&host_config_path_for(invocation)?)
+}
+
+fn read_host_config_snapshot_at(path: PathBuf) -> Option<HostConfigSnapshot> {
     match std::fs::read(&path) {
         Ok(bytes) => Some(HostConfigSnapshot {
             path,
@@ -5333,7 +5345,17 @@ fn normalize_config_path_from(path: PathBuf, current_dir: Option<&std::path::Pat
 }
 
 pub fn config_file_provenance_at(path: PathBuf) -> ConfigFileProvenance {
-    let host = read_host_config_snapshot();
+    config_file_provenance_with_host(
+        path,
+        resolve_host_config_path_for(&InvocationEnv::capture()),
+    )
+}
+
+fn config_file_provenance_with_host(
+    path: PathBuf,
+    host_path: Option<PathBuf>,
+) -> ConfigFileProvenance {
+    let host = host_path.and_then(read_host_config_snapshot_at);
     let host = host.as_ref();
     match std::fs::read(&path) {
         Ok(bytes) => {
@@ -5343,6 +5365,20 @@ pub fn config_file_provenance_at(path: PathBuf) -> ConfigFileProvenance {
             ConfigFileProvenance::from_snapshot(path, ConfigFileState::Absent, &[], host)
         }
         Err(_) => ConfigFileProvenance::from_snapshot(path, ConfigFileState::Unreadable, &[], host),
+    }
+}
+
+/// Watch the files selected by the loading invocation, even if the daemon
+/// later changes directory. Keep the path even when the host file is absent.
+pub fn config_file_watcher_for(
+    provenance: &ConfigFileProvenance,
+    invocation: &InvocationEnv,
+) -> impl Fn() -> bool + Send + 'static + use<> {
+    let host_path = resolve_host_config_path_for(invocation);
+    let baseline = provenance.clone();
+    move || {
+        config_file_provenance_with_host(baseline.path.clone(), host_path.clone()).fingerprint
+            != baseline.fingerprint
     }
 }
 

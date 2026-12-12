@@ -526,6 +526,12 @@ mod tests {
             UserEvidence::PidLookup,
             "before it writes, only a lookup by PID names the client's user"
         );
+        // A connected client that sends nothing must release its permit.
+        assert!(
+            first_byte_then_credentials(&server, tokio::time::Instant::now())
+                .await
+                .is_none()
+        );
         write.send(()).unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let (credentials, mut stream) = first_byte_then_credentials(&server, deadline)
@@ -536,7 +542,14 @@ mod tests {
         let mut replayed = [0; 2];
         stream.read_exact(&mut replayed).await.unwrap();
         assert_eq!(&replayed, b"hi");
-        drop(client.await.unwrap());
+        stream.write_all(b"ok").await.unwrap();
+        let client = client.await.unwrap();
+        let mut response = [0; 2];
+        tokio::time::timeout_at(deadline, (&client).read_exact(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&response, b"ok");
     }
 
     /// Both adapters must bound a connected peer that leaves its hello or

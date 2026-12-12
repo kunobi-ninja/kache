@@ -1724,8 +1724,8 @@ fn materialize_blob_failure_does_not_leave_source_readonly() {
 
 // ── stage → hash → publish (review finding #3) ──────────────────────
 
-/// The put path must hash the STAGED snapshot, not the live build
-/// output: the bytes published under a digest must be exactly the bytes
+/// The put path must hash the bytes the snapshot holds, not the live
+/// build output: the bytes published under a digest must be exactly the bytes
 /// that were hashed, so a post-build mutator changing the file after the
 /// snapshot can never store content X under address H(Y).
 ///
@@ -1866,6 +1866,106 @@ fn zero_byte_refusal_cleans_up_staged_snapshot() {
         .collect::<std::io::Result<Vec<_>>>()
         .unwrap();
     assert!(leftovers.is_empty(), "refused put left staging litter");
+}
+
+/// Distinct bytes, long enough for a block clone where the volume has one.
+fn held_output_bytes() -> Vec<u8> {
+    (0..300 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+fn put_held_output(store: &Store, output: &Path) -> String {
+    store
+        .put_rustc_with_compile_time(
+            "heldkey",
+            "held",
+            &["lib".to_string()],
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "dev",
+            &[(output.to_path_buf(), "libheld.rlib".to_string())],
+            "",
+            "",
+            1,
+            None,
+        )
+        .unwrap();
+    store.get("heldkey").unwrap().unwrap().files[0].hash.clone()
+}
+
+#[test]
+fn stored_blob_holds_the_bytes_its_hash_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("libheld.rlib");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+
+    let hash = put_held_output(&store, &output);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+/// An output someone has open for writing cannot be held; the put hashes its
+/// snapshot instead and still stores the bytes it hashed.
+#[test]
+fn put_of_an_output_open_for_writing_hashes_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("libheld.rlib");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&output).unwrap();
+    assert!(HeldOutput::open(&output).is_none());
+
+    let hash = put_held_output(&store, &output);
+    drop(writer);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+#[test]
+fn held_output_hash_needs_the_snapshot_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("libheld.rlib");
+    fs::write(&output, b"held bytes").unwrap();
+
+    let held = HeldOutput(fs::File::open(&output).unwrap());
+    assert!(held.hash(11).is_err(), "10 bytes held, 11 in the snapshot");
+    let held = HeldOutput(fs::File::open(&output).unwrap());
+    assert_eq!(
+        held.hash(10).unwrap(),
+        blake3::hash(b"held bytes").to_hex().to_string()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn held_output_refuses_writers_renames_and_deletes() {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("libheld.rlib");
+    fs::write(&output, b"held bytes").unwrap();
+
+    let held = HeldOutput::open(&output).expect("nothing else has the output open");
+    let refused = fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+    assert!(fs::rename(&output, dir.path().join("moved.rlib")).is_err());
+    assert!(fs::remove_file(&output).is_err());
+
+    drop(held);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .expect("dropping the hold releases the output");
 }
 
 /// Publishing onto an already-present blob discards the staged snapshot

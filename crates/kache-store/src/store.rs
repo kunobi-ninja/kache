@@ -971,12 +971,12 @@ pub enum PutSource {
     /// put hashes the file directly while the page cache still has it.
     Owned,
     /// A file kache does not own that the build waits on while the put runs:
-    /// a rustc or build-script output. On Windows the put holds it against
-    /// writers ([`SourceHandle::held`]) and hashes it directly. Where it
-    /// cannot be held, the put hashes its snapshot.
+    /// a rustc or build-script output. On Windows the put holds it open so
+    /// that no one else can write it, and hashes it directly. Where it cannot
+    /// be held, the put hashes its snapshot.
     HeldWhileWaiting,
-    /// A file a compile may rewrite while the put runs, such as one the
-    /// daemon stores beside the build. The put hashes its snapshot.
+    /// A file that may change while the put runs. The put hashes its
+    /// snapshot. No compile put passes it; [`ArtifactStore::put`] does.
     Snapshot,
 }
 
@@ -3785,30 +3785,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 source_hardlink_allowed::<P>(allow_source_hardlinks, store_name, executable);
 
             // The one place a put's `PutSource` decides how an output is read:
-            // each arm stages the output and picks what its hash reads.
+            // each arm picks what its hash reads, then the output is staged.
+            let handle = match source {
+                PutSource::Owned => SourceHandle::owned(source_path),
+                PutSource::HeldWhileWaiting => SourceHandle::held(source_path),
+                PutSource::Snapshot => None,
+            };
             let StagedOutput {
                 staged,
                 ingest,
                 size,
                 hash,
                 sealed: mut sealed_output,
-            } = match source {
-                PutSource::Owned => self.stage_output(
-                    source_path,
-                    store_name,
-                    use_source_hardlink,
-                    SourceHandle::owned(source_path),
-                ),
-                PutSource::HeldWhileWaiting => self.stage_output(
-                    source_path,
-                    store_name,
-                    use_source_hardlink,
-                    SourceHandle::held(source_path),
-                ),
-                PutSource::Snapshot => {
-                    self.stage_output(source_path, store_name, use_source_hardlink, None)
-                }
-            }?;
+            } = self.stage_output(source_path, store_name, use_source_hardlink, handle)?;
             if size == 0 && !zero_byte_is_valid_output::<P>(store_name, crate_types) {
                 Self::discard_staged_blob(&staged);
                 anyhow::bail!("refusing to cache zero-byte artifact: {}", store_name);

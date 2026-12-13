@@ -1975,8 +1975,8 @@ fn owned_put_reads_the_source_and_snapshot_put_reads_the_snapshot() {
     }
 }
 
-/// The build-script store's kind: on Windows the source refuses writers while
-/// the put stages it; the other kinds leave it writable.
+/// The kind the rustc and build-script stores pass: on Windows the source
+/// refuses writers while the put stages it; the other kinds leave it writable.
 #[cfg(windows)]
 #[test]
 fn only_a_held_while_waiting_put_holds_its_source() {

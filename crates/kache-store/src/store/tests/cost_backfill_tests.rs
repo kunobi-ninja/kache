@@ -341,6 +341,7 @@ fn a_current_zero_cost_publication_wins_over_a_stale_result() {
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     assert_eq!(
@@ -477,6 +478,7 @@ fn every_current_writer_indexes_zero_cost_metadata_during_publication() {
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     assert_eq!(state(&store, "put"), (0, 1, 0, 0));

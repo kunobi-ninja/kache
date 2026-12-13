@@ -2379,6 +2379,7 @@ pub(crate) mod tests {
                 "",
                 "",
                 0,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         let entry_dir = store.entry_dir(cache_key);

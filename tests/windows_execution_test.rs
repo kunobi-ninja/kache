@@ -318,6 +318,49 @@ fn isolated_cache_key(cache: &Path) -> String {
 }
 
 #[test]
+fn a_mismatched_engine_hands_a_waiting_frontend_its_invocation_back() {
+    let fixture = Fixture::new();
+    // The program at the frontend path receives the original argv and
+    // environment; the engine returns its exit code.
+    let frontend = PathBuf::from(std::env::var_os("ComSpec").unwrap());
+    let mismatch = |wait: Option<&str>| {
+        let mut command = fixture.command(fixture.path("install/kache-engine.exe"));
+        command
+            .arg(kache_client::FORWARDED_ARGV_FLAG)
+            .args(["another-release", "0"])
+            .arg(&frontend)
+            .args([
+                "-",
+                "cmd",
+                "/d",
+                "/c",
+                "echo",
+                "%KACHE_FRONTEND_SWAP%&",
+                "exit",
+                "23",
+            ]);
+        if let Some(wait) = wait {
+            command.env(kache_client::SWAP_ENV, wait);
+        }
+        fixture.run(&mut command)
+    };
+    let waiting = mismatch(Some("40/300"));
+    assert_eq!(waiting.status.code(), Some(23), "{waiting:?}");
+    assert_eq!(String::from_utf8_lossy(&waiting.stdout).trim(), "40/300");
+    assert!(waiting.stderr.is_empty(), "{waiting:?}");
+
+    let alone = mismatch(None);
+    assert_eq!(alone.status.code(), Some(1), "{alone:?}");
+    assert!(alone.stdout.is_empty(), "{alone:?}");
+    assert!(
+        String::from_utf8_lossy(&alone.stderr).contains(
+            "Kache frontend and engine releases differ; reinstall both binaries together"
+        ),
+        "{alone:?}"
+    );
+}
+
+#[test]
 fn forwarded_fallback_does_not_bootstrap_again_but_direct_engine_does() {
     let fixture = Fixture::new();
     let rustc = fixture.rustc();

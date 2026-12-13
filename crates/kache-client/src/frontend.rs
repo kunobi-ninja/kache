@@ -31,6 +31,7 @@ pub fn run_with_binary_name(version: &str, binary_name: &str) -> Result<i32> {
     if engine_only(&args)
         || std::env::var_os("KACHE_FAMILY_PROBE_ACTIVE").is_some()
         || std::env::var_os("KACHE_BUILD_SCRIPT_PATH").is_some()
+        || crate::swap::Wait::resumed().is_some()
     {
         return forward_engine(&executable, version, &args, started_at);
     }
@@ -100,9 +101,7 @@ fn forward_engine(
     args: &[OsString],
     started_at: std::time::Instant,
 ) -> Result<i32> {
-    let (command, argv_file) =
-        forwarded_command(executable, version, args, started_at, cfg!(windows))?;
-    run_engine(command, argv_file)
+    forward_engine_with(executable, version, args, started_at, |_| {})
 }
 
 /// [`forward_engine`] with [`kache_ipc::execution::HANDED_BACK_ENV`] set.
@@ -113,10 +112,28 @@ fn forward_engine_handed_back(
     args: &[OsString],
     started_at: std::time::Instant,
 ) -> Result<i32> {
-    let (mut command, argv_file) =
-        forwarded_command(executable, version, args, started_at, cfg!(windows))?;
-    command.env(kache_ipc::execution::HANDED_BACK_ENV, "1");
-    run_engine(command, argv_file)
+    forward_engine_with(executable, version, args, started_at, |command| {
+        command.env(kache_ipc::execution::HANDED_BACK_ENV, "1");
+    })
+}
+
+/// Start the engine, waiting out an installer that replaces the binaries
+/// (see the `swap` module).
+fn forward_engine_with(
+    executable: &std::path::Path,
+    version: &str,
+    args: &[OsString],
+    started_at: std::time::Instant,
+    prepare: impl Fn(&mut Command),
+) -> Result<i32> {
+    let resumed = crate::swap::Wait::resumed();
+    crate::swap::run(resumed.unwrap_or_default(), resumed.is_some(), |wait| {
+        let (mut command, argv_file) =
+            forwarded_command(executable, version, args, started_at, cfg!(windows))?;
+        prepare(&mut command);
+        command.env(crate::SWAP_ENV, wait.to_string());
+        run_engine(command, argv_file)
+    })
 }
 
 fn run_engine(mut command: Command, _argv_file: Option<crate::argv_file::ArgvFile>) -> Result<i32> {

@@ -6616,7 +6616,15 @@ fn audit_native_bundle(
         *proof = !rlib_members
             .iter()
             .any(|member| crate::cache_key::is_native_archive_path(Path::new(&member.name)))
-            && certifies_loose_coff(&members, &keyed);
+            && if keyed.is_empty() {
+                // Inspect the original names. Filtering import objects can
+                // hide other members with the same name.
+                rlib_members
+                    .iter()
+                    .all(|member| is_rustc_rlib_member(&member.name))
+            } else {
+                certifies_loose_coff(&members, &keyed)
+            };
     }
     if unkeyed_rlib_members(&members, &keyed).is_empty() {
         return Ok(None);

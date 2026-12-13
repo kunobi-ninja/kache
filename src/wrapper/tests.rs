@@ -14867,6 +14867,53 @@ fn only_complete_loose_bundles_with_all_object_occurrences_get_the_coff_key() {
     assert!(!certifies_loose_coff(&out, &names(&["/", "//"])));
 }
 
+/// An rlib that bundles nothing (`-lstatic:-bundle=lua5.3`, as mlua-sys
+/// links lua) gets the loose key only when it carries no native member. A
+/// bundled library still needs every object it holds in the rlib.
+#[test]
+fn an_rlib_that_bundles_nothing_is_certified_only_without_native_members() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("lua5.3.lib");
+    std::fs::write(&archive, ar_archive(&["lapi.obj", "lcode.obj"])).unwrap();
+    let dirs = vec![temp.path().to_owned()];
+    let unbundled = keyed_native(vec![archive.clone()], Vec::new(), dirs.clone());
+    let bundled = keyed_native(vec![archive.clone()], vec![(archive, false)], dirs);
+    let args = rustc_args(&["rustc", "lib.rs", "--crate-type", "rlib"]);
+    let check = |deps, entries: &[(&str, &[u8])]| {
+        let artifacts = rlib_artifacts(temp.path(), entries);
+        let mut loose = false;
+        let audit = audit_native_bundle(&args, &artifacts, deps, Some(&mut loose)).unwrap();
+        (audit, loose)
+    };
+    assert_eq!(check(&unbundled, &[("lib.rmeta", b"xx")]), (None, true));
+    assert_eq!(
+        check(&unbundled, &[("lib.rmeta", b"xx"), ("unit.rcgu.o", b"xx")]),
+        (None, true)
+    );
+    // The ordinary audit filters these names as DLL imports. That cannot
+    // prove the rlib contains only rustc output.
+    assert_eq!(
+        check(
+            &unbundled,
+            &[("lua.dll", b"\0\0\xff\xff"), ("lua.dll", b"xx")]
+        ),
+        (None, false)
+    );
+    assert_eq!(
+        check(&unbundled, &[("lua.lib", b"!<arch>\n")]),
+        (None, false)
+    );
+    // A member the scanned archive could have supplied keeps the raw key.
+    assert_eq!(
+        check(&unbundled, &[("lib.rmeta", b"xx"), ("lapi.obj", b"xx")]),
+        (None, false)
+    );
+    assert_eq!(
+        check(&bundled, &[("lib.rmeta", b"xx"), ("lapi.obj", b"xx")]),
+        (None, false)
+    );
+}
+
 #[test]
 fn loose_coff_proof_inspects_original_rlib_members_before_import_filtering() {
     let temp = tempfile::tempdir().unwrap();

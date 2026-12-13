@@ -4829,7 +4829,9 @@ fn compute_key_into(
         file_hasher,
         loose_coff,
     )?;
-    if native_archives.bundled.is_empty() || native_archives.bundled.iter().any(|b| b.packed) {
+    // An rlib that bundles nothing keeps the variant: the wrapper's bundle
+    // audit certifies it only when the rlib holds no member besides rustc's own.
+    if native_archives.bundled.iter().any(|b| b.packed) {
         hasher.loose_coff = None;
     }
     // An rlib that bundles an archive the key did not hash is refused at

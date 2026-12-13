@@ -2570,6 +2570,7 @@ impl Run {
             "",
             "",
             compile_ms,
+            crate::store::PutSource::HeldWhileWaiting,
         )?;
         let store_ms = store_start.elapsed().as_millis() as u64;
         self.record_prediction(&prediction)?;
@@ -6561,6 +6562,7 @@ mod tests {
                         "",
                         "",
                         0,
+                        crate::store::PutSource::Snapshot,
                     )
                     .unwrap();
                 let meta = a.store.get("target-owned-artifact").unwrap().unwrap();
@@ -7305,6 +7307,7 @@ mod tests {
                 "",
                 "",
                 0,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         run.store.get(key).unwrap().unwrap()
@@ -7577,6 +7580,7 @@ mod tests {
                 "",
                 "",
                 0,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         let meta = run.store.get("tampered").unwrap().unwrap();

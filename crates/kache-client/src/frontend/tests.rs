@@ -74,18 +74,32 @@ fn frontend_images_fixture() {
     let frontend = directory.join("kache");
     std::fs::copy(std::env::current_exe().unwrap(), &frontend).unwrap();
     let engine = directory.join("kache-engine");
+    // The first SWAP_BOUNCES starts hand the invocation back to the frontend
+    // as an engine of another release does.
     std::fs::write(
         &engine,
-        "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$FORWARDED_FILE\"\nprintf \'%s\' \"${KACHE_EXECUTION_HANDED_BACK-}\" > \"$FORWARDED_FILE.handoff\"\nprintf 'engine-stdout-\\377'\nprintf 'engine-stderr-\\376' >&2\nexit 29\n",
+        r##"#!/bin/sh
+count=$(cat "$FORWARDED_FILE.count" 2>/dev/null || echo 0)
+printf '%s' $((count + 1)) > "$FORWARDED_FILE.count"
+if [ "$count" -lt "${SWAP_BOUNCES:-0}" ]; then frontend=$4; shift 6; exec "$frontend" "$@"; fi
+printf '%s\0' "$@" > "$FORWARDED_FILE"
+printf '%s' "${KACHE_EXECUTION_HANDED_BACK-}" > "$FORWARDED_FILE.handoff"
+printf '%s' "${KACHE_FRONTEND_SWAP-}" > "$FORWARDED_FILE.swap"
+printf 'engine-stdout-\377'
+printf 'engine-stderr-\376' >&2
+exit 29
+"##,
     )
     .unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> i32 {
+/// A directory holding a frontend copy of this test binary and an engine
+/// script, written by a child: another test's fork must never inherit a
+/// writable frontend or engine FD.
+fn images() -> (tempfile::TempDir, std::path::PathBuf) {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let directory = root.path().canonicalize().unwrap();
-    // Another test's fork must never inherit a writable frontend or engine FD.
     let prepared = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", IMAGES, "--ignored", "--nocapture"])
         .env_clear()
@@ -93,6 +107,11 @@ fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> 
         .output()
         .unwrap();
     assert!(prepared.status.success(), "{prepared:?}");
+    (root, directory)
+}
+
+fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> i32 {
+    let (_root, directory) = images();
     let frontend = directory.join("kache");
     let config = directory.join("config.toml");
     std::fs::write(&config, "").unwrap();
@@ -128,7 +147,12 @@ fn run_case(arg0: OsString, flag: Option<&str>, expected_connections: usize) -> 
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::fs::File::create(&stderr).unwrap());
     if let Some(flag) = flag {
-        command.env(flag, "1");
+        let value = if flag == crate::SWAP_ENV {
+            "0/300"
+        } else {
+            "1"
+        };
+        command.env(flag, value);
     }
     let mut child = ChildGuard {
         child: command.spawn().unwrap(),
@@ -244,4 +268,83 @@ fn build_script_forwarding_never_contacts_the_daemon() {
         run_case("cc".into(), Some("KACHE_BUILD_SCRIPT_PATH"), 0),
         29
     );
+}
+
+#[test]
+fn a_resumed_wait_forwards_a_compiler_request_without_the_daemon() {
+    assert_eq!(run_case("cc".into(), Some(crate::SWAP_ENV), 0), 29);
+}
+
+struct Swap {
+    code: Option<i32>,
+    stderr: String,
+    starts: usize,
+    wait: String,
+}
+
+/// Run the frontend against an engine that hands its first `bounces` starts
+/// back as a release mismatch, within a 300 ms bound.
+fn run_swap(bounces: usize) -> Swap {
+    let (_root, directory) = images();
+    let forwarded = directory.join("forwarded");
+    let stderr = directory.join("stderr");
+    let mut child = ChildGuard {
+        child: Command::new(directory.join("kache"))
+            .args(["--exact", FIXTURE, "--ignored", "--nocapture"])
+            .env_clear()
+            .env("PATH", env!("PATH"))
+            .env("HOME", &directory)
+            .env("FORWARDED_FILE", &forwarded)
+            .env("SWAP_BOUNCES", bounces.to_string())
+            // The bound arrives as an earlier image of this invocation hands it on.
+            .env(crate::SWAP_ENV, "0/300")
+            .current_dir(&directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap(),
+        finished: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = child.child.try_wait().unwrap() {
+            child.finished = true;
+            break status;
+        }
+        assert!(Instant::now() < deadline, "frontend did not finish");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    Swap {
+        code: status.code(),
+        stderr: String::from_utf8_lossy(&std::fs::read(stderr).unwrap()).into_owned(),
+        starts: std::fs::read_to_string(directory.join("forwarded.count"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+        wait: std::fs::read_to_string(directory.join("forwarded.swap")).unwrap_or_default(),
+    }
+}
+
+#[test]
+fn a_mismatch_handed_back_within_the_bound_reaches_the_new_engine() {
+    let swap = run_swap(2);
+    assert_eq!(swap.code, Some(29), "{}", swap.stderr);
+    assert_eq!(swap.starts, 3);
+    // Steps of 10, 10 and 20 ms, each before a start.
+    assert_eq!(swap.wait, "40/300");
+}
+
+#[test]
+fn a_permanent_mismatch_fails_with_the_usual_message_after_the_bound() {
+    let swap = run_swap(1000);
+    assert_eq!(swap.code, Some(101), "{}", swap.stderr);
+    assert!(
+        swap.stderr.contains(crate::swap::RELEASES_DIFFER),
+        "{}",
+        swap.stderr
+    );
+    // Steps of 10, 10, 20, 40, 80 and the remaining 140 ms.
+    assert_eq!(swap.starts, 6);
+    assert_eq!(swap.wait, "");
 }

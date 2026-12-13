@@ -665,6 +665,9 @@ fn run_main() -> Result<()> {
     // SAFETY: no thread has been spawned yet. The marker belongs to this
     // invocation only, never to the compiler and build scripts it runs.
     unsafe { std::env::remove_var(kache_ipc::execution::HANDED_BACK_ENV) };
+    // SAFETY: as above. A frontend waiting out a binary swap set it for this
+    // engine only (see `kache_client::SWAP_ENV`).
+    unsafe { std::env::remove_var(kache_client::SWAP_ENV) };
     let daemon_attempted =
         frontend_completed_daemon_attempt(cfg!(windows), entry.frontend.is_some(), handed_back);
     opcounts::mark_process_start_at(entry.started_at);

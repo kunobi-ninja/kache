@@ -16,10 +16,9 @@ pub fn engine_entry(mut args: Vec<OsString>, version: &str) -> Result<EngineEntr
         .get(1)
         .is_some_and(|arg| arg == crate::FORWARDED_ARGV_FLAG)
     {
-        ensure!(
-            args.get(2).is_some_and(|arg| arg == version),
-            "Kache frontend and engine releases differ; reinstall both binaries together"
-        );
+        if args.get(2).is_none_or(|arg| arg != version) {
+            return Err(crate::swap::releases_differ(&args));
+        }
         let micros = args
             .get(3)
             .and_then(|arg| arg.to_str())

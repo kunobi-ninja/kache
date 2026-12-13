@@ -380,6 +380,14 @@ eq(
     step.uses?.startsWith("nix-community/cache-nix-action@"),
   );
   assert.ok(cache, "Nix package jobs restore the Nix store");
+  const steps = files["ci.yml"].jobs["nix-package"].steps;
+  const probe = steps.find((step) => step.id === "nix_schema");
+  assert.ok(probe && steps.indexOf(probe) < steps.indexOf(cache));
+  for (const compatible of ["true", "false", ""]) {
+    const ctx = context("kunobi-ninja/kache", false);
+    ctx.steps = { nix_schema: { outputs: { compatible } } };
+    eq(evaluate(cache.if, ctx), compatible === "true", `Nix schema: ${compatible}`);
+  }
   for (const [event, ref, allowed] of [
     ["push", "refs/heads/main", true],
     ["push", "refs/heads/feature", false],

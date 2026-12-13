@@ -6789,6 +6789,7 @@ fn debug_bundle_round_trip_preserves_dwarf_uuid_on_macos() {
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     let meta = store.get(key).unwrap().unwrap();
@@ -7598,6 +7599,7 @@ fn seed_cc_object_entry(store: &Store, cache_key: &str, dir: &Path) {
             "",
             "",
             12,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 }
@@ -8105,6 +8107,7 @@ fn cc_remote_entry_without_the_object_is_evicted_not_restored() {
             "",
             "",
             12,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 

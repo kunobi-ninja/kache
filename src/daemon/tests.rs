@@ -6566,6 +6566,7 @@ fn seed_cc_store_entry(config: &Config, cache_key: &str, crate_name: &str, dir: 
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 }

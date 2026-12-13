@@ -26,6 +26,7 @@ fn compiler_selection_is_exact_and_keeps_unknown_and_shared_outputs() {
                 "",
                 10,
                 version,
+                crate::store::PutSource::HeldWhileWaiting,
             )
             .unwrap();
     }

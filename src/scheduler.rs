@@ -226,11 +226,14 @@ enum Discovery {
 /// line) names another tree than `mine`: another digest, and no root in
 /// common. Two builds of one checkout into different target directories
 /// each see the other's target directory, so their digests differ; the
-/// waiter still shares the holder's key and restores its entry.
+/// waiter still shares the holder's key and restores its entry. A
+/// workspace unit without a tree guard notes an empty digest, and only its
+/// roots tell its tree.
 pub(crate) fn is_another_tree(holder: &str, mine: &str) -> bool {
     let mut holder = holder.lines();
     let mut mine = mine.lines();
-    if holder.next() == mine.next() {
+    let digest = mine.next();
+    if holder.next() == digest && digest.is_some_and(|digest| !digest.is_empty()) {
         return false;
     }
     let roots: Vec<&str> = mine.collect();
@@ -4288,6 +4291,19 @@ mod tests {
             StoreLock::held_note(&path).is_none(),
             "the note goes with the holder"
         );
+    }
+
+    /// Notes without a digest, from workspace units without a tree guard,
+    /// tell their trees apart by their roots alone. Two notes with one digest are
+    /// one tree.
+    #[test]
+    fn a_note_without_a_digest_is_told_apart_by_its_roots() {
+        assert!(is_another_tree("\n/a", "\n/b"));
+        assert!(!is_another_tree("\n/a", "\n/a"));
+        assert!(is_another_tree("d\n/a", "\n/b"));
+        assert!(!is_another_tree("d\n/a\n/out", "\n/a"));
+        assert!(is_another_tree("\n/a", "d\n/b"));
+        assert!(!is_another_tree("d\n/a", "d\n/b"), "one digest");
     }
 
     /// A note a killed holder left stays beside the flight until the next

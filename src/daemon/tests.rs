@@ -1157,6 +1157,8 @@ fn compile_started_wire_tags_and_stats_default() {
         build_epoch: 0,
         gc_policy_version: GC_POLICY_PROTOCOL_VERSION,
         pending_uploads: 0,
+        store_queue: 0,
+        store_queue_age_ms: 0,
         active_downloads: 0,
         s3_concurrency_total: 0,
         s3_concurrency_used: 0,
@@ -2101,7 +2103,8 @@ fn requests_accept_legacy_epochs_and_report_optional_release_versions() {
         let request: Request = serde_json::from_value(value).unwrap();
         assert_eq!(request.client_version(), Some("1.2.3"));
     }
-    let publish = Request::PublishCc(Box::new(crate::daemon_publish::PublishCcRequest {
+    let publish = Request::PublishCc(Box::new(crate::daemon_publish::PublishRequest {
+        kind: kache_protocol::PublishKind::Cc,
         client_epoch: 7,
         client_version: None,
         cache_key: "k".to_string(),
@@ -5302,6 +5305,8 @@ fn test_stats_response_serde() {
         build_epoch: 0,
         gc_policy_version: GC_POLICY_PROTOCOL_VERSION,
         pending_uploads: 0,
+        store_queue: 0,
+        store_queue_age_ms: 0,
         active_downloads: 0,
         s3_concurrency_total: 0,
         s3_concurrency_used: 0,
@@ -5391,6 +5396,8 @@ fn test_stats_response_with_entries() {
         build_epoch: 0,
         gc_policy_version: GC_POLICY_PROTOCOL_VERSION,
         pending_uploads: 0,
+        store_queue: 0,
+        store_queue_age_ms: 0,
         active_downloads: 0,
         s3_concurrency_total: 0,
         s3_concurrency_used: 0,

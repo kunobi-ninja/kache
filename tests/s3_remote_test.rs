@@ -238,7 +238,7 @@ impl Client {
         std::fs::write(
             &self.config_path,
             format!(
-                "[cache]\nlocal_only = true\nignore_env = true\nlocal_store = {}\nruntime_dir = {}\n",
+                "[cache]\nlocal_only = true\nignore_env = true\ndaemon_publish = false\nlocal_store = {}\nruntime_dir = {}\n",
                 toml_path(&self.cache_dir),
                 toml_path(&self.runtime_dir)
             ),
@@ -250,7 +250,7 @@ impl Client {
         std::fs::write(
             &self.config_path,
             format!(
-                "[cache]\nignore_env = true\nlocal_store = {}\nruntime_dir = {}\n\
+                "[cache]\nignore_env = true\ndaemon_publish = false\nlocal_store = {}\nruntime_dir = {}\n\
                  prefetch_enabled = false\n\n\
                  [cache.remote]\ntype = \"s3\"\nbucket = \"{BUCKET}\"\n\
                  endpoint = \"{endpoint}\"\nregion = \"us-east-1\"\nprefix = \"{PREFIX}\"\n",

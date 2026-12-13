@@ -102,7 +102,7 @@ fn kache_rustc_output_from(
     std::fs::write(
         &config_path,
         format!(
-            "[cache]\nlocal_only = true\nignore_env = true\nlocal_store = {}\nruntime_dir = {}\n",
+            "[cache]\nlocal_only = true\nignore_env = true\ndaemon_publish = false\nlocal_store = {}\nruntime_dir = {}\n",
             toml_path(cache_dir),
             toml_path(cache_dir)
         ),
@@ -324,7 +324,7 @@ fn observe_oracle_compile(
         std::fs::write(
             &config_path,
             format!(
-                "[cache]\nlocal_only = true\nignore_env = true\ncache_executables = true\nnative_runtime_warmup = false\nlocal_store = {}\nruntime_dir = {}\n",
+                "[cache]\nlocal_only = true\nignore_env = true\ndaemon_publish = false\ncache_executables = true\nnative_runtime_warmup = false\nlocal_store = {}\nruntime_dir = {}\n",
                 toml_path(cache_dir),
                 toml_path(cache_dir)
             ),
@@ -1017,7 +1017,7 @@ fn option_env_presence_changes_cached_behavior() {
         std::fs::write(
             &config,
             format!(
-                "[cache]\nlocal_only = true\nignore_env = true\ninput_predictions = {predictions}\nlocal_store = {}\nruntime_dir = {}\n",
+                "[cache]\nlocal_only = true\nignore_env = true\ndaemon_publish = false\ninput_predictions = {predictions}\nlocal_store = {}\nruntime_dir = {}\n",
                 toml_path(cache.path()),
                 toml_path(cache.path())
             ),

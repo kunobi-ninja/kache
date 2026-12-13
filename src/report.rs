@@ -1093,6 +1093,10 @@ pub struct CrateDetail {
     pub store_handed_off: bool,
     #[serde(default)]
     pub daemon_store_ms: u64,
+    #[serde(default)]
+    pub daemon_store_queue: u64,
+    #[serde(default)]
+    pub daemon_store_queue_age_ms: u64,
     /// Wrapper phases (ms), the same numbers the trace format carries in
     /// each crate slice's args. `dep_info_ms` is inside `key_ms`; `wait_ms` is
     /// flight plus permit; `unattributed_ms` is the overhead no phase
@@ -1994,6 +1998,8 @@ fn to_crate_detail(e: &BuildEvent) -> CrateDetail {
         store_error: e.store_error.clone(),
         store_handed_off: e.store_handed_off,
         daemon_store_ms: e.daemon_store_ms,
+        daemon_store_queue: e.daemon_store_queue,
+        daemon_store_queue_age_ms: e.daemon_store_queue_age_ms,
         startup_ms: e.startup_ms,
         key_ms: e.key_ms,
         dep_info_ms: e.dep_info_ms,

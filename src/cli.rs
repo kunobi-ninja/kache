@@ -10439,7 +10439,7 @@ fn verify_store(config: &Config, checksums: bool, repair: bool) -> Result<Verify
         );
         let handoffs = crate::daemon_publish::sweep_orphaned_handoffs(config, STAGING_SWEEP_GRACE);
         println!(
-            "Repairing: reclaimed {} abandoned cc handoffs ({})",
+            "Repairing: reclaimed {} abandoned handoffs ({})",
             handoffs.removed,
             ByteSize(handoffs.bytes_reclaimed)
         );

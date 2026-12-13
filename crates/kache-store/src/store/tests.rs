@@ -4128,6 +4128,79 @@ fn readonly_blob_detection_requires_a_shared_inode() {
     fs::set_permissions(&independent, writable).unwrap();
 }
 
+/// A hashed put stores each output under the digest it is given without
+/// reading it, so a digest that is not the bytes' own is the one recorded.
+/// A staged output that `unchanged` refuses fails the put with nothing
+/// published, and the hash of a source path, a snapshot about to be removed,
+/// is never remembered. Durability is deferred: a strict put's flush reads
+/// every blob back to verify it.
+#[test]
+fn a_hashed_put_stores_the_given_digests_unread_and_remembers_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.deferred_durability = true;
+    let store = Store::open(config).unwrap();
+    let artifact = dir.path().join("snapshot.rlib");
+    std::fs::write(&artifact, vec![b'x'; 64 * 1024]).unwrap();
+    let real = crate::file_hash::hash_file(&artifact).unwrap();
+    let given = blake3::hash(b"not the snapshot's bytes")
+        .to_hex()
+        .to_string();
+    let files = [(artifact.clone(), "libartifact.rlib".to_string())];
+    let put = |key: &str, hashes: &[String], unchanged: &dyn Fn(usize, u64) -> Result<()>| {
+        store.put_rustc_hashed(
+            key,
+            "artifact",
+            &["rlib".to_string()],
+            &[],
+            "host",
+            "dev",
+            &files,
+            &OutputHashes { hashes, unchanged },
+            "",
+            "",
+            1,
+            None,
+        )
+    };
+    let ok = |_: usize, _: u64| -> Result<()> { Ok(()) };
+
+    let error = put(
+        "hashed-changed",
+        std::slice::from_ref(&given),
+        &|index: usize, _: u64| -> Result<()> { anyhow::bail!("output {index} changed") },
+    )
+    .unwrap_err();
+    assert_eq!(error.to_string(), "output 0 changed");
+    assert!(store.get("hashed-changed").unwrap().is_none());
+    assert!(!store.blob_path(&given).exists(), "nothing was published");
+    assert!(
+        put("hashed-short", &[], &ok).is_err(),
+        "one hash per output"
+    );
+    assert!(
+        put("hashed-malformed", &["../x".to_string()], &ok).is_err(),
+        "a hash names a blob path"
+    );
+
+    put("hashed-given", std::slice::from_ref(&given), &ok).unwrap();
+    let meta = store.stored_meta("hashed-given").unwrap();
+    assert_eq!(meta.files[0].hash, given);
+    assert!(store.blob_path(&given).is_file());
+    assert!(
+        !store.blob_path(&real).exists(),
+        "the bytes were never hashed"
+    );
+    assert!(
+        store.get("hashed-given").unwrap().is_none(),
+        "a lookup verifies an entry not yet flushed, so a wrong digest is never served"
+    );
+    assert!(!matches!(
+        store.file_hash_lookup(&artifact),
+        crate::file_hash::FileHashLookup::Hit(_)
+    ));
+}
+
 #[test]
 fn put_records_known_hash_only_for_stable_outputs() {
     let dir = tempfile::tempdir().unwrap();
@@ -16488,7 +16561,10 @@ fn read_only_store_serves_hits_and_writes_nothing() {
     );
     // The file-hash memo writers are best-effort; on a read-only connection
     // they write nothing.
-    ro.record_known_file_hash(&other, "00");
+    ro.record_verified_file_hash(
+        &crate::file_hash::FileFingerprint::from_path(&other).unwrap(),
+        "00",
+    );
     drop(ro);
 
     assert_eq!(
@@ -16886,7 +16962,6 @@ fn read_only_hash_memo_writers_leave_the_index_and_timeout_untouched() {
     ro.record_verified_file_hash(&fingerprint, &hash);
     ro.record_verified_file_hashes(&[(fingerprint, &hash)]);
     ro.record_verified_file_hashes(&[]);
-    ro.record_known_file_hash(&artifact, &hash);
     assert!(matches!(
         owner.file_hash_lookup(&artifact),
         crate::file_hash::FileHashLookup::NeedsHash(_)

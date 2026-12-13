@@ -91,6 +91,7 @@ impl Client {
             format!(
                 "[cache]\n\
                  ignore_env = true\n\
+                 daemon_publish = false\n\
                  local_store = {}\n\
                  runtime_dir = {}\n\
                  daemon_idle_timeout_secs = 60\n\

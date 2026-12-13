@@ -674,12 +674,7 @@ pub(crate) fn after_store(config: &Config, store: &Store, failure: Option<&anyho
         store,
         failure,
         |config| {
-            let daemon = INVOCATION_SETTINGS.with(|slot| {
-                slot.borrow()
-                    .as_ref()
-                    .and_then(|settings| settings.daemon.clone())
-            });
-            if let Some(daemon) = daemon {
+            if let Some(daemon) = invocation_daemon() {
                 daemon.request_gc_for_invocation(config.clone());
                 true
             } else {
@@ -2704,8 +2699,10 @@ fn run_cc_with_store(
         })
     });
     // Without a live daemon, keep the ordinary staging and memo path.
-    // The lifetime lock works for both Unix sockets and Windows pipes.
+    // The lifetime lock works for both Unix sockets and Windows pipes. A
+    // compile the daemon runs itself publishes in its own pipeline.
     let daemon_publish = config.daemon_publish
+        && invocation_daemon().is_none()
         && crate::daemon::existing_daemon_run_lock_is_held(&config.socket_path()).unwrap_or(false);
     // A deferred compile's memo goes to the daemon with the entry; the
     // wrapper records it only if the hand-off does not happen (below). Only
@@ -2787,15 +2784,15 @@ fn run_cc_with_store(
                         memo: handoff_memo,
                     };
                     match hand_off_cc_store(config, store, &mut _build_lock, handoff) {
-                        CcHandoffOutcome::Accepted => {
+                        StoreHandoffOutcome::Accepted => {
                             compiler.discard_preprocess_memo();
                             return Ok(result.exit_code);
                         }
-                        CcHandoffOutcome::Done => {
+                        StoreHandoffOutcome::Done => {
                             compiler.commit_preprocess_memo(&file_hasher);
                             return Ok(result.exit_code);
                         }
-                        CcHandoffOutcome::Publish => {
+                        StoreHandoffOutcome::Publish => {
                             compiler.commit_preprocess_memo(&file_hasher);
                         }
                     }
@@ -5360,11 +5357,27 @@ fn run_parsed_rustc(
     // the binary, where lldb prefers them over the stale debug map. The
     // staging TempDir must outlive `store.put*` below, which hashes the
     // staged files — same lifetime pattern as `prepare_cc_store_files`.
+    // With a daemon to hand the store to, the private files the put reads
+    // (normalized dep-info, a debug bundle, a build script's snapshot) are
+    // made in the handoff directory, where the hand-off links them.
+    // A build script's launcher reads the script's entry back as soon as
+    // Cargo runs it, and a macro-free library's proof stamps its outputs as
+    // the compile returns, so both are stored before the compile returns.
+    let daemon = invocation_daemon();
+    let handoff_staging = (lock.is_some()
+        && !crate::build_script::is_launcher_compilation(args)
+        && !crate::build_script::macro_deps::certifies(args)
+        && rustc_store_handoff_wanted(config, store.cache_dir(), daemon.is_some()))
+    .then(|| crate::daemon_publish::handoff_dir(config))
+    .filter(|dir| std::fs::create_dir_all(dir).is_ok());
+    let store_temp_dir = handoff_staging
+        .as_deref()
+        .unwrap_or_else(|| args.invocation_env().temp_dir());
     let mut _debug_bundle_staging: Option<tempfile::TempDir> = None;
     if wants_debug_bundle(args)
         && let Some((exec_path, _)) = find_executable_output(compiler, args, &result.artifacts)
     {
-        match tempfile::tempdir_in(args.invocation_env().temp_dir()) {
+        match tempfile::tempdir_in(store_temp_dir) {
             Ok(staging) => {
                 match platform::current_for(args.invocation_env()).package_debug_bundle(
                     &exec_path,
@@ -5404,7 +5417,7 @@ fn run_parsed_rustc(
         depinfo_working_dir,
         depinfo_workspace_dir,
         &depinfo_configured_roots,
-        args.invocation_env().temp_dir(),
+        store_temp_dir,
         crate::build_script::is_launcher_compilation(args),
     ) {
         Ok(prepared) => prepared,
@@ -5459,6 +5472,8 @@ fn run_parsed_rustc(
         return Ok(result.exit_code);
     };
 
+    // Planned outside store_ms; written after the put, by whoever does it.
+    let predictions = input_prediction_rows(config, &store, args, record_closure, &key_outputs);
     let store_start = std::time::Instant::now();
     let trace_store = crate::phase_trace::phase("store");
     let mut store_put = StorePutResult::default();
@@ -5470,6 +5485,74 @@ fn run_parsed_rustc(
         .as_deref()
         .and_then(|version| version.lines().next())
         .and_then(|line| line.strip_prefix("rustc "));
+    let publishes_to_remote = bound_checkout.is_none();
+    let post_put = crate::daemon_publish::RustcPostPut {
+        unit: args
+            .get_codegen_opt("metadata")
+            .unwrap_or_default()
+            .to_owned(),
+        package: registry_package(args.invocation_env()),
+        prestage: prestage_candidates(compiler, args, &prepared_store.files),
+        predictions,
+    };
+    let mut lock = Some(lock);
+    if handoff_staging.is_some() {
+        let size = result.artifacts.total_size();
+        let event = build_event_details(
+            config,
+            EventInputs::new(
+                &event_root,
+                crate_name,
+                EventResult::Miss,
+                start.elapsed().as_millis() as u64,
+            )
+            .rebuilt_observed(rebuilt.clone())
+            .compile_time_ms(compile_time_ms)
+            .size(size)
+            .keyed(&entry_key.key, key_ms, key_hash_stats)
+            .lookup_ms(lookup_ms)
+            .key_record(key_record.clone()),
+        );
+        let handoff = RustcHandoff {
+            args,
+            cache_key: &entry_key.key,
+            crate_name,
+            target,
+            profile,
+            rustc_version: rustc_identity,
+            files: &prepared_store.files,
+            stdout: &result.stdout,
+            stderr: &result.stderr,
+            compile_time_ms,
+            publishes_to_remote,
+            event,
+            store_start,
+            start,
+            size,
+            post_put: &post_put,
+        };
+        match hand_off_rustc_store(config, &store, daemon.as_ref(), &mut lock, handoff) {
+            StoreHandoffOutcome::Accepted => {
+                clean_incremental_dir(config, args);
+                return Ok(result.exit_code);
+            }
+            StoreHandoffOutcome::Done => {
+                after_rustc_put(
+                    config,
+                    &store,
+                    PutHost::Wrapper,
+                    &entry_key.key,
+                    crate_name,
+                    false,
+                    publishes_to_remote,
+                    &post_put,
+                );
+                clean_incremental_dir(config, args);
+                return Ok(result.exit_code);
+            }
+            StoreHandoffOutcome::Publish => {}
+        }
+    }
     let put = store.put_rustc_with_compile_time(
         &entry_key.key,
         crate_name,
@@ -5487,26 +5570,10 @@ fn run_parsed_rustc(
     // background GC if over budget (kunobi-ninja/kache#497). A put refused for
     // lack of space asks for recovery. Neither blocks the compile.
     after_store(config, &store, put.as_ref().err());
+    let stored = put.is_ok();
     match put {
         Ok(result) => {
             store_put = result;
-            let unit = args.get_codegen_opt("metadata").unwrap_or_default();
-            let package = registry_package(args.invocation_env());
-            if let Err(e) = store.record_entry_unit(&entry_key.key, unit, package.as_deref()) {
-                tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
-            }
-            // A large executable just stored is the next build's restore.
-            if stores_prestage_candidate(&prepared_store.files)
-                && let Some(output_dir) = rustc_output_dir(args)
-                && let Some(meta) = store.stored_meta(&entry_key.key)
-            {
-                let shared = shared_inode_loadable(
-                    args,
-                    platform::current_for(args.invocation_env()).may_share_restored_loadables(),
-                );
-                remember_prestaged_executables(config, compiler, args, &output_dir, shared, &meta);
-            }
-            flush_or_hand_off_durability(config, &store, &entry_key.key);
         }
         // Name the crate, as the cc path already does: a failed store leaves that
         // unit re-compiling on every build while the aggregate hit rate barely
@@ -5522,19 +5589,30 @@ fn run_parsed_rustc(
             );
         }
     }
-    drop(trace_store);
-    let store_ms = store_start.elapsed().as_millis() as u64;
-
-    // 6. Queue remote publication through the shared durable upload path.
-    maybe_enqueue_upload(
+    // 6. What the daemon does after a handed-off put: the entry's unit,
+    // prestaging and durability count in store_ms; the upload and the input
+    // prediction rows follow it.
+    settle_rustc_put(
         config,
         &store,
+        &PutHost::Wrapper,
         &entry_key.key,
         crate_name,
-        bound_checkout.is_none(),
+        stored,
+        &post_put,
     );
-
-    record_input_prediction(config, Some(&store), args, record_closure, &key_outputs);
+    drop(trace_store);
+    let store_ms = store_start.elapsed().as_millis() as u64;
+    publish_rustc_put(
+        config,
+        &store,
+        &PutHost::Wrapper,
+        &entry_key.key,
+        crate_name,
+        stored,
+        publishes_to_remote,
+        &post_put,
+    );
 
     // 7. Remove Cargo's own incremental directory; see `clean_incremental_dir`.
     clean_incremental_dir(config, args);
@@ -5566,13 +5644,6 @@ struct PreparedCcStoreFiles {
     _temporary_files: Vec<tempfile::TempPath>,
 }
 
-/// Freeze store inputs without rewriting or later reopening compiler-owned
-/// output paths.
-///
-/// Every artifact is copied into a private temporary file before Store::put
-/// hashes it. This keeps a concurrent replacement of a compiler output from
-/// publishing different bytes under the hash chosen for the original path.
-/// Dep-info normalization happens while creating that private snapshot.
 /// What the daemon needs to store a finished cc compile and log its event.
 struct CcHandoff<'a> {
     cache_key: &'a str,
@@ -5596,7 +5667,7 @@ struct CcHandoff<'a> {
     memo: Option<crate::daemon_publish::CcMemoHandoff>,
 }
 
-enum CcHandoffOutcome {
+enum StoreHandoffOutcome {
     /// The daemon holds the key and will store the entry and its memo; the
     /// event is its.
     Accepted,
@@ -5617,18 +5688,18 @@ fn hand_off_cc_store(
     store: &Store,
     build_lock: &mut Option<KeyLock>,
     handoff: CcHandoff<'_>,
-) -> CcHandoffOutcome {
-    use crate::daemon_publish::{Handoff, PublishCcRequest};
+) -> StoreHandoffOutcome {
+    use crate::daemon_publish::PublishRequest;
     // Keep volume-local publication on the wrapper until the daemon can
     // claim and write that same shard.
     if !volume_cache_dirs_match(store.cache_dir(), &config.cache_dir) {
-        return CcHandoffOutcome::Publish;
+        return StoreHandoffOutcome::Publish;
     }
     let snapshots = match crate::daemon_publish::snapshot_for_handoff(config, handoff.files) {
         Ok(snapshots) => snapshots,
         Err(error) => {
             tracing::debug!("cc hand-off: could not snapshot outputs: {error:#}");
-            return CcHandoffOutcome::Publish;
+            return StoreHandoffOutcome::Publish;
         }
     };
     let elapsed = handoff.start.elapsed().as_millis() as u64;
@@ -5650,7 +5721,8 @@ fn hand_off_cc_store(
         .lookup_rejection(handoff.lookup_rejection.to_string()),
     );
     drop(trace_event);
-    let request = PublishCcRequest {
+    let request = PublishRequest {
+        kind: crate::daemon_publish::PublishKind::Cc,
         client_epoch: crate::daemon::build_epoch(),
         client_version: Some(crate::VERSION.to_owned()),
         cache_key: handoff.cache_key.to_string(),
@@ -5664,54 +5736,314 @@ fn hand_off_cc_store(
         event,
         memo: handoff.memo,
     };
+    offer_store(
+        config,
+        store,
+        build_lock,
+        request,
+        handoff.start,
+        handoff.size,
+    )
+}
+
+/// Offer a request to the daemon, with the snapshots it names already made.
+/// On acceptance the daemon owns them, the key lock and the event. On any
+/// refusal the snapshots are removed and the caller stores as before, with
+/// its lock re-taken; if a peer took the key in the meantime, that peer's
+/// entry is the one that counts and only the event is written here.
+fn offer_store(
+    config: &Config,
+    store: &Store,
+    build_lock: &mut Option<KeyLock>,
+    request: crate::daemon_publish::PublishRequest,
+    start: std::time::Instant,
+    size: u64,
+) -> StoreHandoffOutcome {
+    use crate::daemon_publish::Handoff;
+    let crate_name = request.crate_name.as_str();
+    let elapsed = request.event.elapsed_ms;
     // The daemon takes the key itself before it answers; ours must be gone
     // first, since a file lock cannot be shared across processes.
     *build_lock = None;
-    match crate::daemon_publish::hand_off_cc_publish(config, &request) {
+    match crate::daemon_publish::hand_off_publish(config, &request) {
         Handoff::Accepted => {
-            print_progress(handoff.crate_name, EventResult::Miss, elapsed, handoff.size);
-            CcHandoffOutcome::Accepted
+            print_progress(crate_name, EventResult::Miss, elapsed, size);
+            StoreHandoffOutcome::Accepted
         }
         Handoff::Declined(reason) => {
-            tracing::debug!("cc hand-off declined for {}: {reason}", handoff.crate_name);
+            tracing::debug!("hand-off declined for {crate_name}: {reason}");
             crate::daemon_publish::remove_handoff_files(&request.files);
-            match reclaim_after_declined_handoff(store, handoff.cache_key, HANDOFF_HOLDER_WAIT) {
+            let wait = if request.rustc().is_some() {
+                crate::daemon_publish::RUSTC_HANDOFF_TIMEOUT
+            } else {
+                HANDOFF_HOLDER_WAIT
+            };
+            match reclaim_after_declined_handoff(store, &request.cache_key, wait) {
                 Ok(BuildClaim::Acquired(lock)) => {
                     *build_lock = Some(lock);
-                    CcHandoffOutcome::Publish
+                    StoreHandoffOutcome::Publish
                 }
                 Ok(BuildClaim::Committed(_)) | Ok(BuildClaim::Contended) => {
                     // A peer holds or stored the key in the gap; it publishes.
                     let mut event = request.event;
-                    event.elapsed_ms = handoff.start.elapsed().as_millis() as u64;
+                    event.elapsed_ms = start.elapsed().as_millis() as u64;
                     // An independent peer won the key. That is ordinary
                     // contention, not a failed store. An accepted daemon job
                     // is resolved by its receipt before reaching this branch.
                     write_event(config, &event);
-                    print_progress(
-                        handoff.crate_name,
-                        EventResult::Miss,
-                        event.elapsed_ms,
-                        handoff.size,
-                    );
-                    CcHandoffOutcome::Done
+                    print_progress(&event.crate_name, EventResult::Miss, event.elapsed_ms, size);
+                    StoreHandoffOutcome::Done
                 }
                 Err(error) => {
                     tracing::warn!(
-                        "reclaiming {} after a declined hand-off failed: {error:#}; storing without a lock",
-                        handoff.crate_name
+                        "reclaiming {crate_name} after a declined hand-off failed: {error:#}; storing without a lock"
                     );
-                    CcHandoffOutcome::Publish
+                    StoreHandoffOutcome::Publish
                 }
             }
         }
     }
 }
 
-/// How long a declined hand-off waits for whoever holds the key. The daemon
-/// holds it until that hand-off is stored. A holder still there after this
-/// wait publishes: the daemon, when its snapshot outlived the wait, or a peer
-/// compiling the same key.
+/// Whether a rustc unit's put may go to the daemon: hand-offs are on, a
+/// daemon runs (this compile's own, or one holding its run lock), and the
+/// unit stores into the main store, the one the daemon claims and writes.
+fn rustc_store_handoff_wanted(config: &Config, store_dir: &Path, in_daemon: bool) -> bool {
+    config.daemon_publish
+        && volume_cache_dirs_match(store_dir, &config.cache_dir)
+        && (in_daemon
+            || crate::daemon::existing_daemon_run_lock_is_held(&config.socket_path())
+                .unwrap_or(false))
+}
+
+/// The daemon running this compile, when it runs in one.
+fn invocation_daemon() -> Option<std::sync::Arc<crate::daemon::Daemon>> {
+    INVOCATION_SETTINGS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|settings| settings.daemon.clone())
+    })
+}
+
+/// What the daemon needs to store a finished rustc unit and log its event.
+struct RustcHandoff<'a> {
+    args: &'a RustcArgs,
+    cache_key: &'a str,
+    crate_name: &'a str,
+    target: &'a str,
+    profile: &'a str,
+    rustc_version: Option<&'a str>,
+    /// `(output or staged path, store name)`, as the put would read them.
+    files: &'a [(PathBuf, String)],
+    stdout: &'a str,
+    stderr: &'a str,
+    compile_time_ms: u64,
+    publishes_to_remote: bool,
+    /// The event the wrapper would log, with the store fields still empty.
+    event: BuildEvent,
+    store_start: std::time::Instant,
+    start: std::time::Instant,
+    size: u64,
+    post_put: &'a crate::daemon_publish::RustcPostPut,
+}
+
+/// Offer a rustc unit's put to the daemon, as [`hand_off_cc_store`] does for
+/// an object file. The outputs are hashed and snapshotted into the handoff
+/// directory first ([`crate::daemon_publish::snapshot_rustc_outputs`]). A
+/// compile the daemon runs itself (`daemon`) queues the put in-process, with
+/// the key lock it holds; any other offers it over the socket.
+fn hand_off_rustc_store(
+    config: &Config,
+    store: &Store,
+    daemon: Option<&std::sync::Arc<crate::daemon::Daemon>>,
+    build_lock: &mut Option<KeyLock>,
+    handoff: RustcHandoff<'_>,
+) -> StoreHandoffOutcome {
+    use crate::daemon_publish::{PublishKind, PublishRequest, RustcPublish};
+    let snapshots = match crate::daemon_publish::snapshot_rustc_outputs(config, handoff.files) {
+        Ok(snapshots) => snapshots,
+        Err(error) => {
+            tracing::debug!("rustc hand-off: could not snapshot outputs: {error:#}");
+            return StoreHandoffOutcome::Publish;
+        }
+    };
+    // Once the daemon has the hand-off, the outputs' hashes are recorded for
+    // the build's next key: the daemon's link and its removal of ours, made
+    // before it answers, move their change time.
+    let seeds = snapshots.clone();
+    let mut event = handoff.event;
+    event.store_ms = handoff.store_start.elapsed().as_millis() as u64;
+    event.elapsed_ms = handoff.start.elapsed().as_millis() as u64;
+    let request = PublishRequest {
+        kind: PublishKind::Rustc(Box::new(RustcPublish {
+            crate_types: handoff.args.crate_types.clone(),
+            features: handoff.args.features.clone(),
+            profile: handoff.profile.to_owned(),
+            rustc_version: handoff.rustc_version.map(str::to_owned),
+            post_put: handoff.post_put.clone(),
+        })),
+        client_epoch: crate::daemon::build_epoch(),
+        client_version: Some(crate::VERSION.to_owned()),
+        cache_key: handoff.cache_key.to_owned(),
+        crate_name: handoff.crate_name.to_owned(),
+        target: handoff.target.to_owned(),
+        files: snapshots,
+        stdout: handoff.stdout.to_owned(),
+        stderr: handoff.stderr.to_owned(),
+        compile_time_ms: handoff.compile_time_ms,
+        publishes_to_remote: handoff.publishes_to_remote,
+        event,
+        memo: None,
+    };
+    let (Some(daemon), Some(lock)) = (daemon, build_lock.take()) else {
+        let outcome = offer_store(
+            config,
+            store,
+            build_lock,
+            request,
+            handoff.start,
+            handoff.size,
+        );
+        if matches!(outcome, StoreHandoffOutcome::Accepted) {
+            crate::daemon_publish::seed_live_outputs(store, &seeds);
+        }
+        return outcome;
+    };
+    let elapsed = request.event.elapsed_ms;
+    match crate::daemon_publish::enqueue_in_process(daemon, request, lock) {
+        Ok(()) => {
+            crate::daemon_publish::seed_live_outputs(store, &seeds);
+            print_progress(handoff.crate_name, EventResult::Miss, elapsed, handoff.size);
+            StoreHandoffOutcome::Accepted
+        }
+        Err(refusal) => {
+            let refusal = *refusal;
+            tracing::debug!(
+                "hand-off declined for {}: {}",
+                handoff.crate_name,
+                refusal.reason
+            );
+            crate::daemon_publish::remove_handoff_files(&refusal.request.files);
+            *build_lock = Some(refusal.lock);
+            StoreHandoffOutcome::Publish
+        }
+    }
+}
+
+/// The process that stored a rustc entry, for what follows its put.
+pub(crate) enum PutHost<'a> {
+    /// The wrapper, after its own put.
+    Wrapper,
+    /// The daemon, after the put of a hand-off.
+    Daemon(&'a std::sync::Arc<crate::daemon::Daemon>),
+}
+
+/// Everything that follows a rustc put, in the process that did it:
+/// [`settle_rustc_put`], then [`publish_rustc_put`]. `stored` is whether
+/// the put stored the entry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn after_rustc_put(
+    config: &Config,
+    store: &Store,
+    host: PutHost<'_>,
+    cache_key: &str,
+    crate_name: &str,
+    stored: bool,
+    publishes_to_remote: bool,
+    post: &crate::daemon_publish::RustcPostPut,
+) {
+    settle_rustc_put(config, store, &host, cache_key, crate_name, stored, post);
+    publish_rustc_put(
+        config,
+        store,
+        &host,
+        cache_key,
+        crate_name,
+        stored,
+        publishes_to_remote,
+        post,
+    );
+}
+
+/// The part of [`after_rustc_put`] that a synchronous store counts in its
+/// `store_ms`: the entry's unit, the prestaging of its large executables and
+/// durability.
+fn settle_rustc_put(
+    config: &Config,
+    store: &Store,
+    host: &PutHost<'_>,
+    cache_key: &str,
+    crate_name: &str,
+    stored: bool,
+    post: &crate::daemon_publish::RustcPostPut,
+) {
+    if !stored {
+        return;
+    }
+    if let Err(e) = store.record_entry_unit(cache_key, &post.unit, post.package.as_deref()) {
+        tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
+    }
+    // A large executable just stored is the next build's restore.
+    remember_prestage_candidates(config, store, cache_key, &post.prestage);
+    // The daemon's own sweep flushes deferred durability.
+    if matches!(host, PutHost::Wrapper) {
+        flush_or_hand_off_durability(config, store, cache_key);
+    }
+}
+
+/// The part of [`after_rustc_put`] outside `store_ms`: the upload and the
+/// input prediction rows, which describe the compile and are written whether
+/// or not the put stored the entry.
+#[allow(clippy::too_many_arguments)]
+fn publish_rustc_put(
+    config: &Config,
+    store: &Store,
+    host: &PutHost<'_>,
+    cache_key: &str,
+    crate_name: &str,
+    stored: bool,
+    publishes_to_remote: bool,
+    post: &crate::daemon_publish::RustcPostPut,
+) {
+    match host {
+        PutHost::Wrapper => {
+            maybe_enqueue_upload(config, store, cache_key, crate_name, publishes_to_remote);
+        }
+        PutHost::Daemon(daemon) => {
+            if stored
+                && compiler_remote_enabled(config, publishes_to_remote)
+                && rustc_handoff_verified(store, cache_key)
+            {
+                crate::daemon_publish::enqueue_upload(daemon, config, cache_key, crate_name);
+            }
+        }
+    }
+    let hasher = store.file_hasher();
+    for row in &post.predictions {
+        hasher.record_prediction_row(row);
+    }
+}
+
+/// Whether a rustc entry the daemon stored under the wrapper's hashes has had
+/// its bytes checked against them, so it may leave the machine: whether it is
+/// durable once a pending entry is flushed here. A strict put, or the
+/// daemon's periodic flush, may have made it durable already.
+fn rustc_handoff_verified(store: &Store, cache_key: &str) -> bool {
+    if let Err(error) = store.flush_entry_durability(cache_key) {
+        tracing::debug!("durability flush failed for {cache_key}: {error:#}");
+    }
+    store.entry_durable(cache_key).unwrap_or_else(|error| {
+        tracing::debug!("durability of {cache_key} unknown: {error:#}");
+        false
+    })
+}
+
+/// How long a declined C/C++ hand-off waits for whoever holds the key. The
+/// daemon holds it until that hand-off is stored. A holder still there after
+/// this wait publishes: the daemon, when its snapshot outlived the wait, or a
+/// peer compiling the same key. A rustc hand-off waits only
+/// [`crate::daemon_publish::RUSTC_HANDOFF_TIMEOUT`]: the daemon may have
+/// queued it behind other jobs, and cargo waits on the wrapper meanwhile.
 const HANDOFF_HOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Take the key back after the daemon declined a hand-off.
@@ -5748,6 +6080,13 @@ fn prepare_cc_store_files(
     )
 }
 
+/// Freeze store inputs without rewriting or later reopening compiler-owned
+/// output paths.
+///
+/// Every artifact is copied into a private temporary file before Store::put
+/// hashes it. This keeps a concurrent replacement of a compiler output from
+/// publishing different bytes under the hash chosen for the original path.
+/// Dep-info normalization happens while creating that private snapshot.
 fn prepare_cc_store_files_for(
     artifacts: &ArtifactSet,
     depinfo_anchor: Option<&Path>,
@@ -6073,11 +6412,81 @@ fn wants_debug_bundle(args: &RustcArgs) -> bool {
         && args.get_codegen_opt("split-debuginfo") != Some("off")
 }
 
-/// Whether a store's outputs include a file large enough to prestage.
-fn stores_prestage_candidate(files: &[(PathBuf, String)]) -> bool {
-    files.iter().any(|(path, _)| {
-        std::fs::metadata(path).is_ok_and(|m| m.len() >= crate::prestage::MIN_BYTES)
-    })
+/// The outputs of a compile about to be stored that the next build of its
+/// target directory may copy ahead of its restore ([`crate::prestage`]):
+/// large ones the restore copies rather than links.
+fn prestage_candidates(
+    compiler: &RustcCompiler,
+    args: &RustcArgs,
+    files: &[(PathBuf, String)],
+) -> Vec<kache_protocol::PrestageCandidate> {
+    if kache_store::workspace::current().is_some() {
+        return Vec::new();
+    }
+    let (Some(target_dir), Some(output_dir)) = (prestage_target_dir(args), rustc_output_dir(args))
+    else {
+        return Vec::new();
+    };
+    let shared = shared_inode_loadable(
+        args,
+        platform::current_for(args.invocation_env()).may_share_restored_loadables(),
+    );
+    files
+        .iter()
+        .filter_map(|(path, name)| {
+            let meta = std::fs::metadata(path).ok()?;
+            let executable = kache_store::filesystem::is_executable(&meta);
+            let kind = compiler.classify_output(args, name);
+            if !worth_prestaging(meta.len())
+                || restore_link_strategy(kind, executable, shared) != link::LinkStrategy::Copy
+            {
+                return None;
+            }
+            let dest =
+                args.resolve_invocation_path(&artifact_target_path(args, &output_dir, name))?;
+            Some(kache_protocol::PrestageCandidate {
+                target_dir: target_dir.to_string_lossy().into_owned(),
+                dest: dest.to_string_lossy().into_owned(),
+                store_name: name.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Whether a file of `len` bytes is large enough to prestage.
+fn worth_prestaging(len: u64) -> bool {
+    len >= crate::prestage::MIN_BYTES
+}
+
+/// Remember the candidates the stored entry holds at a size worth staging.
+fn remember_prestage_candidates(
+    config: &Config,
+    store: &Store,
+    cache_key: &str,
+    candidates: &[kache_protocol::PrestageCandidate],
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(meta) = store.stored_meta(cache_key) else {
+        return;
+    };
+    for candidate in candidates {
+        if let Some(file) = meta
+            .files
+            .iter()
+            .find(|file| file.name == candidate.store_name)
+            && worth_prestaging(file.size)
+        {
+            crate::prestage::remember(
+                &config.cache_dir,
+                Path::new(&candidate.target_dir),
+                Path::new(&candidate.dest),
+                &file.hash,
+                file.size,
+            );
+        }
+    }
 }
 
 /// Whether a copy the daemon staged for `cached_file` took its place at
@@ -7358,8 +7767,10 @@ fn fetches_remote_predictions(config: &Config) -> bool {
     config.input_predictions && config.remote.is_some()
 }
 
-/// Remember the input closure this invocation discovered, so a later build of
-/// the same unit can derive its key without spawning the pre-pass again.
+/// The input closure this invocation discovered, as the rows that let a later
+/// build of the same unit derive its key without spawning the pre-pass again.
+/// The rows are written after the put ([`after_rustc_put`]); rows that can
+/// travel are handed to the daemon for the remote here.
 ///
 /// Called only where the invocation actually succeeded: a hit that restored,
 /// or a compile that exited zero. A failed compile is the case to leave alone
@@ -7369,30 +7780,32 @@ fn fetches_remote_predictions(config: &Config) -> bool {
 /// Silent and best-effort throughout. Every reason to give up (feature off, no
 /// store, no closure to record, no identity) costs a future pre-pass and
 /// nothing else, so none of them is worth a warning on a successful build.
-fn record_input_prediction(
+fn input_prediction_rows(
     config: &Config,
-    store: Option<&Store>,
+    store: &Store,
     args: &RustcArgs,
     wanted: bool,
     key: &crate::cache_key::KeyOutputs,
-) {
+) -> Vec<kache_protocol::PredictionRow> {
     let _trace = crate::phase_trace::phase("prediction_record");
+    let mut rows = Vec::new();
     if !config.input_predictions || !wanted {
-        return;
+        return rows;
     }
     let Some(dep_info) = &key.dep_info else {
-        return;
+        return rows;
     };
-    let Some(store) = store else {
-        return;
-    };
-    let file_hasher = store.file_hasher_for(args.invocation_env());
-    if !file_hasher.supports_input_predictions() {
-        return;
+    if !store
+        .file_hasher_for(args.invocation_env())
+        .supports_input_predictions()
+    {
+        return rows;
     }
     let Some(identity) = crate::cache_key::rustc_prediction_identity(args) else {
-        return;
+        return rows;
     };
+    let local = crate::cache_key::FileHasher::input_prediction_row;
+    let portable = crate::cache_key::FileHasher::portable_prediction_row;
     // Present exactly when the key was computed under the tree guard; the
     // record must carry it or the guard will never accept the record. Only
     // while the trees it read have not moved since: rustc reported what it
@@ -7412,14 +7825,14 @@ fn record_input_prediction(
     let workspace = crate::cache_key::workspace_record(args, dep_info, tree.as_deref());
     // This checkout's rows, local and shared, carry the same guard.
     let guard = crate::cache_key::same_checkout_guard(args, dep_info, tree.clone());
-    file_hasher.record_input_prediction(
+    rows.extend(local(
         &identity,
         args.crate_name.as_deref(),
         dep_info,
         guard.clone(),
-    );
+    ));
     if let Some((identity, record)) = workspace {
-        file_hasher.record_portable_prediction(&identity, args.crate_name.as_deref(), &record);
+        rows.extend(portable(&identity, args.crate_name.as_deref(), &record));
         publish_prediction(
             config,
             &identity,
@@ -7430,12 +7843,12 @@ fn record_input_prediction(
     // only such sources are its own OUT_DIR gets a relocated row instead.
     if crate::cache_key::shared_prediction_can_record(args, dep_info) {
         if let Some(identity) = crate::cache_key::rustc_shared_prediction_identity(args) {
-            file_hasher.record_input_prediction(
+            rows.extend(local(
                 &identity,
                 args.crate_name.as_deref(),
                 dep_info,
                 guard.clone(),
-            );
+            ));
             // A registry unit's row serves any machine whose Cargo home has
             // the same path.
             if let Some(registry) = &registry {
@@ -7450,12 +7863,30 @@ fn record_input_prediction(
     } else if let Some((identity, record)) =
         crate::cache_key::relocatable_record(args, dep_info, tree.as_deref())
     {
-        file_hasher.record_portable_prediction(&identity, args.crate_name.as_deref(), &record);
+        rows.extend(portable(&identity, args.crate_name.as_deref(), &record));
         publish_prediction(
             config,
             &identity,
             crate::prediction_share::for_remote_portable(&record, registry.as_deref()),
         );
+    }
+    rows
+}
+
+/// Record the closure [`input_prediction_rows`] plans, now.
+fn record_input_prediction(
+    config: &Config,
+    store: Option<&Store>,
+    args: &RustcArgs,
+    wanted: bool,
+    key: &crate::cache_key::KeyOutputs,
+) {
+    let Some(store) = store else {
+        return;
+    };
+    let hasher = store.file_hasher();
+    for row in input_prediction_rows(config, store, args, wanted, key) {
+        hasher.record_prediction_row(&row);
     }
 }
 
@@ -10259,6 +10690,8 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
                     .is_some_and(|settings| settings.daemon.is_some())
             }),
         daemon_store_ms: 0,
+        daemon_store_queue: 0,
+        daemon_store_queue_age_ms: 0,
         lookup_rejection,
         verify_compare: crate::verify_compare::take_last_report(),
         fallback,

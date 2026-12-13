@@ -101,6 +101,13 @@ pub(crate) fn metadata_path(args: &RustcArgs) -> Option<PathBuf> {
     None
 }
 
+/// Whether this compile's library outputs get a proof when it returns. The
+/// proof stamps the output's inode, so nothing may link or unlink the output
+/// after that, as a store handed to the daemon would.
+pub(crate) fn certifies(args: &RustcArgs) -> bool {
+    args.hermetic_macro_free && output_base(args).is_some()
+}
+
 pub(crate) fn record(args: &RustcArgs) {
     let Some(base) = output_base(args) else {
         return;
@@ -175,6 +182,17 @@ mod tests {
         unit.crate_types.clear(); // rustc's default crate type is a binary.
         record(&unit);
         assert!(!proven_library(&previous));
+    }
+
+    #[test]
+    fn only_a_macro_free_library_compile_certifies_its_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut unit = args(dir.path());
+        assert!(!certifies(&unit));
+        unit.hermetic_macro_free = true;
+        assert!(certifies(&unit));
+        unit.crate_types = vec!["bin".into()];
+        assert!(!certifies(&unit));
     }
 
     #[test]

@@ -1085,6 +1085,8 @@ pub fn status(json: bool) -> Result<()> {
             daemon_config_path: Option<String>,
             startup_log: Option<String>,
             service_executable_mismatch: bool,
+            store_queue: Option<usize>,
+            store_queue_age_ms: Option<u64>,
         }
         return crate::machine::emit(
             "daemon-status",
@@ -1107,6 +1109,8 @@ pub fn status(json: bool) -> Result<()> {
                     .map(|config| config.config_path.clone()),
                 startup_log: config.as_ref().map(|cfg| startup_log(cfg).to_string()),
                 service_executable_mismatch: exe_problem.is_some(),
+                store_queue: daemon_stats.as_ref().map(|stats| stats.store_queue),
+                store_queue_age_ms: daemon_stats.as_ref().map(|stats| stats.store_queue_age_ms),
             },
             if running {
                 Vec::new()
@@ -1175,6 +1179,12 @@ pub fn status(json: bool) -> Result<()> {
             .and_then(|stats| stats.effective_config.as_ref())
             .map(|effective| effective.config_path.as_str()),
     ));
+    if let Some(stats) = &daemon_stats {
+        runtime_rows.push(format_store_queue(
+            stats.store_queue,
+            stats.store_queue_age_ms,
+        ));
+    }
 
     println!("{}\n", term::heading("kache · daemon"));
     for line in term::named_sections(&[("Status", status_rows), ("Runtime", runtime_rows)]) {
@@ -1190,6 +1200,24 @@ pub fn status(json: bool) -> Result<()> {
 
     println!();
     Ok(())
+}
+
+/// The "Store queue" row: hand-offs the daemon has yet to store, and how long
+/// the oldest of them has waited.
+fn format_store_queue(jobs: usize, oldest_ms: u64) -> term::Row<'static> {
+    let queue = if jobs == 0 {
+        "empty".to_string()
+    } else {
+        format!(
+            "{jobs} waiting, oldest {}",
+            crate::heartbeat::format_secs(oldest_ms / 1000)
+        )
+    };
+    (
+        "Store queue",
+        queue,
+        "hand-offs the daemon has yet to store".to_string(),
+    )
 }
 
 fn format_config_status(config_path: Option<&str>) -> Option<term::Row<'static>> {
@@ -2106,6 +2134,18 @@ WantedBy=default.target
         assert_eq!(
             term::rows(&[daemon_row(false, Some("1.2.3"), "1.2.3")]),
             ["  Daemon   not running   start it with `kache daemon start`"]
+        );
+    }
+
+    #[test]
+    fn the_store_queue_row_shows_the_waiting_jobs_and_the_oldest_age() {
+        assert_eq!(
+            term::rows(&[format_store_queue(0, 0)]),
+            ["  Store queue   empty   hand-offs the daemon has yet to store"]
+        );
+        assert_eq!(
+            term::rows(&[format_store_queue(3, 65_400)]),
+            ["  Store queue   3 waiting, oldest 1m05s   hand-offs the daemon has yet to store"]
         );
     }
 

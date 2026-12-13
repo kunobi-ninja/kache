@@ -574,6 +574,8 @@ fn test_event(
         incremental_seed: String::new(),
         incremental_seed_attempt: String::new(),
         daemon_store_ms: 0,
+        daemon_store_queue: 0,
+        daemon_store_queue_age_ms: 0,
         lookup_rejection: String::new(),
         verify_compare: String::new(),
         fallback: false,
@@ -642,6 +644,8 @@ fn report_preserves_daemon_publication_without_counting_it_as_wrapper_time() {
     event.store_ms = 2;
     event.store_handed_off = true;
     event.daemon_store_ms = 50;
+    event.daemon_store_queue = 3;
+    event.daemon_store_queue_age_ms = 700;
     let detail = to_crate_detail(&event);
     assert!(detail.store_handed_off);
     assert_eq!(detail.daemon_store_ms, 50);
@@ -649,6 +653,8 @@ fn report_preserves_daemon_publication_without_counting_it_as_wrapper_time() {
     let value = serde_json::to_value(detail).unwrap();
     assert_eq!(value["store_handed_off"], true);
     assert_eq!(value["daemon_store_ms"], 50);
+    assert_eq!(value["daemon_store_queue"], 3);
+    assert_eq!(value["daemon_store_queue_age_ms"], 700);
     assert_eq!(event.store_ms, 2);
 }
 

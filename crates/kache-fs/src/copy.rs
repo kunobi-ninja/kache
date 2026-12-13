@@ -249,6 +249,43 @@ pub fn copy_writable(src: &Path, dst: &Path, executable: bool) -> io::Result<u64
     Ok(bytes)
 }
 
+/// Copy `src` to `dst` without keeping anyone from opening `src` for writing
+/// meanwhile. On Windows `std::fs::copy` (CopyFileExW) refuses writers on the
+/// source for the whole copy, so this streams it from a handle that shares
+/// read, write and delete; the destination gets no attributes or timestamps
+/// of the source. Elsewhere it is `std::fs::copy`, which locks nothing. The
+/// caller decides what a write during the copy means. Like `std::fs::copy`,
+/// this can overwrite an existing destination.
+pub fn copy_sharing_source(src: &Path, dst: &Path) -> io::Result<u64> {
+    #[cfg(windows)]
+    return copy_streaming(src, dst, || {});
+    #[cfg(not(windows))]
+    fs::copy(src, dst)
+}
+
+/// Stream `src` to `dst` from a source handle that shares read, write and
+/// delete, calling `opened` once both files are open.
+#[cfg(any(windows, test))]
+fn copy_streaming(src: &Path, dst: &Path, opened: impl FnOnce()) -> io::Result<u64> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    }
+    let source = options.open(src)?;
+    let mut destination = fs::File::create(dst)?;
+    opened();
+    io::copy(
+        &mut io::BufReader::with_capacity(1 << 20, source),
+        &mut destination,
+    )
+}
+
 /// Set 0644 or 0755 on Unix; clear the read-only attribute on other platforms.
 /// This changes inode metadata and therefore also affects any hardlink aliases.
 pub fn set_writable_permissions(path: &Path, executable: bool) -> io::Result<()> {
@@ -305,6 +342,41 @@ mod tests {
             Err(_) => assert_eq!(fs::read(&dst).unwrap(), b"keep"),
         }
         assert!(dst.is_file());
+    }
+
+    #[test]
+    fn a_sharing_copy_copies_every_byte() {
+        let dir = TempDir::new("sharing-copy");
+        let src = dir.write("source", 3 * 1024 * 1024 + 7);
+        let dst = dir.path().join("destination");
+        assert_eq!(
+            copy_sharing_source(&src, &dst).unwrap(),
+            3 * 1024 * 1024 + 7
+        );
+        assert_eq!(fs::read(&dst).unwrap(), fs::read(&src).unwrap());
+    }
+
+    /// A writer opens the source while it is being copied, which CopyFileExW
+    /// refuses on Windows with a sharing violation.
+    #[test]
+    fn a_writer_can_open_the_source_during_a_streaming_copy() {
+        use std::io::Write;
+        let dir = TempDir::new("sharing-copy-writer");
+        let src = dir.path().join("source");
+        fs::write(&src, b"hashed").unwrap();
+        let dst = dir.path().join("destination");
+        let mut wrote = false;
+        let copied = copy_streaming(&src, &dst, || {
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .open(&src)
+                .expect("a writer opens the source mid-copy");
+            writer.write_all(b"HASHED").unwrap();
+            wrote = true;
+        })
+        .unwrap();
+        assert!(wrote);
+        assert_eq!(copied, 6);
     }
 
     #[test]

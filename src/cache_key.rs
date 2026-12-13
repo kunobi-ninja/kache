@@ -9388,18 +9388,66 @@ impl<'db> FileHasher<'db> {
         dep_info: &DepInfo,
         tree: Option<String>,
     ) {
+        if self.cache.is_some()
+            && let Some(row) = Self::input_prediction_row(identity, crate_name, dep_info, tree)
+        {
+            self.record_prediction_row(&row);
+        }
+    }
+
+    /// The row [`Self::record_input_prediction`] writes.
+    pub(crate) fn input_prediction_row(
+        identity: &str,
+        crate_name: Option<&str>,
+        dep_info: &DepInfo,
+        tree: Option<String>,
+    ) -> Option<kache_protocol::PredictionRow> {
+        let record = InputPrediction::from_dep_info(dep_info, tree);
+        match serde_json::to_string(&record) {
+            Ok(json) => Some(kache_protocol::PredictionRow {
+                identity: identity.to_owned(),
+                schema: record.schema,
+                crate_name: crate_name.map(str::to_owned),
+                json,
+            }),
+            Err(error) => {
+                tracing::debug!("input prediction encode failed: {error}");
+                None
+            }
+        }
+    }
+
+    /// The row [`Self::record_portable_prediction`] writes.
+    pub(crate) fn portable_prediction_row(
+        identity: &str,
+        crate_name: Option<&str>,
+        record: &PortablePrediction,
+    ) -> Option<kache_protocol::PredictionRow> {
+        match serde_json::to_string(record) {
+            Ok(json) => Some(kache_protocol::PredictionRow {
+                identity: identity.to_owned(),
+                schema: record.schema,
+                crate_name: crate_name.map(str::to_owned),
+                json,
+            }),
+            Err(error) => {
+                tracing::debug!("portable prediction encode failed: {error}");
+                None
+            }
+        }
+    }
+
+    /// Write a prediction row. Best-effort, like the rows themselves.
+    pub(crate) fn record_prediction_row(&self, row: &kache_protocol::PredictionRow) {
         let Some(cache) = self.cache.as_ref() else {
             return;
         };
-        let record = InputPrediction::from_dep_info(dep_info, tree);
-        let json = match serde_json::to_string(&record) {
-            Ok(json) => json,
-            Err(error) => {
-                tracing::debug!("input prediction encode failed: {error}");
-                return;
-            }
-        };
-        if let Err(error) = cache.put_input_prediction(identity, record.schema, crate_name, &json) {
+        if let Err(error) = cache.put_input_prediction(
+            &row.identity,
+            row.schema,
+            row.crate_name.as_deref(),
+            &row.json,
+        ) {
             tracing::debug!("input prediction record failed: {error}");
         }
     }
@@ -9441,18 +9489,10 @@ impl<'db> FileHasher<'db> {
         crate_name: Option<&str>,
         record: &PortablePrediction,
     ) {
-        let Some(cache) = self.cache.as_ref() else {
-            return;
-        };
-        let json = match serde_json::to_string(record) {
-            Ok(json) => json,
-            Err(error) => {
-                tracing::debug!("portable prediction encode failed: {error}");
-                return;
-            }
-        };
-        if let Err(error) = cache.put_input_prediction(identity, record.schema, crate_name, &json) {
-            tracing::debug!("portable prediction record failed: {error}");
+        if self.cache.is_some()
+            && let Some(row) = Self::portable_prediction_row(identity, crate_name, record)
+        {
+            self.record_prediction_row(&row);
         }
     }
 

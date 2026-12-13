@@ -3343,6 +3343,7 @@ impl Daemon {
             | Request::HashFilesWarmup(_)
             | Request::Prefetch(_)
             | Request::PublishCc(_)
+            | Request::Publish(_)
             | Request::PredictionFetch(_)
             | Request::PredictionPublish(_)
             | Request::Prestage(_)
@@ -3401,6 +3402,7 @@ impl Daemon {
             .map(|g| g.len())
             .unwrap_or(0);
         let active_downloads = self.downloading.try_read().map(|g| g.len()).unwrap_or(0);
+        let store_backlog = self.publish_queue().progress().backlog();
 
         let tc = &self.transfer_counters;
         let ps = &self.prefetch_stats;
@@ -3447,6 +3449,8 @@ impl Daemon {
             build_epoch: build_epoch(),
             gc_policy_version: GC_POLICY_PROTOCOL_VERSION,
             pending_uploads,
+            store_queue: store_backlog.jobs,
+            store_queue_age_ms: store_backlog.oldest_ms,
             active_downloads,
             s3_concurrency_total: s3_total,
             s3_concurrency_used: s3_used,
@@ -7600,12 +7604,11 @@ async fn server_main(
     }
     tracing::info!("started {} upload workers", num_workers);
 
-    // Publication of compiles handed off by cc wrappers: one worker thread
-    // with its own store connection, fed by a bounded queue the handler
-    // fills only after it holds the key lock (see `daemon_publish`).
-    let (publish_tx, publish_rx) = tokio::sync::mpsc::channel::<crate::daemon_publish::PublishJob>(
-        crate::daemon_publish::PUBLISH_QUEUE_CAPACITY,
-    );
+    // Publication of compiles handed off by wrappers: one worker thread with
+    // its own store connection, fed by a queue the handler fills only after
+    // it holds the key lock (see `daemon_publish`).
+    let (publish_tx, publish_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::daemon_publish::PublishJob>();
     daemon.publish_queue().set_sender(publish_tx);
     let publish_done = crate::daemon_publish::spawn_publish_worker(daemon.clone(), publish_rx)
         .context("starting the publish worker")?;
@@ -9084,7 +9087,9 @@ async fn handle_connection_started_at(
             Ok(Request::BuildStarted(req)) => daemon.handle_build_started(&req).await,
             Ok(Request::CompileStarted(req)) => daemon.handle_compile_started(req),
             Ok(Request::CompileFinished(req)) => daemon.handle_compile_finished(&req),
-            Ok(Request::PublishCc(req)) => daemon.handle_publish_cc(*req).await,
+            Ok(Request::PublishCc(req) | Request::Publish(req)) => {
+                daemon.handle_publish(*req).await
+            }
             Ok(Request::PredictionFetch(req)) => daemon.handle_prediction_fetch(&req).await,
             Ok(Request::PredictionPublish(req)) => daemon.handle_prediction_publish(req),
             Ok(Request::Shutdown) => {

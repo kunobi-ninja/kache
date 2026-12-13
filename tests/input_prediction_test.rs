@@ -56,7 +56,7 @@ fn write_test_config_with(
 ) -> PathBuf {
     let config_path = isolated_config_path(cache_dir);
     let mut config = format!(
-        "[cache]\nlocal_only = true\nignore_env = true\ninput_predictions = {predictions}\nlocal_store = {}\nruntime_dir = {}\n",
+        "[cache]\nlocal_only = true\nignore_env = true\ndaemon_publish = false\ninput_predictions = {predictions}\nlocal_store = {}\nruntime_dir = {}\n",
         toml_path(cache_dir),
         toml_path(runtime_dir)
     );

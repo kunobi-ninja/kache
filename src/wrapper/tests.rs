@@ -2391,8 +2391,121 @@ fn a_prestage_candidate_is_a_stored_file_of_at_least_the_threshold() {
     };
     let below = file("below", crate::prestage::MIN_BYTES - 1);
     let at = file("at", crate::prestage::MIN_BYTES);
-    assert!(!stores_prestage_candidate(std::slice::from_ref(&below)));
-    assert!(stores_prestage_candidate(&[below, at]));
+    assert!(!worth_prestaging(
+        std::fs::metadata(&below.0).unwrap().len()
+    ));
+    assert!(worth_prestaging(std::fs::metadata(&at.0).unwrap().len()));
+}
+
+/// A rustc put goes to the daemon only when hand-offs are on, a daemon runs,
+/// and the unit stores into the main store: a `[cache.volumes]` shard is
+/// stored by the wrapper.
+#[test]
+fn a_rustc_put_is_handed_off_only_to_a_daemon_writing_the_main_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_support::test_config(dir.path().join("cache"));
+    let shard = dir.path().join("shard");
+    assert!(rustc_store_handoff_wanted(&config, &config.cache_dir, true));
+    assert!(!rustc_store_handoff_wanted(&config, &shard, true));
+    assert!(
+        !rustc_store_handoff_wanted(&config, &config.cache_dir, false),
+        "no daemon holds the run lock"
+    );
+    config.daemon_publish = false;
+    assert!(!rustc_store_handoff_wanted(
+        &config,
+        &config.cache_dir,
+        true
+    ));
+}
+
+/// What follows a rustc put, wherever it runs: the prediction rows describe
+/// the compile and are recorded either way, the entry's prestage records only
+/// once the put stored it.
+#[test]
+fn after_a_rustc_put_rows_are_recorded_and_only_a_stored_entry_is_prestaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::test_support::test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let exe = dir.path().join("app");
+    std::fs::File::create(&exe)
+        .unwrap()
+        .set_len(crate::prestage::MIN_BYTES)
+        .unwrap();
+    let key = blake3::hash(b"after a rustc put").to_hex().to_string();
+    store
+        .put_rustc_with_compile_time(
+            &key,
+            "app",
+            &["bin".to_string()],
+            &[],
+            "host",
+            "dev",
+            &[(exe, "app".to_string())],
+            "",
+            "",
+            1,
+            None,
+        )
+        .unwrap();
+    let target_dir = dir.path().join("target");
+    let post = |identity: &str| crate::daemon_publish::RustcPostPut {
+        unit: "0123abcd".to_string(),
+        package: None,
+        prestage: vec![kache_protocol::PrestageCandidate {
+            target_dir: target_dir.to_string_lossy().into_owned(),
+            dest: target_dir
+                .join("debug")
+                .join("app")
+                .to_string_lossy()
+                .into_owned(),
+            store_name: "app".to_string(),
+        }],
+        predictions: vec![kache_protocol::PredictionRow {
+            identity: identity.to_string(),
+            schema: 1,
+            crate_name: Some("app".to_string()),
+            json: "{}".to_string(),
+        }],
+    };
+    let row = |identity: &str| {
+        store
+            .file_hash_cache()
+            .get_input_prediction(identity)
+            .unwrap()
+    };
+
+    after_rustc_put(
+        &config,
+        &store,
+        PutHost::Wrapper,
+        &key,
+        "app",
+        false,
+        false,
+        &post("unstored"),
+    );
+    assert_eq!(row("unstored"), Some((1, "{}".to_string())));
+    assert!(!crate::prestage::has_predictions(
+        &config.cache_dir,
+        &target_dir
+    ));
+
+    after_rustc_put(
+        &config,
+        &store,
+        PutHost::Wrapper,
+        &key,
+        "app",
+        true,
+        false,
+        &post("stored"),
+    );
+    assert_eq!(row("stored"), Some((1, "{}".to_string())));
+    assert!(crate::prestage::has_predictions(
+        &config.cache_dir,
+        &target_dir
+    ));
 }
 
 /// A staged copy is taken only for a large file restored as a private
@@ -7933,7 +8046,7 @@ fn a_declined_hand_off_yields_to_a_peer_that_took_the_key() {
     let outcome = hand_off_cc_store(&config, &store, &mut lock, handoff);
     peer.join().unwrap();
 
-    assert!(matches!(outcome, CcHandoffOutcome::Done));
+    assert!(matches!(outcome, StoreHandoffOutcome::Done));
     assert!(lock.is_none());
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 1);
@@ -7984,7 +8097,7 @@ fn a_declined_hand_off_publishes_when_the_holder_releases_without_storing() {
     );
     daemon.join().unwrap();
 
-    assert!(matches!(outcome, CcHandoffOutcome::Publish));
+    assert!(matches!(outcome, StoreHandoffOutcome::Publish));
     assert!(lock.is_some(), "the wrapper stores under its own lock");
     assert!(
         crate::events::read_events(&config.event_log_path())
@@ -8019,7 +8132,7 @@ fn cc_hand_off_carries_the_executable_mtime_and_release() {
         cc_handoff(&key, &files, std::time::Instant::now()),
     );
 
-    assert!(matches!(outcome, CcHandoffOutcome::Publish));
+    assert!(matches!(outcome, StoreHandoffOutcome::Publish));
     let requests = daemon.recorded.lock().unwrap();
     let request = requests
         .iter()

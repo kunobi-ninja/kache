@@ -39,6 +39,17 @@ impl ImportedPrediction<'_> {
     }
 }
 
+/// Digests another process took of a put's outputs, for
+/// [`ArtifactStore::put_rustc_hashed`].
+pub struct OutputHashes<'a> {
+    /// One digest per output, in order.
+    pub hashes: &'a [String],
+    /// Called with an output's index and the size of its staged copy once it
+    /// is staged, before its blob is published. An error fails the put with
+    /// nothing of that output published.
+    pub unchanged: &'a dyn Fn(usize, u64) -> Result<()>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StorePutResult {
     pub output_blobs: u32,
@@ -571,14 +582,14 @@ fn materialize_blob_with_durability(
                                 source, blob, io_reason, &io_err,
                             );
                         }
-                        fs::copy(source, tmp).with_context(|| {
+                        kache_fs::copy_sharing_source(source, tmp).with_context(|| {
                             format!("copying {} to blob store", source.display())
                         })?;
                         ingest.set(StoreIngest::Copy(reason));
                     }
                 }
             } else {
-                fs::copy(source, tmp)
+                kache_fs::copy_sharing_source(source, tmp)
                     .with_context(|| format!("copying {} to blob store", source.display()))?;
                 ingest.set(StoreIngest::Copy(StoreCopyReason::Ineligible));
             }
@@ -3099,10 +3110,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Associate an already-known content hash with the exact fingerprint the
     /// caller observed it at, avoiding a redundant read when the file becomes a
-    /// compiler input (kunobi-ninja/kache#540). Unlike
-    /// [`Self::record_known_file_hash`] this never re-stats the path, so a file
-    /// overwritten between observation and this call cannot inherit the old
-    /// content's hash.
+    /// compiler input (kunobi-ninja/kache#540). It never re-stats the path, so
+    /// a file overwritten between observation and this call cannot inherit the
+    /// old content's hash. Take the fingerprint only after every operation
+    /// that may change it, while the file is known to hold the hashed bytes.
     pub fn record_verified_file_hash(
         &self,
         fingerprint: &crate::file_hash::FileFingerprint,
@@ -3137,22 +3148,6 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if let Err(error) = written {
             let _ = self.db.execute_batch("ROLLBACK");
             tracing::debug!("restored file hashes not memoised (index busy): {error}");
-        }
-    }
-
-    /// Associate a stable file with its already-known content hash, avoiding a
-    /// redundant read when it becomes a compiler input. Call this only after
-    /// every store-side operation that may change the file's fingerprint and
-    /// while the compiler-owned output is stable.
-    pub fn record_known_file_hash(&self, path: &Path, hash: &str) {
-        if self.read_only {
-            return;
-        }
-        if let crate::file_hash::FileHashLookup::NeedsHash(fingerprint) = self
-            .file_hash_cache()
-            .lookup_cached_from(path, crate::file_hash::KEY_INPUT_MEMO_MIN_BYTES)
-        {
-            self.file_hash_cache().record_cached(&fingerprint, hash);
         }
     }
 
@@ -3508,6 +3503,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             compile_time_ms,
             true,
             None,
+            None,
         )
     }
 
@@ -3539,6 +3535,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             false,
+            None,
             None,
         )
     }
@@ -3572,6 +3569,60 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             compile_time_ms,
             true,
             rustc_version,
+            None,
+        )
+    }
+
+    /// [`Self::put_rustc_with_compile_time`] for outputs another process
+    /// hashed: each output is stored under its digest in `hashed` without
+    /// being read, once `hashed.unchanged` accepts its staged copy. The
+    /// sources are snapshots that are removed after the put, so their hashes
+    /// are not remembered under their paths. The put runs beside the build
+    /// and never holds a source open: `unchanged` is what covers a change to
+    /// one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_rustc_hashed(
+        &self,
+        cache_key: &str,
+        crate_name: &str,
+        crate_types: &[String],
+        features: &[String],
+        target: &str,
+        profile: &str,
+        output_files: &[(PathBuf, String)],
+        hashed: &OutputHashes<'_>,
+        stdout: &str,
+        stderr: &str,
+        compile_time_ms: u64,
+        rustc_version: Option<&str>,
+    ) -> Result<StorePutResult> {
+        anyhow::ensure!(
+            hashed.hashes.len() == output_files.len(),
+            "{} hashes for {} outputs",
+            hashed.hashes.len(),
+            output_files.len()
+        );
+        anyhow::ensure!(
+            hashed
+                .hashes
+                .iter()
+                .all(|hash| kache_format::is_valid_cache_key(hash)),
+            "malformed output hash"
+        );
+        self.put_with_compile_time_policy(
+            cache_key,
+            crate_name,
+            crate_types,
+            features,
+            target,
+            profile,
+            output_files,
+            stdout,
+            stderr,
+            compile_time_ms,
+            true,
+            rustc_version,
+            Some(hashed),
         )
     }
 
@@ -3590,6 +3641,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         compile_time_ms: u64,
         allow_source_hardlinks: bool,
         rustc_version: Option<&str>,
+        hashed: Option<&OutputHashes<'_>>,
     ) -> Result<StorePutResult> {
         self.refuse_write("store an entry")?;
         let entry_dir = self.entry_dir(cache_key);
@@ -3610,7 +3662,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let mut seen_output_blobs = std::collections::HashSet::new();
         let mut put_result = StorePutResult::default();
         let mut total_size = 0u64;
-        for (source_path, store_name) in output_files {
+        for (index, (source_path, store_name)) in output_files.iter().enumerate() {
             // Every writer funnels through here, and the index checks over
             // committed metadata read these names back, so the same predicate
             // gates both: a name the verifier would call corrupt metadata must
@@ -3660,8 +3712,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
             total_size += size;
 
-            let hash = crate::file_hash::hash_file(&staged)?;
+            let hash = match hashed {
+                Some(hashed) => hashed.hashes[index].clone(),
+                None => crate::file_hash::hash_file(&staged)?,
+            };
             sealed_output.held_by(self.blob_path(&hash));
+            if let Some(hashed) = hashed
+                && let Err(error) = (hashed.unchanged)(index, size)
+            {
+                Self::discard_staged_blob(&staged);
+                return Err(error);
+            }
             if seen_output_blobs.insert(hash.clone()) {
                 put_result.output_blobs += 1;
                 if self.blob_path(&hash).is_file() {
@@ -3793,12 +3854,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // blob and mark the shared inode read-only, changing ctime. Seed only
         // after the transaction's final rematerialization. Independent (C/C++)
         // puts use disposable staging paths and deliberately do not seed them.
-        if allow_source_hardlinks {
+        if allow_source_hardlinks && hashed.is_none() {
             for (file, (source, _)) in meta.files.iter().zip(&sources) {
                 // The Rust wrapper expands dep-info back to absolute paths
                 // immediately after `put`, so it is not stable here.
-                if P::stable_after_store(&file.name) {
-                    self.record_known_file_hash(source, &file.hash);
+                if P::stable_after_store(&file.name)
+                    && let Ok(fingerprint) = crate::file_hash::FileFingerprint::from_path(source)
+                {
+                    self.record_verified_file_hash(&fingerprint, &file.hash);
                 }
             }
         }
@@ -4711,9 +4774,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// artifact on every filesystem.
     ///
     /// **The snapshot's bytes are faithful; its mode is not.** Only the hardlink
-    /// ingest shares the source's inode, and only `fs::copy` promises to carry
-    /// the permission bits over. [`crate::link::try_reflink`] on Linux creates
-    /// the destination with `File::create` before the FICLONE ioctl, so a
+    /// ingest shares the source's inode, and only the Unix copy carries the
+    /// permission bits over: the Windows copy streams the bytes alone, so that
+    /// a writer may open the source meanwhile
+    /// ([`kache_fs::copy_sharing_source`]). [`crate::link::try_reflink`] on
+    /// Linux creates the destination with `File::create` before the FICLONE
+    /// ioctl, so a
     /// reflinked snapshot of a 0o755 binary lands at the umask instead — which
     /// is how #822 silently reverted #648. Anything permission-shaped
     /// (`CachedFile::executable`) must be read from the source, never from
@@ -4776,14 +4842,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                                 &io_err,
                             );
                         }
-                        fs::copy(source, tmp).with_context(|| {
+                        kache_fs::copy_sharing_source(source, tmp).with_context(|| {
                             format!("copying {} into store staging", source.display())
                         })?;
                         StoreIngest::Copy(reason)
                     }
                 }
             } else {
-                fs::copy(source, tmp)
+                kache_fs::copy_sharing_source(source, tmp)
                     .with_context(|| format!("copying {} into store staging", source.display()))?;
                 StoreIngest::Copy(StoreCopyReason::Ineligible)
             };
@@ -5156,14 +5222,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     fn finish_strict_durability(&self, cache_key: &str) -> Result<()> {
         if self.durable_writes() {
             self.flush_entry_durability(cache_key)?;
-            let durable: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM entries
-                 WHERE cache_key = ?1 AND committed = 1 AND durable = 1)",
-                params![cache_key],
-                |row| row.get(0),
-            )?;
             anyhow::ensure!(
-                durable,
+                self.entry_durable(cache_key)?,
                 "entry remains pending after strict durability flush"
             );
         }
@@ -5222,6 +5282,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             }
         }
         Ok(flushed)
+    }
+
+    /// Whether the committed entry for `cache_key` is durable: its blobs were
+    /// verified and flushed. An absent or pending entry is not; an index error
+    /// is returned, never read as durable.
+    pub fn entry_durable(&self, cache_key: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries
+             WHERE cache_key = ?1 AND committed = 1 AND durable = 1)",
+            params![cache_key],
+            |row| row.get(0),
+        )?)
     }
 
     /// Verify and flush one pending entry before marking it durable. Changed,

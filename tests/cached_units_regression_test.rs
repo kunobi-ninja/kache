@@ -115,7 +115,7 @@ fn write_config(cache: &Path) -> PathBuf {
     std::fs::write(
         &config,
         format!(
-            "[cache]\nlocal_only = true\nignore_env = true\ninput_predictions = true\n\
+            "[cache]\nlocal_only = true\nignore_env = true\ndaemon_publish = false\ninput_predictions = true\n\
              scheduler = true\nlocal_store = {quoted}\nruntime_dir = {quoted}\n"
         ),
     )

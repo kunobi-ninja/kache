@@ -254,6 +254,9 @@ pub fn hermetic_command(
         // Cache-contract fixtures require the first native compile to store.
         // The dedicated Windows warmup probe exercises background admission.
         .env("KACHE_NATIVE_RUNTIME_WARMUP", "0")
+        // They also read a build's events as soon as it returns, and a store
+        // handed to the daemon logs its event when the daemon has stored it.
+        .env("KACHE_DAEMON_PUBLISH", "0")
         .env_remove("KACHE_SOCKET_PATH")
         .env_remove("KACHE_EVENT_ROOT")
         .env_remove("KACHE_ACTIVE")

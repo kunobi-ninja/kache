@@ -51,7 +51,12 @@ pub enum Request {
     /// Older handlers lack the atomic receipt; reject their protocol instead
     /// of allowing an ambiguous timeout to publish and log twice.
     #[serde(rename = "publish_cc_v2")]
-    PublishCc(Box<PublishCcRequest>),
+    PublishCc(Box<PublishRequest>),
+    /// A wrapper hands the daemon a finished compile of any kind to store,
+    /// with the same receipt as `PublishCc`. Older daemons reject the
+    /// unknown variant, and the wrapper stores the compile itself.
+    #[serde(rename = "publish_v3")]
+    Publish(Box<PublishRequest>),
     /// A wrapper with no local input prediction row asks for the remote's
     /// (kunobi-ninja/kache#1011). Older daemons reject the unknown variant,
     /// which the wrapper reads as no row.
@@ -135,6 +140,12 @@ pub struct StatsResponse {
     /// Number of keys queued or in-flight for upload.
     #[serde(default)]
     pub pending_uploads: usize,
+    /// Hand-offs waiting for the daemon's store worker.
+    #[serde(default)]
+    pub store_queue: usize,
+    /// How long the oldest of them has waited.
+    #[serde(default)]
+    pub store_queue_age_ms: u64,
     /// Number of keys currently being downloaded from S3.
     #[serde(default)]
     pub active_downloads: usize,
@@ -259,7 +270,7 @@ impl Request {
             Request::Stats(req) => req.client_version.as_deref(),
             Request::BuildStarted(req) => req.client_version.as_deref(),
             Request::CompileStarted(req) => req.client_version.as_deref(),
-            Request::PublishCc(req) => req.client_version.as_deref(),
+            Request::PublishCc(req) | Request::Publish(req) => req.client_version.as_deref(),
             _ => None,
         }
     }

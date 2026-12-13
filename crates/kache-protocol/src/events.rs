@@ -315,6 +315,13 @@ pub struct BuildEvent {
     /// Background publication time; excluded from wrapper phase totals.
     #[serde(default)]
     pub daemon_store_ms: u64,
+    /// Jobs still waiting in the daemon's store queue when it logged this
+    /// hand-off. Zero on any other event, and then left out of the line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub daemon_store_queue: u64,
+    /// How long the oldest of those jobs had waited.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub daemon_store_queue_age_ms: u64,
     /// Why an existing entry for this exact key was rejected before the
     /// compiler ran (kunobi-ninja/kache#655).
     ///
@@ -477,6 +484,10 @@ impl BuildEvent {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -653,6 +664,8 @@ impl BuildEvent {
             incremental_seed: String::new(),
             incremental_seed_attempt: String::new(),
             daemon_store_ms: 0,
+            daemon_store_queue: 0,
+            daemon_store_queue_age_ms: 0,
             lookup_rejection: String::new(),
             verify_compare: String::new(),
             fallback: false,

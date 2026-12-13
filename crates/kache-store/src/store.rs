@@ -976,7 +976,7 @@ pub enum PutSource {
     /// be held, the put hashes its snapshot.
     HeldWhileWaiting,
     /// A file that may change while the put runs. The put hashes its
-    /// snapshot. No compile put passes it; [`ArtifactStore::put`] does.
+    /// snapshot. No compile put passes it; the test-support `put` does.
     Snapshot,
 }
 

@@ -972,9 +972,11 @@ fn restore_source_writable_if_unshared(source: &Path, blob: &Path) {
 /// flushes the source and shares none of its cache, so hashing the clone
 /// instead reads every byte back from disk.
 ///
-/// The hold is safe because the put runs synchronously inside the wrapper
-/// process that cargo waits on, so cargo does not touch the output until the
-/// hold has ended.
+/// Only `put_rustc_with_compile_time` takes the hold. It runs synchronously
+/// inside the wrapper process that cargo waits on, so cargo does not touch the
+/// output until the hold has ended. A put that runs beside the build, as in
+/// the daemon, hashes its snapshot instead: a hold there could refuse a later
+/// compile's in-place write of the same output.
 ///
 /// The open fails while anyone has the output open for writing or mapped
 /// writable; the put then hashes its snapshot. Unix has no open that refuses writers (`flock` is
@@ -3562,6 +3564,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             true,
+            false,
             None,
         )
     }
@@ -3594,11 +3597,19 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             false,
+            false,
             None,
         )
     }
 
     /// Publish a Rust compilation with its compiler identity for targeted cleanup.
+    ///
+    /// This put holds each output against writers while it stages and hashes
+    /// it ([`HeldOutput`]). Call it only where the put runs synchronously in
+    /// the process the build waits on, as the rustc wrapper does: no compile
+    /// can rewrite the output before the put returns. Beside the build, as in
+    /// the daemon, the hold could refuse a later compile's in-place write of
+    /// the same output; the other entry points hash the snapshot instead.
     #[allow(clippy::too_many_arguments)]
     pub fn put_rustc_with_compile_time(
         &self,
@@ -3626,6 +3637,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             true,
+            true,
             rustc_version,
         )
     }
@@ -3644,6 +3656,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stderr: &str,
         compile_time_ms: u64,
         allow_source_hardlinks: bool,
+        hold_outputs: bool,
         rustc_version: Option<&str>,
     ) -> Result<StorePutResult> {
         self.refuse_write("store an entry")?;
@@ -3651,7 +3664,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
         // Phase 1: stage every output into a private snapshot and hash the
         // bytes that snapshot holds before any committed entry can reference
-        // it. Where the output can be held against writers ([`HeldOutput`]),
+        // it. Where the put holds the output against writers ([`HeldOutput`]),
         // the snapshot is taken while it is held and the hash reads the held
         // output; otherwise the hash reads the snapshot. Either way the digest
         // is computed over exactly the bytes that will be published under it,
@@ -3700,7 +3713,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let use_source_hardlink =
                 source_hardlink_allowed::<P>(allow_source_hardlinks, store_name, executable);
 
-            let mut held = HeldOutput::open(source_path);
+            let mut held = hold_outputs
+                .then(|| HeldOutput::open(source_path))
+                .flatten();
             let (staged, ingest) =
                 self.stage_blob_from_source_held(source_path, use_source_hardlink, &mut held)?;
             let mut sealed_output = SealedOutput::new(source_path, &staged, ingest);

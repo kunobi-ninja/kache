@@ -214,12 +214,12 @@ fn a_mismatched_engine_hands_a_waiting_frontend_its_invocation_back() {
         &frontend,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" \"${KACHE_FRONTEND_SWAP-unset}\" > \"$HANDED_BACK\"\nexit 23\n",
     );
-    let mismatch = |wait: Option<&str>| {
+    let mismatch = |wait: Option<&str>, image: &std::path::Path| {
         let mut command = fixture.command(ENGINE);
         command
             .arg(kache_client::FORWARDED_ARGV_FLAG)
             .args(["another-release", "0"])
-            .arg(&frontend)
+            .arg(image)
             .args(["-", "cc", "-c", "unit.c"])
             .env("HANDED_BACK", &record);
         if let Some(wait) = wait {
@@ -227,7 +227,7 @@ fn a_mismatched_engine_hands_a_waiting_frontend_its_invocation_back() {
         }
         fixture.run(&mut command).1
     };
-    let status = mismatch(Some("40/300"));
+    let status = mismatch(Some("40/300"), &frontend);
     assert_eq!(status.code(), Some(23));
     assert_eq!(
         std::fs::read_to_string(&record).unwrap(),
@@ -235,8 +235,12 @@ fn a_mismatched_engine_hands_a_waiting_frontend_its_invocation_back() {
     );
     std::fs::remove_file(&record).unwrap();
 
-    assert_ne!(mismatch(Some("invalid")).code(), Some(23));
-    let status = mismatch(None);
+    assert_eq!(mismatch(Some("invalid"), &frontend).code(), Some(1));
+    assert_eq!(
+        mismatch(Some("40/300"), std::path::Path::new("sh")).code(),
+        Some(1)
+    );
+    let status = mismatch(None, &frontend);
     let stderr = std::fs::read_to_string(fixture.root.path().join("stderr")).unwrap();
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert!(

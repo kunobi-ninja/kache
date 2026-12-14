@@ -103,6 +103,10 @@ pub(crate) fn releases_differ(args: &[OsString]) -> anyhow::Error {
     let (Some(frontend), Some(argv)) = (args.get(4), args.get(6..)) else {
         return anyhow!(RELEASES_DIFFER);
     };
+    // Match the normal engine entry check before resolving any program.
+    if !std::path::Path::new(frontend).is_absolute() {
+        return anyhow!(RELEASES_DIFFER);
+    }
     let argv = match crate::argv_file::expand(argv.to_vec()) {
         Ok(argv) => argv,
         Err(error) => return error.context(RELEASES_DIFFER),

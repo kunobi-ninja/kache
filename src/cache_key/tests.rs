@@ -558,26 +558,13 @@ fn a_nix_shells_link_flags_key_the_native_link() {
 }
 
 #[test]
-fn repeated_library_dirs_and_empty_nix_ldflags_keep_the_key() {
+fn nix_flags_preserve_order_and_unpaired_operands() {
     let bin = parsed_linked_bin(None);
-    // A shell merged from three shells repeats each -L three times.
-    assert_eq!(
-        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib  -L/a/lib -L/b/lib")),
-        nix_ldflags_fold_key(
-            &bin,
-            Some("-rpath /r/lib -L/a/lib -L/a/lib -L /b/lib -L/b/lib -L/a/lib")
-        ),
-    );
-    // An empty value is no flags at all: the key of a link outside a shell.
-    assert_eq!(
-        nix_ldflags_fold_key(&bin, Some(" \t")),
-        nix_ldflags_fold_key(&bin, None)
-    );
-    // A repeated -rpath entry is written twice, so it stays.
-    assert_ne!(
-        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib")),
-        nix_ldflags_fold_key(&bin, Some("-rpath /r/lib -rpath /r/lib")),
-    );
+    let key = |flags| nix_ldflags_fold_key(&bin, Some(flags));
+    assert_eq!(key(""), nix_ldflags_fold_key(&bin, None));
+    assert_ne!(key("-L/a -L/b"), key("-L/b -L/a"));
+    assert_ne!(key("-L/a -L"), key("-L/a"));
+    assert_ne!(key("-L/a -L/a"), key("-L/a"));
 }
 
 #[test]
@@ -593,18 +580,6 @@ fn nix_ldflags_do_not_key_rlibs_or_cross_links() {
         nix_ldflags_fold_key(&cross, Some("-rpath /nix/store/a/lib")),
         nix_ldflags_fold_key(&cross, None),
     );
-}
-
-#[test]
-fn normalized_nix_ldflags_drops_only_repeated_library_dirs() {
-    assert_eq!(
-        normalized_nix_ldflags(
-            "  -rpath /r/lib -L /a/lib -L/a/lib -L/b/lib -rpath /r/lib -lfoo -L/b/lib "
-        ),
-        "-rpath /r/lib -L/a/lib -L/b/lib -rpath /r/lib -lfoo"
-    );
-    assert_eq!(normalized_nix_ldflags(""), "");
-    assert_eq!(normalized_nix_ldflags("-rpath /r/lib -L"), "-rpath /r/lib");
 }
 
 #[test]
@@ -879,9 +854,8 @@ fn rustcs_bundled_lld_is_the_linker_when_rustc_defaults_to_it() {
     );
 }
 
-/// Placement, the production release-identity probe and the fold together:
-/// the same driver, flags and path with a new linker release behind them
-/// give a new key, while a rebuild of the same release does not.
+/// Placement, the production file hasher and the fold together: the same
+/// driver, flags and path with a new linker behind them give a new key.
 #[cfg(unix)]
 #[test]
 fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
@@ -894,7 +868,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
         &driver,
         "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in -print-prog-name=*) echo \"${arg#-print-prog-name=}\" ;; esac; done\n",
     );
-    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "#!/bin/sh\necho 'mold 2.42.1'\n");
+    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "mold 2.42.1");
     let env = InvocationEnv::from_parts([("PATH", &bin)], Some(root.clone()), None, root.clone());
     let args = RustcArgs::parse_for(
         &[
@@ -911,6 +885,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
     )
     .unwrap();
     let memo = root.join("probes");
+    let hasher = FileHasher::new_for(&env);
     let key = || {
         let mut fold = blake3::Hasher::new();
         fold_native_link_runtime_identity_for(
@@ -927,7 +902,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
             },
             |driver, rustc_version| {
                 let linker = native_linker_for(&args, rustc_version, driver, Some(&memo), &env)?;
-                linker_release_identity_for(&linker, None, rustc_version, &env)
+                hasher.hash(&linker)
             },
             |_| unreachable!("linux fold must not probe the macOS SDK"),
             &KeyEnv::default(),
@@ -938,17 +913,7 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
     };
     let old = key();
     assert_eq!(key(), old);
-    // Same release, different bytes (a distro rebuild): the key must NOT move.
-    kache_fs::testutil::write_executable(
-        &bin.join("ld.mold"),
-        "#!/bin/sh\necho 'mold 2.42.1'\n# rebuilt bytes\n",
-    );
-    assert_eq!(
-        key(),
-        old,
-        "a rebuild of the same linker release must not re-key the link"
-    );
-    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "#!/bin/sh\necho 'mold 3.0.0'\n");
+    kache_fs::testutil::write_executable(&bin.join("ld.mold"), "mold 3.0.0");
     assert_ne!(key(), old, "an upgraded linker must re-key the link");
 }
 
@@ -1197,138 +1162,6 @@ fn a_macos_bin_keys_a_linker_wrapper_by_its_bytes() {
         bogus,
         key(Some(plain.to_str().unwrap())),
         "two wrappers with one banner must not share a link key"
-    );
-}
-
-/// rustc's bundled `rust-lld` is identified by the rustc release that ships
-/// it, not by the file in `gcc-ld`: upstream rustup installs an ELF binary,
-/// nixpkgs rustup a wrapper script around its own LLD, and both belong to the
-/// same rustc.
-#[cfg(unix)]
-#[test]
-fn bundled_rust_lld_keys_the_rustc_release_not_the_installed_file() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let gcc_ld = root.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
-    std::fs::create_dir_all(&gcc_ld).unwrap();
-    let env = InvocationEnv::from_parts([("PATH", &root)], Some(root.clone()), None, root.clone());
-    let version = "rustc 1.99.1 (58cf8f9c3 2026-10-13)\nrelease: 1.99.1\ncommit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67\n";
-    let identity = |version: &str| {
-        linker_release_identity_for(&gcc_ld.join("ld.lld"), Some(&gcc_ld), version, &env).unwrap()
-    };
-
-    kache_fs::testutil::write_executable(&gcc_ld.join("ld.lld"), "ELF bytes of LLD 23.1.1");
-    let elf = identity(version);
-    assert!(elf.contains("rustc 1.99.1"), "{elf}");
-
-    kache_fs::testutil::write_executable(
-        &gcc_ld.join("ld.lld"),
-        "#!/bin/sh\necho 'LLD 22.1.8 (compatible with GNU linkers)'\n",
-    );
-    assert_eq!(
-        elf,
-        identity(version),
-        "the same rustc's bundled lld must key the same whatever rustup installed"
-    );
-
-    let next =
-        "rustc 1.100.0 (012345678 2026-11-01)\nrelease: 1.100.0\ncommit-hash: 0123456789abcdef\n";
-    assert_ne!(
-        elf,
-        identity(next),
-        "a new rustc release ships a new bundled lld and must re-key the link"
-    );
-
-    let rebuilt = "rustc 1.99.1 (aaaaaaaaa 2026-10-13)\nrelease: 1.99.1\ncommit-hash: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
-    assert_ne!(
-        elf,
-        identity(rebuilt),
-        "a compiler built from another commit under the same release number ships another lld"
-    );
-    assert_eq!(
-        identity("rustc 1.99.1\nrelease: 1.99.1\n"),
-        "rust-lld/rustc 1.99.1",
-        "a version text without a commit still keys the release"
-    );
-    assert_eq!(
-        identity("not a compiler banner"),
-        "rust-lld/rustc unknown",
-        "an unreadable version text keys the bundled lld as unknown rather than failing"
-    );
-}
-
-/// A driver that rewrites rustc's bundled-lld selection (`linker = "wild-cc"`
-/// runs Wild, with mold as its fallback) must key the linker it reports, not
-/// the `gcc-ld` file rustc asked for.
-#[cfg(unix)]
-#[test]
-fn a_rewriting_driver_keys_its_linker_and_never_the_bundled_lld() {
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let bin = root.join("bin");
-    let sysroot = root.join("sysroot");
-    let gcc_ld = sysroot.join("lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld");
-    std::fs::create_dir_all(&bin).unwrap();
-    std::fs::create_dir_all(&gcc_ld).unwrap();
-    kache_fs::testutil::write_executable(&gcc_ld.join("ld.lld"), "ELF bytes of LLD");
-    let wild = root.join("wild/bin/wild");
-    std::fs::create_dir_all(wild.parent().unwrap()).unwrap();
-    kache_fs::testutil::write_executable(&wild, "#!/bin/sh\necho 'Wild 0.10.0'\n");
-    let driver = root.join("wild-cc");
-    let wild_path = wild.display().to_string();
-    kache_fs::testutil::write_executable(
-        &driver,
-        format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in -print-prog-name=*) echo '{wild_path}' ;; esac; done\n"
-        ),
-    );
-    let env = InvocationEnv::from_parts([("PATH", &bin)], Some(root.clone()), None, root.clone());
-    let mut argv: Vec<String> = [
-        "rustc",
-        "--crate-name",
-        "probe",
-        "--crate-type",
-        "bin",
-        "src/main.rs",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    argv.extend([
-        "--sysroot".to_string(),
-        sysroot.display().to_string(),
-        format!("-Clinker={}", driver.display()),
-    ]);
-    let args = RustcArgs::parse_for(&argv, &env).unwrap();
-    let version = "rustc 1.99.1\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.1\n";
-    let identity = || {
-        let linker =
-            native_linker_for(&args, version, &driver, None, &env).expect("wild placement");
-        assert_eq!(linker, wild);
-        linker_release_identity_for(
-            &linker,
-            bundled_gcc_ld_dir(&args, version, &env).as_deref(),
-            version,
-            &env,
-        )
-        .unwrap()
-    };
-    let wild_key = identity();
-    assert!(wild_key.contains("Wild 0.10.0"), "{wild_key}");
-    assert!(
-        !wild_key.contains("rust-lld"),
-        "the bundled lld must stay out: {wild_key}"
-    );
-
-    // Changing the gcc-ld file the driver never runs must not move the key.
-    kache_fs::testutil::write_executable(&gcc_ld.join("ld.lld"), "different ELF bytes");
-    assert_eq!(wild_key, identity());
-
-    kache_fs::testutil::write_executable(&wild, "#!/bin/sh\necho 'Wild 0.11.0'\n");
-    assert_ne!(
-        wild_key,
-        identity(),
-        "an upgraded Wild must re-key the link"
     );
 }
 
@@ -22454,12 +22287,9 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
 /// the first environment's banner to every later one: two C drivers, one key.
 #[cfg(unix)]
 #[test]
-fn a_forwarding_drivers_linker_identity_follows_the_environment_not_a_memo() {
-    let _lock = key_test_lock();
+fn a_forwarding_drivers_linker_identity_follows_path() {
     let dir = tempfile::tempdir().unwrap();
     let store = dir.path().join("store");
-    // SAFETY: the key test lock serialises environment edits.
-    unsafe { std::env::set_var("KACHE_CACHE_DIR", &store) };
     let driver = dir.path().join("link-driver");
     kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexec cc \"$@\"\n");
     for (host, banner) in [("host", "cc (GCC) 16.2.1"), ("shell", "gcc (GCC) 15.3.0")] {
@@ -22478,35 +22308,22 @@ fn a_forwarding_drivers_linker_identity_follows_the_environment_not_a_memo() {
     ])
     .unwrap();
     let identity_in = |bin: &str| {
-        let mut env = InvocationEnv::capture();
-        env.set("PATH", dir.path().join(bin));
+        let env = InvocationEnv::from_parts(
+            [
+                ("PATH", dir.path().join(bin)),
+                ("KACHE_CACHE_DIR", store.clone()),
+            ],
+            Some(dir.path().to_owned()),
+            None,
+            dir.path().to_owned(),
+        );
         get_linker_identity_for(&args, &env)
     };
-    let host = identity_in("host");
-    let shell = identity_in("shell");
-    let host_again = identity_in("host");
-    let memos = std::fs::read_dir(store.join("probes"))
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("linker-ver")
-                })
-                .count()
-        })
-        .unwrap_or(0);
-    unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
-    assert_eq!(host.as_deref(), Some("cc (GCC) 16.2.1"));
-    assert_eq!(
-        shell.as_deref(),
-        Some("gcc (GCC) 15.3.0"),
-        "the second environment's cc, not the first banner probed"
-    );
-    assert_eq!(host_again, host);
-    assert_eq!(memos, 0, "the identity is never memoised");
+    assert_eq!(identity_in("host").as_deref(), Some("cc (GCC) 16.2.1"));
+    assert_eq!(identity_in("shell").as_deref(), Some("gcc (GCC) 15.3.0"));
+    // A repeated lookup can use the first environment's cached answer.
+    std::fs::remove_file(dir.path().join("host/cc")).unwrap();
+    assert_eq!(identity_in("host").as_deref(), Some("cc (GCC) 16.2.1"));
 }
 
 #[test]

@@ -18579,7 +18579,8 @@ fn a_tree_memo_outlives_a_new_target_directory() {
     };
     let (taken, read) = guard();
     assert_eq!(read, 1);
-    std::fs::remove_dir_all(root.join("target")).unwrap();
+    // Keep the old inode allocated until both stamps have been compared.
+    std::fs::rename(root.join("target"), dir.path().join("previous")).unwrap();
     write_file(&root.join("target/debug/b"), "");
     let (again, read) = guard();
     assert_eq!((again.digest.as_str(), read), (taken.digest.as_str(), 0));

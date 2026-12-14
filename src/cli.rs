@@ -88,6 +88,9 @@ impl Default for StatsSnapshot {
             event_stats: daemon::EventStatsResponse {
                 local_hits: 0,
                 readonly_hits: 0,
+                path_tainted: 0,
+                path_kept: 0,
+                path_unproven: 0,
                 prefetch_hits: 0,
                 remote_hits: 0,
                 dups: 0,
@@ -304,6 +307,9 @@ pub(crate) fn snapshot_from_direct_reads(
         event_stats: daemon::EventStatsResponse {
             local_hits: es.local_hits,
             readonly_hits: es.readonly_hits,
+            path_tainted: es.path_tainted,
+            path_kept: es.path_kept,
+            path_unproven: es.path_unproven,
             prefetch_hits: es.prefetch_hits,
             remote_hits: es.remote_hits,
             dups: es.dups,
@@ -927,6 +933,16 @@ pub fn stats(
             /// Local hits restored from `[cache] readonly_store`; part of
             /// `local_hits`.
             readonly_hits: usize,
+            /// Keyed compiles whose key still holds a checkout path that got
+            /// past path mapping, so another checkout misses them. `kache
+            /// explain` names the fields.
+            path_tainted: usize,
+            /// Keyed compiles whose key keeps a checkout path on purpose, in an
+            /// env-dep value the crate builds into its output.
+            path_kept: usize,
+            /// Keyed compiles whose key keeps a checkout path in an env-dep
+            /// value kache has no proof it may map.
+            path_unproven: usize,
             prefetch_hits: usize,
             remote_hits: usize,
             dups: usize,
@@ -976,6 +992,9 @@ pub fn stats(
                 longest_scheduler_wait: snap.event_stats.longest_scheduler_wait.as_ref(),
                 local_hits: snap.event_stats.local_hits,
                 readonly_hits: snap.event_stats.readonly_hits,
+                path_tainted: snap.event_stats.path_tainted,
+                path_kept: snap.event_stats.path_kept,
+                path_unproven: snap.event_stats.path_unproven,
                 prefetch_hits: snap.event_stats.prefetch_hits,
                 remote_hits: snap.event_stats.remote_hits,
                 dups: snap.event_stats.dups,
@@ -1338,6 +1357,15 @@ fn build_rows(snap: &StatsSnapshot) -> Vec<StatsRow> {
             term::duration_ms(wait.elapsed_ms()),
             crate::report::scheduler_wait_note(wait),
         ));
+    }
+    if es.path_tainted > 0 {
+        rows.push(crate::report::path_tainted_row(es.path_tainted));
+    }
+    if es.path_kept > 0 {
+        rows.push(crate::report::path_kept_row(es.path_kept));
+    }
+    if es.path_unproven > 0 {
+        rows.push(crate::report::path_unproven_row(es.path_unproven));
     }
     rows
 }
@@ -2264,6 +2292,12 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
         diagnosis.hints =
             miss_diagnosis::env_hints(&crate::miss_chain::changed_env_inputs(&all_events, index));
     }
+    diagnosis
+        .hints
+        .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));
+    diagnosis
+        .hints
+        .extend(miss_diagnosis::path_kept_hints(&miss.path_kept_env_deps));
     let mut link_crates = std::collections::BTreeSet::new();
     if miss
         .key_diff

@@ -1,15 +1,17 @@
 //! Conservative policy for isolated incremental rustc passthroughs.
 //!
-//! An unchanged checkout checks the artifact cache. After a build of a Cargo unit (a
-//! hit or a miss) and a later miss in the same target where only
-//! source/extern key groups changed, however far apart, the miss may seed a
-//! private incremental directory. Successful seeds enable a small, time-bounded run
-//! of early passthroughs before Kache probes the cache again. A run ends early
-//! when the unit's sources move back to the last state that went through the
-//! cache, as after a revert or a branch switch. An explicit crate force-list can request the same managed
+//! An unchanged checkout checks the artifact cache. After a build of a Cargo
+//! unit (a hit or a miss) and a later miss in the same target where only its
+//! sources or externs changed (including watched source files), however
+//! far apart, the miss may seed a private incremental directory. Successful
+//! seeds enable a small, time-bounded run of early passthroughs before Kache
+//! probes the cache again. A run ends early when the unit's sources move back
+//! to the last state that went through the cache, as after a revert or a
+//! branch switch. An explicit crate force-list can request the same managed
 //! directory without the learning step. A changed primary source can also
-//! prepare a compatible donor before key discovery. Every decision is target-local and
-//! protected by a cross-process lock held for the complete compiler invocation.
+//! prepare a compatible donor before key discovery. Every decision is
+//! target-local and protected by a cross-process lock held for the complete
+//! compiler invocation.
 //!
 //! A compile error keeps the private state. rustc compiles in a copy of its
 //! newest finalized session and finalizes the copy after codegen succeeds.
@@ -1129,6 +1131,11 @@ pub(crate) fn key_fingerprint(
     let mut stable_count = 0usize;
     let mut dynamic_count = 0usize;
     for (name, value) in fields {
+        // A watched source edit also moves this digest. A declared input
+        // change alone does not show that rustc saw an edit.
+        if name == "build_script_inputs" {
+            continue;
+        }
         let target = if matches!(name.as_str(), "sources" | "externs") {
             dynamic_count += 1;
             &mut dynamic
@@ -1149,9 +1156,7 @@ pub(crate) fn key_fingerprint(
     })
 }
 
-/// Two misses of one unit that differ only in its sources or dependencies:
-/// someone is editing it. The gap between them does not matter; a person
-/// takes minutes between edits.
+/// Require a source or dependency edit, even when a watched input changed too.
 fn qualifying_pair(previous: &Observation, current: &KeyFingerprint) -> bool {
     previous.cache_key != current.cache_key
         && previous.stable == current.stable
@@ -3170,6 +3175,40 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    fn with_declared_inputs(
+        mut fields: BTreeMap<String, String>,
+        digest: &str,
+    ) -> BTreeMap<String, String> {
+        fields.insert("build_script_inputs".to_string(), digest.to_string());
+        fields
+    }
+
+    #[test]
+    fn a_declared_input_change_needs_a_source_or_dependency_edit() {
+        let (_temp, _args, unit) = fixture();
+        assert!(unit.observe_build_at(
+            &cache_key("first"),
+            &with_declared_inputs(fields("stable", "source-a", "extern-a"), "inputs-a"),
+            100,
+        ));
+        assert!(
+            unit.try_seed_at(
+                &cache_key("declared-only"),
+                &with_declared_inputs(fields("stable", "source-a", "extern-a"), "inputs-b"),
+                101,
+            )
+            .is_none()
+        );
+        let lease = unit
+            .try_seed_at(
+                &cache_key("second"),
+                &with_declared_inputs(fields("stable", "source-b", "extern-a"), "inputs-b"),
+                101,
+            )
+            .expect("an edit under a watched path is an edit");
+        assert_eq!(lease.kind(), LeaseKind::Seed);
     }
 
     #[test]

@@ -2232,6 +2232,7 @@ mod tests {
                 adaptive_incremental: Some(false),
                 seed_incremental: None,
                 incremental_seed_from: None,
+                incremental_seed_max_size: None,
                 unstable: Default::default(),
                 exclude: Some(vec![
                     "src/generated/**".to_string(),

@@ -178,6 +178,11 @@ fn build_variant_impl(
         .arg("--edition=2024")
         .arg("--extern")
         .arg(format!("adaptive_fixture={}", rlib.display()))
+        .arg("-L")
+        .arg(format!(
+            "dependency={}",
+            target_dir.join("debug/deps").display()
+        ))
         .arg("-o")
         .arg(&consumer_binary)
         .output()
@@ -561,6 +566,72 @@ fn local_source_churn_seeds_from_emitted_dep_info_without_a_pre_pass() {
     let seed_output = build(2);
     assert_eq!(seed_output["result"], "miss", "event: {seed_output:#}");
     assert_eq!(seed_output["compiler_runs"], 1);
+}
+
+#[test]
+fn source_churn_under_a_build_script_watched_path_adapts() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let target = project.path().join("target");
+    let policy_root = target.join("debug/incremental.kache-auto");
+    create_fixture(project.path());
+    // A build script that watches src: every edit also moves the unit's
+    // declared build-script inputs. A path dependency keeps them in the key.
+    fs::write(
+        project.path().join("build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=src\"); }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(project.path().join("dep/src")).unwrap();
+    fs::write(
+        project.path().join("dep/Cargo.toml"),
+        "[package]\nname = \"fixture-dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("dep/src/lib.rs"),
+        "pub fn one() -> u64 { 1 }\n",
+    )
+    .unwrap();
+    let manifest = project.path().join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[dependencies]\nfixture-dep = { path = \"dep\" }\n");
+    fs::write(&manifest, text).unwrap();
+
+    let first_mtime = past_mtime();
+    let mut tick = 0;
+    let mut build = |answer| {
+        let event = build_variant_impl(
+            project.path(),
+            cache.path(),
+            &target,
+            None,
+            first_mtime + tick,
+            answer,
+        );
+        tick += 1;
+        event
+    };
+
+    let first = build(1);
+    assert_eq!(first["result"], "miss", "event: {first:#}");
+    assert!(
+        first["key_fields"]["build_script_inputs"].is_string(),
+        "the watched sources should key the unit; event: {first:#}",
+    );
+    // The second build compiles cold with incremental on either way; only a
+    // seed that qualified keeps its private rustc session.
+    build(2);
+    let seeded = newest_finalized_session(&policy_root).expect("the second build did not seed");
+    // The third compiles on that session and publishes a newer one.
+    build(3);
+    let next = newest_finalized_session(&policy_root).expect("no finalized rustc session");
+    assert!(
+        next.file_name() > seeded.file_name(),
+        "the third build did not compile on the private state: {}",
+        next.display()
+    );
 }
 
 #[test]

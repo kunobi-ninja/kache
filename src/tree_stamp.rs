@@ -21,7 +21,7 @@ pub(crate) struct TreeStamp {
     pub(crate) unreadable: usize,
     /// The newest modification time seen in the walk.
     newest: std::time::SystemTime,
-    /// [`Self::digest`] without any directory's own metadata.
+    /// [`Self::digest`] without directory sizes or change times, retaining directory identity.
     listing: blake3::Hash,
     /// Each directory the walk reached, in walk order ([`Self::holds_since`]).
     dirs: std::sync::Arc<[DirStamp]>,
@@ -118,6 +118,8 @@ pub(crate) struct Stamper {
     hasher: blake3::Hasher,
     /// The roots' own metadata, kept apart from the entries.
     roots: Option<blake3::Hasher>,
+    // Root identities belong to the guard, never to the entries-only memo.
+    root_ids: Vec<blake3::Hash>,
     /// The other directories' own metadata, kept apart from the listing.
     dir_times: blake3::Hasher,
     dirs: Vec<DirStamp>,
@@ -130,6 +132,7 @@ impl Stamper {
         Self {
             hasher: blake3::Hasher::new(),
             roots: None,
+            root_ids: Vec::new(),
             dir_times: blake3::Hasher::new(),
             dirs: Vec::new(),
             unreadable: 0,
@@ -209,6 +212,9 @@ impl Stamper {
             let Ok(metadata) = std::fs::metadata(root) else {
                 return WalkOutcome::Unreadable;
             };
+            fold_identity(&mut own, &metadata);
+            self.root_ids.push(own.finalize());
+            own.reset();
             fold_metadata_stamp(&mut own, &metadata);
             let roots = self.roots.get_or_insert_with(blake3::Hasher::new);
             roots.update(b"top");
@@ -320,6 +326,8 @@ impl Stamper {
                 }
                 self.saw(&metadata);
                 if metadata.is_dir() {
+                    // A skipped child cannot explain replacement of its parent.
+                    fold_identity(&mut self.hasher, &metadata);
                     let mut own = blake3::Hasher::new();
                     fold_metadata_stamp(&mut own, &metadata);
                     let own = own.finalize();
@@ -363,12 +371,16 @@ impl Stamper {
             }
             None => entries,
         };
+        let mut guard = self.hasher;
+        for id in self.root_ids {
+            guard.update(id.as_bytes());
+        }
         TreeStamp {
             digest: digest.to_hex().to_string(),
             entries: entries.to_hex().to_string(),
             unreadable: self.unreadable,
             newest: self.newest,
-            listing,
+            listing: guard.finalize(),
             dirs: self.dirs.into(),
         }
     }
@@ -761,6 +773,33 @@ mod tests {
         std::fs::remove_file(dir.path().join("link")).unwrap();
         std::os::unix::fs::symlink("b", dir.path().join("link")).unwrap();
         assert_ne!(walk(dir.path(), text, 10).1, before, "retargeted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_root_is_not_a_change_to_an_excluded_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("workspace");
+        let target = root.join("target");
+        std::fs::create_dir(&root).unwrap();
+        let stamp = || {
+            let mut stamper = Stamper::new();
+            let rules = StampRules {
+                root_metadata: true,
+                ..StampRules::default()
+            };
+            assert_eq!(
+                stamper.walk(&root, std::slice::from_ref(&target), rules, &mut 10),
+                WalkOutcome::Fits
+            );
+            stamper.finish()
+        };
+        let before = stamp();
+        std::fs::rename(&root, dir.path().join("original")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let after = stamp();
+        assert_eq!(before.entries, after.entries);
+        assert!(!after.holds_since(&before));
     }
 
     /// A name created and removed again directly under the root leaves every

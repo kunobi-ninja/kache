@@ -1943,6 +1943,12 @@ mod tests {
         std::os::unix::fs::symlink(&source, &link).unwrap();
         assert!(insert_file(&mut Snapshot::new(), &link, true).is_err());
         assert!(walk(&mut Snapshot::new(), dir.path(), &[], true).is_err());
+        let excluded = [std::ffi::OsString::from("link")];
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(
+            walk_excluding_dirs(&mut Snapshot::new(), dir.path(), &[], &excluded, true).is_err()
+        );
         assert!(checked_root(&link, dir.path()).is_err());
         assert_eq!(std::fs::read(source).unwrap(), b"keep");
     }

@@ -8204,6 +8204,16 @@ fn a_guard_holds_while_only_left_out_directories_come_and_go() {
     let renamed = || std::fs::rename(root.join("test-results"), root.join("report")).unwrap();
     assert!(held_across(&renamed), "renamed");
 
+    #[cfg(unix)]
+    {
+        made("kt/empty");
+        let old = dir.path().join("old-parent");
+        assert!(!held_across(&|| {
+            std::fs::rename(root.join("kt/empty"), &old).unwrap();
+            made("kt/empty/report");
+        }));
+    }
+
     assert!(!held_across(&|| made("kt/assets")), "a new directory");
     assert!(
         !held_across(&|| std::fs::remove_dir(root.join("kt/assets")).unwrap()),

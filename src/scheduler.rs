@@ -5900,8 +5900,6 @@ mod tests {
         use crate::invocation::process::CommandExt;
         let cache = PathBuf::from(std::env::var_os("KACHE_TEST_SCHEDULER_ROOT").unwrap());
         crate::invocation::process::watch_parent();
-        fs::write(cache.join("orphan-pid.tmp"), std::process::id().to_string()).unwrap();
-        fs::rename(cache.join("orphan-pid.tmp"), cache.join("orphan-pid")).unwrap();
         pressure::force(Some(Level::Calm));
         let scheduler = Scheduler::open_with(
             &cache,
@@ -5965,13 +5963,8 @@ mod tests {
         let fail = |parent: &mut std::process::Child, message: &str| -> ! {
             let _ = parent.kill();
             let _ = parent.wait();
-            if let Some(pid) = fs::read_to_string(cache.join("orphan-pid"))
-                .ok()
-                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
-            {
-                // SAFETY: kill takes no pointers; a stale pid at worst fails.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
+            // The waiter has its own timeout. A recorded PID may already
+            // belong to a different process by the time cleanup runs.
             panic!("{message}");
         };
         // Two debug test-binary launches can take seconds (see wait_ready).

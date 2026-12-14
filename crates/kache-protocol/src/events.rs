@@ -184,8 +184,8 @@ pub struct BuildEvent {
     /// record's wait for the write lock counts here too. Schema 30.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_index_ms: u64,
-    /// Part of `store_ms`: waiting for the index write lock (ms). The other
-    /// store parts leave this wait out. Schema 30.
+    /// Time in `begin_immediate_writer`, including retries, in milliseconds.
+    /// Other store phases exclude this time. Schema 30.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub store_lock_wait_ms: u64,
     /// Part of `store_ms`: flushing the entry to disk (ms). Under deferred

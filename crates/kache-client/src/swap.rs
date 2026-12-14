@@ -97,7 +97,7 @@ pub(crate) fn run(
 /// Engine side of a release mismatch: the error to report, unless a frontend
 /// waiting out a swap takes the invocation back.
 pub(crate) fn releases_differ(args: &[OsString]) -> anyhow::Error {
-    if std::env::var_os(crate::SWAP_ENV).is_none() {
+    if Wait::resumed().is_none() {
         return anyhow!(RELEASES_DIFFER);
     }
     let (Some(frontend), Some(argv)) = (args.get(4), args.get(6..)) else {

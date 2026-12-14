@@ -235,6 +235,7 @@ fn a_mismatched_engine_hands_a_waiting_frontend_its_invocation_back() {
     );
     std::fs::remove_file(&record).unwrap();
 
+    assert_ne!(mismatch(Some("invalid")).code(), Some(23));
     let status = mismatch(None);
     let stderr = std::fs::read_to_string(fixture.root.path().join("stderr")).unwrap();
     assert_eq!(status.code(), Some(1), "{stderr}");

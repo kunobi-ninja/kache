@@ -8190,12 +8190,15 @@ fn a_guard_holds_while_only_left_out_directories_come_and_go() {
         held_across(&|| made("test-results/again")),
         "made inside one"
     );
-    // Linux needs creation times (statx) to tell a remade directory apart.
+    // Keep the original outside the workspace until after the check. Deleting
+    // it first can recycle its inode within the same creation-time tick.
     aged("kt");
-    if root.metadata().unwrap().created().is_ok() {
+    if cfg!(unix) || root.metadata().unwrap().created().is_ok() {
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(
             held_across(&|| {
-                std::fs::remove_dir_all(root.join("kt/test-results")).unwrap();
+                std::fs::rename(root.join("kt/test-results"), dir.path().join("previous")).unwrap();
                 made("kt/test-results");
             }),
             "remade"

@@ -910,11 +910,28 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@ef8a148080ab6020fd15196c2084a2eea5ff2d25 # v22
         if: runner.environment != 'self-hosted' || runner.os != 'macOS'
         timeout-minutes: 10
-      - name: Restore Nix store
+        # Keep warm builds until cache-nix-action supports the 3.25.0 store.
+        with:
+          source-tag: v3.24.5
+      # cache-nix-action v7 copies ValidPaths by position into nine columns.
+      # https://github.com/nix-community/cache-nix-action/issues/372
+      - name: Check Nix store cache compatibility
+        id: nix_schema
         if: runner.environment != 'self-hosted' || runner.os != 'macOS'
+        shell: bash
+        run: |
+          if columns=$(sudo -n sqlite3 -readonly /nix/var/nix/db/db.sqlite \
+              "SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_table_info('ValidPaths') ORDER BY cid)") &&
+              [[ "$columns" == "id,path,hash,registrationTime,deriver,narSize,ultimate,sigs,ca" ]]; then
+            echo "compatible=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Nix store cache because the ValidPaths schema is incompatible or unreadable."
+          fi
+      - name: Restore Nix store
+        if: steps.nix_schema.outputs.compatible == 'true'
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}
+          primary-key: nix-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', 'rust-toolchain.toml', 'Cargo.lock') }}
           # PRs can read the default branch cache; only main replenishes it.
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       # `--all-systems` is the point: without it the check only evaluates the

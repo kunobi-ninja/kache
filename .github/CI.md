@@ -83,7 +83,16 @@ npm test
 
 ## Nix cache
 
-The Nix package jobs restore the store with
+CI pins the Nix installer to v3.24.5 because the cache action cannot merge
+the store created by v3.25.0. Verify a cache hit on Linux and macOS before
+updating the pin.
+
+The Nix package jobs check the installed store’s `ValidPaths` columns before
+restoring the cache. If the columns differ from the [cache action’s expected
+layout](https://github.com/nix-community/cache-nix-action/issues/372) or the
+schema is unreadable, the job skips restore and save. All flake checks still run.
+
+Compatible stores use
 [nix-community/cache-nix-action](https://github.com/nix-community/cache-nix-action).
 It restores the Nix database and store together. No cache account or secret is
 needed. Pull requests only restore; successful pushes to `main` save the store.

@@ -67,6 +67,7 @@ impl Project {
             .current_dir(&self.root)
             .env("RUSTC_WRAPPER", kache_binary())
             .env("CARGO_TARGET_DIR", &self.target)
+            .env("CARGO_BUILD_BUILD_DIR", &self.target)
             .env("CARGO_INCREMENTAL", "0")
             .env("KACHE_LOG", "kache=warn")
             .env_remove("RUSTC_WORKSPACE_WRAPPER")

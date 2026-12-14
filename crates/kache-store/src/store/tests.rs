@@ -565,7 +565,23 @@ fn index_from_generation_three_gains_the_crate_name_index() {
 #[test]
 fn blob_size_queries_keep_the_plan_they_were_written_for() {
     let dir = tempfile::tempdir().unwrap();
-    let db = open_index_db(&dir.path().join("index.db")).unwrap();
+    let path = dir.path().join("index.db");
+    let db = open_index_db(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_blobs_size;
+         INSERT INTO blobs (hash, size, refcount) VALUES ('a', 123, 1), ('b', 456, 2);",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 17_i64).unwrap();
+    drop(db);
+
+    let db = open_index_db(&path).unwrap();
+    let generation: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(generation, INDEX_SCHEMA_GENERATION);
+    let bytes: i64 = db.query_row(PHYSICAL_SIZE, [], |r| r.get(0)).unwrap();
+    assert_eq!(bytes, 579);
     let plan = |sql: &str| -> String {
         let sql = format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "0"));
         let mut stmt = db.prepare(&sql).unwrap();

@@ -348,6 +348,9 @@ struct WorkspaceExtraInputsConfig {
     /// Read by the prediction guard ([`crate::cache_key`]), not here.
     #[serde(rename = "guard_exclude")]
     _guard_exclude: Option<toml::Value>,
+    /// Read by the prediction guard too.
+    #[serde(rename = "guard_max_entries")]
+    _guard_max_entries: Option<toml::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -3137,13 +3140,17 @@ edition = "2021"
     }
 
     #[test]
-    fn workspace_guard_exclude_beside_extra_inputs_parses() {
+    fn workspace_guard_settings_beside_extra_inputs_parse() {
         let _lock = crate::config::config_path_lock();
         let (dir, provider, _, _) = workspace_fixture(false);
         let config = dir.path().join(".kache.toml");
         let _config = pin_config(&config);
         let args = rustc_args(&provider, "macro_provider", None);
-        std::fs::write(&config, "[workspace]\nguard_exclude = ['node_modules']\n").unwrap();
+        std::fs::write(
+            &config,
+            "[workspace]\nguard_exclude = ['node_modules']\nguard_max_entries = 50000\n",
+        )
+        .unwrap();
         assert!(
             resolve_workspace_snapshot(&args, &FileHasher::new())
                 .unwrap()
@@ -3151,7 +3158,7 @@ edition = "2021"
         );
         std::fs::write(
             &config,
-            "[workspace]\nguard_exclude = ['node_modules']\n[[workspace.extra_inputs]]\ncrates=['macro-provider']\ninputs=['shared/value.txt']\n",
+            "[workspace]\nguard_exclude = ['node_modules']\nguard_max_entries = 50000\n[[workspace.extra_inputs]]\ncrates=['macro-provider']\ninputs=['shared/value.txt']\n",
         )
         .unwrap();
         assert!(

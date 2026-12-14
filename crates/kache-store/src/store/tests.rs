@@ -557,6 +557,54 @@ fn index_from_generation_three_gains_the_crate_name_index() {
     assert_eq!(generation, INDEX_SCHEMA_GENERATION);
 }
 
+/// The size check after every upload sums a narrow index of blob sizes
+/// instead of reading every blob row, and the floor query keeps scanning the
+/// table: about two fifths of the blobs match it, so an index would add a
+/// lookup per row. A plan that changed would still return the right numbers,
+/// so the plan itself is what this pins.
+#[test]
+fn blob_size_queries_keep_the_plan_they_were_written_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.db");
+    let db = open_index_db(&path).unwrap();
+    db.execute_batch(
+        "DROP INDEX idx_blobs_size;
+         INSERT INTO blobs (hash, size, refcount) VALUES ('a', 123, 1), ('b', 456, 2);",
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 17_i64).unwrap();
+    drop(db);
+
+    let db = open_index_db(&path).unwrap();
+    let generation: i64 = db
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(generation, INDEX_SCHEMA_GENERATION);
+    let bytes: i64 = db.query_row(PHYSICAL_SIZE, [], |r| r.get(0)).unwrap();
+    assert_eq!(bytes, 579);
+    let plan = |sql: &str| -> String {
+        let sql = format!("EXPLAIN QUERY PLAN {}", sql.replace("?1", "0"));
+        let mut stmt = db.prepare(&sql).unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows.join("; ")
+    };
+
+    let sum = plan(PHYSICAL_SIZE);
+    assert!(
+        sum.contains("INDEX idx_blobs_size"),
+        "the size sum must read idx_blobs_size, plan: {sum}"
+    );
+    let floor = plan(BLOBS_AT_LEAST);
+    assert!(
+        floor.contains("SCAN") && !floor.contains("idx_blobs_size"),
+        "the floor query must scan the table, plan: {floor}"
+    );
+}
+
 /// An index stamped at generation 4 has no unit column; the next open
 /// adds it, its index, and lets the wrapper record units from then on.
 #[test]
@@ -6597,10 +6645,12 @@ fn backfill_compile_times_recovers_cost_inside_the_first_batch() {
 }
 
 /// #595 equivalence guard: the Rust `SizePressurePolicy` ranking must match
-/// the SQL `ORDER BY` it replaced, entry for entry. This is the property
-/// that makes the refactor a no-op — if someone later changes the scoring
-/// formula, this test is what tells them they changed behavior, not just
-/// structure. Deliberately uses awkward inputs (zero size, zero idle,
+/// the SQL `ORDER BY` it replaced, entry for entry, within each freshness
+/// tier. The policy ranks entries stored or hit in the last two hours after
+/// stale ones, which the SQL did not, so the test moves those entries to the
+/// end of the SQL order and keeps the SQL's order inside each tier. If
+/// someone later changes the scoring formula, this test is what tells them
+/// they changed behavior, not just structure. Deliberately uses awkward inputs (zero size, zero idle,
 /// equal scores) since those are where the SQL's MAX() clamps mattered.
 #[test]
 fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
@@ -6652,6 +6702,24 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     let candidates = store.eviction_candidates().unwrap();
     let policy_order = crate::eviction::SizePressurePolicy.select(&candidates);
 
+    // Move the fresh entries to the end of the SQL order, keeping the SQL's
+    // order inside each tier.
+    let fresh: std::collections::HashSet<&str> = candidates
+        .iter()
+        .filter(|e| crate::eviction::is_fresh(e))
+        .map(|e| e.key.as_str())
+        .collect();
+    assert_eq!(
+        fresh,
+        ["small_hot", "just_touched"].into_iter().collect(),
+        "the seed must fill both tiers"
+    );
+    let (stale_sql, fresh_sql): (Vec<String>, Vec<String>) = sql_order
+        .iter()
+        .cloned()
+        .partition(|k| !fresh.contains(k.as_str()));
+    let expected = [stale_sql, fresh_sql].concat();
+
     // Compare by score rather than raw position: SQLite and Rust may break
     // exact ties (twin_a/twin_b) in either order, and that is not a
     // behavior difference. Any genuine ranking divergence still fails.
@@ -6662,7 +6730,7 @@ fn size_pressure_policy_matches_the_sql_ordering_it_replaced() {
     let seq =
         |order: &[String]| -> Vec<f64> { order.iter().map(|k| score_of[k.as_str()]).collect() };
     assert_eq!(
-        seq(&sql_order),
+        seq(&expected),
         seq(&policy_order),
         "policy ranking diverged from the SQL it replaced\n  sql:    {sql_order:?}\n  policy: {policy_order:?}"
     );

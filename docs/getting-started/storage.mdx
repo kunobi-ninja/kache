@@ -60,10 +60,13 @@ registry package version that no tracked checkout's `Cargo.lock` lists, such
 as the old version of a dependency you updated. Every checkout Kache has seen
 a build in, or found through Git, counts, so a branch kept in its own worktree
 keeps its versions. Then it evicts stale, rarely hit entries that free the
-most space. Below the budget nothing is evicted, and entries stored by an
-earlier release, imported from a remote, or built from path and git packages
-are ranked as before. If a tracked checkout's lockfile cannot be read, no
-version counts as outdated.
+most space. Within that step, an entry stored or hit in the last two hours
+goes after every entry idle longer than that, however large it is. Fresh
+entries can still be evicted when the older ones do not free enough space.
+Below the budget nothing is evicted. Entries stored by an earlier release,
+imported from a remote, or built from path and git packages never count as
+outdated. If a tracked checkout's lockfile cannot be read, no version counts
+as outdated.
 
 GC compares the limit with eligible registered blob bytes. Blobs retained by
 targets can keep the reported cache above its budget because evicting their

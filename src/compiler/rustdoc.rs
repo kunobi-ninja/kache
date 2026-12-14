@@ -2081,6 +2081,7 @@ fn store_bundle(
         stdout,
         stderr,
         0,
+        crate::store::PutSource::Owned,
     )?;
     Ok(())
 }

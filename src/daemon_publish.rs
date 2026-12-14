@@ -432,6 +432,7 @@ fn publish_one(daemon: &Arc<Daemon>, config: &Config, store: &Store, job: Publis
         &request.stdout,
         &request.stderr,
         request.compile_time_ms,
+        crate::store::PutSource::Owned,
     );
     // As after a wrapper's put: a size check after a stored entry, recovery
     // after one refused for lack of space.

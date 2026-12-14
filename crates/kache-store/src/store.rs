@@ -962,6 +962,137 @@ fn restore_source_writable_if_unshared(source: &Path, blob: &Path) {
     }
 }
 
+/// Where a put reads the bytes it hashes for each output. The internal put
+/// matches on it in one place; the public puts only pass it on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutSource {
+    /// A private file kache wrote itself and nobody else writes: a staged
+    /// compiler-output copy, a packed archive, a rewritten dep-info file. The
+    /// put hashes the file directly while the page cache still has it.
+    Owned,
+    /// A file kache does not own that the build waits on while the put runs:
+    /// a rustc or build-script output. On Windows the put holds it open so
+    /// that no one else can write it, and hashes it directly. Where it cannot
+    /// be held, the put hashes its snapshot.
+    HeldWhileWaiting,
+    /// A file that may change while the put runs. The put hashes its
+    /// snapshot. No compile put passes it; the test-support `put` does.
+    Snapshot,
+}
+
+/// An open source file that a put hashes directly instead of its staged
+/// snapshot. An ReFS block clone flushes the source and shares none of its
+/// page cache, so hashing the clone reads every byte back from disk, while the
+/// source still has what was just written.
+///
+/// The snapshot must hold exactly these bytes: nobody else writes an owned
+/// file, and a held one refuses writers. [`Self::hash`] also requires the
+/// snapshot's length.
+struct SourceHandle(fs::File);
+
+impl SourceHandle {
+    /// Open a file kache owns.
+    fn owned(source: &Path) -> Option<Self> {
+        fs::File::open(source).ok().map(Self)
+    }
+
+    /// Open a file kache does not own so that no one else can write to it
+    /// while it is open: on Windows, a share mode without `FILE_SHARE_WRITE`
+    /// or `FILE_SHARE_DELETE`. Writes are refused through every link to the
+    /// file; rename and delete are refused only for this name, which therefore
+    /// names these bytes while it is held, so a reflink or copy of that path
+    /// taken meanwhile holds them too.
+    ///
+    /// The hold is safe only in a put that runs synchronously in the process
+    /// the build waits on, so that no compile touches the output until the
+    /// hold has ended. Beside the build it could refuse a later compile's
+    /// in-place write of the same output.
+    ///
+    /// The open fails while anyone has the file open for writing or mapped
+    /// writable. Unix has no open that refuses writers (`flock` is advisory),
+    /// so there it always fails.
+    #[cfg(windows)]
+    fn held(source: &Path) -> Option<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(source)
+            .ok()
+            .map(Self)
+    }
+
+    #[cfg(not(windows))]
+    fn held(_source: &Path) -> Option<Self> {
+        None
+    }
+
+    /// The blake3 hex digest of the open file's bytes, which must number
+    /// `snapshot_len`: the length of the snapshot taken while it was open.
+    fn hash(mut self, snapshot_len: u64) -> Result<String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher
+            .update_reader(&mut self.0)
+            .context("reading the put's source")?;
+        anyhow::ensure!(
+            hasher.count() == snapshot_len,
+            "source has {} bytes but its snapshot has {snapshot_len}",
+            hasher.count()
+        );
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+}
+
+/// One output staged and hashed by a put.
+struct StagedOutput<'a> {
+    staged: PathBuf,
+    ingest: StoreIngest,
+    size: u64,
+    hash: String,
+    sealed: SealedOutput<'a>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: runs with `(source, staged)` after a put stages an output
+    /// and before it hashes it.
+    #[allow(clippy::type_complexity)]
+    static AFTER_STAGE: std::cell::RefCell<Option<Box<dyn FnMut(&Path, &Path)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Set [`AFTER_STAGE`] for the guard's lifetime.
+#[cfg(test)]
+struct AfterStage;
+
+#[cfg(test)]
+impl AfterStage {
+    fn run(hook: impl FnMut(&Path, &Path) + 'static) -> Self {
+        AFTER_STAGE.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for AfterStage {
+    fn drop(&mut self) {
+        AFTER_STAGE.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+fn after_stage(source: &Path, staged: &Path) {
+    #[cfg(test)]
+    AFTER_STAGE.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(source, staged);
+        }
+    });
+    #[cfg(not(test))]
+    let _ = (source, staged);
+}
+
 /// A build output whose own inode a hardlinked staging snapshot sealed.
 ///
 /// The output stays sealed only while a store name still is that inode, as
@@ -3493,6 +3624,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stdout,
             stderr,
             0,
+            PutSource::Snapshot,
         )
     }
 
@@ -3508,6 +3640,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stdout: &str,
         stderr: &str,
         compile_time_ms: u64,
+        source: PutSource,
     ) -> Result<StorePutResult> {
         self.put_with_compile_time_policy(
             cache_key,
@@ -3521,6 +3654,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             true,
+            source,
             None,
         )
     }
@@ -3540,6 +3674,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stdout: &str,
         stderr: &str,
         compile_time_ms: u64,
+        source: PutSource,
     ) -> Result<StorePutResult> {
         self.put_with_compile_time_policy(
             cache_key,
@@ -3553,6 +3688,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             false,
+            source,
             None,
         )
     }
@@ -3572,6 +3708,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stderr: &str,
         compile_time_ms: u64,
         rustc_version: Option<&str>,
+        source: PutSource,
     ) -> Result<StorePutResult> {
         self.put_with_compile_time_policy(
             cache_key,
@@ -3585,6 +3722,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             stderr,
             compile_time_ms,
             true,
+            source,
             rustc_version,
         )
     }
@@ -3603,22 +3741,25 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         stderr: &str,
         compile_time_ms: u64,
         allow_source_hardlinks: bool,
+        source: PutSource,
         rustc_version: Option<&str>,
     ) -> Result<StorePutResult> {
         self.refuse_write("store an entry")?;
         let entry_dir = self.entry_dir(cache_key);
 
-        // Phase 1: stage every output into a private snapshot and hash THE
-        // SNAPSHOT — never the live build output — before any committed entry
-        // can reference it. The digest is computed over exactly the bytes
-        // that will be published under it, so a post-build mutator (strip,
-        // codesign, wasm post-processing) changing the file between staging
-        // and hashing cannot store content X under address H(Y) (review
-        // finding #3). No DB writes happen here, so a crash leaves at most an
-        // unpublished staging file (`sweep_stale_staging`) or orphan blob
-        // files (`sweep_orphan_blobs`), never a half-registered entry.
-        // `sources` is kept so Phase 2 can re-materialize a blob if a
-        // concurrent remove unlinks it.
+        // Phase 1: stage every output into a private snapshot and hash the
+        // bytes that snapshot holds before any committed entry can reference
+        // it. Where the put opens the source ([`SourceHandle`]), the snapshot
+        // is taken while it is open and the hash reads the source; otherwise
+        // the hash reads the snapshot. Either way the digest
+        // is computed over exactly the bytes that will be published under it,
+        // so a post-build mutator (strip, codesign, wasm post-processing)
+        // changing the file between staging and hashing cannot store content
+        // X under address H(Y) (review finding #3). No DB writes happen here,
+        // so a crash leaves at most an unpublished staging file
+        // (`sweep_stale_staging`) or orphan blob files (`sweep_orphan_blobs`),
+        // never a half-registered entry. `sources` is kept so Phase 2 can
+        // re-materialize a blob if a concurrent remove unlinks it.
         let mut cached_files = Vec::new();
         let mut sources: Vec<(PathBuf, bool)> = Vec::new();
         let mut seen_output_blobs = std::collections::HashSet::new();
@@ -3635,8 +3776,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             );
             // The mode is read from the compiler's output, never from the
             // staging snapshot taken below. That snapshot is authoritative for
-            // *bytes* — hashing it rather than the live output is the whole
-            // point of #822 — but it is not authoritative for permissions:
+            // *bytes* — the hash covers the bytes the snapshot holds, not the
+            // live output — but it is not authoritative for permissions:
             // `stage_blob_from_source` prefers `try_reflink`, whose Linux
             // implementation creates the temp with `File::create` before the
             // FICLONE ioctl, so a 0o755 binary reads back at the umask on every
@@ -3657,24 +3798,25 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let use_source_hardlink =
                 source_hardlink_allowed::<P>(allow_source_hardlinks, store_name, executable);
 
-            let (staged, ingest) = self.stage_blob_from_source(source_path, use_source_hardlink)?;
-            let mut sealed_output = SealedOutput::new(source_path, &staged, ingest);
-            let staged_meta = match fs::metadata(&staged) {
-                Ok(meta) => meta,
-                Err(e) => {
-                    Self::discard_staged_blob(&staged);
-                    return Err(anyhow::Error::new(e)
-                        .context(format!("stating staged blob for {store_name}")));
-                }
+            // The one place a put's `PutSource` decides how an output is read:
+            // each arm picks what its hash reads, then the output is staged.
+            let handle = match source {
+                PutSource::Owned => SourceHandle::owned(source_path),
+                PutSource::HeldWhileWaiting => SourceHandle::held(source_path),
+                PutSource::Snapshot => None,
             };
-            let size = staged_meta.len();
+            let StagedOutput {
+                staged,
+                ingest,
+                size,
+                hash,
+                sealed: mut sealed_output,
+            } = self.stage_output(source_path, store_name, use_source_hardlink, handle)?;
             if size == 0 && !zero_byte_is_valid_output::<P>(store_name, crate_types) {
                 Self::discard_staged_blob(&staged);
                 anyhow::bail!("refusing to cache zero-byte artifact: {}", store_name);
             }
             total_size += size;
-
-            let hash = crate::file_hash::hash_file(&staged)?;
             sealed_output.held_by(self.blob_path(&hash));
             if seen_output_blobs.insert(hash.clone()) {
                 put_result.output_blobs += 1;
@@ -4704,12 +4846,56 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         self.config.store_dir().join("staging")
     }
 
+    /// Stage one output of a put and hash it: through `source` when the put
+    /// opened one, otherwise the snapshot. A hardlink ingest drops `source`
+    /// ([`Self::stage_blob_from_source_held`]).
+    fn stage_output<'a>(
+        &self,
+        path: &'a Path,
+        store_name: &str,
+        allow_hardlink: bool,
+        mut source: Option<SourceHandle>,
+    ) -> Result<StagedOutput<'a>> {
+        let (staged, ingest) =
+            self.stage_blob_from_source_held(path, allow_hardlink, &mut source)?;
+        let sealed = SealedOutput::new(path, &staged, ingest);
+        let size = match fs::metadata(&staged) {
+            Ok(meta) => meta.len(),
+            Err(e) => {
+                Self::discard_staged_blob(&staged);
+                return Err(
+                    anyhow::Error::new(e).context(format!("stating staged blob for {store_name}"))
+                );
+            }
+        };
+        after_stage(path, &staged);
+        let hashed = match source {
+            Some(source) => source.hash(size),
+            None => crate::file_hash::hash_file(&staged),
+        };
+        match hashed {
+            Ok(hash) => Ok(StagedOutput {
+                staged,
+                ingest,
+                size,
+                hash,
+                sealed,
+            }),
+            Err(e) => {
+                Self::discard_staged_blob(&staged);
+                Err(e.context(format!("hashing compiler output for {store_name}")))
+            }
+        }
+    }
+
     /// Stage one put-phase artifact into a private snapshot under the store.
     ///
-    /// The snapshot — not the live build output — is what gets hashed and
-    /// published, which is what upholds the content-address invariant: a file
-    /// that changes after this point cannot end up stored under another file's
-    /// digest (review finding #3). Ingest order mirrors [`materialize_blob_with_durability`]:
+    /// The snapshot — not the live build output — is what gets published, and
+    /// its bytes are what gets hashed: the snapshot itself, or the source
+    /// through a [`SourceHandle`] opened before the snapshot and still open
+    /// after it. That upholds the content-address invariant: a file that changes
+    /// after this point cannot end up stored under another file's digest
+    /// (review finding #3). Ingest order mirrors [`materialize_blob_with_durability`]:
     /// reflink first, then hardlink where the kind allows inode sharing, then a
     /// real copy. The returned path must be consumed by
     /// [`Self::publish_staged_blob`] or removed by [`discard_staged_blob`].
@@ -4737,6 +4923,20 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         source: &Path,
         allow_hardlink: bool,
     ) -> Result<(PathBuf, StoreIngest)> {
+        self.stage_blob_from_source_held(source, allow_hardlink, &mut None)
+    }
+
+    /// [`Self::stage_blob_from_source`] while `held` has the source open. A
+    /// hardlink ingest closes it (sets it to `None`): the snapshot is then the
+    /// source's own inode, and flushing it opens that inode for writing, which
+    /// a held handle refuses. Hashing the snapshot reads the same cached pages
+    /// anyway.
+    fn stage_blob_from_source_held(
+        &self,
+        source: &Path,
+        allow_hardlink: bool,
+        held: &mut Option<SourceHandle>,
+    ) -> Result<(PathBuf, StoreIngest)> {
         let dir = self.staging_dir();
         fs::create_dir_all(&dir)
             .with_context(|| format!("creating staging directory {}", dir.display()))?;
@@ -4747,7 +4947,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let tmp = free_staging_path(|nonce| dir.join(format!("stage-{pid}-{nonce}.tmp")))
             .with_context(|| format!("reserving a staging name in {}", dir.display()))?;
 
-        let stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
+        let mut stage = |tmp: &Path, allow_hardlink: bool| -> Result<(StoreIngest, bool)> {
             // Short-circuit: the real reflink is only attempted when no test
             // emulation claimed the staging slot, and never when the
             // force-hardlink seam (test-only) pretends CoW is unavailable so a
@@ -4758,6 +4958,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let ingest = if reflink_ok {
                 StoreIngest::Reflink
             } else if allow_store_hardlink(allow_hardlink, store_hardlink_source(source)) {
+                *held = None;
                 // Refused for symlink sources: hashing followed the link, but a
                 // hardlink would link the symlink itself — a pointer into mutable
                 // external state, never valid for a blob (same rule as

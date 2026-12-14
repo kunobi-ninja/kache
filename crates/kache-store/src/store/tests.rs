@@ -1296,6 +1296,7 @@ fn independent_put_never_hardlinks_or_marks_source_readonly() {
             "",
             "",
             1,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 
@@ -1352,6 +1353,7 @@ fn put_records_the_executable_bit_from_the_compiler_output_not_the_staging_snaps
                 "",
                 "",
                 1,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
     }
@@ -1403,6 +1405,7 @@ fn put_records_no_executable_bit_for_a_non_executable_output() {
                 "",
                 "",
                 1,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
     }
@@ -1724,8 +1727,8 @@ fn materialize_blob_failure_does_not_leave_source_readonly() {
 
 // ── stage → hash → publish (review finding #3) ──────────────────────
 
-/// The put path must hash the STAGED snapshot, not the live build
-/// output: the bytes published under a digest must be exactly the bytes
+/// The put path must hash the bytes the snapshot holds, not the live
+/// build output: the bytes published under a digest must be exactly the bytes
 /// that were hashed, so a post-build mutator changing the file after the
 /// snapshot can never store content X under address H(Y).
 ///
@@ -1757,6 +1760,7 @@ fn put_stores_snapshot_bytes_matching_recorded_digest() {
             "",
             "",
             0,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 
@@ -1866,6 +1870,210 @@ fn zero_byte_refusal_cleans_up_staged_snapshot() {
         .collect::<std::io::Result<Vec<_>>>()
         .unwrap();
     assert!(leftovers.is_empty(), "refused put left staging litter");
+}
+
+/// Distinct bytes, long enough for a block clone where the volume has one.
+fn held_output_bytes() -> Vec<u8> {
+    (0..300 * 1024u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect()
+}
+
+fn put_held_output(store: &Store, output: &Path) -> String {
+    store
+        .put_rustc_with_compile_time(
+            "heldkey",
+            "held",
+            &["lib".to_string()],
+            &[],
+            "x86_64-unknown-linux-gnu",
+            "dev",
+            &[(output.to_path_buf(), "libheld.rlib".to_string())],
+            "",
+            "",
+            1,
+            None,
+            crate::store::PutSource::HeldWhileWaiting,
+        )
+        .unwrap();
+    store.get("heldkey").unwrap().unwrap().files[0].hash.clone()
+}
+
+#[test]
+fn stored_blob_holds_the_bytes_its_hash_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("libheld.rlib");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+
+    let hash = put_held_output(&store, &output);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+/// An output someone has open for writing cannot be held; the put hashes its
+/// snapshot instead and still stores the bytes it hashed.
+#[test]
+fn put_of_an_output_open_for_writing_hashes_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("libheld.rlib");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+    let writer = fs::OpenOptions::new().write(true).open(&output).unwrap();
+    assert!(SourceHandle::held(&output).is_none());
+
+    let hash = put_held_output(&store, &output);
+    drop(writer);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+#[test]
+fn held_output_hash_needs_the_snapshot_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("libheld.rlib");
+    fs::write(&output, b"held bytes").unwrap();
+
+    let held = SourceHandle::owned(&output).unwrap();
+    assert!(held.hash(11).is_err(), "10 bytes open, 11 in the snapshot");
+    let held = SourceHandle::owned(&output).unwrap();
+    assert_eq!(
+        held.hash(10).unwrap(),
+        blake3::hash(b"held bytes").to_hex().to_string()
+    );
+}
+
+fn put_independent(store: &Store, output: &Path, source: PutSource) -> String {
+    put_independent_unchecked(store, output, source);
+    store.get("sourcekey").unwrap().unwrap().files[0]
+        .hash
+        .clone()
+}
+
+fn put_independent_unchecked(store: &Store, output: &Path, source: PutSource) {
+    store
+        .put_with_compile_time_independent(
+            "sourcekey",
+            "source",
+            &[],
+            &[],
+            "",
+            "",
+            &[(output.to_path_buf(), "source.o".to_string())],
+            "",
+            "",
+            1,
+            source,
+        )
+        .unwrap();
+}
+
+#[test]
+fn owned_source_is_hashed_directly_and_stored_as_hashed() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let output = dir.path().join("source.o");
+    let bytes = held_output_bytes();
+    fs::write(&output, &bytes).unwrap();
+
+    let hash = put_independent(&store, &output, PutSource::Owned);
+
+    assert_eq!(hash, blake3::hash(&bytes).to_hex().to_string());
+    assert_eq!(fs::read(store.blob_path(&hash)).unwrap(), bytes);
+}
+
+/// Which bytes each kind hashes, seen by changing the snapshot after staging:
+/// an owned source is read directly, a snapshot put reads the snapshot.
+#[test]
+fn owned_put_reads_the_source_and_snapshot_put_reads_the_snapshot() {
+    let bytes = held_output_bytes();
+    let altered: Vec<u8> = bytes.iter().map(|byte| !byte).collect();
+    for (source, hashed) in [
+        (PutSource::Owned, bytes.clone()),
+        (PutSource::Snapshot, altered.clone()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        // A strict flush re-hashes the blob and would refuse the altered one.
+        config.deferred_durability = true;
+        let store = Store::open(&config).unwrap();
+        let output = dir.path().join("source.o");
+        fs::write(&output, &bytes).unwrap();
+        let rewrite = altered.clone();
+        let _hook = AfterStage::run(move |_, staged| fs::write(staged, &rewrite).unwrap());
+
+        put_independent_unchecked(&store, &output, source);
+        let meta: EntryMeta = serde_json::from_slice(
+            &fs::read(store.entry_dir("sourcekey").join("meta.json")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            meta.files[0].hash,
+            blake3::hash(&hashed).to_hex().to_string(),
+            "{source:?}"
+        );
+    }
+}
+
+/// The kind the rustc and build-script stores pass: on Windows the source
+/// refuses writers while the put stages it; the other kinds leave it writable.
+#[cfg(windows)]
+#[test]
+fn only_a_held_while_waiting_put_holds_its_source() {
+    for (source, held) in [
+        (PutSource::HeldWhileWaiting, true),
+        (PutSource::Owned, false),
+        (PutSource::Snapshot, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = Store::open(&config).unwrap();
+        let output = dir.path().join("source.o");
+        fs::write(&output, held_output_bytes()).unwrap();
+        let refused = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&refused);
+        let _hook = AfterStage::run(move |source, _| {
+            seen.set(Some(
+                fs::OpenOptions::new().write(true).open(source).is_err(),
+            ));
+        });
+
+        put_independent(&store, &output, source);
+
+        assert_eq!(refused.get(), Some(held), "{source:?}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn held_output_refuses_writers_renames_and_deletes() {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("libheld.rlib");
+    fs::write(&output, b"held bytes").unwrap();
+
+    let held = SourceHandle::held(&output).expect("nothing else has the output open");
+    let refused = fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+    assert!(fs::rename(&output, dir.path().join("moved.rlib")).is_err());
+    assert!(fs::remove_file(&output).is_err());
+
+    drop(held);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&output)
+        .expect("dropping the hold releases the output");
 }
 
 /// Publishing onto an already-present blob discards the staged snapshot
@@ -4236,6 +4444,7 @@ fn put_records_known_hash_only_for_stable_outputs() {
             "",
             "",
             1,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     assert!(matches!(
@@ -6270,6 +6479,7 @@ fn eviction_records_a_tombstone_and_a_later_lookup_marks_demand() {
             "",
             "",
             2500,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     store.remove_clone_for_test(&out);
@@ -6420,6 +6630,7 @@ fn put_records_compile_time_and_eviction_can_see_it() {
             "",
             "",
             4321,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
 
@@ -6464,6 +6675,7 @@ fn backfill_compile_times_recovers_pre_index_entries() {
             "",
             "",
             7777,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     // Simulate a row written before the column existed. meta.json still
@@ -6519,6 +6731,7 @@ fn backfill_compile_times_is_bounded_per_sweep_and_converges() {
                 "",
                 "",
                 100,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
     }
@@ -6561,6 +6774,7 @@ fn recover_legacy_compile_cost(blocking_rows: usize) -> (Vec<usize>, i64, i64) {
             "",
             "",
             60_000,
+            crate::store::PutSource::Snapshot,
         )
         .unwrap();
     let mut template = serde_json::to_value(store.stored_meta("template").unwrap()).unwrap();
@@ -12027,6 +12241,7 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
                 "",
                 "",
                 compile_ms,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         store.remove_clone_for_test(&src);
@@ -12133,6 +12348,7 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
                 "",
                 "",
                 compile_ms,
+                crate::store::PutSource::Snapshot,
             )
             .unwrap();
         store.remove_clone_for_test(&src);

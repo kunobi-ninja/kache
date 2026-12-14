@@ -1741,6 +1741,7 @@ pub(crate) fn run_nvcc_for(
                     &result.stdout,
                     &result.stderr,
                     compile_time_ms,
+                    crate::store::PutSource::Owned,
                 );
                 // A stored entry grew the store: throttled size check and a detached
                 // background GC if over budget (kunobi-ninja/kache#497). A put refused
@@ -2811,6 +2812,7 @@ fn run_cc_with_store(
                     &stdout,
                     &stderr,
                     compile_time_ms,
+                    crate::store::PutSource::Owned,
                 );
                 // A stored entry grew the store: throttled size check and a detached
                 // background GC if over budget (kunobi-ninja/kache#497). A put refused
@@ -5482,6 +5484,7 @@ fn run_parsed_rustc(
         &result.stderr,
         compile_time_ms,
         rustc_identity,
+        crate::store::PutSource::HeldWhileWaiting,
     );
     // A stored entry grew the store: throttled size check and a detached
     // background GC if over budget (kunobi-ninja/kache#497). A put refused for

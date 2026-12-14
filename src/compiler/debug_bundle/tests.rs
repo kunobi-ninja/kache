@@ -39,7 +39,19 @@ fn store_bundle(store: &Store, bundle: &Path, staging: &Path) -> Vec<CachedFile>
         .map(|artifact| (artifact.path.clone(), artifact.store_name.clone()))
         .collect();
     store
-        .put_with_compile_time(KEY, "foo", &["bin".into()], &[], "", "", &files, "", "", 0)
+        .put_with_compile_time(
+            KEY,
+            "foo",
+            &["bin".into()],
+            &[],
+            "",
+            "",
+            &files,
+            "",
+            "",
+            0,
+            crate::store::PutSource::Snapshot,
+        )
         .unwrap();
     store.get(KEY).unwrap().unwrap().files
 }

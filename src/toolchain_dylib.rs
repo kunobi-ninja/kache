@@ -171,7 +171,6 @@ mod tests {
         assert_eq!(other.get_envs().count(), 0);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn invocation_toolchains_and_fallbacks_are_independent() {
         let root = tempfile::tempdir().unwrap();
@@ -207,7 +206,11 @@ mod tests {
                 .find(|(key, _)| *key == FALLBACK_VAR)
                 .and_then(|(_, value)| value)
                 .unwrap();
-            assert_eq!(actual, format!("{}:{fallback}", lib.display()).as_str());
+            if cfg!(target_os = "macos") {
+                assert_eq!(actual, format!("{}:{fallback}", lib.display()).as_str());
+            } else {
+                assert_eq!(actual, fallback.as_str());
+            }
         }
     }
 }

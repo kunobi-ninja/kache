@@ -120,6 +120,9 @@ fn probe_command(exe: &Path, subcommand: &str, root: &Path, config: &Path) -> Co
     let mut command = crate::platform::self_command(exe, subcommand);
     command
         .current_dir(root)
+        // Neither a probe compile nor its stop command may target the user's daemon.
+        .env_remove("KACHE_SOCKET_PATH")
+        .env_remove("KACHE_TRUST_DOMAIN")
         .env("KACHE_CONFIG", config)
         .env("KACHE_HOST_CONFIG", "")
         .env("KACHE_LOG", "off")
@@ -221,6 +224,14 @@ mod tests {
             &kache,
             "#!/bin/sh\n[ -f \"$KACHE_CONFIG\" ] && printf '%s %s\\n' \"$1\" \"$2\" >> record\n",
         );
+        let command = probe_command(&kache, "daemon", dir.path(), &config);
+        for variable in ["KACHE_SOCKET_PATH", "KACHE_TRUST_DOMAIN"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(name, value)| name == variable && value.is_none())
+            );
+        }
         let recorded = || fs::read_to_string(&record).unwrap_or_default();
         let daemon = ProbeDaemon::start(&kache, dir.path(), &config);
         assert_eq!(recorded(), "daemon start\n");

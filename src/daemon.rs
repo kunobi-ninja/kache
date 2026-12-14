@@ -7513,7 +7513,7 @@ impl EndpointFiles {
         Self(
             paths
                 .into_iter()
-                .filter_map(|path| endpoint_file_identity(&path).map(|id| (path, id)))
+                .filter_map(|path| endpoint_file_identity(&path).ok().map(|id| (path, id)))
                 .collect(),
         )
     }
@@ -7522,23 +7522,27 @@ impl EndpointFiles {
     fn lost(&self) -> Option<&Path> {
         self.0
             .iter()
-            .find(|(path, id)| endpoint_file_identity(path) != Some(*id))
+            .find(|(path, id)| match endpoint_file_identity(path) {
+                Ok(current) => current != *id,
+                Err(error) => matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ),
+            })
             .map(|(path, _)| path.as_path())
     }
 }
 
-fn endpoint_file_identity(path: &Path) -> Option<(u64, u64)> {
+fn endpoint_file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path)
-            .ok()
-            .map(|meta| (meta.dev(), meta.ino()))
+        std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        None
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 }
 

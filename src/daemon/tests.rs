@@ -1435,6 +1435,15 @@ fn endpoint_files_report_a_deleted_or_replaced_file() {
     assert_eq!(files.lost(), None);
     fs::remove_file(&socket).unwrap();
     assert_eq!(files.lost(), Some(socket.as_path()));
+
+    let parent = dir.path().join("runtime");
+    fs::create_dir(&parent).unwrap();
+    let endpoint = parent.join("daemon.sock");
+    fs::write(&endpoint, b"").unwrap();
+    let files = EndpointFiles::capture([endpoint.clone()]);
+    fs::rename(&parent, dir.path().join("removed")).unwrap();
+    fs::write(&parent, b"").unwrap();
+    assert_eq!(files.lost(), Some(endpoint.as_path()));
 }
 
 #[tokio::test]
@@ -2507,6 +2516,7 @@ async fn server_main_exits_with_an_error_when_its_socket_is_deleted() {
         server_main(
             &server_config,
             &provenance,
+            || false,
             coord,
             None,
             PathBuf::from("Cargo.lock"),

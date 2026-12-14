@@ -12842,6 +12842,8 @@ fn the_stop_on_hit_probe_and_the_rederived_key_fold_the_declared_inputs() {
             lib.to_str().unwrap(),
             "--crate-type",
             "lib",
+            // A test harness folds its build script's declared inputs.
+            "--test",
             "--emit=dep-info,metadata",
             "--out-dir",
             out.to_str().unwrap(),

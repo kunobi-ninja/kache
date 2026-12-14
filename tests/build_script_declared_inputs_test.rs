@@ -11,6 +11,10 @@
 //!   `generate_context!` arrives, and declares the file by absolute path;
 //! - `app3`'s build script declares nothing, so the package is the input;
 //! - `app4` lists a declared directory.
+//!
+//! `stamp` declares the same file, but its library depends only on the
+//! sysroot, so its key leaves the file out; its binary `stamp-cli` links, so
+//! its key holds it.
 
 #![cfg(unix)]
 
@@ -26,6 +30,9 @@ use common::{
 
 /// The units whose keys the declared inputs reach.
 const UNITS: [&str; 5] = ["app", "app_cli", "app2", "app3", "app4"];
+
+/// The library whose key they do not reach, and its binary, whose key they do.
+const STAMP: [&str; 2] = ["stamp", "stamp_cli"];
 
 struct CacheGuard(PathBuf);
 
@@ -65,7 +72,7 @@ const DECLARING_BUILD_SCRIPT: &str = r#"fn main() {
 fn workspace(root: &Path) {
     write(
         &root.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"pm\", \"facade\", \"app\", \"app2\", \"app3\", \"app4\"]\nresolver = \"2\"\n",
+        "[workspace]\nmembers = [\"pm\", \"facade\", \"app\", \"app2\", \"app3\", \"app4\", \"stamp\"]\nresolver = \"2\"\n",
     );
     package(root, "pm", "", "[lib]\nproc-macro = true\n");
     write(
@@ -143,10 +150,22 @@ pub fn listing(_input: TokenStream) -> TokenStream {
         "fn main() { print!(\"{}\", pm::listing!()); }\n",
     );
     write(&root.join("app4/assets/a.txt"), "a");
+
+    package(root, "stamp", "", "");
+    write(&root.join("stamp/build.rs"), DECLARING_BUILD_SCRIPT);
+    write(
+        &root.join("stamp/src/lib.rs"),
+        "pub const STAMP: &str = \"stamp\";\n",
+    );
+    write(
+        &root.join("stamp/src/bin/stamp-cli.rs"),
+        "fn main() { print!(\"{}\", stamp::STAMP); }\n",
+    );
+    write(&root.join("stamp/data/value.txt"), "v1\n");
 }
 
 /// Builds `workspace` into `target` and returns the newest event of each of
-/// [`UNITS`] this build wrote.
+/// [`UNITS`] and [`STAMP`] this build wrote.
 fn build(
     stage: &str,
     workspace: &Path,
@@ -155,7 +174,8 @@ fn build(
     mode: Option<&str>,
 ) -> BTreeMap<String, Value> {
     let env: Vec<(&str, &str)> = mode.map(|mode| ("APP_MODE", mode)).into_iter().collect();
-    build_units(stage, workspace, target, cache, &UNITS, &env)
+    let units = [&UNITS[..], &STAMP[..]].concat();
+    build_units(stage, workspace, target, cache, &units, &env)
 }
 
 /// Builds `workspace` into `target` with `env` set and `APP_MODE` unset
@@ -252,6 +272,17 @@ fn result<'a>(events: &'a BTreeMap<String, Value>, unit: &str) -> &'a str {
     events[unit]["result"].as_str().unwrap()
 }
 
+/// After a declared input changed between `before` and `after`: `stamp`
+/// keeps its key and is restored, and `stamp_cli` gets a new key and
+/// compiles.
+fn assert_stamp(after: &BTreeMap<String, Value>, before: &BTreeMap<String, Value>) {
+    let [lib, cli] = STAMP;
+    assert_eq!(key(after, lib), key(before, lib));
+    assert_eq!(result(after, lib), "local_hit");
+    assert_ne!(key(after, cli), key(before, cli));
+    assert_ne!(result(after, cli), "local_hit");
+}
+
 fn copy_tree(source: &Path, destination: &Path) {
     std::fs::create_dir_all(destination).unwrap();
     for entry in std::fs::read_dir(source).unwrap() {
@@ -297,7 +328,7 @@ fn declared_inputs_of_a_packages_build_script_key_its_units() {
     let moved = root.join("moved");
     copy_tree(&checkout, &moved);
     let relocated = build("relocated", &moved, &root.join("target3"), &cache, None);
-    for unit in UNITS {
+    for unit in UNITS.into_iter().chain(STAMP) {
         assert_eq!(key(&elsewhere, unit), key(&cold, unit), "{unit}");
         assert_eq!(result(&elsewhere, unit), "local_hit", "{unit}");
         assert_eq!(key(&relocated, unit), key(&cold, unit), "{unit} moved");
@@ -305,7 +336,7 @@ fn declared_inputs_of_a_packages_build_script_key_its_units() {
     }
 
     // A declared file changes: Cargo recompiles, and kache must not restore.
-    for package in ["app", "app2", "app3"] {
+    for package in ["app", "app2", "app3", "stamp"] {
         edit(&checkout.join(package).join("data/value.txt"), "v2\n");
     }
     edit(&checkout.join("app4/assets/b.txt"), "b");
@@ -319,6 +350,10 @@ fn declared_inputs_of_a_packages_build_script_key_its_units() {
         assert_ne!(key(&edited, unit), key(&cold, unit), "{unit}");
         assert_eq!(result(&edited, unit), "miss", "{unit}");
     }
+    // Cargo recompiles `stamp` too, and its entry is still good. Its binary
+    // links, so it keys the file and compiles again.
+    assert_stamp(&edited, &cold);
+    assert_eq!(run(&target, "stamp-cli"), "stamp");
 
     // A declared variable changes, then goes back.
     let set = build("set", &checkout, &target, &cache, Some("x"));
@@ -327,9 +362,10 @@ fn declared_inputs_of_a_packages_build_script_key_its_units() {
         assert_ne!(key(&set, unit), key(&edited, unit), "{unit}");
         assert_eq!(result(&set, unit), "miss", "{unit}");
     }
+    assert_stamp(&set, &edited);
     let unset = build("unset", &checkout, &target, &cache, None);
     assert_eq!(&outputs(&target)[..2], ["v2:unset", "v2:unset"]);
-    for unit in ["app", "app_cli", "app2"] {
+    for unit in ["app", "app_cli", "app2", "stamp", "stamp_cli"] {
         assert_eq!(key(&unset, unit), key(&edited, unit), "{unit}");
         assert_eq!(result(&unset, unit), "local_hit", "{unit}");
     }
@@ -420,11 +456,11 @@ pub fn rewrite(_input: TokenStream) -> TokenStream {
 
 /// GitLab CI caches only paths inside the project, so a job that caches
 /// Cargo's downloads puts CARGO_HOME there, inside the root package, and
-/// Cargo writes to it on ordinary runs. A unit whose script declares nothing
-/// is keyed by its package's files, and what Cargo writes in its home is not
-/// one of them. The rest of the home is: with the home in the package's
-/// `.cargo`, its `config.toml` is the package's own. Any other file counts
-/// too.
+/// Cargo writes to it on ordinary runs. A unit that keeps the declared
+/// inputs in its key, and whose script declares nothing, is keyed by its
+/// package's files, and what Cargo writes in its home is not one of them. The
+/// rest of the home is: with the home in the package's `.cargo`, its
+/// `config.toml` is the package's own. Any other file counts too.
 #[test]
 fn what_cargo_writes_in_a_home_inside_the_package_is_not_one_of_its_files() {
     build_kache();
@@ -451,13 +487,16 @@ fn what_cargo_writes_in_a_home_inside_the_package_is_not_one_of_its_files() {
     std::fs::write(out_dir.with_file_name("output"), "").unwrap();
     let deps = package.join("target/debug/deps");
     std::fs::create_dir_all(&deps).unwrap();
+    // A native search directory keeps the declared inputs in the key.
+    let native = format!("native={}", out_dir.display());
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let compile = || {
         settle_writes(&[&package]);
         let output = hermetic_command(kache_binary(), &cache, Some(&isolated_config_path(&cache)))
             .arg(&rustc)
             .args(["--crate-name", "app", "--edition=2021", "src/lib.rs"])
-            .args(["--crate-type", "lib", "--emit=dep-info,metadata,link"])
+            .args(["--crate-type", "lib", "-L", &native])
+            .arg("--emit=dep-info,metadata,link")
             .args(["-C", "metadata=0123456789abcdef", "--out-dir"])
             .arg(&deps)
             .current_dir(&package)

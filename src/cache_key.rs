@@ -300,6 +300,10 @@ mod apple_install_name;
 // Keying adjacent cc `-I` operands in a canonical order needs no bump either.
 // A compile with such a run folds a new marker into its resolution digest, so
 // its earlier entries miss once; a compile without one keys as before.
+//
+// A library that leaves out its build script's declared inputs needs no bump:
+// its key is the one it would have without a build script, which describes
+// everything it reads.
 pub(crate) use kache_format::CACHE_KEY_VERSION;
 
 /// Collapse runs of ASCII whitespace into single spaces and trim
@@ -6165,7 +6169,7 @@ pub(crate) fn needs_native_bundle_audit(args: &RustcArgs, native_dirs: &[PathBuf
 /// The name is the text before the first `=`. Both `-Zthreads=8` and
 /// `-Z threads=8` are stored as `threads=8`. `threads-count` and
 /// `share-generics` are different flags.
-fn is_threads_unstable_flag(flag: &str) -> bool {
+pub(crate) fn is_threads_unstable_flag(flag: &str) -> bool {
     let name = flag.split_once('=').map_or(flag, |(name, _)| name);
     name == "threads"
 }

@@ -10,6 +10,10 @@
 //! A key that left them out would restore the artifacts built from the old
 //! inputs.
 //!
+//! A unit that cannot read them without rustc reporting it leaves them out
+//! ([`leaves_out_declared_inputs`]): everything it reads is in its dep-info,
+//! environment dependencies and arguments, which the key holds.
+//!
 //! The declarations come from the stdout Cargo recorded for the run, read as
 //! Cargo reads it. A path is resolved against the package directory, as
 //! Cargo does, and digested by content; a variable by its value, except one
@@ -122,6 +126,72 @@ pub(crate) fn locate(
         manifest_dir,
         out_dir,
         stdout,
+    })
+}
+
+/// The sysroot's crates, which a library may name by `--extern` without a path.
+const SYSROOT_CRATES: [&str; 5] = ["core", "std", "alloc", "proc_macro", "test"];
+
+/// Whether the unit's key leaves out what its build script declared, given
+/// the sources the key read (`None` when unknown).
+pub(crate) fn leaves_out_declared_inputs(args: &RustcArgs, sources: Option<&[PathBuf]>) -> bool {
+    // A test, or any crate type but a library, links, and the linker reads
+    // files rustc does not report.
+    if args.is_test || !is_library(args) {
+        return false;
+    }
+    // A crate from outside the sysroot may be a proc macro.
+    if !args.externs.iter().all(is_sysroot_crate) {
+        return false;
+    }
+    // An argument file, a crate search directory, another sysroot or an
+    // unstable flag can bring in files or code rustc does not report.
+    let argument_file = args.raw_args().iter().any(|arg| arg.starts_with('@'));
+    let crate_search = args
+        .link_search
+        .iter()
+        .any(|dir| !dir.starts_with("dependency="));
+    let unstable = args
+        .unstable_flags
+        .iter()
+        .any(|flag| !crate::cache_key::is_threads_unstable_flag(flag));
+    if argument_file || crate_search || args.sysroot.is_some() || unstable {
+        return false;
+    }
+    // Without the sources, nothing shows that the assembler is not reached.
+    let Some(sources) = sources else {
+        return false;
+    };
+    // The assembler reads files rustc does not report (`.incbin`, `.include`).
+    sources.iter().all(|source| {
+        args.resolve_invocation_path(source)
+            .is_some_and(|source| !may_reach_the_assembler(&source))
+    })
+}
+
+/// Whether every crate type is `lib` or `rlib`. With none given, rustc
+/// builds a binary.
+fn is_library(args: &RustcArgs) -> bool {
+    !args.crate_types.is_empty()
+        && args
+            .crate_types
+            .iter()
+            .flat_map(|kinds| kinds.split(','))
+            .all(|kind| matches!(kind.trim(), "lib" | "rlib"))
+}
+
+fn is_sysroot_crate(dep: &crate::args::ExternDep) -> bool {
+    dep.path.is_none() && SYSROOT_CRATES.contains(&dep.name.as_str())
+}
+
+/// Whether `source` may hand text to the assembler: it contains `asm` in any
+/// case, as every path to `asm!`, `global_asm!` and `naked_asm!` spells it,
+/// aliases included. A source that cannot be read counts.
+fn may_reach_the_assembler(source: &Path) -> bool {
+    std::fs::read(source).map_or(true, |bytes| {
+        bytes
+            .windows(3)
+            .any(|window| window.eq_ignore_ascii_case(b"asm"))
     })
 }
 

@@ -641,11 +641,14 @@ pub(crate) fn manages_instance_until(
         if unknown_non_linux_environment(&home, xdg.as_deref()) {
             return Ok(false);
         }
+        let Some(default_host) = crate::config::default_host_config_path() else {
+            return Ok(false);
+        };
         let host = std::env::var_os("KACHE_HOST_CONFIG");
         login_service_instance_matches(
             &requested_socket,
             crate::config::default_cache_dir(),
-            PathBuf::from(crate::config::HOST_CONFIG_PATH),
+            default_host,
             host.as_deref(),
             crate::config::config_file_path(),
         )
@@ -679,9 +682,13 @@ fn login_service_instance_matches(
     )? {
         return Ok(false);
     }
-    let Some(build_host) = build_host.filter(|value| !value.is_empty()) else {
+    let Some(build_host) = build_host else {
         return Ok(true);
     };
+    // An empty override disables the host layer for the build.
+    if build_host.is_empty() {
+        return configured_instance_matches(requested_socket, store, [service_config]);
+    }
     // The service's working directory is unknown, so a relative path names
     // no file in particular.
     let Some(build_host) = build_host
@@ -1524,6 +1531,7 @@ mod tests {
         .unwrap();
         std::fs::write(&files.service_config, "").unwrap();
         assert!(files.matches(&files.socket, None));
+        assert!(!files.matches(&files.socket, Some(std::ffi::OsStr::new(""))));
         assert!(!files.matches(&files.socket, Some(host.as_os_str())));
         assert!(!files.matches(&moved.join("daemon.sock"), Some(host.as_os_str())));
     }

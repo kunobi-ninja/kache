@@ -118,7 +118,7 @@ keeps executable caching opt-in. Override the policy with
 `KACHE_CACHE_EXECUTABLES` or `cache.cache_executables`; compiler and artifact
 eligibility checks still apply.
 
-Normal artifact-cached builds strip Cargo's incremental directory argument. Adaptive incremental mode, enabled by default, notices a Cargo unit you are editing (a build of it, then a miss in the same target where only its sources, its dependencies or the files and variables its build script declares changed) and gives it isolated incremental state. A `git pull`, a branch switch or a rebase counts as editing too, and so does a change in a local crate the unit depends on. The mode covers every package Cargo builds incrementally, by default the workspace members and path dependencies of a debug build, including a library you edit while running `cargo build -p app`.
+Normal artifact-cached builds strip Cargo's incremental directory argument. Adaptive incremental mode, enabled by default, notices a Cargo unit you are editing (a build of it, then a miss in the same target where its sources or dependencies changed, even if a build script watches the same files) and gives it isolated incremental state. A `git pull`, a branch switch or a rebase counts as editing too, and so does a change in a local crate the unit depends on. The mode covers every package Cargo builds incrementally, by default the workspace members and path dependencies of a debug build, including a library you edit while running `cargo build -p app`.
 
 Private incremental outputs stay local. Kache can skip the artifact cache
 for up to eight builds of a unit. It checks the cache sooner if an edit returns

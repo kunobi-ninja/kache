@@ -163,6 +163,7 @@ fn managed_command(
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTFLAGS")
+        .env_remove("KACHE_INCREMENTAL_SEED_MAX_SIZE")
         .env("RUSTFLAGS", "");
     if library {
         command.arg("--lib");

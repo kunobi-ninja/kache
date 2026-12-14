@@ -7635,7 +7635,7 @@ fn build_script_output_limit_defaults_to_five_gib_and_rejects_zero() {
 }
 
 #[test]
-fn incremental_seed_limit_defaults_to_four_gib_and_rejects_zero() {
+fn incremental_seed_limit_defaults_to_one_gib_and_rejects_zero() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join(".kache.toml");
     let load = |extra: &[(&str, &str)]| {
@@ -7663,10 +7663,10 @@ fn incremental_seed_limit_defaults_to_four_gib_and_rejects_zero() {
     };
     const GIB: u64 = 1 << 30;
     let env = "KACHE_INCREMENTAL_SEED_MAX_SIZE";
-    assert_eq!(load(&[]), 4 * GIB);
+    assert_eq!(load(&[]), GIB);
     assert_eq!(load(&[(env, "8GiB")]), 8 * GIB);
-    assert_eq!(load(&[(env, "0")]), 4 * GIB, "zero is ignored");
-    assert_eq!(load(&[(env, "lots")]), 4 * GIB);
+    assert_eq!(load(&[(env, "0")]), GIB, "zero is ignored");
+    assert_eq!(load(&[(env, "lots")]), GIB);
     std::fs::write(&path, "[cache]\nincremental_seed_max_size = \"2GiB\"\n").unwrap();
     assert_eq!(load(&[]), 2 * GIB);
     assert_eq!(load(&[(env, "3GiB")]), 3 * GIB, "the environment wins");
@@ -7682,7 +7682,7 @@ fn incremental_seed_limit_defaults_to_four_gib_and_rejects_zero() {
     .unwrap();
     assert_eq!(load(&[(env, "3GiB")]), 2 * GIB, "ignore_env keeps the file");
     std::fs::write(&path, "[cache]\nincremental_seed_max_size = 0\n").unwrap();
-    assert_eq!(load(&[]), 4 * GIB);
+    assert_eq!(load(&[]), GIB);
 }
 
 #[test]

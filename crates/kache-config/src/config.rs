@@ -171,7 +171,7 @@ pub const DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE: u64 = 5 << 30;
 
 /// Default for [`Config::incremental_seed_max_size`]. One finalized session of
 /// a large crate built at `opt-level = 3` measures about 1.5 GiB.
-pub const DEFAULT_INCREMENTAL_SEED_MAX_SIZE: u64 = 4 << 30;
+pub const DEFAULT_INCREMENTAL_SEED_MAX_SIZE: u64 = 1 << 30;
 
 /// Default for [`Config::auto_clean_unused_units_days`].
 pub const DEFAULT_UNUSED_UNITS_DAYS: u64 = 30;
@@ -259,7 +259,7 @@ pub struct Config {
     pub seed_incremental: bool,
     /// Optional explicit donor profile for worktree incremental seeds.
     pub incremental_seed_from: Option<PathBuf>,
-    /// Largest incremental state one seed import copies, 4 GiB by default. A
+    /// Largest incremental state one seed import copies, 1 GiB by default. A
     /// larger session is not imported and the compile starts fresh.
     /// `KACHE_INCREMENTAL_SEED_MAX_SIZE` or `[cache] incremental_seed_max_size`.
     pub incremental_seed_max_size: u64,
@@ -3922,7 +3922,7 @@ impl Config {
         .unwrap_or(DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE)
     }
 
-    /// Largest incremental state one seed import copies, 4 GiB by default.
+    /// Largest incremental state one seed import copies, 1 GiB by default.
     /// `KACHE_INCREMENTAL_SEED_MAX_SIZE` (env wins), else `[cache]
     /// incremental_seed_max_size`. A malformed or zero value falls through to
     /// the next source.

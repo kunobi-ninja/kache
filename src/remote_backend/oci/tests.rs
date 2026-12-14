@@ -103,6 +103,7 @@ async fn handle(
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
+    let content_length = request.headers().get("content-length").cloned();
     let host = request
         .headers()
         .get("host")
@@ -264,6 +265,10 @@ async fn handle(
         );
     }
     if path == "/v2/team/cache/blobs/uploads/" && method == Method::POST {
+        // As Google Artifact Registry does over HTTP/1.1.
+        if content_length.is_none() {
+            return registry_failure(411);
+        }
         state.next_upload += 1;
         let id = state.next_upload.to_string();
         state.uploads.insert(id.clone(), Vec::new());
@@ -691,7 +696,20 @@ async fn request_deadlines_and_redirects_preserve_transport_policy() {
             "application/octet-stream"
         );
         assert_eq!(request.body().unwrap().as_bytes(), Some(b"body".as_slice()));
+        assert_eq!(request.headers()["content-length"], "4");
     }
+    let start = backend
+        .transport
+        .build_request(
+            &Method::POST,
+            &url,
+            &Some(Bytes::new()),
+            None,
+            true,
+            &RegistryAuth::Anonymous,
+        )
+        .unwrap();
+    assert_eq!(start.headers()["content-length"], "0");
     let redirect_url = format!(
         "http://{}/redirect-loop",
         registry.config.repository.split('/').next().unwrap()

@@ -142,8 +142,12 @@ impl Transport {
                 RegistryAuth::Anonymous => request,
             }
         };
+        // HTTP/1.1 sends no length for an empty body, and some registries (Google Artifact
+        // Registry) answer a bodiless POST without one with 411 Length Required.
         let request = if let Some(body) = &body {
-            request.body(body.clone())
+            request
+                .header(reqwest::header::CONTENT_LENGTH, body.len())
+                .body(body.clone())
         } else {
             request
         };

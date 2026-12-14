@@ -8148,6 +8148,99 @@ fn guard_exclude_leaves_named_directories_out_of_the_workspace_guard() {
     );
 }
 
+/// A left-out directory made, replaced or renamed while a unit compiles
+/// leaves the guard held, though its parent's own times move; any other
+/// change still moves it.
+#[test]
+fn a_guard_holds_while_only_left_out_directories_come_and_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, args) = workspace_invocation(dir.path(), "w", "kt");
+    write_file(&root.join("kt/src/lib.rs"), "pub fn a() {}\n");
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_exclude = [\"test-results\", \"report\"]\n",
+    );
+    let roots = workspace_roots_in(&args, &manifest_vars(&root.join("kt")), &root).unwrap();
+    let hasher = FileHasher::new();
+    let held_across = |change: &dyn Fn()| {
+        let taken = tree_guard_of(&hasher, || workspace_tree_digest(&roots, &hasher)).unwrap();
+        change();
+        taken.held()
+    };
+    let made = |path: &str| std::fs::create_dir_all(root.join(path)).unwrap();
+    // A coarse directory clock could leave a change in the same tick as the
+    // one before it.
+    let aged = |path: &str| {
+        let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+        filetime::set_file_mtime(root.join(path), old).unwrap();
+    };
+    let came_and_went = |path: &str| {
+        write_file(&root.join(path), "");
+        std::fs::remove_file(root.join(path)).unwrap();
+    };
+
+    aged("");
+    assert!(held_across(&|| made("test-results")), "made at the root");
+    aged("kt");
+    assert!(
+        held_across(&|| made("kt/test-results/run")),
+        "made below it"
+    );
+    assert!(
+        held_across(&|| made("test-results/again")),
+        "made inside one"
+    );
+    // Keep the original outside the workspace until after the check. Deleting
+    // it first can recycle its inode within the same creation-time tick.
+    aged("kt");
+    if cfg!(unix) || root.metadata().unwrap().created().is_ok() {
+        #[cfg(windows)]
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            held_across(&|| {
+                std::fs::rename(root.join("kt/test-results"), dir.path().join("previous")).unwrap();
+                made("kt/test-results");
+            }),
+            "remade"
+        );
+    }
+    let renamed = || std::fs::rename(root.join("test-results"), root.join("report")).unwrap();
+    assert!(held_across(&renamed), "renamed");
+
+    #[cfg(unix)]
+    {
+        made("kt/empty");
+        let old = dir.path().join("old-parent");
+        assert!(!held_across(&|| {
+            std::fs::rename(root.join("kt/empty"), &old).unwrap();
+            made("kt/empty/report");
+        }));
+    }
+
+    assert!(!held_across(&|| made("kt/assets")), "a new directory");
+    assert!(
+        !held_across(&|| std::fs::remove_dir(root.join("kt/assets")).unwrap()),
+        "a removed directory"
+    );
+    assert!(
+        !held_across(&|| write_file(&root.join("kt/src/lib.rs"), "pub fn bb() {}\n")),
+        "a rewritten source"
+    );
+    aged("");
+    assert!(
+        !held_across(&|| came_and_went("gone.txt")),
+        "a name that came and went"
+    );
+    aged("kt");
+    assert!(
+        !held_across(&|| {
+            made("kt/test-results/more");
+            came_and_went("kt/gone.txt");
+        }),
+        "a write inside a left-out directory excuses nothing"
+    );
+}
+
 /// The guard leaves out the target directory and `.git` at the workspace
 /// root only. Entries with those names deeper in the tree still count, in
 /// the digest and in the stat walk behind the guard.
@@ -18459,7 +18552,8 @@ fn each_root_of_a_tree_digest_is_memoised_alone() {
 
 /// On Unix a memo answers while every entry has the stamp it was recorded
 /// under. A new target directory moves only the root's own times, and
-/// changes nothing the digest reads; a guard taken before still sees it.
+/// changes nothing the digest reads; a guard taken before still holds, as
+/// the walk leaves the target directory out.
 #[cfg(unix)]
 #[test]
 fn a_tree_memo_outlives_a_new_target_directory() {
@@ -18485,11 +18579,12 @@ fn a_tree_memo_outlives_a_new_target_directory() {
     };
     let (taken, read) = guard();
     assert_eq!(read, 1);
-    std::fs::remove_dir_all(root.join("target")).unwrap();
+    // Keep the old inode allocated until both stamps have been compared.
+    std::fs::rename(root.join("target"), dir.path().join("previous")).unwrap();
     write_file(&root.join("target/debug/b"), "");
     let (again, read) = guard();
     assert_eq!((again.digest.as_str(), read), (taken.digest.as_str(), 0));
-    assert!(!taken.held(), "the root's own times moved");
+    assert!(taken.held(), "the walk leaves the target directory out");
     assert!(again.held());
 }
 
@@ -18861,7 +18956,7 @@ fn a_tree_that_moved_while_it_was_read_is_not_memoised() {
         let walk = GuardWalk {
             root: walked,
             max_entries: 10,
-            stamp: stamp.digest.clone(),
+            stamp: stamp.clone(),
         };
         (walk, stamp)
     };
@@ -18898,7 +18993,7 @@ fn a_guard_check_and_a_unit_wait_for_the_same_stamp_walk() {
     let guard = GuardWalk {
         root: root.clone(),
         max_entries: 10,
-        stamp: stamp_root(&root, 10).unwrap().digest,
+        stamp: stamp_root(&root, 10).unwrap(),
     };
     let key = (root.clone(), 10);
     let (walking, wait_walking) = std::sync::mpsc::channel();

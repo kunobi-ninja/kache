@@ -90,6 +90,46 @@ pub(crate) fn embedded_checkout(
     Ok(None)
 }
 
+/// Why a managed incremental compile's metadata may not be stored: it names
+/// this unit's build directory, or could not be read to check.
+///
+/// A managed incremental compile maps the build directory out through its
+/// lane: Kache's remap, or `-Zremap-cwd-prefix` when the build directory lies
+/// inside the working directory. A copy that still names it would hand
+/// another checkout's paths to every checkout that restores it, and
+/// dependents keyed on its bytes would differ from theirs. Only metadata is
+/// read: it is what dependents load and key, and it holds the source file
+/// names. Executables and test harnesses have no metadata and are not
+/// checked; the lane decision in `incremental_policy::worktree_seed` keeps an
+/// `OUT_DIR` outside the checkout out of them. A unit that skips path
+/// remapping is keyed to its checkout already and is not checked either.
+pub(crate) fn incremental_output_names_build_dir(
+    args: &RustcArgs,
+    artifacts: &ArtifactSet,
+) -> Option<String> {
+    if args.skip_path_remap() {
+        return None;
+    }
+    let build_dir = spellings(&args.target_dir()?);
+    artifacts
+        .outputs()
+        .iter()
+        .filter(|artifact| matches!(artifact.kind, ArtifactKind::Metadata))
+        .find_map(
+            |artifact| match file_names_dir(&artifact.path, &build_dir) {
+                Ok(false) => None,
+                Ok(true) => Some(format!(
+                    "its incremental metadata `{}` names the build directory",
+                    artifact.store_name
+                )),
+                Err(error) => Some(format!(
+                    "`{}` could not be read to check for the build directory: {error}",
+                    artifact.store_name
+                )),
+            },
+        )
+}
+
 /// Use the same snapshot of the checkout's paths for scanning and keying.
 pub(crate) struct Checkout {
     pub(crate) identity: Vec<u8>,
@@ -207,13 +247,50 @@ fn file_names_checkout(
     )
 }
 
+/// Whether the file at `path` names a path inside `dir`, one of its
+/// spellings followed by a separator, read in chunks.
+fn file_names_dir(path: &Path, dir: &[Vec<u8>]) -> std::io::Result<bool> {
+    let longest = dir.iter().map(Vec::len).max().unwrap_or(0);
+    if longest == 0 {
+        return Ok(false);
+    }
+    // A match whose separator is not read yet stays in the kept tail and is
+    // looked at again with the next chunk.
+    read_windows(std::fs::File::open(path)?, longest + 1, |window, _| {
+        names_dir(window, dir)
+    })
+}
+
+/// Whether `bytes` hold a spelling of a directory followed by a separator:
+/// a path inside it. A spelling that runs on, as `/target` does into
+/// `/target.rs`, names another file.
+fn names_dir(bytes: &[u8], dir: &[Vec<u8>]) -> bool {
+    dir.iter().any(|needle| {
+        memchr::memmem::find_iter(bytes, needle)
+            .any(|at| matches!(bytes.get(at + needle.len()), Some(b'/' | b'\\')))
+    })
+}
+
 /// [`file_names_checkout`] over any reader, keeping `tail` bytes between
 /// chunks.
 fn reader_names_checkout(
-    mut file: impl Read,
+    file: impl Read,
     checkout: &[Vec<u8>],
     target: &[Vec<u8>],
     tail: usize,
+) -> std::io::Result<bool> {
+    read_windows(file, tail, |window, complete| {
+        names_checkout(window, checkout, target, complete, tail)
+    })
+}
+
+/// Read `file` in chunks and ask `found` about each window, keeping `tail`
+/// bytes between them so a match across a chunk edge is seen whole. The
+/// flag tells `found` whether the window ends at the end of the file.
+fn read_windows(
+    mut file: impl Read,
+    tail: usize,
+    mut found: impl FnMut(&[u8], bool) -> bool,
 ) -> std::io::Result<bool> {
     let mut window: Vec<u8> = Vec::with_capacity(CHUNK + tail);
     loop {
@@ -224,7 +301,7 @@ fn reader_names_checkout(
             complete || read > 0,
             "a chunk that is not the last reads bytes"
         );
-        if names_checkout(&window, checkout, target, complete, tail) {
+        if found(&window, complete) {
             return Ok(true);
         }
         if complete {
@@ -474,6 +551,120 @@ mod tests {
         let reason = embedded_checkout(&args, &missing, false).unwrap_err();
         assert!(reason.contains("could not be read"), "{reason}");
         assert!(reason.contains("gone.rlib"), "{reason}");
+    }
+
+    #[test]
+    fn incremental_metadata_naming_the_build_dir_is_not_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = dir.path().join("build");
+        let deps = build.join("debug").join("deps");
+        std::fs::create_dir_all(&deps).unwrap();
+        let invocation = kache_config::invocation::InvocationEnv::from_parts(
+            [("CARGO_PRIMARY_PACKAGE", "1")],
+            Some(dir.path().join("checkout")),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<String> = vec!["rustc".into(), "src/lib.rs".into()];
+            argv.extend(extra.iter().map(|arg| arg.to_string()));
+            RustcArgs::parse_for(&argv, &invocation).unwrap()
+        };
+        let args = parse(&["--out-dir", deps.to_str().unwrap()]);
+        assert_eq!(args.target_dir().as_deref(), Some(build.as_path()));
+        let generated = build.join("debug/build/a-1/out/generated.rs");
+        let generated = generated.to_str().unwrap();
+        let write = |name: &str, path: &str| {
+            let file = deps.join(name);
+            std::fs::write(&file, [b"rust\0".as_slice(), path.as_bytes()].concat()).unwrap();
+            file
+        };
+        let named = write("liba.rmeta", generated);
+        let slashed = write("libb.rmeta", &generated.replace('\\', "/"));
+        let clean = write(
+            "libc.rmeta",
+            "/kache/target/debug/build/a-1/out/generated.rs",
+        );
+        let rlib = write("liba.rlib", generated);
+        let check = |artifacts: Vec<crate::compiler::Artifact>| {
+            incremental_output_names_build_dir(&args, &ArtifactSet::new(artifacts))
+        };
+
+        // Only metadata is read: an rlib names its build paths in debug info.
+        assert_eq!(
+            check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(&rlib, ArtifactKind::Library),
+            ]),
+            None
+        );
+        for file in [&named, &slashed] {
+            let reason = check(vec![
+                artifact(&clean, ArtifactKind::Metadata),
+                artifact(file, ArtifactKind::Metadata),
+            ])
+            .expect("metadata naming the build directory");
+            assert!(reason.contains("names the build directory"), "{reason}");
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(reason.contains(name), "{reason}");
+        }
+        let reason = check(vec![artifact(
+            &deps.join("gone.rmeta"),
+            ArtifactKind::Metadata,
+        )])
+        .expect("an unreadable output");
+        assert!(reason.contains("could not be read"), "{reason}");
+
+        // A unit that skips path remapping is bound to its checkout already.
+        let mut unremapped = args.clone();
+        unremapped.path_normalize_disabled = true;
+        assert_eq!(
+            incremental_output_names_build_dir(
+                &unremapped,
+                &ArtifactSet::new(vec![artifact(&named, ArtifactKind::Metadata)])
+            ),
+            None
+        );
+
+        // Outside Cargo's layout there is no build directory to look for.
+        let loose = parse(&[]);
+        assert_eq!(loose.target_dir(), None);
+        assert_eq!(
+            incremental_output_names_build_dir(
+                &loose,
+                &ArtifactSet::new(vec![artifact(&named, ArtifactKind::Metadata)])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_build_dir_counts_only_when_a_path_continues_inside_it() {
+        let dir = vec![b"/target".to_vec()];
+        assert!(!names_dir(b"/src/src/target.rs\0", &dir));
+        assert!(!names_dir(b"x\0/target\0", &dir));
+        assert!(!names_dir(b"/target", &dir));
+        assert!(names_dir(b"x\0/target/debug/out/a.rs\0", &dir));
+        assert!(names_dir(b"x\0/target\\debug\0", &dir));
+        assert!(names_dir(b"/target.rs\0/target/a.rs", &dir));
+    }
+
+    #[test]
+    fn a_build_dir_split_across_chunks_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.rmeta");
+        let mut bytes = vec![b'x'; CHUNK - 4];
+        bytes.extend_from_slice(b"/work/b/debug/out/a.rs\0");
+        std::fs::write(&file, &bytes).unwrap();
+        let build = vec![b"/work/b".to_vec()];
+        assert!(file_names_dir(&file, &build).unwrap());
+        let edge = dir.path().join("edge.rmeta");
+        let mut bytes = vec![b'x'; CHUNK - 7];
+        bytes.extend_from_slice(b"/work/b/x");
+        std::fs::write(&edge, &bytes).unwrap();
+        assert!(file_names_dir(&edge, &build).unwrap());
+        assert!(!file_names_dir(&file, &[]).unwrap());
+        assert!(file_names_dir(&dir.path().join("gone.rmeta"), &build).is_err());
     }
 
     #[test]

@@ -28,14 +28,18 @@ fn crate_events(cache_dir: &Path, crate_name: &str) -> Vec<Value> {
         .collect()
 }
 
-fn assert_passthrough(event: &Value, reason: &str) {
-    assert_eq!(event["result"], "passthrough", "event: {event:#}");
-    assert!(
-        event["passthrough_reason"]
-            .as_str()
-            .is_some_and(|value| value.contains(reason)),
-        "expected passthrough reason containing {reason:?}; event: {event:#}",
-    );
+/// An adaptive lane compiled the unit once and handed the result to the
+/// store. These fixtures stamp sources ahead of the clock so Cargo rebuilds
+/// without sleeping; a store guard that reads such a source as saved after the
+/// compile started refuses it, so the lane's compile is stored or refused as
+/// `inputs-changed`, never a passthrough.
+fn assert_stored_lane(event: &Value) {
+    assert_eq!(event["compiler_runs"], 1, "event: {event:#}");
+    match event["result"].as_str() {
+        Some("miss") => {}
+        Some("skipped") => assert_eq!(event["skip_reason"], "inputs-changed", "event: {event:#}"),
+        _ => panic!("expected a stored or refused lane compile; event: {event:#}"),
+    }
 }
 
 /// A virtual workspace whose binary `adaptive-app` prints what `adaptive-lib`
@@ -250,14 +254,18 @@ fn unselected_workspace_crates_seed_then_stay_active() {
     assert_eq!(mid["result"], "miss", "event: {mid:#}");
 
     // Future, increasing mtimes make Cargo rebuild without sleeping.
+    // A seed and the active edit after it are stored.
     let (lib, mid) = build(Some(future), 2);
-    assert_passthrough(&lib, "adaptive seed");
-    assert_passthrough(&mid, "adaptive seed");
+    assert_stored_lane(&lib);
+    assert_stored_lane(&mid);
 
     let (lib, mid) = build(Some(future + 1), 3);
-    assert_passthrough(&lib, "adaptive active");
-    assert_eq!(lib["key_ms"], 0, "event: {lib:#}");
-    assert_passthrough(&mid, "adaptive active");
+    assert_stored_lane(&lib);
+    assert_eq!(
+        lib["dep_info_runs"], 0,
+        "the active lane compiles before its key: {lib:#}"
+    );
+    assert_stored_lane(&mid);
 
     // With the policy state gone, the unit cannot seed. Its record from the
     // first build no longer applies, because the workspace changed since, so
@@ -314,10 +322,10 @@ fn an_unselected_cdylib_crate_seeds_then_stays_active() {
     assert_eq!(mid["result"], "miss", "event: {mid:#}");
 
     let (_lib, mid) = build(Some(future), 2);
-    assert_passthrough(&mid, "adaptive seed");
+    assert_stored_lane(&mid);
 
     let (_lib, mid) = build(Some(future + 1), 3);
-    assert_passthrough(&mid, "adaptive active");
+    assert_stored_lane(&mid);
 }
 
 /// A rustc that writes `$RACE_NEXT` over `$RACE_SOURCE` once, just before
@@ -527,7 +535,12 @@ fn a_save_while_a_library_with_policy_state_compiles_is_not_stored() {
     fs::write(fixture.project.join("README.md"), "race, edited\n").unwrap();
     let (printed, lib_event) = build("b", Some(&lib(2)));
     assert_eq!(printed, "2", "rustc read the saved source");
-    assert_passthrough(&lib_event, "adaptive seed");
+    // The save landed during the seed's compile: its store is refused.
+    assert_eq!(lib_event["result"], "skipped", "event: {lib_event:#}");
+    assert_eq!(
+        lib_event["skip_reason"], "inputs-changed",
+        "event: {lib_event:#}"
+    );
     assert_eq!(lib_event["compiler_runs"], 1, "event: {lib_event:#}");
     assert_eq!(lib_event["dep_info_runs"], 0, "event: {lib_event:#}");
 
@@ -753,9 +766,9 @@ fn a_seed_releases_the_discovery_flight_before_it_compiles() {
     assert_eq!(held, "1", "a compile before the key holds the flight");
 
     // The edit voids the record. The seed releases the flight, then derives
-    // its key from the compile's emitted dep-info.
+    // its key from the compile's emitted dep-info and stores the result.
     let (lib, held) = build(Some(future), 2, &[]);
-    assert_passthrough(&lib, "adaptive seed");
+    assert_stored_lane(&lib);
     assert_eq!(lib["dep_info_runs"], 0, "event: {lib:#}");
     assert_eq!(held, "0", "the seed released the flight");
 

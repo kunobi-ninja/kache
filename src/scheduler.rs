@@ -5884,6 +5884,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unlimited_test_wait_under_pressure_can_be_cancelled() {
+        let dir = temp_cache();
+        let _tests = pressure::TestPressureScope::enter(true);
+        let _critical = PinnedPressure::new(Level::Critical);
+        let scheduler =
+            Scheduler::open_with(dir.path(), 4, Duration::MAX, Duration::from_millis(5)).unwrap();
+        // Two free test slots would suffice without the pressure ceiling.
+        let _busy = StoreLock::try_acquire(&scheduler.permit_path(1))
+            .unwrap()
+            .unwrap();
+        let token = crate::invocation::process::Cancellation::default();
+        let _scope = crate::invocation::process::CancellationScope::enter(Some(token.clone()));
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let start = std::time::Instant::now();
+                let waiting = loop {
+                    if !queued(dir.path()).is_empty() {
+                        break true;
+                    }
+                    if start.elapsed() >= Duration::from_secs(5) {
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                token.cancel();
+                assert!(waiting, "expected a queued test lease under pressure");
+            });
+            assert!(scheduler.acquire_test_lease(TestWant::Fixed(1)).is_none());
+        });
+        assert!(queued(dir.path()).is_empty());
+    }
+
+    #[test]
     fn a_waiting_test_lease_sees_the_ceiling_rise() {
         let dir = temp_cache();
         let _tests = pressure::TestPressureScope::enter(true);

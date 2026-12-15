@@ -3,6 +3,7 @@
 
 use crate::macho_header::layout;
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 const MH_DYLIB: u32 = 6;
@@ -53,7 +54,7 @@ pub(super) fn link_stamps(image: &[u8]) -> Result<Vec<Range<usize>>> {
     let mut symtab = None;
     let mut signature = None;
     // Where the file bytes of every segment but `__LINKEDIT` end.
-    let mut mapped_end = 0_u64;
+    let mut mapped_end = (header + commands.len()) as u64;
     let mut offset = 0;
     for _ in 0..at(fixed, 16) {
         let length = at(bytes_at(commands, offset, 8)?, 4);
@@ -107,6 +108,7 @@ pub(super) fn link_stamps(image: &[u8]) -> Result<Vec<Range<usize>>> {
     }
     ensure!(offset == commands.len(), "unparsed Mach-O load commands");
     let outside_segments = |start: usize| start as u64 >= mapped_end;
+    let tables_end = signature.as_ref().map_or(image.len(), |sig| sig.start);
     if let Some(signature) = signature {
         ensure!(
             outside_segments(signature.start),
@@ -130,6 +132,11 @@ pub(super) fn link_stamps(image: &[u8]) -> Result<Vec<Range<usize>>> {
             .context("Mach-O symbol count overflows")?,
     )?;
     let strings = bytes_at(image, strings_at, strings_len)?;
+    ensure!(
+        symbols_at + symbols.len() <= strings_at && strings_at + strings.len() <= tables_end,
+        "overlapping Mach-O link tables"
+    );
+    let mut object_names = BTreeMap::new();
     for (index, symbol) in symbols.chunks_exact(entry).enumerate() {
         if symbol[4] != N_OSO {
             continue;
@@ -141,7 +148,22 @@ pub(super) fn link_stamps(image: &[u8]) -> Result<Vec<Range<usize>>> {
             .get(name..)
             .and_then(|rest| memchr::memchr(0, rest))
             .context("N_OSO name is outside the string table or unterminated")?;
+        // Mach-O strings can share suffixes. Index the whole string so
+        // neither a longer symbol name nor its suffix can be masked.
+        let start = memchr::memrchr(0, &strings[..name]).map_or(0, |nul| nul + 1);
+        object_names.insert(start, name + len);
         stamps.push(strings_at + name..strings_at + name + len);
+    }
+    for symbol in symbols.chunks_exact(entry) {
+        if symbol[4] == N_OSO {
+            continue;
+        }
+        // N_INDR uses n_value as a second string index.
+        ensure!(symbol[4] & 0xee != 0x0a, "indirect Mach-O symbol");
+        let name = at(symbol, 0);
+        if let Some((_, &end)) = object_names.range(..=name).next_back() {
+            ensure!(name >= end, "Mach-O symbol aliases an object path");
+        }
     }
     Ok(stamps)
 }

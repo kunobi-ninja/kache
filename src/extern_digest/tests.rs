@@ -198,7 +198,20 @@ fn macho_link_stamps_refuse_images_that_do_not_hold_together() {
     let put = |bytes: &mut Vec<u8>, at: usize, value: u32| {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     };
-    let cases: [Case; 18] = [
+    let cases: [Case; 25] = [
+        ("object name used by a symbol", |bytes| bytes[0x220] = 16),
+        ("object suffix used by a symbol", |bytes| bytes[0x220] = 18),
+        ("symbol suffix used by an object", |bytes| bytes[0x210] = 4),
+        ("indirect symbol", |bytes| bytes[0x224] = 0x0b),
+        ("signature overlaps strings", |bytes| {
+            bytes[88..96].copy_from_slice(&[0x7f, 3, 0, 0, 0xc1, 0, 0, 0]);
+        }),
+        ("strings overlap symbols", |bytes| bytes[49] = 2),
+        ("signature overlaps commands", |bytes| {
+            bytes[144..152].fill(0);
+            bytes[88..96].copy_from_slice(&[0, 0, 0, 0, 0x40, 4, 0, 0]);
+            bytes[32] = 0x21;
+        }),
         ("a universal binary", |bytes| {
             bytes[..4].copy_from_slice(&[0xca, 0xfe, 0xba, 0xbe])
         }),
@@ -243,6 +256,18 @@ fn macho_link_stamps_refuse_images_that_do_not_hold_together() {
     let mut bytes = fixture_dylib(1, 0);
     put(&mut bytes, 0x210, 0x80);
     assert!(link_stamps(&bytes).is_err());
+}
+
+#[test]
+fn adjacent_macho_tables_and_an_empty_symbol_name_do_not_overlap() {
+    let mut bytes = fixture_dylib(1, 0);
+    let start = SYMBOLS + 3 * 16;
+    bytes.copy_within(STRINGS..STRINGS + 0x80, start);
+    bytes[48..52].copy_from_slice(&0x230_u32.to_le_bytes());
+    bytes[52..56].copy_from_slice(&0x1d0_u32.to_le_bytes());
+    // The terminating NUL is outside the bytes zeroed for the object.
+    bytes[0x220] = 16 + u8::try_from(b"/t/pm.cgu.0000001.rcgu.o".len()).unwrap();
+    assert!(link_stamps(&bytes).is_ok());
 }
 
 #[test]

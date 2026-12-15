@@ -724,3 +724,41 @@ impl BuildEvent {
         }
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn store_timings_omit_zeros_and_round_trip_measured_phases() {
+    let mut event = BuildEvent::new_for_test("example", EventResult::Miss);
+    let fields = [
+        "store_prepare_ms",
+        "debug_bundle_ms",
+        "store_stage_ms",
+        "store_hash_ms",
+        "store_publish_ms",
+        "store_index_ms",
+        "store_lock_wait_ms",
+        "store_durability_ms",
+        "post_store_ms",
+    ];
+    let empty = serde_json::to_value(&event).unwrap();
+    for name in fields {
+        assert!(empty.get(name).is_none(), "{name}");
+    }
+    event = serde_json::from_value(empty).unwrap();
+    assert_eq!(event.store_hash_ms, 0);
+    event.store_prepare_ms = 1;
+    event.debug_bundle_ms = 2;
+    event.store_stage_ms = 3;
+    event.store_hash_ms = 4;
+    event.store_publish_ms = 5;
+    event.store_index_ms = 6;
+    event.store_lock_wait_ms = 7;
+    event.store_durability_ms = 8;
+    event.post_store_ms = 9;
+    let measured = serde_json::to_value(&event).unwrap();
+    for (name, value) in fields.into_iter().zip(1_u64..=9) {
+        assert_eq!(measured[name], value, "{name}");
+    }
+    let decoded: BuildEvent = serde_json::from_value(measured).unwrap();
+    assert_eq!(decoded.store_lock_wait_ms, 7);
+}

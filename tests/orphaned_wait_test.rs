@@ -9,17 +9,16 @@ use std::process::Command;
 
 mod common;
 
-/// `kache rustc` compiling a one-function library into `out`, run locally:
-/// the socket path runs through a regular file, so no daemon can start and
-/// the wrapper falls back to compiling in its own process.
+/// Exercise the local path after the frontend has handed compilation back.
+/// An unusable socket override would fall back to the default daemon.
 fn local_compile(root: &Path, cache: &Path) -> Command {
     let mut command = common::hermetic_command(
-        common::kache_binary(),
+        common::kache_binary().with_file_name("kache-engine"),
         cache,
         Some(&common::isolated_config_path(cache)),
     );
     command
-        .env("KACHE_SOCKET_PATH", root.join("blocker/k.sock"))
+        .env(kache_ipc::execution::HANDED_BACK_ENV, "1")
         .arg("rustc")
         .args(["--crate-name", "orphan", "--crate-type", "lib"])
         .args(["--edition", "2021"])
@@ -38,7 +37,6 @@ fn a_queued_compile_whose_parent_dies_leaves_without_compiling() {
     std::fs::create_dir_all(root.join("src")).unwrap();
     std::fs::create_dir_all(root.join("out")).unwrap();
     std::fs::write(root.join("src/lib.rs"), "pub fn orphan() {}\n").unwrap();
-    std::fs::write(root.join("blocker"), b"").unwrap();
 
     let pool = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
     let held = common::lock_slots(&cache, 0..pool + 8);

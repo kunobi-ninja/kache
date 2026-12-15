@@ -257,7 +257,7 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
     // With `--fresh-runner`, every phase builds with this home and Cargo home,
     // so the fresh-runner phase can empty them and keep the paths cold used.
     let runner_home = work_dir.join("runner-home");
-    if config.fresh_runner && !profile.is_pull() {
+    if uses_runner_home(config.fresh_runner, profile.is_pull()) {
         std::fs::create_dir_all(&runner_home)
             .with_context(|| format!("creating {}", runner_home.display()))?;
         let rustup_home = original_rustup_home(|name| std::env::var_os(name));
@@ -1011,6 +1011,12 @@ const RUNTIME_ENTRIES: &[&str] = &[
     "daemon.sock",
     "daemon.run.lock",
 ];
+
+/// Whether the phases build with the runner home. Pull profiles have no
+/// fresh-runner phase.
+fn uses_runner_home(fresh_runner: bool, is_pull: bool) -> bool {
+    fresh_runner && !is_pull
+}
 
 /// Remove the previous machine's runtime files from a restored store.
 fn strip_runtime_state(cache_dir: &Path) -> Result<()> {

@@ -1951,6 +1951,19 @@ impl Run {
     ) -> Result<String> {
         let mut hasher = blake3::Hasher::new();
         fold(&mut hasher, "kind", kind);
+        // If sealing fails, the script sees Cargo's real paths. It can
+        // derive values from them without spelling them in any output.
+        // Bind both the first recording and every fallback lookup, even
+        // when the prediction came from a non-hermetic run.
+        if self.config.build_script_hermetic {
+            for (root, placeholder) in self.environment.roots() {
+                fold(
+                    &mut hasher,
+                    placeholder,
+                    root.as_os_str().as_encoded_bytes(),
+                );
+            }
+        }
         image::fold_image(&mut hasher, self.config.build_script_image.as_deref());
         fold(
             &mut hasher,
@@ -5167,6 +5180,35 @@ mod tests {
             key(&a, &prediction_with(None, true)),
             "a result older kache would restore verbatim is out of its reach"
         );
+    }
+
+    #[test]
+    fn hermetic_fallback_separates_regular_entries_even_without_visible_paths() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_config(dir.path().join("cache"));
+        let key = |hermetic, target: &str, package: &str| {
+            let mut run = Run {
+                store: Store::open(&config).unwrap(),
+                config: config.clone(),
+                binary_hash: "aaaa".to_string(),
+                environment: package_environment(
+                    &dir.path().join(target),
+                    &dir.path().join("cargo"),
+                    &dir.path().join(package),
+                ),
+                start: std::time::Instant::now(),
+            };
+            run.config.build_script_hermetic = hermetic;
+            run.action_key(&prediction_with(Some(Vec::new()), true))
+                .unwrap()
+        };
+        let regular = key(false, "target-a", "pkg");
+        assert_eq!(regular, key(false, "target-b", "pkg"));
+        let fallback = key(true, "target-a", "pkg");
+        assert_ne!(fallback, regular);
+        assert_ne!(fallback, key(true, "target-b", "pkg"));
+        assert_ne!(fallback, key(true, "target-a", "other"));
     }
 
     /// A hermetic key sees values as the script does: two target directories

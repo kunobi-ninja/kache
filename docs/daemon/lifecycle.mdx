@@ -44,6 +44,8 @@ Every daemon, and every other `kache` command, appends info-level lines to a dia
 
 On Unix, a daemon that a build starts runs in its own session, so Ctrl-C in the build's terminal does not stop it. On Windows, a daemon started under Cargo stays in Cargo's job object and stops when the build is interrupted. Install the service to avoid that.
 
+On Windows the daemon asks to run at full speed when it starts. Otherwise Windows treats a daemon that a scheduled task, a service or a CI runner starts as background work and runs it on its efficiency cores at low clocks, and every build waits on it.
+
 ## Install a login service
 
 ```bash

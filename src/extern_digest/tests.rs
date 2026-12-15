@@ -265,6 +265,9 @@ fn adjacent_macho_tables_and_an_empty_symbol_name_do_not_overlap() {
     bytes.copy_within(STRINGS..STRINGS + 0x80, start);
     bytes[48..52].copy_from_slice(&0x230_u32.to_le_bytes());
     bytes[52..56].copy_from_slice(&0x1d0_u32.to_le_bytes());
+    // The NUL just before the object also names an empty symbol.
+    bytes[0x220] = 15;
+    assert!(link_stamps(&bytes).is_ok());
     // The terminating NUL is outside the bytes zeroed for the object.
     bytes[0x220] = 16 + u8::try_from(b"/t/pm.cgu.0000001.rcgu.o".len()).unwrap();
     assert!(link_stamps(&bytes).is_ok());

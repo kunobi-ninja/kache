@@ -11001,7 +11001,7 @@ fn a_manifest_input_does_not_key_a_check_of_a_test_target() {
             source.to_string_lossy().to_string(),
             format!("--emit={emit}"),
         ];
-        argv.extend((!unit.is_empty()).then(|| unit.to_string()));
+        argv.extend(unit.split_ascii_whitespace().map(str::to_owned));
         if with_manifest {
             argv.push(format!("-Clink-arg=/MANIFESTINPUT:{manifest}"));
         }
@@ -11043,6 +11043,16 @@ fn a_manifest_input_does_not_key_a_check_of_a_test_target() {
     if cfg!(windows) {
         return;
     }
+    // --test builds an executable even when Cargo names a library crate.
+    let harness = "--test --crate-type=lib";
+    assert_eq!(
+        key("checkout-a", harness, check, true),
+        key("checkout-b", harness, check, true)
+    );
+    assert_ne!(
+        key("checkout-a", harness, "dep-info,link", true),
+        key("checkout-b", harness, "dep-info,link", true)
+    );
     let (bin, link) = ("--crate-type=bin", "dep-info,link");
     assert_eq!(
         key("checkout-a", bin, link, false),

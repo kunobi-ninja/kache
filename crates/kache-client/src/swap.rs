@@ -96,8 +96,8 @@ pub(crate) fn run(
 
 /// Engine side of a release mismatch: the error to report, unless a frontend
 /// waiting out a swap takes the invocation back.
-pub(crate) fn releases_differ(args: &[OsString]) -> anyhow::Error {
-    if Wait::resumed().is_none() {
+pub(crate) fn releases_differ(args: &[OsString], wait: Option<Wait>) -> anyhow::Error {
+    if wait.is_none() {
         return anyhow!(RELEASES_DIFFER);
     }
     let (Some(frontend), Some(argv)) = (args.get(4), args.get(6..)) else {
@@ -121,17 +121,19 @@ pub(crate) fn releases_differ(args: &[OsString]) -> anyhow::Error {
     hand_back(command, arg0).context(RELEASES_DIFFER)
 }
 
-#[cfg(unix)]
 fn hand_back(mut command: Command, arg0: &OsString) -> anyhow::Error {
-    use std::os::unix::process::CommandExt;
-    command.arg0(arg0).exec().into()
-}
-
-#[cfg(not(unix))]
-fn hand_back(mut command: Command, _arg0: &OsString) -> anyhow::Error {
-    match command.status() {
-        Ok(status) => std::process::exit(status.code().unwrap_or(1)),
-        Err(error) => error.into(),
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.arg0(arg0).exec().into()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = arg0;
+        match command.status() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(error) => error.into(),
+        }
     }
 }
 
@@ -141,6 +143,44 @@ mod tests {
     use std::time::Instant;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn only_a_waiting_absolute_frontend_is_started_on_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().canonicalize().unwrap().join("missing-frontend");
+        let mut args = [
+            "engine",
+            crate::FORWARDED_ARGV_FLAG,
+            "old",
+            "0",
+            "",
+            "-",
+            "cc",
+        ]
+        .map(OsString::from);
+        args[4] = missing.into_os_string();
+        let wait = Some(Wait::default());
+
+        // A missing binary proves that startup was attempted without ever
+        // replacing this test process or relying on a global environment edit.
+        let error = releases_differ(&args, wait);
+        assert_eq!(error.to_string(), RELEASES_DIFFER);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        for invalid in [
+            releases_differ(&args, None),
+            releases_differ(&args[..6], wait),
+        ] {
+            assert_eq!(invalid.to_string(), RELEASES_DIFFER);
+            assert!(invalid.downcast_ref::<std::io::Error>().is_none());
+        }
+        args[4] = "./missing-frontend".into();
+        let error = releases_differ(&args, wait);
+        assert_eq!(error.to_string(), RELEASES_DIFFER);
+        assert!(error.downcast_ref::<std::io::Error>().is_none());
+    }
 
     #[test]
     fn the_wait_round_trips_and_keeps_its_budget_bounded() {

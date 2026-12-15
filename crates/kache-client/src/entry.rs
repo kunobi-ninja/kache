@@ -17,7 +17,10 @@ pub fn engine_entry(mut args: Vec<OsString>, version: &str) -> Result<EngineEntr
         .is_some_and(|arg| arg == crate::FORWARDED_ARGV_FLAG)
     {
         if args.get(2).is_none_or(|arg| arg != version) {
-            return Err(crate::swap::releases_differ(&args));
+            return Err(crate::swap::releases_differ(
+                &args,
+                crate::swap::Wait::resumed(),
+            ));
         }
         let micros = args
             .get(3)

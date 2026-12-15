@@ -1,16 +1,5 @@
-//! An adaptive incremental compile is stored as well, so the same sources
-//! restore it once its private incremental state is gone, while the unit
-//! itself keeps compiling incrementally.
-//!
-//! A unit whose build-script `OUT_DIR` lies in a build directory outside the
-//! checkout is stored without naming that directory.
-//!
-//! A managed incremental compile whose metadata still names the build
-//! directory is not stored.
-//!
-//! One test drives each fixture package through one daemon and store, in
-//! its own thread: the store-up cost of a fresh cache is paid once, and the
-//! phases overlap.
+//! Under unstable mode a target-local deferred seed can publish metadata.
+//! Active edits and seeds keyed before compilation keep their private state.
 
 use serde_json::Value;
 use std::fs;
@@ -140,7 +129,7 @@ impl Fixture<'_> {
             self.cache,
             Some(&self.project.join("missing-kache.toml")),
         )
-        .args(["build", "--offline", "--quiet", "--lib"])
+        .args(["check", "--offline", "--quiet", "--lib"])
         .current_dir(&self.project)
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", self.target())
@@ -148,6 +137,9 @@ impl Fixture<'_> {
         .env("CARGO_BUILD_BUILD_DIR", &self.build_dir)
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
+        .env("KACHE_UNSTABLE", "1")
+        // Keep the compiler on its target-local path even on nightly.
+        .env("RUSTC_BOOTSTRAP", "-1")
         .env(
             "KACHE_DEFERRED_DISCOVERY",
             if self.deferred { "1" } else { "0" },
@@ -232,14 +224,13 @@ fn assert_restored(fixture: &Fixture<'_>, tick: i64, answer: u64) {
     assert_eq!(event["compiler_runs"], 0, "event: {event:#}");
 }
 
-/// A deferred seed and the next edit (the active lane) are each stored; the
-/// active edit restores once the private state is gone.
-fn deferred_seed_and_active_edit(fixture: &Fixture<'_>) {
+/// The deferred seed restores once private state has been removed.
+fn deferred_seed(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(0, 1).0, "miss");
     assert_stored_incremental(&fixture.build(1, 2));
-    assert_stored_incremental(&fixture.build(2, 3));
+    assert_result(&fixture.build(2, 3).0, "passthrough");
     fixture.forget_private_state();
-    assert_restored(fixture, 3, 3);
+    assert_restored(fixture, 3, 2);
 }
 
 /// A generated source under a build directory outside the checkout reaches
@@ -285,28 +276,26 @@ fn baked_build_dir_is_not_stored(fixture: &Fixture<'_>) {
     );
 }
 
-/// A seed keyed before its compile is stored and restores.
+/// A seed keyed before compilation remains private.
 fn keyed_seed(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(0, 1).0, "miss");
-    assert_stored_incremental(&fixture.build(1, 2));
-    fixture.forget_private_state();
-    assert_restored(fixture, 2, 2);
+    assert_result(&fixture.build(1, 2).0, "passthrough");
 }
 
 #[test]
-fn an_adaptive_incremental_compile_is_stored_in_each_lane() {
+fn only_target_local_deferred_check_seeds_publish_clean_metadata() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
     let deferred = Fixture::new(root.path(), cache.path(), "store-deferred", true);
     let keyed = Fixture::new(root.path(), cache.path(), "store-keyed", false);
-    let generated = Fixture::new(root.path(), cache.path(), "store-generated", false)
+    let generated = Fixture::new(root.path(), cache.path(), "store-generated", true)
         .with_generated_source_outside(root.path());
-    let baked = Fixture::new(root.path(), cache.path(), "store-baked", false)
+    let baked = Fixture::new(root.path(), cache.path(), "store-baked", true)
         .with_baked_out_dir_outside(root.path());
     std::thread::scope(|scope| {
         let phases = [
-            scope.spawn(|| deferred_seed_and_active_edit(&deferred)),
+            scope.spawn(|| deferred_seed(&deferred)),
             scope.spawn(|| keyed_seed(&keyed)),
             scope.spawn(|| generated_source_outside_the_checkout(&generated)),
             scope.spawn(|| baked_build_dir_is_not_stored(&baked)),

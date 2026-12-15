@@ -45,10 +45,7 @@ A mutant that fails to compile keeps the crate's incremental state, so the next 
 With rustc 1.98 or later, Kache can start an edited crate from another checkout's
 finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
-dependencies and build scripts keep their existing compilation paths. A unit
-whose build script's `OUT_DIR` lies outside the checkout, as under a
-`build.build-dir` elsewhere, compiles with Kache's usual path remapping and
-its own checkout's incremental state.
+dependencies and build scripts keep their existing compilation paths.
 
 Kache searches up to 128 recently built target directories, newest first.
 It checks up to 256 units per directory and 2,048 units in total. A donor unit
@@ -118,8 +115,9 @@ override. Attempts that might be retried keep their metadata buffered.
 An edit to the primary source can select a compatible private graph before
 cache-key discovery. A previously cached variant may compile during that
 private run. The existing limit of eight builds or 15 minutes of inactivity
-still returns the unit to a cache check. These private outputs are never stored
-or uploaded as ordinary artifact-cache entries.
+still returns the unit to a cache check. By default these private outputs stay local and outside the artifact cache.
+[Unstable mode](/docs/getting-started/configuration#unstable-mode) can store
+metadata from a target-local check.
 
 Use the same relative package layout in both checkouts. A target or build
 directory outside the checkout, such as one Cargo's `build.build-dir` places

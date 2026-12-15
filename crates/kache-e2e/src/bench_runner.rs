@@ -4573,7 +4573,8 @@ struct PhaseMetrics {
     /// Storage savings — restore method (reflink/hardlink/copy) and
     /// content dedup, from the report's `storage` section.
     storage: StorageInfo,
-    /// Where the phase's wrapper time went, summed over cacheable crates.
+    /// Where the phase's wrapper time went, summed over cacheable crates; the
+    /// wait stage also holds the waits of pass-through, skipped and failed runs.
     /// The wall-clock above says a build got slower; this says which part of
     /// the wrapper did it.
     phases: PhaseTimes,

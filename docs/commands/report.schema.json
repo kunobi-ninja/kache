@@ -147,6 +147,7 @@
       "required": [
         "hit_time_ms",
         "miss_time_ms",
+        "waited_other_time_ms",
         "avg_hit_ms",
         "avg_miss_ms",
         "avg_hit_overhead_ms",
@@ -174,6 +175,7 @@
       "properties": {
         "hit_time_ms": { "type": "integer", "minimum": 0 },
         "miss_time_ms": { "type": "integer", "minimum": 0 },
+        "waited_other_time_ms": { "type": "integer", "minimum": 0, "description": "Wrapper time of pass-through, skipped and failed runs that waited for the scheduler. Not in hit_time_ms or miss_time_ms; their waits are in total_wait_ms. Unlike bypass.uncached_compile_time_ms, it holds only runs that waited, includes failed runs, fallbacks and probes, and leaves out skips with a cache key, which count as misses." },
         "avg_hit_ms": { "type": "number", "minimum": 0.0 },
         "avg_miss_ms": { "type": "number", "minimum": 0.0 },
         "avg_hit_overhead_ms": { "type": "number", "minimum": 0.0 },
@@ -192,10 +194,10 @@
         "dep_info_runs": { "type": "integer", "minimum": 0, "description": "Dep-info pre-pass spawns." },
         "prediction_mismatches": { "type": "integer", "minimum": 0, "description": "Sampled verifications where a predicted input closure disagreed with the dep-info pre-pass. Zero unless KACHE_VERIFY_INPUT_PREDICTIONS asked for the comparison; the pre-pass answer always won." },
         "avg_dep_info_ms": { "type": "number", "minimum": 0.0, "description": "Mean per pre-pass run." },
-        "total_wait_ms": { "type": "integer", "minimum": 0, "description": "Scheduler wait: flight join plus permit acquisition." },
+        "total_wait_ms": { "type": "integer", "minimum": 0, "description": "Scheduler wait: flight join plus permit acquisition, summed over every event: cacheable crates and pass-through, skipped and failed runs." },
         "total_flight_wait_ms": { "type": "integer", "minimum": 0 },
         "total_permit_wait_ms": { "type": "integer", "minimum": 0 },
-        "avg_wait_ms": { "type": "number", "minimum": 0.0 },
+        "avg_wait_ms": { "type": "number", "minimum": 0.0, "description": "total_wait_ms per cacheable crate. The total also holds the waits of pass-through, skipped and failed runs; zero without a cacheable crate." },
         "total_unattributed_ms": { "type": "integer", "minimum": 0, "description": "Wrapper overhead no measured phase accounts for: overhead minus startup, key, lookup, wait, restore and store, clamped at zero per event." },
         "avg_unattributed_ms": { "type": "number", "minimum": 0.0 }
       }

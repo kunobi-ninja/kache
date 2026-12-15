@@ -117,6 +117,8 @@ fn doctor_repairs_an_owned_client_pin_without_its_engine_and_preserves_the_scrip
     };
     command(&launcher)
         .arg("argument")
+        // A short wait for the missing engine keeps this case fast.
+        .env(kache_client::SWAP_ENV, "0/10")
         .assert()
         .failure()
         .stderr(predicates::str::contains(

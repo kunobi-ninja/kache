@@ -27,4 +27,10 @@ pub const FORWARDED_ARGV_FLAG: &str = "--kache-forwarded-argv-v1";
 mod entry;
 pub use entry::{EngineEntry, engine_entry};
 
+/// Set by the frontend on every engine it starts, carrying its wait for a
+/// binary swap (see the `swap` module). An engine of the same release removes
+/// it before any other work.
+pub const SWAP_ENV: &str = "KACHE_FRONTEND_SWAP";
+mod swap;
+
 include!(concat!(env!("OUT_DIR"), "/commands.rs"));

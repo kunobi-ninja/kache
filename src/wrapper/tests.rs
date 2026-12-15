@@ -7343,6 +7343,7 @@ struct RemoteCheckReplyDaemon {
     #[cfg(unix)]
     recorded: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(unix)]
     socket_path: PathBuf,
 }
 
@@ -7368,8 +7369,12 @@ impl RemoteCheckReplyDaemon {
             std::fs::create_dir_all(parent).unwrap();
         }
         let name = socket_name(&socket_path).expect("fake remote-check socket name");
-        let listener = ListenerOptions::new()
-            .name(name)
+        let listener = ListenerOptions::new().name(name);
+        // On Windows, shutdown must not depend on connecting to a busy pipe.
+        #[cfg(windows)]
+        let listener =
+            listener.nonblocking(interprocess::local_socket::ListenerNonblockingMode::Accept);
+        let listener = listener
             .create_sync()
             .expect("bind fake remote-check daemon");
         let stop = Arc::new(AtomicBool::new(false));
@@ -7385,6 +7390,11 @@ impl RemoteCheckReplyDaemon {
             while !stop_thread.load(Ordering::SeqCst) {
                 let mut stream = match listener.accept() {
                     Ok(stream) => stream,
+                    #[cfg(windows)]
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
                     Err(_) => break,
                 };
                 if stop_thread.load(Ordering::SeqCst) {
@@ -7422,6 +7432,7 @@ impl RemoteCheckReplyDaemon {
             #[cfg(unix)]
             recorded,
             handle: Some(handle),
+            #[cfg(unix)]
             socket_path,
         }
     }
@@ -7434,6 +7445,7 @@ impl RemoteCheckReplyDaemon {
 impl Drop for RemoteCheckReplyDaemon {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        #[cfg(unix)]
         let _ = crate::transport::is_reachable(&self.socket_path);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();

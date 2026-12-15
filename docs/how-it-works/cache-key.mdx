@@ -288,7 +288,9 @@ timestamps and contents. When rustc unpacks a Microsoft COFF library into an
 rlib, Kache can reuse it across build directories. It checks that the rlib
 contains the individual objects and keys the library as a link does (described
 next), without its own directory. The restored rlib keeps the other build
-directory's object paths in its member names and debug records. A COFF library
+directory's object paths in its member names and debug records. Kache can also
+reuse an rlib with no native objects, such as one built with `-bundle`.
+A COFF library
 this digest cannot read is keyed by its exact bytes without member dates.
 Libraries packed whole and unrecognized archive formats retain their names and
 exact bytes in the rlib key. Direct links retain the
@@ -310,9 +312,8 @@ from those paths and hashes members, sections, relocations and symbol tables
 by their structure rather than their offsets. It also leaves out the member
 dates, each object's `TimeDateStamp`, and the `.chks64` entry, length and
 checksum of a section it dropped a path from, which are derived from that path
-or the clock. Every other byte stays keyed, including a path in a string the
-code can read, so a library rebuilt from the same inputs in a build directory
-of any length hits and any other change misses. The restored output keeps the
+or the clock. Kache keeps paths in ordinary program strings. It skips this normalization
+if a debug or checksum section is writable, executable or marked as code. The restored output keeps the
 other build directory's object and library paths in its debug information. A
 `staticlib`, or an rlib that packs the library whole, copies it into its
 output, so it keeps the library's path identity, and so does a unit that

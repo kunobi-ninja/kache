@@ -723,7 +723,16 @@ fn hash_coff_object(hasher: &mut blake3::Hasher, object: &[u8], dir: &[u8]) -> O
     let mut sections = Vec::with_capacity(count);
     for index in 0..count {
         let header = object.get(20 + 40 * index..60 + 40 * index)?;
-        if le.u32(header, 36)? & COFF_NRELOC_OVFL != 0 {
+        let flags = le.u32(header, 36)?;
+        if flags & COFF_NRELOC_OVFL != 0 {
+            return None;
+        }
+        // A section name alone cannot establish that the linker can discard
+        // the contents. Leave executable, code or writable bytes intact.
+        const CODE_EXECUTE_OR_WRITE: u32 = 0xa000_0020;
+        if (header[..8] == *b".debug$S" || header[..8] == *b".chks64\0")
+            && flags & CODE_EXECUTE_OR_WRITE != 0
+        {
             return None;
         }
         let size = runtime_archive_u32(header, 16, le)?;
@@ -2763,6 +2772,11 @@ mod tests {
         // An optional header, a relocation-count overflow, and headers that
         // point past the object.
         assert!(truncated(object + 16, 1).is_none());
+        let flags = object + 20 + 36;
+        assert!(truncated(flags, 0x6000_0020).is_some());
+        assert!(truncated(flags + 80, 0x6000_0040).is_none());
+        assert!(truncated(flags + 80, 0x4000_0020).is_none());
+        assert!(truncated(flags + 120, 0xc000_0040).is_none());
         assert!(truncated(object + 20 + 36, COFF_NRELOC_OVFL).is_none());
         assert!(truncated(object + 20 + 20, 0x00ff_ffff).is_none());
         assert!(truncated(object + 20 + 24, 0x00ff_ffff).is_none());

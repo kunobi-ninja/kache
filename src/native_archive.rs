@@ -587,11 +587,11 @@ pub(crate) fn portable_coff_archive_digest(
             bytes.get(data..data + size)?,
         ))
     };
+    // The two validated linker indexes never occupy object ordinals.
     let mut objects = Vec::new();
     let mut longnames: &[u8] = &[];
-    for &start in &headers {
+    for &start in headers.iter().skip(indexes) {
         match member(start)? {
-            ("/", _) => {}
             ("//", data) => longnames = data,
             _ => objects.push(start),
         }

@@ -801,22 +801,23 @@ fn hash_coff_object(hasher: &mut blake3::Hasher, object: &[u8], dir: &[u8]) -> O
     while symbol < symbol_count {
         let entry = &table[18 * symbol..18 * symbol + 18];
         let section = usize::try_from(i16::from_le_bytes([entry[12], entry[13]])).unwrap_or(0);
+        let next = symbol.checked_add(1)?;
         let aux = usize::from(entry[17]);
         let defines_section = entry[16] == COFF_SYM_CLASS_STATIC
             && entry[8..12] == [0; 4]
             && aux > 0
-            && symbol + 1 < symbol_count
+            && next < symbol_count
             && section
                 .checked_sub(1)
                 .and_then(|index| sections.get(index))
                 .is_some_and(|section| section.dir_free.is_some());
         if defines_section {
             // The section definition's length and checksum.
-            let definition = 18 * (symbol + 1);
+            let definition = 18 * next;
             table[definition..definition + 4].fill(0);
             table[definition + 8..definition + 12].fill(0);
         }
-        symbol += 1 + aux;
+        symbol = next.checked_add(aux)?;
     }
     update_framed(hasher, &table);
     update_framed(hasher, strings);

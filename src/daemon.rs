@@ -7239,8 +7239,10 @@ pub fn run_server(
         Err(error) => tracing::warn!("could not raise the open-file limit: {error}"),
     }
     #[cfg(windows)]
-    if let Err(error) = crate::platform::run_at_full_speed() {
-        tracing::warn!("could not ask Windows to run the daemon at full speed: {error}");
+    if let Err(error) = crate::platform::disable_execution_speed_throttling() {
+        tracing::warn!(
+            "could not disable Windows execution-speed throttling for the daemon: {error}"
+        );
     }
     let coord = DaemonCoordFile::for_socket(&socket_path);
     coord

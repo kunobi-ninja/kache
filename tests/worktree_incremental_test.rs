@@ -1,4 +1,4 @@
-//! Real Cargo/rustc coverage for the explicit worktree seed experiment.
+//! Real Cargo/rustc coverage for worktree incremental seeding.
 #![cfg(unix)]
 
 use std::{fs, path::Path, process::Output};
@@ -30,7 +30,7 @@ fn build(root: &Path, donor: Option<&Path>, extra_flags: &str) -> serde_json::Va
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_PRESERVE_INCREMENTAL", "0")
         .env("KACHE_INCREMENTAL_CRATES", "worktree_probe")
-        .env("KACHE_UNSTABLE", "true")
+        .env_remove("KACHE_UNSTABLE")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
         // Only this test's compiler children opt into unstable flags.
         .env("RUSTC_BOOTSTRAP", "1")
@@ -74,8 +74,7 @@ fn check_binary(root: &Path, answer: u64) {
 }
 
 fn supports_cwd_remap() -> bool {
-    // Older toolchains cannot take part in this experiment. Keep the ordinary
-    // test suite usable when the selected compiler lacks the required flag.
+    // Some older compilers lack the remapping flag needed for portable seeds.
     let help = std::process::Command::new("rustc")
         .args(["-Z", "help"])
         .env("RUSTC_BOOTSTRAP", "1")
@@ -816,7 +815,7 @@ fn absolute_source_keeps_file_macro_semantics_without_publishing_a_seed() {
         profile.join("incremental").display()
     ))
     .env("KACHE_INCREMENTAL_CRATES", "absolute_probe")
-    .env("KACHE_UNSTABLE", "true")
+    .env_remove("KACHE_UNSTABLE")
     .env("KACHE_PRESERVE_INCREMENTAL", "0")
     .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
     .env("KACHE_INCREMENTAL_SEED_FROM", &profile)
@@ -851,11 +850,7 @@ fn automatic_project(root: &Path) {
     }"#).unwrap();
 }
 
-fn automatic_command(
-    root: &Path,
-    unstable: &str,
-    bootstrap: Option<&str>,
-) -> std::process::Command {
+fn automatic_command(root: &Path, seeding: &str, bootstrap: Option<&str>) -> std::process::Command {
     let mut command = common::hermetic_command(
         "cargo",
         &root.join("cache"),
@@ -871,8 +866,8 @@ fn automatic_command(
         .env("KACHE_PRESERVE_INCREMENTAL", "0")
         .env("KACHE_INCREMENTAL_CRATES", "worktree_probe")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "0")
-        .env("KACHE_SEED_INCREMENTAL", "0")
-        .env("KACHE_UNSTABLE", unstable)
+        .env("KACHE_SEED_INCREMENTAL", seeding)
+        .env_remove("KACHE_UNSTABLE")
         .env("KACHE_INCREMENTAL_SEED_FROM", root.join("target/debug"))
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -909,7 +904,7 @@ fn automatic_mode_scopes_bootstrap_and_preserves_explicit_selections() {
     }
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap();
-    for (name, unstable, bootstrap, expected, markers) in [
+    for (name, seeding, bootstrap, expected, markers) in [
         ("off", "0", None, "unset|unset", 0),
         (
             "off-with-existing-permission",
@@ -930,7 +925,7 @@ fn automatic_mode_scopes_bootstrap_and_preserves_explicit_selections() {
         let project = root.join(name);
         let _daemon = common::DaemonGuard::new(common::kache_binary(), project.join("cache"));
         automatic_project(&project);
-        let output = automatic_command(&project, unstable, bootstrap)
+        let output = automatic_command(&project, seeding, bootstrap)
             .output()
             .unwrap();
         assert!(

@@ -115,18 +115,19 @@ override. Attempts that might be retried keep their metadata buffered.
 An edit to the primary source can select a compatible private graph before
 cache-key discovery. A previously cached variant may compile during that
 private run. The existing limit of eight builds or 15 minutes of inactivity
-still returns the unit to a cache check. By default these private outputs stay local and outside the artifact cache.
-[Unstable mode](/docs/getting-started/configuration#unstable-mode) can store
-metadata from a target-local check.
+still returns the unit to a cache check. Worktree-remapped builds and later
+edits keep their outputs private. A target-local `cargo check` can store metadata
+when Kache discovers the key during the initial incremental compile.
 
 Use the same relative package layout in both checkouts. A target or build
 directory outside the checkout, such as one Cargo's `build.build-dir` places
 per workspace, is compared by the paths under it, so each checkout may use its
 own. Other paths outside the compiler's working directory must be the same
 in both checkouts. Cargo can attach a lint to its short flag, as in
-`-Adead_code`; such a lint name is compared like any other flag. Older compilers
-retain target-local incremental behavior. `KACHE_UNSTABLE=1` still enables
-experimental compiler probing independently of the automatic-seeding setting.
+`-Adead_code`; such a lint name is compared like any other flag. On older compilers Kache
+probes for remapping support and only looks for a donor if you set
+`KACHE_INCREMENTAL_SEED_FROM`. If the probe fails, compilation stays target-local.
+`KACHE_SEED_INCREMENTAL=0` disables both probing and imports on all versions.
 
 ## What to expect
 

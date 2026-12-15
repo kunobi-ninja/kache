@@ -1,4 +1,4 @@
-//! Under unstable mode a target-local deferred seed can publish metadata.
+//! A target-local deferred seed can publish metadata.
 //! Active edits and seeds keyed before compilation keep their private state.
 
 use serde_json::Value;
@@ -99,7 +99,10 @@ impl Fixture<'_> {
         let source = self.project.join("src/lib.rs");
         fs::write(
             &source,
-            format!("{}pub fn answer() -> u64 {{ {answer} }}\n", self.prelude),
+            format!(
+                "{}pub const fn answer() -> u64 {{ {answer} }}\n",
+                self.prelude
+            ),
         )
         .unwrap();
         let mtime = std::time::SystemTime::now()
@@ -137,7 +140,7 @@ impl Fixture<'_> {
         .env("CARGO_BUILD_BUILD_DIR", &self.build_dir)
         .env("CARGO_INCREMENTAL", "1")
         .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
-        .env("KACHE_UNSTABLE", "1")
+        .env("KACHE_BASE_DIR", &self.project)
         // Keep the compiler on its target-local path even on nightly.
         .env("RUSTC_BOOTSTRAP", "-1")
         .env(
@@ -231,6 +234,31 @@ fn deferred_seed(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(2, 3).0, "passthrough");
     fixture.forget_private_state();
     assert_restored(fixture, 3, 2);
+
+    // A second checkout must see variant 2, even after the private edit to 3.
+    let other = tempfile::tempdir().unwrap();
+    let receiver = Fixture::new(other.path(), fixture.cache, fixture.package, true);
+    assert_restored(&receiver, 4, 2);
+    let metadata = common::cargo_unit_outputs(&receiver.build_dir.join("debug"))
+        .find(|path| path.extension().is_some_and(|ext| ext == "rmeta"))
+        .expect("restored library metadata");
+    fs::write(
+        receiver.project.join("consumer.rs"),
+        "extern crate store_deferred; const _: () = assert!(store_deferred::answer() == 2);",
+    )
+    .unwrap();
+    let output = std::process::Command::new("rustc")
+        .current_dir(&receiver.project)
+        .args(["--crate-type=lib", "--emit=metadata", "--extern"])
+        .arg(format!("store_deferred={}", metadata.display()))
+        .arg("consumer.rs")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// A generated source under a build directory outside the checkout reaches

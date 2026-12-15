@@ -6928,6 +6928,16 @@ fn emitted_compile_key(
     )
 }
 
+fn can_publish_seed(unstable: bool, portable: bool, skip_remap: bool, emit: &[String]) -> bool {
+    unstable
+        && !portable
+        && !skip_remap
+        && emit.iter().any(|kind| kind == "metadata")
+        && emit
+            .iter()
+            .all(|kind| matches!(kind.as_str(), "metadata" | "dep-info"))
+}
+
 /// Discover the exact key during a cold incremental compile. A local hit
 /// stops rustc before Cargo sees outputs. Under unstable mode a miss
 /// can publish the metadata of a target-local check.
@@ -7121,15 +7131,12 @@ fn adaptive_compile_before_key(
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     // A portable lease uses different path remapping from the cache lane.
     // Only a target-local check has the same remaps and no linked artifacts.
-    let publish = ctx.config.unstable
-        && !lease.worktree_portable()
-        && !ctx.args.skip_path_remap()
-        && ctx.args.emit.iter().any(|kind| kind == "metadata")
-        && ctx
-            .args
-            .emit
-            .iter()
-            .all(|kind| matches!(kind.as_str(), "metadata" | "dep-info"));
+    let publish = can_publish_seed(
+        ctx.config.unstable,
+        lease.worktree_portable(),
+        ctx.args.skip_path_remap(),
+        &ctx.args.emit,
+    );
     let _ = lease.finish(outcome);
     if publish && outcome == CompileOutcome::Success {
         tracing::debug!(

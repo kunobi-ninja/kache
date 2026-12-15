@@ -732,6 +732,19 @@ guard_exclude = ["node_modules"]
 
 Each entry is a directory name, left out at any depth below the workspace root and matched without ASCII case. [Recorded-command cleanup](#recorded-command-cleanup) leaves the same directories out of its workspace walk. Kache cannot check that the directory is unread. If something does read it, a change there can go unseen and a crate can restore a result built from the old files. For example, a proc macro that reads a config file in the directory without reporting it, and picks which other files to include from it, keeps its old result when that config file changes. A crate whose recorded inputs name a file in a left-out directory keeps running dependency discovery, but most reads are not recorded that way. Kache ignores the whole list when any entry is not a single name, such as `web/node_modules`.
 
+## Large workspaces
+
+By default, Kache checks up to 20,000 files and directories before reusing a workspace crate's recorded inputs. It counts the workspace and the crate's build-script output directory (`OUT_DIR`) together. It skips the target directory, `.git` and directories listed in `guard_exclude`.
+
+Above that limit, Kache runs rustc through macro expansion to discover inputs again. If the workspace still exceeds the limit after you exclude unused tool output, you can raise it in the workspace root's `.kache.toml`.
+
+```toml title=".kache.toml"
+[workspace]
+guard_max_entries = 50000
+```
+
+Use a positive integer. Invalid values leave the limit at 20,000. A larger limit can slow down builds because Kache may check each entry once per crate. Compare warm build times before and after changing it.
+
 ## Remote settings
 
 | Environment | TOML key | Default | Purpose |

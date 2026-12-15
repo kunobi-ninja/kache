@@ -2111,7 +2111,11 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     std::fs::create_dir_all(first_res.parent().unwrap()).unwrap();
     std::fs::write(&first_res, windows_test_resource(b"resource v1")).unwrap();
     std::fs::write(&second_res, windows_test_resource(b"other")).unwrap();
-    let key = |files: &[&Path], extra: Option<&str>| -> Result<String> {
+    let res = |path: &Path| WindowsLinkInput::Resource(path.to_path_buf());
+    let key = |files: &[WindowsLinkInput], extra: Option<&str>| -> Result<String> {
+        let manifest = files
+            .iter()
+            .any(|file| matches!(file, WindowsLinkInput::Manifest(_)));
         let mut argv = vec![
             "rustc".into(),
             "--crate-type=bin".into(),
@@ -2119,11 +2123,15 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
             "-lstatic=example".into(),
             "-Clink-arg=/LIBPATH:C:/sdk-libs".into(),
         ];
-        argv.extend(
-            files
-                .iter()
-                .map(|path| format!("-Clink-arg={}", path.display())),
-        );
+        if manifest {
+            argv.push("-Clink-arg=/MANIFEST:EMBED".into());
+        }
+        argv.extend(files.iter().map(|file| match file {
+            WindowsLinkInput::Resource(path) => format!("-Clink-arg={}", path.display()),
+            WindowsLinkInput::Manifest(path) => {
+                format!("-Clink-arg=/MANIFESTINPUT:{}", path.display())
+            }
+        }));
         argv.extend(extra.map(|argument| format!("-Clink-args={argument}")));
         let args = RustcArgs::parse_for(&argv, &invocation).unwrap();
         let mut hasher = blake3::Hasher::new();
@@ -2144,13 +2152,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
                     search_dirs.linker,
                     [PathBuf::from("native-libs"), PathBuf::from("C:/sdk-libs")]
                 );
-                assert_eq!(
-                    search_dirs.files,
-                    files
-                        .iter()
-                        .map(|path| WindowsLinkInput::Resource(path.to_path_buf()))
-                        .collect::<Vec<_>>()
-                );
+                assert_eq!(search_dirs.files, files);
                 Ok(crate::native_link_key::WindowsMsvcIdentity {
                     linker: "LINK 14".into(),
                     compiler: "cl".into(),
@@ -2159,7 +2161,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
                     ucrt: "10".into(),
                     architecture: architecture.into(),
                     wrapper: None,
-                    manifest_tool: None,
+                    manifest_tool: manifest.then(|| (PathBuf::from("mt.exe"), "mt 10".into())),
                     libraries: BTreeMap::new(),
                 })
             },
@@ -2167,7 +2169,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
         )?;
         Ok(hasher.finalize().to_hex().to_string())
     };
-    let files = [first_arg.as_path(), second_arg.as_path()];
+    let files = [res(&first_arg), res(&second_arg)];
     let first = key(&files, None).unwrap();
     assert_eq!(
         key(&files, None).unwrap(),
@@ -2191,7 +2193,7 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     );
     std::fs::write(&second_res, windows_test_resource(b"other")).unwrap();
     assert_ne!(
-        key(&[second_arg.as_path(), first_arg.as_path()], None).unwrap(),
+        key(&[res(&second_arg), res(&first_arg)], None).unwrap(),
         first,
         "argument order reaches the key"
     );
@@ -2211,15 +2213,52 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
     std::fs::create_dir_all(moved_res.parent().unwrap()).unwrap();
     std::fs::copy(&first_res, &moved_res).unwrap();
     assert_eq!(
-        key(&[moved_arg.as_path(), second_arg.as_path()], None).unwrap(),
+        key(&[res(&moved_arg), res(&second_arg)], None).unwrap(),
         first,
         "a resource keys by its bytes, not its directory"
     );
     std::fs::write(&moved_res, windows_test_resource(b"resource v3")).unwrap();
     assert_ne!(
-        key(&[moved_arg.as_path(), second_arg.as_path()], None).unwrap(),
+        key(&[res(&moved_arg), res(&second_arg)], None).unwrap(),
         first,
         "the moved resource's bytes still reach the key"
+    );
+    // A manifest named alone keys the same way, so a build script's
+    // `/MANIFESTINPUT:<package dir>/app.xml` keys alike in another checkout.
+    let manifest_arg = |checkout: &str| {
+        if cfg!(windows) {
+            dir.path().join(checkout).join("app.xml")
+        } else {
+            PathBuf::from(format!("C:/{checkout}/app.xml"))
+        }
+    };
+    let (manifest, moved_manifest) = (manifest_arg("a"), manifest_arg("b"));
+    for path in [&manifest, &moved_manifest] {
+        let path = file_hasher.resolve_path(path).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, windows_test_manifest("app")).unwrap();
+    }
+    let with_manifest = |path: &Path| {
+        [
+            res(&first_arg),
+            WindowsLinkInput::Manifest(path.to_path_buf()),
+        ]
+    };
+    let manifest_key = key(&with_manifest(&manifest), None).unwrap();
+    assert_eq!(
+        key(&with_manifest(&moved_manifest), None).unwrap(),
+        manifest_key,
+        "a manifest keys by its bytes, not its directory"
+    );
+    std::fs::write(
+        file_hasher.resolve_path(&moved_manifest).unwrap(),
+        windows_test_manifest("edited"),
+    )
+    .unwrap();
+    assert_ne!(
+        key(&with_manifest(&moved_manifest), None).unwrap(),
+        manifest_key,
+        "the moved manifest's bytes still reach the key"
     );
     for argument in [
         "C:/extra.obj",
@@ -2246,6 +2285,50 @@ fn windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone()
         key(&files, None).is_err(),
         "a directory cannot become a resource input"
     );
+}
+
+/// The generic codegen fields fold a Windows link input named alone as its
+/// constant where its path is never read for the output: a native MSVC link
+/// keys its bytes instead, and a compile that runs no linker reads no link
+/// argument. Everything else keeps its spelling.
+#[test]
+fn codegen_link_argument_folds_inputs_only_where_their_path_is_unread() {
+    let manifest = r"/MANIFESTINPUT:C:\w\a\app.xml";
+    let moved = r"-manifestinput:C:\w\b\app.xml";
+    let resource = r"C:\w\target\debug\build\app-1\out\resource.res";
+    for (native_windows_msvc, links) in [(true, true), (false, false)] {
+        for value in [manifest, moved] {
+            assert_eq!(
+                codegen_link_argument("link-arg", value, native_windows_msvc, links),
+                WINDOWS_MANIFEST_ARGUMENT,
+                "{value} msvc={native_windows_msvc} links={links}"
+            );
+        }
+        assert_eq!(
+            codegen_link_argument("link-arg", resource, native_windows_msvc, links),
+            WINDOWS_RESOURCE_ARGUMENT
+        );
+    }
+    // Another linker, or a link kache does not model, keeps the path.
+    for value in [manifest, resource] {
+        assert_eq!(codegen_link_argument("link-arg", value, false, true), value);
+    }
+    for (key, value) in [
+        ("link-arg", "/MANIFESTINPUT:app.xml"),
+        ("link-arg", "/MANIFEST:EMBED"),
+        ("link-args", manifest),
+        ("link-arg", r"/DEF:C:\w\exports.def"),
+        ("link-arg", r"C:\w\extra.obj"),
+        ("profile-use", r"C:\w\app.profdata"),
+    ] {
+        for (native_windows_msvc, links) in [(true, true), (false, false)] {
+            assert_eq!(
+                codegen_link_argument(key, value, native_windows_msvc, links),
+                value,
+                "{key}={value}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -6809,6 +6892,7 @@ fn workspace_test_roots() -> WorkspaceRoots {
         out_dir: Some(PathBuf::from("/w/target/debug/build/kt-1/out")),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     }
 }
 
@@ -7928,6 +8012,7 @@ fn the_guard_sees_only_the_files_its_walk_reaches() {
         out_dir: Some(out.clone()),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let covers = |sources: &[PathBuf]| guard_covers(sources, &roots);
     let relative = PathBuf::from;
@@ -8068,6 +8153,7 @@ fn the_workspace_guard_covers_everything_but_target_and_git() {
         out_dir: Some(root.join("target/debug/build/kt-1/out")),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = || workspace_tree_digest(&roots, &hasher).unwrap();
@@ -8123,6 +8209,7 @@ fn a_cargo_build_dir_in_the_workspace_counts_by_its_tag() {
         out_dir: Some(out.clone()),
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = |budget| workspace_tree_digest_within(&roots, &hasher, budget);
@@ -8341,6 +8428,7 @@ fn a_skipped_path_leaves_out_only_itself_not_its_name_elsewhere() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     for nested in ["assets/target/b.txt", "vendor/.git/index"] {
@@ -8378,6 +8466,7 @@ fn a_closure_reading_a_guard_excluded_directory_keeps_no_guard() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let sources = |files: &[&str]| files.iter().map(|file| root.join(file)).collect::<Vec<_>>();
     let lib = sources(&["kt/src/lib.rs"]);
@@ -8428,6 +8517,96 @@ fn guard_exclude_accepts_only_plain_directory_names() {
     assert!(workspace_guard_excluded(dir.path()).is_empty());
 }
 
+/// A workspace past the guard's entry budget gets no guard, and
+/// `[workspace] guard_max_entries` sets the budget.
+#[test]
+fn guard_max_entries_sets_the_workspace_guard_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, args) = workspace_invocation(dir.path(), "w", "kt");
+    for module in 0..8 {
+        write_file(&root.join(format!("kt/src/m{module}.rs")), "");
+    }
+    let roots = || workspace_roots_in(&args, &manifest_vars(&root.join("kt")), &root).unwrap();
+    let hasher = FileHasher::new();
+    assert_eq!(roots().guard_max_entries, CRATE_TREE_MAX_ENTRIES);
+    assert!(workspace_tree_digest(&roots(), &hasher).is_some());
+
+    // Twelve entries: `Cargo.toml`, `.kache.toml`, `kt`, `kt/src` and the
+    // eight modules. The target directory is left out.
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_max_entries = 11\n",
+    );
+    assert_eq!(roots().guard_max_entries, 11);
+    assert!(
+        workspace_tree_digest(&roots(), &hasher).is_none(),
+        "one entry past the budget"
+    );
+    write_file(
+        &root.join(".kache.toml"),
+        "[workspace]\nguard_max_entries = 12\n",
+    );
+    assert_eq!(roots().guard_max_entries, 12);
+    assert!(workspace_tree_digest(&roots(), &hasher).is_some());
+}
+
+/// `guard_max_entries` is used only when it is a positive whole number;
+/// anything else leaves the default. It does not depend on `guard_exclude`
+/// being valid, nor the other way round.
+#[test]
+fn guard_max_entries_accepts_only_a_positive_whole_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = |config: &str| {
+        std::fs::write(dir.path().join(".kache.toml"), config).unwrap();
+        workspace_guard_max_entries(
+            dir.path(),
+            workspace_guard_settings(dir.path()).guard_max_entries,
+        )
+    };
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = 1\nguard_max_entries = 37\n"),
+        37
+    );
+    assert!(workspace_guard_excluded(dir.path()).is_empty());
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = ['build']\nguard_max_entries = 42\n"),
+        42
+    );
+    assert_eq!(workspace_guard_excluded(dir.path()), ["build"]);
+    assert_eq!(budget("[workspace]\nguard_max_entries = 50000\n"), 50_000);
+    assert_eq!(budget("[workspace]\nguard_max_entries = 1\n"), 1);
+    for config in [
+        "[workspace]\nguard_max_entries = 0\n",
+        "[workspace]\nguard_max_entries = -1\n",
+        "[workspace]\nguard_max_entries = 1.5\n",
+        "[workspace]\nguard_max_entries = \"50000\"\n",
+        "[workspace]\nguard_exclude = [\"node_modules\"]\n",
+        "guard_max_entries = 50000\n",
+        "workspace = 50000\n",
+        "[workspace\n",
+        "",
+    ] {
+        assert_eq!(budget(config), CRATE_TREE_MAX_ENTRIES, "{config}");
+    }
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = [\"web/node_modules\"]\nguard_max_entries = 50000\n"),
+        50_000
+    );
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = [\"node_modules\"]\nguard_max_entries = \"many\"\n"),
+        CRATE_TREE_MAX_ENTRIES
+    );
+    assert_eq!(workspace_guard_excluded(dir.path()), ["node_modules"]);
+    std::fs::remove_file(dir.path().join(".kache.toml")).unwrap();
+    assert_eq!(
+        workspace_guard_max_entries(
+            dir.path(),
+            workspace_guard_settings(dir.path()).guard_max_entries
+        ),
+        CRATE_TREE_MAX_ENTRIES
+    );
+}
+
 #[test]
 fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
     let dir = tempfile::tempdir().unwrap();
@@ -8450,6 +8629,7 @@ fn a_vendored_package_is_guarded_by_itself_not_the_workspace() {
         out_dir: Some(root.join("target/debug/build/foo-1/out")),
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let digest = |roots: &WorkspaceRoots| workspace_tree_digest(roots, &hasher).unwrap();
@@ -8526,6 +8706,7 @@ fn a_vendored_guard_moves_with_a_file_at_the_top_of_an_ancestor() {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     // Old times, so a name added beside the package moves them on any clock.
     let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
@@ -8570,6 +8751,7 @@ fn vendored_workspace(root: &Path) -> WorkspaceRoots {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     }
 }
 
@@ -8682,6 +8864,7 @@ fn a_vendored_guard_counts_an_unreadable_ancestor_file_as_unreadable() {
         out_dir: None,
         vendored_package: Some(root.join("third_party/rust/foo")),
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     let readable = workspace_tree_digest(&roots, &hasher).unwrap();
@@ -8791,6 +8974,7 @@ fn the_workspace_guard_gives_up_past_its_entry_budget() {
         out_dir: None,
         vendored_package: None,
         guard_excluded: Vec::new(),
+        guard_max_entries: CRATE_TREE_MAX_ENTRIES,
     };
     let hasher = FileHasher::new();
     // Three files; `target` is skipped before it is counted.
@@ -10755,9 +10939,10 @@ fn cache_key_ignores_linker_path() {
 }
 
 #[test]
-fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
-    // Only a native MSVC link keys a lone `.res` link-arg by its bytes; a
-    // unit that does not link there still keys the path as spelled.
+fn a_resource_path_does_not_key_a_unit_that_runs_no_linker() {
+    // rustc reads no link argument for an rlib, so a lone `.res` link-arg
+    // folds as a constant there. A link that is not native MSVC keeps the
+    // spelling (codegen_link_argument_folds_inputs_only_where_their_path_is_unread).
     let _lock = key_test_lock();
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("lib.rs");
@@ -10780,10 +10965,104 @@ fn a_resource_path_keeps_its_spelling_off_a_native_msvc_link() {
         )
         .unwrap()
     };
-    assert_ne!(
+    assert_eq!(
         key(r"C:\one\resource.res"),
         key(r"C:\two\resource.res"),
-        "off a native MSVC link the resource path stays in the key"
+        "a unit that runs no linker keys no resource path"
+    );
+}
+
+/// `cargo check --tests` and `cargo clippy --all-targets` compile a test
+/// target with `--test --emit=dep-info,metadata`: rustc runs no linker, so a
+/// build script's `/MANIFESTINPUT:<package dir>/app.xml` keys nothing of the
+/// checkout and two checkouts share the check's entry. A link that is not a
+/// native MSVC link keeps the spelling (a native one keys the manifest's
+/// bytes, see windows_link_argument_files_change_the_folded_key_and_fail_closed_when_gone).
+#[test]
+fn a_manifest_input_does_not_key_a_check_of_a_test_target() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let key = |checkout: &str, unit: &str, emit: &str, with_manifest: bool| {
+        let workspace = dir.path().join(checkout);
+        let src = workspace.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let source = src.join("lib.rs");
+        std::fs::write(&source, b"pub fn hello() {}").unwrap();
+        // Only a Windows-spelled path names a manifest (windows_absolute_path).
+        let manifest = if cfg!(windows) {
+            workspace.join("app.xml").display().to_string()
+        } else {
+            format!(r"C:\{checkout}\app.xml")
+        };
+        let mut argv = vec![
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "mylib".to_string(),
+            source.to_string_lossy().to_string(),
+            format!("--emit={emit}"),
+        ];
+        argv.extend(unit.split_ascii_whitespace().map(str::to_owned));
+        if with_manifest {
+            argv.push(format!("-Clink-arg=/MANIFESTINPUT:{manifest}"));
+        }
+        let invocation = client_invocation(&workspace, &[]);
+        // Clear the source so no real `--emit=dep-info` pre-pass runs: the
+        // fold under test reads only the argv (see key_of_flags).
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(
+            &parsed,
+            &FileHasher::new().with_invocation_env(&invocation),
+            &PathNormalizer::from_invocation(Some(&workspace), &invocation),
+            &KeyEnv::from_invocation(&invocation),
+        )
+        .unwrap()
+    };
+    let check = "dep-info,metadata";
+    assert_eq!(
+        key("checkout-a", "--test", check, true),
+        key("checkout-b", "--test", check, true),
+        "a check of a test target keys no manifest path"
+    );
+    // rustc links a comma-joined crate type that names a linked kind, and a
+    // unit without `--crate-type` (a bin by default). Neither is a native
+    // MSVC link to kache on any host, so the spelling stays in the key.
+    for unit in ["--crate-type=lib,cdylib", ""] {
+        assert_eq!(
+            key("checkout-a", unit, "dep-info,link", false),
+            key("checkout-b", unit, "dep-info,link", false),
+            "{unit:?}: the two checkouts key a link alike without the manifest"
+        );
+        assert_ne!(
+            key("checkout-a", unit, "dep-info,link", true),
+            key("checkout-b", unit, "dep-info,link", true),
+            "{unit:?}: a link keeps the manifest's spelling"
+        );
+    }
+    // On a Windows host this link is a native MSVC link.
+    if cfg!(windows) {
+        return;
+    }
+    // --test builds an executable even when Cargo names a library crate.
+    let harness = "--test --crate-type=lib";
+    assert_eq!(
+        key("checkout-a", harness, check, true),
+        key("checkout-b", harness, check, true)
+    );
+    assert_ne!(
+        key("checkout-a", harness, "dep-info,link", true),
+        key("checkout-b", harness, "dep-info,link", true)
+    );
+    let (bin, link) = ("--crate-type=bin", "dep-info,link");
+    assert_eq!(
+        key("checkout-a", bin, link, false),
+        key("checkout-b", bin, link, false),
+        "the two checkouts key a link alike without the manifest"
+    );
+    assert_ne!(
+        key("checkout-a", bin, link, true),
+        key("checkout-b", bin, link, true),
+        "a link off a native MSVC link keeps the manifest's spelling"
     );
 }
 

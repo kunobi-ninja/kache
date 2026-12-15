@@ -3519,6 +3519,7 @@ fn workspace_roots_in(
         let canonical_cwd = std::fs::canonicalize(current_dir).ok()?;
         suffix_within(canonical_cwd.as_os_str(), &canonical_root, 0)
     })?;
+    let guard = workspace_guard_settings(&root);
     Some(WorkspaceRoots {
         cwd,
         canonical_root,
@@ -3527,11 +3528,31 @@ fn workspace_roots_in(
             .map(|path| joined_under(Some(current_dir), Path::new(path))),
         vendored_package: vendored_source(args, manifest_dir, current_dir)
             .then(|| manifest_dir.to_path_buf()),
-        guard_excluded: workspace_guard_excluded(&root),
-        guard_max_entries: workspace_guard_max_entries(&root),
+        guard_excluded: guard_directory_names(&root, guard.guard_exclude),
+        guard_max_entries: workspace_guard_max_entries(&root, guard.guard_max_entries),
         root,
         target,
     })
+}
+
+// Read both settings from one snapshot. Validate them independently so a
+// malformed budget cannot disable valid exclusions, or vice versa.
+#[derive(serde::Deserialize, Default)]
+struct WorkspaceGuardSettings {
+    guard_exclude: Option<toml::Value>,
+    guard_max_entries: Option<toml::Value>,
+}
+
+fn workspace_guard_settings(root: &Path) -> WorkspaceGuardSettings {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        workspace: WorkspaceGuardSettings,
+    }
+    std::fs::read_to_string(root.join(".kache.toml"))
+        .ok()
+        .and_then(|text| toml::from_str::<Envelope>(&text).ok())
+        .map(|envelope| envelope.workspace)
+        .unwrap_or_default()
 }
 
 /// The directory names `[workspace] guard_exclude` lists in the `.kache.toml`
@@ -3545,22 +3566,12 @@ fn workspace_roots_in(
 /// Empty when the file is missing or the setting is not a list of plain
 /// names, so the guard then reads the whole tree.
 pub(crate) fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Envelope {
-        workspace: Option<Section>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Section {
-        guard_exclude: Vec<String>,
-    }
-    let Ok(text) = std::fs::read_to_string(root.join(".kache.toml")) else {
+    guard_directory_names(root, workspace_guard_settings(root).guard_exclude)
+}
+
+fn guard_directory_names(root: &Path, value: Option<toml::Value>) -> Vec<std::ffi::OsString> {
+    let Some(names) = value.and_then(|v| v.try_into::<Vec<String>>().ok()) else {
         return Vec::new();
-    };
-    let names = match toml::from_str::<Envelope>(&text) {
-        Ok(envelope) => envelope.workspace.unwrap_or_default().guard_exclude,
-        Err(_) => return Vec::new(),
     };
     let plain = |name: &str| {
         !name.contains(['/', '\\'])
@@ -3590,22 +3601,8 @@ pub(crate) fn workspace_guard_excluded(root: &Path) -> Vec<std::ffi::OsString> {
 ///
 /// [`CRATE_TREE_MAX_ENTRIES`] when the setting is missing or is not a
 /// positive whole number.
-fn workspace_guard_max_entries(root: &Path) -> usize {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Envelope {
-        workspace: Option<Section>,
-    }
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct Section {
-        guard_max_entries: Option<toml::Value>,
-    }
-    let Some(value) = std::fs::read_to_string(root.join(".kache.toml"))
-        .ok()
-        .and_then(|text| toml::from_str::<Envelope>(&text).ok())
-        .and_then(|envelope| envelope.workspace?.guard_max_entries)
-    else {
+fn workspace_guard_max_entries(root: &Path, value: Option<toml::Value>) -> usize {
+    let Some(value) = value else {
         return CRATE_TREE_MAX_ENTRIES;
     };
     match value

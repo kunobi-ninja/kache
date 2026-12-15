@@ -734,14 +734,16 @@ Each entry is a directory name, left out at any depth below the workspace root a
 
 ## Large workspaces
 
-Kache checks the whole workspace before it reuses a workspace crate's recorded inputs. It does not check a workspace of more than 20,000 files and directories, counted together with the crate's build-script output directory (`OUT_DIR`), and without the target directory, `.git` and the directories `guard_exclude` leaves out. Every workspace crate then runs dependency discovery, a rustc run up to macro expansion, on each build that would otherwise restore it. Leave tool output out with `guard_exclude` first. If the workspace is still larger, raise the limit in the `.kache.toml` at the workspace root:
+By default, Kache checks up to 20,000 files and directories before reusing a workspace crate's recorded inputs. It counts the workspace and the crate's build-script output directory (`OUT_DIR`) together. It skips the target directory, `.git` and directories listed in `guard_exclude`.
+
+Above that limit, Kache runs rustc through macro expansion to discover inputs again. If the workspace still exceeds the limit after you exclude unused tool output, you can raise it in the workspace root's `.kache.toml`.
 
 ```toml title=".kache.toml"
 [workspace]
 guard_max_entries = 50000
 ```
 
-The check stats every entry up to once per crate. This takes roughly 0.3 s per 100,000 entries on macOS and about a second on a Windows Dev Drive, more on NTFS with real-time antivirus. Dependency discovery takes from a fraction of a second for a small crate to tens of seconds for a large one. Raise the limit while the check stays well below your crates' dependency discovery time. The value must be a positive whole number; Kache ignores any other value and keeps 20,000.
+Use a positive integer. Invalid values leave the limit at 20,000. A larger limit can slow down builds because Kache may check each entry once per crate. Compare warm build times before and after changing it.
 
 ## Remote settings
 

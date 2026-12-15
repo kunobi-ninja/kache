@@ -8558,8 +8558,21 @@ fn guard_max_entries_accepts_only_a_positive_whole_number() {
     let dir = tempfile::tempdir().unwrap();
     let budget = |config: &str| {
         std::fs::write(dir.path().join(".kache.toml"), config).unwrap();
-        workspace_guard_max_entries(dir.path())
+        workspace_guard_max_entries(
+            dir.path(),
+            workspace_guard_settings(dir.path()).guard_max_entries,
+        )
     };
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = 1\nguard_max_entries = 37\n"),
+        37
+    );
+    assert!(workspace_guard_excluded(dir.path()).is_empty());
+    assert_eq!(
+        budget("[workspace]\nguard_exclude = ['build']\nguard_max_entries = 42\n"),
+        42
+    );
+    assert_eq!(workspace_guard_excluded(dir.path()), ["build"]);
     assert_eq!(budget("[workspace]\nguard_max_entries = 50000\n"), 50_000);
     assert_eq!(budget("[workspace]\nguard_max_entries = 1\n"), 1);
     for config in [
@@ -8586,7 +8599,10 @@ fn guard_max_entries_accepts_only_a_positive_whole_number() {
     assert_eq!(workspace_guard_excluded(dir.path()), ["node_modules"]);
     std::fs::remove_file(dir.path().join(".kache.toml")).unwrap();
     assert_eq!(
-        workspace_guard_max_entries(dir.path()),
+        workspace_guard_max_entries(
+            dir.path(),
+            workspace_guard_settings(dir.path()).guard_max_entries
+        ),
         CRATE_TREE_MAX_ENTRIES
     );
 }

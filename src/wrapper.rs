@@ -6928,9 +6928,8 @@ fn emitted_compile_key(
     )
 }
 
-fn can_publish_seed(unstable: bool, portable: bool, skip_remap: bool, emit: &[String]) -> bool {
-    unstable
-        && !portable
+fn can_publish_seed(portable: bool, skip_remap: bool, emit: &[String]) -> bool {
+    !portable
         && !skip_remap
         && emit.iter().any(|kind| kind == "metadata")
         && emit
@@ -6939,7 +6938,7 @@ fn can_publish_seed(unstable: bool, portable: bool, skip_remap: bool, emit: &[St
 }
 
 /// Discover the exact key during a cold incremental compile. A local hit
-/// stops rustc before Cargo sees outputs. Under unstable mode a miss
+/// stops rustc before Cargo sees outputs. A miss
 /// can publish the metadata of a target-local check.
 #[allow(clippy::too_many_arguments)]
 fn adaptive_compile_before_key(
@@ -7132,7 +7131,6 @@ fn adaptive_compile_before_key(
     // A portable lease uses different path remapping from the cache lane.
     // Only a target-local check has the same remaps and no linked artifacts.
     let publish = can_publish_seed(
-        ctx.config.unstable,
         lease.worktree_portable(),
         ctx.args.skip_path_remap(),
         &ctx.args.emit,
@@ -9121,12 +9119,12 @@ fn prepare_worktree_compiler_args(
     let automatic = automatic_seeding_enabled(config, args);
     let (compiler_args, looked) = if !automatic {
         let donor = config.incremental_seed_from.as_deref();
-        let looked = config.unstable && donor.is_some() && lease.needs_worktree_donor();
+        let looked = config.seed_incremental && donor.is_some() && lease.needs_worktree_donor();
         (
             lease.worktree_compiler_args(
                 args,
                 donor,
-                config.unstable,
+                config.seed_incremental,
                 config.incremental_seed_max_size,
             ),
             looked,

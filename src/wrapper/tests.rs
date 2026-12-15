@@ -13,14 +13,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[test]
 fn only_target_local_remapped_checks_can_publish_a_seed() {
     let metadata = [String::from("metadata")];
-    assert!(can_publish_seed(true, false, false, &metadata));
-    assert!(!can_publish_seed(false, false, false, &metadata));
-    assert!(!can_publish_seed(true, true, false, &metadata));
-    assert!(!can_publish_seed(true, false, true, &metadata));
+    assert!(can_publish_seed(false, false, &metadata));
+    assert!(!can_publish_seed(true, false, &metadata));
+    assert!(!can_publish_seed(false, true, &metadata));
 
     let eligible = |outputs: &[&str]| {
         let emit = outputs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        can_publish_seed(true, false, false, &emit)
+        can_publish_seed(false, false, &emit)
     };
     assert!(eligible(&["dep-info", "metadata"]));
     assert!(!eligible(&[]));
@@ -15064,14 +15063,19 @@ fn preparation_records_whether_a_fresh_unit_looked_for_a_donor() {
     let _cache = crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
     let compiler = root.join("rustc-mock");
     kache_fs::testutil::write_executable(&compiler, "#!/bin/sh\nprintf 'rustc 1.99.0 (test)\\n'\n");
+    let older = root.join("rustc-older");
+    kache_fs::testutil::write_executable(&older, "#!/bin/sh\nprintf 'rustc 1.97.0 (test)\\n'\n");
     let missing = root.join("gone/target/debug");
-    // (automatic seeding, explicit donor, unstable) -> attempt
-    for (case, (automatic, explicit, unstable, expected)) in [
-        (false, false, true, NotTried),
-        (false, true, false, NotTried),
-        (false, true, true, NoDonor),
-        (true, false, false, NoDonor),
-        (true, true, false, NoDonor),
+    // An explicit donor and unstable mode cannot override disabled seeding.
+    for (case, (compiler, enabled, explicit, unstable, expected)) in [
+        (&compiler, false, false, true, NotTried),
+        (&compiler, false, true, false, NotTried),
+        (&compiler, false, true, true, NotTried),
+        (&compiler, true, false, false, NoDonor),
+        (&compiler, true, true, false, NoDonor),
+        (&older, true, true, false, NoDonor),
+        (&older, true, false, false, NotTried),
+        (&older, false, true, true, NotTried),
     ]
     .into_iter()
     .enumerate()
@@ -15093,14 +15097,14 @@ fn preparation_records_whether_a_fresh_unit_looked_for_a_donor() {
         .unwrap();
         let unit = crate::incremental_policy::AdaptiveUnit::eligible(&args, b"guard").unwrap();
         let mut config = test_config(root.join("cache"));
-        config.seed_incremental = automatic;
+        config.seed_incremental = enabled;
         config.unstable = unstable;
         config.incremental_seed_from = explicit.then(|| missing.clone());
         let mut lease = unit.try_immediate().unwrap();
         let (_, attempt) = super::prepare_worktree_compiler_args(&config, &args, &mut lease);
         assert_eq!(
             attempt, expected,
-            "automatic={automatic} explicit={explicit} unstable={unstable}"
+            "enabled={enabled} explicit={explicit} unstable={unstable}"
         );
     }
 }

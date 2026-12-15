@@ -12588,6 +12588,15 @@ where
             args.crate_name.as_deref().unwrap_or("unknown"),
             linker
         );
+        // A Nix cc-wrapper driver (a nix-shell, a CI shell) hands
+        // NIX_LDFLAGS to whichever linker runs (rust-lld, Wild, mold, ld.bfd):
+        // its -L directories choose the libraries and its -rpath entries are
+        // written into the output's RUNPATH, and no rustc argument names them.
+        // Folded only when set, so a link outside such an environment keeps
+        // its key.
+        if let Some(flags) = env.var_os("NIX_LDFLAGS").filter(|s| !s.is_empty()) {
+            fold_field(hasher, b"nix_ldflags.v1:", flags.as_encoded_bytes());
+        }
     }
 
     if running_on_macos && host.split('-').any(|component| component == "darwin") {
@@ -13268,7 +13277,24 @@ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) -> 
     let linker = args.get_codegen_opt("linker").unwrap_or("cc");
     let resolved = env.resolve_program(Path::new(linker))?;
 
-    if let Some(cached) = read_tool_version_cache_for(&resolved, "linker-ver", env) {
+    // A forwarding driver can select a different compiler without changing
+    // its own binary. Keep the warm path free of version subprocesses.
+    let mut selection = blake3::Hasher::new();
+    fold_field(
+        &mut selection,
+        b"driver",
+        resolved.as_os_str().as_encoded_bytes(),
+    );
+    if let Some(cwd) = env.cwd() {
+        fold_field(&mut selection, b"cwd", cwd.as_os_str().as_encoded_bytes());
+    }
+    for name in ["PATH", "CC"] {
+        if let Some(value) = env.var_os(name) {
+            fold_field(&mut selection, name.as_bytes(), value.as_encoded_bytes());
+        }
+    }
+    let prefix = format!("linker-ver-{}", selection.finalize().to_hex());
+    if let Some(cached) = read_tool_version_cache_for(&resolved, &prefix, env) {
         return Some(cached);
     }
 
@@ -13281,7 +13307,7 @@ pub(crate) fn get_linker_identity_for(args: &RustcArgs, env: &InvocationEnv) -> 
 
     let version = String::from_utf8_lossy(&output.stdout);
     let first_line = version.lines().next()?.to_string();
-    write_tool_version_cache_for(&resolved, "linker-ver", &first_line, env);
+    write_tool_version_cache_for(&resolved, &prefix, &first_line, env);
     Some(first_line)
 }
 

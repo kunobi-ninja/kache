@@ -504,6 +504,84 @@ fn runtime_fold_key(
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+/// The native-link fold of one linked output under `NIX_LDFLAGS` (unset with
+/// `None`), every probe fixed.
+fn nix_ldflags_fold_key(args: &RustcArgs, nix_ldflags: Option<&str>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"base-key");
+    fold_native_link_runtime_identity(
+        &mut hasher,
+        args,
+        GNU_RUSTC_VERSION,
+        true,
+        false,
+        |_| Ok(BTreeMap::from([("crt1.o".to_string(), "aaa".to_string())])),
+        |_, _| Ok("ld: GNU ld 2.46".to_string()),
+        |_| Ok(String::new()),
+        &KeyEnv::from_parts(nix_ldflags.map(|flags| ("NIX_LDFLAGS", flags)), None),
+    )
+    .unwrap();
+    hasher.finalize().to_hex().to_string()
+}
+
+#[test]
+fn a_nix_shells_link_flags_key_the_native_link() {
+    // A Nix shell's cc wrapper writes NIX_LDFLAGS' -rpath entries into the
+    // RUNPATH of whatever it links; a link keyed without them served a binary
+    // with another shell's (or no) library path.
+    let bin = parsed_linked_bin(None);
+    let unset = nix_ldflags_fold_key(&bin, None);
+    let shell = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/a-libcxx/lib"),
+    );
+    let other_rpath = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/b-libcxx/lib -L/nix/store/a-libcxx/lib"),
+    );
+    let other_dir = nix_ldflags_fold_key(
+        &bin,
+        Some("-rpath /nix/store/a-libcxx/lib -L/nix/store/b-libcxx/lib"),
+    );
+    assert_ne!(
+        unset, shell,
+        "a link inside a nix shell must not share the bare link's key"
+    );
+    assert_ne!(
+        shell, other_rpath,
+        "another -rpath entry is another RUNPATH"
+    );
+    assert_ne!(
+        shell, other_dir,
+        "another library directory links other libraries"
+    );
+}
+
+#[test]
+fn nix_flags_preserve_order_and_unpaired_operands() {
+    let bin = parsed_linked_bin(None);
+    let key = |flags| nix_ldflags_fold_key(&bin, Some(flags));
+    assert_eq!(key(""), nix_ldflags_fold_key(&bin, None));
+    assert_ne!(key("-L/a -L/b"), key("-L/b -L/a"));
+    assert_ne!(key("-L/a -L"), key("-L/a"));
+    assert_ne!(key("-L/a -L/a"), key("-L/a"));
+}
+
+#[test]
+fn nix_ldflags_do_not_key_rlibs_or_cross_links() {
+    let rlib = parsed_crate_type("rlib", None);
+    assert_eq!(
+        nix_ldflags_fold_key(&rlib, Some("-rpath /nix/store/a/lib")),
+        nix_ldflags_fold_key(&rlib, None),
+        "an rlib is linked by nobody here; its key must stay shared with every host"
+    );
+    let cross = parsed_linked_bin(Some("aarch64-unknown-linux-gnu"));
+    assert_eq!(
+        nix_ldflags_fold_key(&cross, Some("-rpath /nix/store/a/lib")),
+        nix_ldflags_fold_key(&cross, None),
+    );
+}
+
 #[test]
 fn native_linux_linked_outputs_key_crt_object_hashes() {
     let args = parsed_linked_bin(None);
@@ -22201,6 +22279,51 @@ fn linker_identity_is_the_first_version_line_of_the_configured_linker() {
     unsafe { std::env::remove_var("KACHE_CACHE_DIR") };
     assert_eq!(identity.as_deref(), Some("my-ld 9.9"));
     assert_eq!(missing, None, "a linker that cannot run has no identity");
+}
+
+/// A driver that forwards `--version` to the `cc` its environment selects (a
+/// link driver that only swaps the linker) answers for that compiler, so the
+/// identity follows the environment. A memo keyed by the driver file served
+/// the first environment's banner to every later one: two C drivers, one key.
+#[cfg(unix)]
+#[test]
+fn a_forwarding_drivers_linker_identity_follows_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let driver = dir.path().join("link-driver");
+    kache_fs::testutil::write_executable(&driver, "#!/bin/sh\nexec cc \"$@\"\n");
+    for (host, banner) in [("host", "cc (GCC) 16.2.1"), ("shell", "gcc (GCC) 15.3.0")] {
+        let bin = dir.path().join(host);
+        std::fs::create_dir(&bin).unwrap();
+        kache_fs::testutil::write_executable(
+            &bin.join("cc"),
+            format!("#!/bin/sh\necho '{banner}'\n"),
+        );
+    }
+    let args = RustcArgs::parse(&[
+        "rustc".to_string(),
+        "src/main.rs".to_string(),
+        "-C".to_string(),
+        format!("linker={}", driver.display()),
+    ])
+    .unwrap();
+    let identity_in = |bin: &str| {
+        let env = InvocationEnv::from_parts(
+            [
+                ("PATH", dir.path().join(bin)),
+                ("KACHE_CACHE_DIR", store.clone()),
+            ],
+            Some(dir.path().to_owned()),
+            None,
+            dir.path().to_owned(),
+        );
+        get_linker_identity_for(&args, &env)
+    };
+    assert_eq!(identity_in("host").as_deref(), Some("cc (GCC) 16.2.1"));
+    assert_eq!(identity_in("shell").as_deref(), Some("gcc (GCC) 15.3.0"));
+    // A repeated lookup can use the first environment's cached answer.
+    std::fs::remove_file(dir.path().join("host/cc")).unwrap();
+    assert_eq!(identity_in("host").as_deref(), Some("cc (GCC) 16.2.1"));
 }
 
 #[test]

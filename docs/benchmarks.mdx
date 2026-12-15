@@ -111,9 +111,13 @@ seed. Its recorded revision must match `--revision`; the bundled binary is used.
 | `warm_same_tree` | Snapshot populated by cold | Empty, original checkout |
 | `warm` | Same cold snapshot | Empty, different checkout at the same revision |
 | `pull` | Populated at commit A | Empty, original checkout moved to commit B |
+| `fresh_runner` | Cold snapshot without runtime files, new daemon | Empty, original checkout path checked out again, new home and Cargo home |
 
 hk and eza run the first three phases through all three tools. Other clone
-scenarios run cold and cross-checkout warm. The separate `pull` scenarios
+scenarios run cold and cross-checkout warm. `fresh_runner` runs only when
+`--fresh-runner` is passed, for Kache only; no CI workflow passes it yet. It
+models a new CI runner that restored only the Kache store, and reports
+build-script runs and mean time per hit next to the usual counts. The separate `pull` scenarios
 measure cold followed by the next-commit rebuild; they do not measure an
 incremental build with existing artifacts.
 
@@ -187,6 +191,7 @@ optional status; this workflow does not change branch protection.
 just bench                 # list Kache scenarios
 just bench hk --warm-same-tree
 just bench eza --warm-same-tree
+just bench hk --fresh-runner
 just bench-pr              # one Kache side of hk and eza
 just bench-short hk        # three tools, six warm samples each
 just bench-short eza

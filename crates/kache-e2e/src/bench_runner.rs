@@ -23,6 +23,15 @@
 //!   third full build they do not read. Added for the per-PR perf gate, which
 //!   needs cold, warm, and cross-worktree as three separate numbers.
 //!
+//! `--fresh-runner` (kache only) adds a phase after the cross-clone warm:
+//!
+//! - **fresh-runner**: a new CI machine that kept only the kache store. clone-a
+//!   is checked out again at the same absolute path, `HOME` and `CARGO_HOME`
+//!   start empty (the untimed `prepare` unpacks the registry again), no daemon
+//!   survives, and the store is the cold snapshot without its runtime files.
+//!   With the flag, every phase builds with that `HOME` and `CARGO_HOME`, so
+//!   cold and the fresh runner see the same paths with new timestamps.
+//!
 //! The *project-specific* parts — which repo, how to wire kache in, how
 //! to build — live in benchmark scenarios under `scenarios/bench-*`;
 //! this binary is the project-agnostic measurement engine. See
@@ -126,6 +135,9 @@ pub struct BenchRunConfig {
     /// `warm`. Off by default — the nightly scenarios would pay for a third
     /// full build they do not use. See [`Phase::WarmSameTree`].
     pub warm_same_tree: bool,
+    /// Add the fresh-runner phase after the cross-clone `warm`. Kache only.
+    /// See [`Phase::FreshRunner`].
+    pub fresh_runner: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -156,6 +168,9 @@ impl CacheBackend {
 pub fn run_bench(config: BenchRunConfig) -> Result<()> {
     if config.cache_backend.is_external() && config.trace_keys {
         bail!("--trace-keys is only supported with --cache-backend kache");
+    }
+    if config.cache_backend.is_external() && config.fresh_runner {
+        bail!("--fresh-runner is only supported with --cache-backend kache");
     }
     let cache_tool_arg = match config.cache_backend {
         CacheBackend::Kache => &config.kache,
@@ -239,6 +254,17 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
     let cache_dir = work_dir.join("cache");
     let kache_config = work_dir.join("kache-config.toml");
     let event_log = cache_dir.join("events.jsonl");
+    // With `--fresh-runner`, every phase builds with this home and Cargo home,
+    // so the fresh-runner phase can empty them and keep the paths cold used.
+    let runner_home = work_dir.join("runner-home");
+    if config.fresh_runner && !profile.is_pull() {
+        std::fs::create_dir_all(&runner_home)
+            .with_context(|| format!("creating {}", runner_home.display()))?;
+        let rustup_home = original_rustup_home(|name| std::env::var_os(name));
+        for (name, value) in runner_env(&runner_home, rustup_home.as_deref()) {
+            profile.env.insert(name, value);
+        }
+    }
 
     eprintln!(
         "=== {} benchmark: {} ===",
@@ -286,6 +312,9 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
             // different ref. Adding the same-tree warm phase would silently
             // change what `pull` measures.
             bail!("--warm-same-tree is not supported for pull scenarios (`ref_next`)");
+        }
+        if config.fresh_runner {
+            bail!("--fresh-runner is not supported for pull scenarios (`ref_next`)");
         }
         if config.cache_backend == CacheBackend::Mbx {
             return run_mbx_pull_bench(
@@ -632,6 +661,50 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
         None
     };
 
+    // fresh-runner (opt-in): runs last, after every disk measurement above,
+    // because it replaces clone-a and the store. It starts from the cold
+    // snapshot, so nothing the warm phases stored can seed it.
+    let fresh_runner = if config.fresh_runner {
+        Some(run_fresh_runner_phase(
+            &profile,
+            &kache,
+            &cache_dir,
+            &kache_config,
+            &clone_ref,
+            &clone_a,
+            &work_dir,
+            &event_log,
+            &runner_home,
+            config.trace_keys,
+            &sh,
+        )?)
+    } else {
+        None
+    };
+    let fresh_runner_speedup = fresh_runner
+        .as_ref()
+        .map(|run| phase_speedup(cold_metrics.wall_ms, run.metrics.wall_ms));
+    // Key stability is a cross-clone check; the fresh runner shares clone-a's
+    // path, so it is skipped as for the same-tree phase.
+    let fresh_runner_verdict = fresh_runner.as_ref().map(|run| {
+        Verdict::evaluate(
+            &KeyStability::default(),
+            &run.metrics,
+            profile
+                .checks
+                .assertions
+                .for_phase(Phase::FreshRunner.name()),
+        )
+    });
+    if let (Some(run), Some(speedup)) = (&fresh_runner, fresh_runner_speedup) {
+        measure_warnings.extend(phase_measure_warnings(
+            Phase::FreshRunner.name(),
+            &run.metrics,
+            speedup,
+            profile.checks.measure.for_phase(Phase::FreshRunner.name()),
+        ));
+    }
+
     let mut reports = vec![
         "report-cold.json".to_string(),
         "report-cold.md".to_string(),
@@ -650,6 +723,13 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
             "wrapper-warm-same-tree.log".to_string(),
         ]);
     }
+    if fresh_runner.is_some() {
+        reports.extend(fresh_runner_reports());
+    }
+    let (fresh_runner_metrics, fresh_runner_objdir_bytes) = match fresh_runner {
+        Some(run) => (Some(run.metrics), Some(run.objdir_bytes)),
+        None => (None, None),
+    };
 
     let result = BenchResult {
         project: profile.name.clone(),
@@ -662,8 +742,11 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
         cold: cold_metrics,
         warm_same_tree: warm_same_tree_metrics,
         warm: warm_metrics,
+        fresh_runner: fresh_runner_metrics,
         speedup,
         warm_same_tree_speedup,
+        fresh_runner_speedup,
+        fresh_runner_objdir_bytes,
         cache_size_mb: bytes_to_mib(disk.cache_bytes),
         cold_objdir_bytes,
         warm_objdir_bytes,
@@ -673,6 +756,7 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
         warm_leak_samples,
         verdict,
         warm_same_tree_verdict,
+        fresh_runner_verdict,
         measure_warnings,
         key_diff_top: key_diff_top.clone(),
         reports,
@@ -704,6 +788,10 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
                 &result.warm,
                 result.cold_objdir_bytes,
                 result.warm_objdir_bytes,
+                result
+                    .fresh_runner
+                    .as_ref()
+                    .zip(result.fresh_runner_objdir_bytes),
             ),
         },
     );
@@ -716,9 +804,16 @@ pub fn run_bench(config: BenchRunConfig) -> Result<()> {
 
     // Preserve the existing manual-bench contract: clone-scale correctness
     // assertions still fail the run, while measurements only warn. The
-    // same-tree phase's own verdict is held to the same contract, so a PR gate
-    // reading these numbers cannot be handed a phase that measured nothing.
-    if run_is_degraded(&result.verdict, result.warm_same_tree_verdict.as_ref()) {
+    // same-tree and fresh-runner verdicts are held to the same contract, so a
+    // PR gate reading these numbers cannot be handed a phase that measured
+    // nothing.
+    if run_is_degraded(
+        &result.verdict,
+        &[
+            result.warm_same_tree_verdict.as_ref(),
+            result.fresh_runner_verdict.as_ref(),
+        ],
+    ) {
         std::process::exit(1);
     }
     Ok(())
@@ -864,12 +959,176 @@ fn backfill_ms(record: &mut serde_json::Value, seconds_key: &str, ms_key: &str) 
 
 /// Did any configured assertion say this run is not a valid measurement?
 ///
-/// The cross-clone verdict always counts. The same-tree verdict is present only
-/// when `--warm-same-tree` ran, and when it is, it is held to the same
-/// contract: a PR gate reading these numbers must never be handed a phase that
-/// measured nothing.
-fn run_is_degraded(verdict: &Verdict, warm_same_tree_verdict: Option<&Verdict>) -> bool {
-    !verdict.ok || warm_same_tree_verdict.is_some_and(|same_tree| !same_tree.ok)
+/// The cross-clone verdict always counts. The verdicts of the opt-in phases
+/// (same-tree, fresh-runner) are present only when the phase ran, and then
+/// they are held to the same contract: a PR gate reading these numbers must
+/// never be handed a phase that measured nothing.
+fn run_is_degraded(verdict: &Verdict, phase_verdicts: &[Option<&Verdict>]) -> bool {
+    !verdict.ok || phase_verdicts.iter().flatten().any(|phase| !phase.ok)
+}
+
+/// `HOME` and `CARGO_HOME` for a run with the fresh-runner phase, both under
+/// `runner_home`. `RUSTUP_HOME` keeps pointing at the original toolchain
+/// install, the way a runner image ships its toolchain, so a changed `HOME`
+/// does not make rustup look for toolchains that are not there.
+fn runner_env(runner_home: &Path, rustup_home: Option<&Path>) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("HOME".to_string(), runner_home.display().to_string()),
+        (
+            "CARGO_HOME".to_string(),
+            runner_home.join(".cargo").display().to_string(),
+        ),
+    ];
+    if let Some(rustup_home) = rustup_home {
+        env.push(("RUSTUP_HOME".to_string(), rustup_home.display().to_string()));
+    }
+    env
+}
+
+/// The rustup home the harness itself would use: `RUSTUP_HOME`, else
+/// `.rustup` under the home directory when it exists.
+fn original_rustup_home(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(rustup_home) = var("RUSTUP_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(rustup_home));
+    }
+    let home = var("HOME")
+        .or_else(|| var("USERPROFILE"))
+        .filter(|value| !value.is_empty())?;
+    let candidate = PathBuf::from(home).join(".rustup");
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Entries of a kache cache directory that belong to the machine that ran
+/// it, not to the store. kache-action keeps them in a separate runtime
+/// directory, so a restored store never carries them.
+const RUNTIME_ENTRIES: &[&str] = &[
+    "events.jsonl",
+    "events.jsonl.lock",
+    "transfers.jsonl",
+    "summaries.jsonl",
+    ".build-sessions",
+    "ipc",
+    "daemon.sock",
+    "daemon.run.lock",
+];
+
+/// Remove the previous machine's runtime files from a restored store.
+fn strip_runtime_state(cache_dir: &Path) -> Result<()> {
+    for name in RUNTIME_ENTRIES {
+        let path = cache_dir.join(name);
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => source::remove_tree(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        removed.with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// The fresh-runner phase's metrics and the size of the objdir it built.
+struct FreshRunnerRun {
+    metrics: PhaseMetrics,
+    objdir_bytes: u64,
+}
+
+/// Files the fresh-runner phase leaves next to the result JSON.
+fn fresh_runner_reports() -> Vec<String> {
+    let phase = Phase::FreshRunner.name();
+    [
+        "report-{}.json",
+        "report-{}.md",
+        "build-{}.log",
+        "wrapper-{}.log",
+    ]
+    .iter()
+    .map(|pattern| pattern.replace("{}", phase))
+    .collect()
+}
+
+/// A new CI machine that kept only the kache store, as an action restores
+/// it from a tarball. In order:
+///
+/// - the daemon of the earlier phases is drained and stays stopped;
+/// - clone-a is removed and checked out again at the same absolute path, so
+///   every file gets a new modification time;
+/// - the runner home (`HOME`, `CARGO_HOME`) is emptied and the untimed
+///   `prepare` runs again, unpacking the registry with new directory times;
+/// - the store is replaced by the cold snapshot, minus [`RUNTIME_ENTRIES`];
+/// - a new daemon starts and the build is timed like every other phase.
+///
+/// The scenario's one-time `setup` does not run again: the runner image is
+/// assumed to have the toolchain.
+#[allow(clippy::too_many_arguments)]
+fn run_fresh_runner_phase(
+    profile: &BenchProfile,
+    kache: &Path,
+    cache_dir: &Path,
+    kache_config: &Path,
+    clone_ref: &Path,
+    clone_a: &Path,
+    work_dir: &Path,
+    event_log: &Path,
+    runner_home: &Path,
+    trace_keys: bool,
+    sh: &Path,
+) -> Result<FreshRunnerRun> {
+    let phase = Phase::FreshRunner.name();
+    eprintln!(
+        "\n[bench] [{phase}] new runner: checkout again at {}, empty {}, cold store only",
+        clone_a.display(),
+        runner_home.display()
+    );
+    daemon::drain(kache, cache_dir)?;
+
+    source::recreate_worktree(clone_ref, clone_a, &profile.git_ref)?;
+    profile.apply_files(clone_a, kache)?;
+
+    source::remove_tree(runner_home)
+        .with_context(|| format!("emptying {}", runner_home.display()))?;
+    std::fs::create_dir_all(runner_home)
+        .with_context(|| format!("creating {}", runner_home.display()))?;
+    let prepare = prepare_clone(profile, clone_a, phase, kache, work_dir, sh)?;
+
+    source::snapshot_dir(&work_dir.join("cache-after-cold"), cache_dir)?;
+    strip_runtime_state(cache_dir)?;
+    reset_event_log(event_log)?;
+
+    let daemon_started = daemon::start(kache, cache_dir, kache_config);
+    let run = build(
+        profile,
+        clone_a,
+        phase,
+        cache_dir,
+        kache_config,
+        kache,
+        work_dir,
+        CacheBackend::Kache,
+        trace_keys,
+        sh,
+    )?;
+    write_cache_otlp_or_warn(
+        kache,
+        cache_dir,
+        kache_config,
+        &work_dir.join(format!("cache-otlp-{phase}")),
+        &profile.name,
+        phase,
+    );
+    daemon::drain(kache, cache_dir)?;
+    let (report, raw) = capture_report(kache, cache_dir, work_dir, phase, clone_a)?;
+    let events = read_event_log(event_log);
+    let (leaks, _) = scan_leak_warnings(&work_dir.join(format!("wrapper-{phase}.log")));
+    let mut metrics = PhaseMetrics::from_report(&report, &raw, run.wall_ms, events, leaks)
+        .with_build_context(run.load, daemon_started);
+    metrics.prepare = prepare;
+    let objdir_bytes =
+        crate::disk_usage::measure(cache_dir, &[clone_a.join(&profile.objdir)]).objdir_bytes[0];
+    Ok(FreshRunnerRun {
+        metrics,
+        objdir_bytes,
+    })
 }
 
 /// Default scratch dir for a scenario when `--work-dir` is not given:
@@ -925,15 +1184,17 @@ fn is_run_artifact(name: &str) -> bool {
 }
 
 /// The phase dimension of the bench gauges, in run order: cold, the same-tree
-/// warm when `--warm-same-tree` ran, then the cross-clone warm. The same-tree
+/// warm when `--warm-same-tree` ran, the cross-clone warm, then the fresh
+/// runner with its own objdir size when `--fresh-runner` ran. The same-tree
 /// rebuild happens in the cold clone's objdir, so it reports that directory's
-/// size; without the phase the vector is what it always was.
+/// size; without the opt-in phases the vector is what it always was.
 fn otlp_phases(
     cold: &PhaseMetrics,
     warm_same_tree: Option<&PhaseMetrics>,
     warm: &PhaseMetrics,
     cold_objdir_bytes: u64,
     warm_objdir_bytes: u64,
+    fresh_runner: Option<(&PhaseMetrics, u64)>,
 ) -> Vec<crate::bench_otlp::OtlpPhase> {
     let mut phases = vec![otlp_phase(Phase::Cold.name(), cold, cold_objdir_bytes)];
     if let Some(same_tree) = warm_same_tree {
@@ -944,6 +1205,9 @@ fn otlp_phases(
         ));
     }
     phases.push(otlp_phase(Phase::Warm.name(), warm, warm_objdir_bytes));
+    if let Some((fresh, objdir_bytes)) = fresh_runner {
+        phases.push(otlp_phase(Phase::FreshRunner.name(), fresh, objdir_bytes));
+    }
     phases
 }
 
@@ -2518,7 +2782,16 @@ fn read_event_log(path: &Path) -> EventLogStats {
         // artifact payload. Sum it across hit / miss buckets so the
         // summary can express coverage by bytes, not just by count.
         let size = ev["size"].as_u64().unwrap_or_default();
-        match ev["result"].as_str().unwrap_or_default() {
+        let result = ev["result"].as_str().unwrap_or_default();
+        if ev["crate_name"].as_str() == Some(BUILD_SCRIPT_RUN) {
+            stats.build_script_events += 1;
+            match result {
+                "local_hit" | "prefetch_hit" | "remote_hit" => stats.build_script_hits += 1,
+                "miss" => stats.build_script_misses += 1,
+                _ => {}
+            }
+        }
+        match result {
             "local_hit" | "prefetch_hit" | "remote_hit" => {
                 stats.cached += 1;
                 stats.hit_bytes += size;
@@ -2572,6 +2845,9 @@ fn read_event_log(path: &Path) -> EventLogStats {
     stats.passthrough_reasons = all;
     stats
 }
+
+/// The `crate_name` kache gives the event of a build-script run.
+const BUILD_SCRIPT_RUN: &str = "build_script_run";
 
 /// A non-empty string field. The wrapper omits these when they are empty, and
 /// an older log may carry them as `""`.
@@ -4121,6 +4397,16 @@ fn write_summary(
         human_bytes(el.miss_bytes),
         bytes_cov_pct,
     )?;
+    if let Some(fresh) = &r.fresh_runner {
+        writeln!(
+            out,
+            "  fresh run  : {}   (new checkout at clone-a's path, new Cargo home, cold store only)",
+            fmt_wall_clock(fresh.wall_ms)
+        )?;
+        for line in fresh_runner_lines(fresh, r.fresh_runner_speedup) {
+            writeln!(out, "               {line}")?;
+        }
+    }
     writeln!(out, "{bar}")?;
 
     // ── restore: bytes that flowed cache → warm clone, and how ──
@@ -4261,6 +4547,7 @@ fn write_summary(
         (Phase::Cold.name(), Some(&r.cold)),
         (Phase::WarmSameTree.name(), r.warm_same_tree.as_ref()),
         (Phase::Warm.name(), Some(&r.warm)),
+        (Phase::FreshRunner.name(), r.fresh_runner.as_ref()),
     ]) {
         writeln!(out, "{line}")?;
     }
@@ -4333,18 +4620,29 @@ fn write_summary(
             writeln!(out, "    - {issue}")?;
         }
     }
-    if let Some(same_tree) = &r.warm_same_tree_verdict {
-        if same_tree.ok {
+    for (label, phase_verdict) in [
+        ("same-tree", &r.warm_same_tree_verdict),
+        ("fresh-runner", &r.fresh_runner_verdict),
+    ] {
+        let Some(phase_verdict) = phase_verdict else {
+            continue;
+        };
+        if phase_verdict.ok && phase_verdict.checks.is_empty() {
             writeln!(
                 out,
-                "  VERDICT (same-tree): ok — the phase validly consumed the cache."
+                "  VERDICT ({label}): ok — no blocking assertions configured."
+            )?;
+        } else if phase_verdict.ok {
+            writeln!(
+                out,
+                "  VERDICT ({label}): ok — the phase validly consumed the cache."
             )?;
         } else {
             writeln!(
                 out,
-                "  VERDICT (same-tree): DEGRADED — that phase measured nothing real:"
+                "  VERDICT ({label}): DEGRADED — that phase measured nothing real:"
             )?;
-            for issue in &same_tree.issues {
+            for issue in &phase_verdict.issues {
                 writeln!(out, "    - {issue}")?;
             }
         }
@@ -4363,6 +4661,33 @@ fn write_summary(
     )?;
     writeln!(out, "{bar}")?;
     Ok(())
+}
+
+/// The fresh-runner numbers under its wall clock: what reached the wrapper,
+/// how much of it hit, which build scripts ran again, and the restore cost.
+fn fresh_runner_lines(m: &PhaseMetrics, speedup: Option<f64>) -> [String; 3] {
+    let el = &m.event_log;
+    [
+        format!(
+            "{} wrapper calls: {} hits / {} misses, {:.1}% hit rate{}",
+            el.total,
+            m.hits,
+            m.misses,
+            m.hit_rate_pct,
+            speedup
+                .map(|s| format!("   {s:.2}x vs cold"))
+                .unwrap_or_default(),
+        ),
+        format!(
+            "build scripts: {} seen, {} replayed, {} ran and stored",
+            el.build_script_events, el.build_script_hits, el.build_script_misses,
+        ),
+        format!(
+            "restored {}, {:.1} ms per hit",
+            human_bytes(m.storage.restored_bytes),
+            m.avg_hit_ms,
+        ),
+    ]
 }
 
 /// A percentage for a summary line, or `n/a` when there is none to show.
@@ -4454,11 +4779,20 @@ struct BenchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     warm_same_tree: Option<PhaseMetrics>,
     warm: PhaseMetrics,
+    /// The new-machine rebuild, present only under `--fresh-runner`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_runner: Option<PhaseMetrics>,
     /// Cold wall-clock divided by warm wall-clock.
     speedup: f64,
     /// Cold wall-clock divided by the same-tree warm wall-clock.
     #[serde(skip_serializing_if = "Option::is_none")]
     warm_same_tree_speedup: Option<f64>,
+    /// Cold wall-clock divided by the fresh-runner wall-clock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_runner_speedup: Option<f64>,
+    /// Bytes allocated to clone-a's objdir after the fresh-runner build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_runner_objdir_bytes: Option<u64>,
     cache_size_mb: f64,
     /// Bytes allocated to clone-a's objdir after the cold build, each inode
     /// once.
@@ -4490,6 +4824,10 @@ struct BenchResult {
     /// `[checks.assert.warm-same-tree]`. Also drives the exit code.
     #[serde(skip_serializing_if = "Option::is_none")]
     warm_same_tree_verdict: Option<Verdict>,
+    /// The fresh-runner phase's own verdict, from
+    /// `[checks.assert.fresh-runner]`. Also drives the exit code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh_runner_verdict: Option<Verdict>,
     /// Advisory measurement threshold warnings. Never drives exit code.
     measure_warnings: Vec<String>,
     /// Top diverging key-input field across clones, set only when the
@@ -4563,6 +4901,9 @@ struct PhaseMetrics {
     weighted_hit_rate_pct: Option<f64>,
     /// Compile time avoided by cache hits, in seconds.
     time_saved_s: u64,
+    /// Mean wrapper time per hit, from the report's `timing.avg_hit_ms`.
+    #[serde(default)]
+    avg_hit_ms: f64,
     /// Costliest cache misses this phase (kache's `top_misses`).
     top_misses: Vec<MissEntry>,
     /// Raw event-log accounting — includes the passthrough events the
@@ -4721,6 +5062,7 @@ impl PhaseMetrics {
             hit_rate_pct: round1(s.hit_rate_pct),
             weighted_hit_rate_pct: sum["weighted_hit_rate_pct"].as_f64().map(round1),
             time_saved_s: sum["time_saved_ms"].as_u64().unwrap_or(0) / 1000,
+            avg_hit_ms: raw["timing"]["avg_hit_ms"].as_f64().unwrap_or(0.0),
             top_misses,
             event_log,
             leak_warnings,
@@ -4882,6 +5224,15 @@ struct EventLogStats {
     /// Events kache handed to a configured fallback wrapper (`fallback`).
     #[serde(default)]
     fallbacks: u64,
+    /// Build-script runs the wrapper saw, whatever their outcome.
+    #[serde(default)]
+    build_script_events: u64,
+    /// Build-script runs replayed from the store instead of executed.
+    #[serde(default)]
+    build_script_hits: u64,
+    /// Build-script runs that executed and were stored.
+    #[serde(default)]
+    build_script_misses: u64,
 }
 
 /// Events that were real compiles: everything but probes and queries.
@@ -4970,6 +5321,20 @@ fn bench_measure_warnings(
         }
     }
     warnings
+}
+
+/// [`bench_measure_warnings`] for an opt-in phase, each warning prefixed
+/// with the phase name so it is not read as one about the cross-clone warm.
+fn phase_measure_warnings(
+    phase: &str,
+    metrics: &PhaseMetrics,
+    speedup: f64,
+    measure: Option<&MeasureSpec>,
+) -> Vec<String> {
+    bench_measure_warnings(metrics, speedup, measure)
+        .into_iter()
+        .map(|warning| format!("{phase}: {warning}"))
+        .collect()
 }
 
 /// Whether the run validly exercised kache. A degraded run exits non-zero

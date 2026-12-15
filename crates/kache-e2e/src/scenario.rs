@@ -216,6 +216,8 @@ pub struct PhaseAssertSpecs {
     #[serde(rename = "warm-same-tree")]
     pub warm_same_tree: Option<ScenarioAssertSpec>,
     pub warm: Option<ScenarioAssertSpec>,
+    #[serde(rename = "fresh-runner")]
+    pub fresh_runner: Option<ScenarioAssertSpec>,
     pub pull: Option<ScenarioAssertSpec>,
     pub noop: Option<ScenarioAssertSpec>,
     pub relocate: Option<ScenarioAssertSpec>,
@@ -231,6 +233,7 @@ impl PhaseAssertSpecs {
             "cold" => self.cold.as_ref(),
             "warm-same-tree" => self.warm_same_tree.as_ref(),
             "warm" => self.warm.as_ref(),
+            "fresh-runner" => self.fresh_runner.as_ref(),
             "pull" => self.pull.as_ref(),
             "noop" => self.noop.as_ref(),
             "relocate" => self.relocate.as_ref(),
@@ -267,6 +270,8 @@ pub struct PhaseMeasureSpecs {
     #[serde(rename = "warm-same-tree")]
     pub warm_same_tree: Option<MeasureSpec>,
     pub warm: Option<MeasureSpec>,
+    #[serde(rename = "fresh-runner")]
+    pub fresh_runner: Option<MeasureSpec>,
     pub pull: Option<MeasureSpec>,
     pub noop: Option<MeasureSpec>,
     pub relocate: Option<MeasureSpec>,
@@ -282,6 +287,7 @@ impl PhaseMeasureSpecs {
             "cold" => self.cold.as_ref(),
             "warm-same-tree" => self.warm_same_tree.as_ref(),
             "warm" => self.warm.as_ref(),
+            "fresh-runner" => self.fresh_runner.as_ref(),
             "pull" => self.pull.as_ref(),
             "noop" => self.noop.as_ref(),
             "relocate" => self.relocate.as_ref(),
@@ -784,6 +790,28 @@ max_wall_s = 900
             .for_phase("warm-same-tree")
             .expect("warm-same-tree measure gate must bind");
         assert_eq!(measure.max_wall_s, Some(300));
+    }
+
+    /// The fresh-runner tables bind to their own phase, not to `warm`.
+    #[test]
+    fn fresh_runner_phase_gates_bind() {
+        let checks: ScenarioChecks = toml::from_str(
+            r#"
+[assert.fresh-runner]
+min_hits = 3
+
+[measure.fresh-runner]
+min_hit_rate_pct = 80.0
+
+[assert.warm]
+min_hits = 7
+"#,
+        )
+        .unwrap();
+        let assert = checks.assertions.for_phase("fresh-runner").unwrap();
+        assert_eq!(assert.min_hits, Some(3));
+        let measure = checks.measure.for_phase("fresh-runner").unwrap();
+        assert_eq!(measure.min_hit_rate_pct, Some(80.0));
     }
 
     #[test]

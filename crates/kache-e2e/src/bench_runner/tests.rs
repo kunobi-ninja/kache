@@ -659,6 +659,7 @@ fn phase_metrics_for_verdict(errors: u64) -> PhaseMetrics {
         hit_rate_pct: 60.0,
         weighted_hit_rate_pct: Some(60.0),
         time_saved_s: 0,
+        avg_hit_ms: 0.0,
         top_misses: Vec::new(),
         event_log: EventLogStats {
             total: 10,
@@ -673,6 +674,9 @@ fn phase_metrics_for_verdict(errors: u64) -> PhaseMetrics {
             store_errors: 0,
             lookup_rejections: 0,
             fallbacks: 0,
+            build_script_events: 0,
+            build_script_hits: 0,
+            build_script_misses: 0,
         },
         leak_warnings: 0,
         storage: StorageInfo {
@@ -1001,23 +1005,27 @@ fn a_run_is_degraded_when_either_verdict_says_so() {
     let bad = verdict_with(false);
 
     assert!(
-        !run_is_degraded(&ok, None),
-        "a passing run without the same-tree phase is not degraded"
+        !run_is_degraded(&ok, &[None, None]),
+        "a passing run without the opt-in phases is not degraded"
     );
     assert!(
-        !run_is_degraded(&ok, Some(&ok)),
-        "both verdicts passing is not degraded"
+        !run_is_degraded(&ok, &[Some(&ok), Some(&ok)]),
+        "every verdict passing is not degraded"
     );
     assert!(
-        run_is_degraded(&ok, Some(&bad)),
+        run_is_degraded(&ok, &[Some(&bad), None]),
         "the same-tree verdict alone must be able to fail the run"
     );
     assert!(
-        run_is_degraded(&bad, Some(&ok)),
+        run_is_degraded(&ok, &[Some(&ok), Some(&bad)]),
+        "the fresh-runner verdict alone must be able to fail the run"
+    );
+    assert!(
+        run_is_degraded(&bad, &[Some(&ok), Some(&ok)]),
         "the cross-clone verdict alone must be able to fail the run"
     );
-    assert!(run_is_degraded(&bad, None));
-    assert!(run_is_degraded(&bad, Some(&bad)));
+    assert!(run_is_degraded(&bad, &[None, None]));
+    assert!(run_is_degraded(&bad, &[Some(&bad), Some(&bad)]));
 }
 
 /// The free-space delta is only meaningful for a plain full run. Both
@@ -1247,8 +1255,11 @@ fn bench_result_fixture() -> BenchResult {
         cold: phase(300_000, 0),
         warm_same_tree: Some(phase(100_400, 412)),
         warm: phase(120_900, 400),
+        fresh_runner: None,
         speedup: 2.5,
         warm_same_tree_speedup: Some(3.0),
+        fresh_runner_speedup: None,
+        fresh_runner_objdir_bytes: None,
         cache_size_mb: 1024.0,
         cold_objdir_bytes: 1 << 30,
         warm_objdir_bytes: 1 << 30,
@@ -1258,6 +1269,7 @@ fn bench_result_fixture() -> BenchResult {
         warm_leak_samples: Vec::new(),
         verdict: verdict_with(true),
         warm_same_tree_verdict: Some(verdict_with(true)),
+        fresh_runner_verdict: None,
         measure_warnings: Vec::new(),
         key_diff_top: None,
         reports: Vec::new(),
@@ -2394,6 +2406,7 @@ objdir = "target"
             retry: false,
             trace_keys: false,
             warm_same_tree: false,
+            fresh_runner: false,
         });
         if hits == 0 {
             assert!(
@@ -2786,7 +2799,7 @@ fn otlp_phases_carry_the_same_tree_warm_only_when_it_ran() {
     };
     let (cold, same_tree, warm) = (phase(100_400), phase(20_000), phase(30_900));
 
-    let without = otlp_phases(&cold, None, &warm, 7, 9);
+    let without = otlp_phases(&cold, None, &warm, 7, 9, None);
     assert_eq!(
         without
             .iter()
@@ -2795,7 +2808,7 @@ fn otlp_phases_carry_the_same_tree_warm_only_when_it_ran() {
         vec![("cold", 100_400, 7), ("warm", 30_900, 9)]
     );
 
-    let with = otlp_phases(&cold, Some(&same_tree), &warm, 7, 9);
+    let with = otlp_phases(&cold, Some(&same_tree), &warm, 7, 9, None);
     assert_eq!(
         with.iter()
             .map(|phase| (phase.name, phase.wall_ms, phase.objdir_bytes))
@@ -2804,6 +2817,21 @@ fn otlp_phases_carry_the_same_tree_warm_only_when_it_ran() {
             ("cold", 100_400, 7),
             ("warm-same-tree", 20_000, 7),
             ("warm", 30_900, 9)
+        ]
+    );
+
+    // The fresh runner comes last and reports its own objdir size.
+    let fresh = phase(41_200);
+    let all = otlp_phases(&cold, Some(&same_tree), &warm, 7, 9, Some((&fresh, 11)));
+    assert_eq!(
+        all.iter()
+            .map(|phase| (phase.name, phase.wall_ms, phase.objdir_bytes))
+            .collect::<Vec<_>>(),
+        vec![
+            ("cold", 100_400, 7),
+            ("warm-same-tree", 20_000, 7),
+            ("warm", 30_900, 9),
+            ("fresh-runner", 41_200, 11)
         ]
     );
 }
@@ -3352,4 +3380,415 @@ fn dated_run_id_is_utc_stamp_backend_and_pid() {
         .to_zoned(jiff::tz::TimeZone::UTC)
         .datetime();
     assert!(now.duration_since(parsed).abs() < jiff::SignedDuration::from_secs(60));
+}
+
+/// With `--fresh-runner` every phase builds with the runner home, and rustup
+/// keeps the original toolchain install.
+#[test]
+fn runner_env_points_home_and_cargo_home_under_the_runner_home() {
+    let home = Path::new("/w/runner-home");
+    let env = runner_env(home, Some(Path::new("/orig/.rustup")));
+    let get = |name: &str| {
+        env.iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| PathBuf::from(value))
+    };
+    assert_eq!(get("HOME"), Some(home.to_path_buf()));
+    assert_eq!(get("CARGO_HOME"), Some(home.join(".cargo")));
+    assert_eq!(get("RUSTUP_HOME"), Some(PathBuf::from("/orig/.rustup")));
+
+    let env = runner_env(home, None);
+    assert!(env.iter().all(|(key, _)| key != "RUSTUP_HOME"), "{env:?}");
+}
+
+#[test]
+fn original_rustup_home_prefers_the_variable_then_an_existing_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_path_buf();
+    let vars = |rustup: Option<&str>| {
+        let home = home.clone();
+        let rustup = rustup.map(std::ffi::OsString::from);
+        move |name: &str| match name {
+            "RUSTUP_HOME" => rustup.clone(),
+            "HOME" => Some(home.clone().into_os_string()),
+            _ => None,
+        }
+    };
+
+    assert_eq!(
+        original_rustup_home(vars(Some("/elsewhere"))),
+        Some(PathBuf::from("/elsewhere"))
+    );
+    // No `.rustup` under HOME: nothing to pin, so the variable stays unset.
+    assert_eq!(original_rustup_home(vars(None)), None);
+    assert_eq!(original_rustup_home(vars(Some(""))), None);
+
+    std::fs::create_dir(home.join(".rustup")).unwrap();
+    assert_eq!(original_rustup_home(vars(None)), Some(home.join(".rustup")));
+}
+
+/// A restored store keeps its data and loses what belonged to the machine
+/// that wrote it: the event log, the daemon endpoint and session markers.
+#[test]
+fn strip_runtime_state_keeps_the_store_and_drops_runtime_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path();
+    std::fs::create_dir_all(cache.join("store/ab")).unwrap();
+    std::fs::write(cache.join("store/ab/blob"), "blob").unwrap();
+    std::fs::write(cache.join("index.db"), "db").unwrap();
+    std::fs::create_dir_all(cache.join("ipc")).unwrap();
+    std::fs::write(cache.join("ipc/d.run.lock"), "").unwrap();
+    std::fs::create_dir_all(cache.join(".build-sessions")).unwrap();
+    std::fs::write(cache.join("events.jsonl"), "{}\n").unwrap();
+    std::fs::write(cache.join("events.jsonl.lock"), "").unwrap();
+    std::fs::write(cache.join("daemon.run.lock"), "").unwrap();
+
+    strip_runtime_state(cache).unwrap();
+
+    assert!(cache.join("store/ab/blob").is_file());
+    assert!(cache.join("index.db").is_file());
+    for gone in [
+        "ipc",
+        ".build-sessions",
+        "events.jsonl",
+        "events.jsonl.lock",
+        "daemon.run.lock",
+    ] {
+        assert!(!cache.join(gone).exists(), "{gone} survived");
+    }
+    // A second strip on a clean store is not an error.
+    strip_runtime_state(cache).unwrap();
+}
+
+/// Build-script runs are counted apart from compiles, by outcome. A
+/// passthrough run is seen but neither replayed nor stored.
+#[test]
+fn the_event_log_counts_build_script_runs_by_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("events.jsonl");
+    let lines = [
+        r#"{"crate_name":"build_script_run","result":"local_hit"}"#,
+        r#"{"crate_name":"build_script_run","result":"prefetch_hit"}"#,
+        r#"{"crate_name":"build_script_run","result":"miss"}"#,
+        r#"{"crate_name":"build_script_run","result":"passthrough","passthrough_reason":"unsupported|x"}"#,
+        r#"{"crate_name":"serde","result":"miss"}"#,
+        r#"{"crate_name":"serde","result":"local_hit"}"#,
+    ];
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+
+    let stats = read_event_log(&log);
+    assert_eq!(stats.total, 6);
+    assert_eq!(stats.build_script_events, 4);
+    assert_eq!(stats.build_script_hits, 2);
+    assert_eq!(stats.build_script_misses, 1);
+}
+
+#[test]
+fn from_report_carries_the_mean_time_per_hit() {
+    let raw = serde_json::json!({
+        "schema_version": 1,
+        "summary": {
+            "hit_rate_pct": 100.0,
+            "total_crates": 2,
+            "local_hits": 2,
+            "prefetch_hits": 0,
+            "remote_hits": 0,
+            "dups": 0,
+            "misses": 0,
+            "errors": 0,
+            "time_saved_ms": 0
+        },
+        "timing": {"avg_hit_ms": 8.3}
+    });
+    let report: report::KacheReport = serde_json::from_value(raw.clone()).unwrap();
+    let metrics = PhaseMetrics::from_report(&report, &raw, 1_000, EventLogStats::default(), 0);
+    assert_eq!(metrics.avg_hit_ms, 8.3);
+}
+
+/// The fresh-runner block appears only when the phase ran, with the numbers
+/// a fresh-runner baseline is read for.
+#[test]
+fn summary_reports_the_fresh_runner_only_when_it_ran() {
+    let text = summary_text(&bench_result_fixture());
+    assert!(!text.contains("fresh"), "{text}");
+
+    let mut result = bench_result_fixture();
+    result.fresh_runner = Some(PhaseMetrics {
+        wall_s: 41,
+        wall_ms: 41_200,
+        hits: 930,
+        misses: 4,
+        hit_rate_pct: 99.6,
+        avg_hit_ms: 8.3,
+        event_log: EventLogStats {
+            total: 1_010,
+            build_script_events: 40,
+            build_script_hits: 37,
+            build_script_misses: 3,
+            ..Default::default()
+        },
+        storage: StorageInfo {
+            restored_bytes: 512 << 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    result.fresh_runner_speedup = Some(7.28);
+    result.fresh_runner_verdict = Some(Verdict {
+        ok: false,
+        issues: vec!["3 cache hits (need >= 200)".to_string()],
+        checks: Vec::new(),
+    });
+
+    let text = summary_text(&result);
+    assert!(text.contains("fresh run  : 0m 41.2s"), "{text}");
+    assert!(
+        text.contains("1010 wrapper calls: 930 hits / 4 misses, 99.6% hit rate   7.28x vs cold"),
+        "{text}"
+    );
+    assert!(
+        text.contains("build scripts: 40 seen, 37 replayed, 3 ran and stored"),
+        "{text}"
+    );
+    assert!(text.contains("8.3 ms per hit"), "{text}");
+    assert!(text.contains("VERDICT (fresh-runner): DEGRADED"), "{text}");
+    assert!(text.contains("3 cache hits (need >= 200)"), "{text}");
+}
+
+#[test]
+fn phase_measure_warnings_name_their_phase() {
+    let metrics = PhaseMetrics {
+        hit_rate_pct: 40.0,
+        ..Default::default()
+    };
+    let spec = MeasureSpec {
+        min_hit_rate_pct: Some(90.0),
+        ..Default::default()
+    };
+    let warnings = phase_measure_warnings("fresh-runner", &metrics, 2.0, Some(&spec));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].starts_with("fresh-runner: "), "{warnings:?}");
+    assert!(phase_measure_warnings("fresh-runner", &metrics, 2.0, None).is_empty());
+}
+
+#[test]
+fn fresh_runner_artifacts_are_archived_with_the_run() {
+    let reports = fresh_runner_reports();
+    assert_eq!(
+        reports,
+        [
+            "report-fresh-runner.json",
+            "report-fresh-runner.md",
+            "build-fresh-runner.log",
+            "wrapper-fresh-runner.log"
+        ]
+    );
+    assert!(reports.iter().all(|name| is_run_artifact(name)));
+}
+
+/// A recreated worktree sits at the same path, drops what the old one held
+/// beyond the commit, and gets new modification times.
+#[cfg(unix)]
+#[test]
+fn recreate_worktree_checks_out_again_at_the_same_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let origin = root.join("origin");
+    let git = |cwd: &Path, args: &[&str]| {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(cwd)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    std::fs::create_dir_all(&origin).unwrap();
+    git(&origin, &["init", "-q"]);
+    std::fs::write(origin.join("build.rs"), "fn main() {}\n").unwrap();
+    git(&origin, &["add", "."]);
+    git(&origin, &["commit", "-qm", "x"]);
+    let worktree = root.join("clone-a");
+    git(
+        &origin,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let file = worktree.join("build.rs");
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    std::fs::create_dir_all(worktree.join("target")).unwrap();
+
+    source::recreate_worktree(&origin, &worktree, "HEAD").unwrap();
+
+    assert!(file.is_file());
+    assert!(!worktree.join("target").exists(), "the old objdir survived");
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    assert!(modified > old, "the checkout kept the old time");
+}
+
+/// The whole fresh-runner sequence against a fixture repo and a stand-in
+/// kache: every phase builds with the runner home, and the fresh runner gets
+/// a new checkout at clone-a's path, an emptied home that `prepare` filled
+/// once, and the store as cold left it rather than as warm left it.
+#[cfg(unix)]
+#[test]
+fn fresh_runner_rebuilds_a_new_checkout_against_the_cold_store() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let kache = unix_script(
+        &root,
+        "kache",
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo "kache 0.0.0-fixture" ;;
+  report)
+    if [ "$3" = json ]; then
+      printf '{"schema_version":1,"summary":{"hit_rate_pct":100.0,"total_crates":1,"local_hits":1,"prefetch_hits":0,"remote_hits":0,"dups":0,"misses":0,"errors":0,"time_saved_ms":0},"timing":{"avg_hit_ms":2.5}}'
+    fi ;;
+esac
+exit 0
+"#,
+    );
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(Command::new("git").arg("init").arg("-q").arg(&repo)).unwrap();
+    std::fs::write(repo.join("README"), "fixture\n").unwrap();
+    run(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "README"]))
+    .unwrap();
+    run(Command::new("git").arg("-C").arg(&repo).args([
+        "-c",
+        "user.name=Bench Test",
+        "-c",
+        "user.email=bench@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "commit",
+        "-qm",
+        "fixture",
+    ]))
+    .unwrap();
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap().trim().to_owned();
+
+    let scenarios = root.join("scenarios");
+    std::fs::create_dir_all(scenarios.join("bench-fixture")).unwrap();
+    std::fs::write(
+        scenarios.join("bench-fixture/scenario.toml"),
+        format!(
+            r#"
+name = "bench-fixture"
+tags = ["suite:bench", "backend:kache"]
+prepare = 'echo x >> "$HOME/prepare-count"'
+build = '''
+set -eu
+echo "home=$HOME"
+echo "cargo_home=$CARGO_HOME"
+echo "prepared=$(wc -l < "$HOME/prepare-count" | tr -d ' ')"
+echo "pwd=$(pwd -P)"
+if [ -e leftover ]; then echo "leftover=yes"; else echo "leftover=no"; fi
+touch leftover
+echo "store=$(tr '\n' ',' < "$KACHE_CACHE_DIR/stores" 2>/dev/null || true)"
+basename "$(pwd -P)" >> "$KACHE_CACHE_DIR/stores"
+'''
+[source]
+kind = "clone"
+repo = "{}"
+ref = "{head}"
+objdir = "target"
+"#,
+            repo.display()
+        ),
+    )
+    .unwrap();
+
+    let work = root.join("work");
+    run_bench(BenchRunConfig {
+        kache: kache.clone(),
+        sccache: kache.clone(),
+        mbx: kache.clone(),
+        cache_backend: CacheBackend::Kache,
+        scenarios,
+        select: vec!["suite:bench".into()],
+        git_ref: None,
+        work_dir: Some(work.clone()),
+        skip_clone: false,
+        force_setup: false,
+        retry: false,
+        trace_keys: false,
+        warm_same_tree: true,
+        fresh_runner: true,
+    })
+    .unwrap();
+
+    let log =
+        |phase: &str| std::fs::read_to_string(work.join(format!("build-{phase}.log"))).unwrap();
+    let runner_home = work.join("runner-home");
+    for phase in ["cold", "warm-same-tree", "warm", "fresh-runner"] {
+        let log = log(phase);
+        assert!(
+            log.contains(&format!("home={}\n", runner_home.display())),
+            "{phase}: {log}"
+        );
+        assert!(
+            log.contains(&format!(
+                "cargo_home={}\n",
+                runner_home.join(".cargo").display()
+            )),
+            "{phase}: {log}"
+        );
+    }
+    let cold = log("cold");
+    let fresh = log("fresh-runner");
+    // Both clones were prepared into the shared home before cold; the fresh
+    // runner emptied it and prepared once.
+    assert!(cold.contains("prepared=2\n"), "{cold}");
+    assert!(fresh.contains("prepared=1\n"), "{fresh}");
+    // Same path as cold, but a new checkout: the same-tree rebuild still saw
+    // cold's leftover file, the fresh runner did not.
+    let clone_a = work.join("clone-a");
+    assert!(
+        fresh.contains(&format!("pwd={}\n", clone_a.display())),
+        "{fresh}"
+    );
+    assert!(log("warm-same-tree").contains("leftover=yes"));
+    assert!(fresh.contains("leftover=no"), "{fresh}");
+    // The store is cold's snapshot: what warm wrote in clone-b is gone.
+    assert!(log("warm").contains("store=clone-a,\n"));
+    assert!(fresh.contains("store=clone-a,\n"), "{fresh}");
+
+    let result: serde_json::Value = read_json(&work.join("bench-fixture.json")).unwrap();
+    assert_eq!(result["fresh_runner"]["hits"], 1);
+    assert_eq!(result["fresh_runner"]["avg_hit_ms"], 2.5);
+    assert!(result["fresh_runner_speedup"].is_number());
+    assert_eq!(result["fresh_runner_verdict"]["ok"], true);
+    let archive = Path::new(result["artifact_dir"].as_str().unwrap());
+    assert!(archive.join("report-fresh-runner.json").is_file());
+    assert!(archive.join("prepare-fresh-runner.log").is_file());
+    let otlp = std::fs::read_to_string(work.join("metrics.otlp.json")).unwrap();
+    assert!(otlp.contains("fresh-runner"));
 }

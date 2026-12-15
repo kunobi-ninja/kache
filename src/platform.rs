@@ -81,6 +81,51 @@ pub(crate) fn release_daemon_working_directory(
     Ok(manifest)
 }
 
+/// Ask Windows to run this process at full speed.
+///
+/// Windows treats a process that a service or scheduled task starts as
+/// background work and runs it on its efficiency cores at low clocks, unless
+/// the process opts out. The daemon hashes, looks up, restores and stores
+/// every crate a build compiles, so the build waits on it. A build that runs
+/// its own processes at full speed doesn't reach the daemon, which an earlier
+/// build, `kache daemon start` or the login task may have started. The opt-out
+/// lasts for the daemon's lifetime, and its child processes don't inherit it.
+///
+/// On a 16-thread Windows machine under full load, a build that missed the
+/// cache for all 264 of its compiles took 58 to 60 s with the daemon throttled
+/// and 51 s at full speed. Storing an entry took 255 ms instead of 60 ms. On
+/// an idle machine the two took the same time.
+#[cfg(windows)]
+#[mutants::skip] // Windows API adapter; the Windows test below reads the state it sets.
+pub(crate) fn run_at_full_speed() -> std::io::Result<()> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    // Execution speed in the control mask and not in the state mask turns
+    // throttling off. Leaving it out of both lets Windows decide.
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the pseudo handle of this process needs no closing, and `state`
+    // is a valid PROCESS_POWER_THROTTLING_STATE that outlives the call.
+    let set = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn host_spawn(
     command: &mut std::process::Command,
 ) -> std::io::Result<std::process::Child> {
@@ -1137,6 +1182,36 @@ mod tests {
     // for the session-wipe this module now prevents). The guard is a plain
     // early return over `is_single_process_pid`, so pinning the predicate
     // above pins the behaviour without arming a live round.
+
+    #[cfg(windows)]
+    #[test]
+    fn run_at_full_speed_turns_power_throttling_off() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+            ProcessPowerThrottling,
+        };
+        super::run_at_full_speed().unwrap();
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ..Default::default()
+        };
+        // SAFETY: `state` is a valid output slot of the size passed.
+        let read = unsafe {
+            GetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw mut state).cast(),
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        assert_ne!(read, 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(
+            (state.ControlMask, state.StateMask),
+            (PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0),
+            "execution speed is controlled and not throttled"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

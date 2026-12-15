@@ -5970,6 +5970,35 @@ fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() 
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn doctor_probe_removes_its_temporary_cache() {
+    let e = env();
+    // Not below the default temp dir: on macOS the probe's socket path would
+    // pass the Unix limit there, and the probe would run without a daemon.
+    let tmp = TempDir::new_in("/tmp").unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap().join(".rustup"));
+    let output = e
+        .cmd()
+        .env("RUSTUP_HOME", rustup_home)
+        .env("TMPDIR", &tmp_path)
+        .env("KACHE_TRUST_DOMAIN", "probe-test")
+        .args(["--json", "doctor", "--probe"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+
+    let left: Vec<_> = std::fs::read_dir(&tmp_path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("kache-doctor-"))
+        .collect();
+    assert!(left.is_empty(), "the probe left its cache behind: {left:?}");
+}
+
 #[test]
 fn doctor_probe_reports_a_missing_compiler_without_polluting_json() {
     let e = env();

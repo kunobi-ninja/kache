@@ -17,6 +17,8 @@ fn executable(path: &Path, source: &str) {
 fn init_detects_projected_fallback_loops_and_real_overrides_repair_both_tools() {
     let scratch = tempfile::tempdir().unwrap();
     let root = scratch.path().canonicalize().unwrap();
+    // The rustdoc run below starts a daemon; stop it before `scratch` goes.
+    let _daemon = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), root.join("cache"));
     let farm = root.join("custom farm");
     let manager = root.join("version manager");
     let real = root.join("real tools");

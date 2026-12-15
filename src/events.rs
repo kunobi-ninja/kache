@@ -1710,6 +1710,15 @@ mod tests {
             skip_reason: String::new(),
             store_error: String::new(),
             store_handed_off: false,
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            store_stage_ms: 0,
+            store_hash_ms: 0,
+            store_publish_ms: 0,
+            store_index_ms: 0,
+            store_lock_wait_ms: 0,
+            store_durability_ms: 0,
+            post_store_ms: 0,
             incremental_seed: String::new(),
             incremental_seed_attempt: String::new(),
             daemon_store_ms: 0,
@@ -2082,6 +2091,41 @@ mod tests {
 
         let own = serde_json::to_value(&events[0]).unwrap();
         assert!(own.get("readonly_store").is_none(), "{own}");
+    }
+
+    /// Schema 30: the store parts are zero on every event that stored
+    /// nothing, so they stay off its line.
+    #[test]
+    fn store_part_times_are_written_only_when_measured() {
+        let mut event = BuildEvent::new_for_test("a", EventResult::Miss);
+        let fields = [
+            "store_prepare_ms",
+            "debug_bundle_ms",
+            "store_stage_ms",
+            "store_hash_ms",
+            "store_publish_ms",
+            "store_index_ms",
+            "store_lock_wait_ms",
+            "store_durability_ms",
+            "post_store_ms",
+        ];
+        let unmeasured = serde_json::to_value(&event).unwrap();
+        for field in fields {
+            assert!(unmeasured.get(field).is_none(), "{field}: {unmeasured}");
+        }
+        event.store_prepare_ms = 1;
+        event.debug_bundle_ms = 2;
+        event.store_stage_ms = 3;
+        event.store_hash_ms = 4;
+        event.store_publish_ms = 5;
+        event.store_index_ms = 6;
+        event.store_lock_wait_ms = 7;
+        event.store_durability_ms = 8;
+        event.post_store_ms = 9;
+        let measured = serde_json::to_value(&event).unwrap();
+        for (field, value) in fields.into_iter().zip(1..) {
+            assert_eq!(measured[field], value, "{field}: {measured}");
+        }
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it

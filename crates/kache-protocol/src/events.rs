@@ -120,6 +120,7 @@ pub struct BuildEvent {
     /// 27 = recorded scheduler decisions and admission outcomes.
     /// 28 = local hits served from the read-only store.
     /// 29 = Cargo launch metadata on attributed compiler events.
+    /// 30 = store parts, and the rustc time before and after the store.
     #[serde(default)]
     pub schema: u32,
     /// Build session this event belongs to (kunobi-ninja/kache#583 P0.5).
@@ -158,6 +159,44 @@ pub struct BuildEvent {
     /// Store put time — tar + compress + dedup + SQLite (dup/miss only, ms).
     #[serde(default)]
     pub store_ms: u64,
+    /// Preparing a rustc store before it starts (ms): staging normalized
+    /// dep-info, a build script's executable and the extra-input dep-info
+    /// checks. Leaves out `debug_bundle_ms`. Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_prepare_ms: u64,
+    /// Packaging the debug bundle of a macOS executable before its rustc
+    /// store (ms), `dsymutil` included. Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub debug_bundle_ms: u64,
+    /// Part of `store_ms`: snapshotting the outputs into the store's staging
+    /// directory (ms). Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_stage_ms: u64,
+    /// Part of `store_ms`: hashing the staged snapshots (ms). Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_hash_ms: u64,
+    /// Part of `store_ms`: renaming new blobs into the store (ms). Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_publish_ms: u64,
+    /// Part of `store_ms`: the index writes that register the entry and
+    /// record its unit (ms). A commit can run SQLite's automatic WAL
+    /// checkpoint, so a flush of the index can show up here. The unit
+    /// record's wait for the write lock counts here too. Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_index_ms: u64,
+    /// Time in `begin_immediate_writer`, including retries, in milliseconds.
+    /// Other store phases exclude this time. Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_lock_wait_ms: u64,
+    /// Part of `store_ms`: flushing the entry to disk (ms). Under deferred
+    /// durability the wrapper flushes after the put unless the daemon will.
+    /// Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub store_durability_ms: u64,
+    /// After a rustc store (ms): queueing the upload, recording the input
+    /// prediction and removing Cargo's incremental directory. Schema 30.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub post_store_ms: u64,
     /// Process start to wrapper entry (ms): argv handling, logging setup and
     /// config load, everything before the first cache decision. Zero when
     /// the process did not go through `main` (unit tests). Schema 17.
@@ -480,6 +519,10 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventResult {
@@ -651,6 +694,15 @@ impl BuildEvent {
             skip_reason: String::new(),
             store_error: String::new(),
             store_handed_off: false,
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            store_stage_ms: 0,
+            store_hash_ms: 0,
+            store_publish_ms: 0,
+            store_index_ms: 0,
+            store_lock_wait_ms: 0,
+            store_durability_ms: 0,
+            post_store_ms: 0,
             incremental_seed: String::new(),
             incremental_seed_attempt: String::new(),
             daemon_store_ms: 0,
@@ -672,4 +724,42 @@ impl BuildEvent {
             readonly_store: false,
         }
     }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+#[test]
+fn store_timings_omit_zeros_and_round_trip_measured_phases() {
+    let mut event = BuildEvent::new_for_test("example", EventResult::Miss);
+    let fields = [
+        "store_prepare_ms",
+        "debug_bundle_ms",
+        "store_stage_ms",
+        "store_hash_ms",
+        "store_publish_ms",
+        "store_index_ms",
+        "store_lock_wait_ms",
+        "store_durability_ms",
+        "post_store_ms",
+    ];
+    let empty = serde_json::to_value(&event).unwrap();
+    for name in fields {
+        assert!(empty.get(name).is_none(), "{name}");
+    }
+    event = serde_json::from_value(empty).unwrap();
+    assert_eq!(event.store_hash_ms, 0);
+    event.store_prepare_ms = 1;
+    event.debug_bundle_ms = 2;
+    event.store_stage_ms = 3;
+    event.store_hash_ms = 4;
+    event.store_publish_ms = 5;
+    event.store_index_ms = 6;
+    event.store_lock_wait_ms = 7;
+    event.store_durability_ms = 8;
+    event.post_store_ms = 9;
+    let measured = serde_json::to_value(&event).unwrap();
+    for (name, value) in fields.into_iter().zip(1_u64..=9) {
+        assert_eq!(measured[name], value, "{name}");
+    }
+    let decoded: BuildEvent = serde_json::from_value(measured).unwrap();
+    assert_eq!(decoded.store_lock_wait_ms, 7);
 }

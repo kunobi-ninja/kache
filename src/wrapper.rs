@@ -831,7 +831,12 @@ fn spawn_auto_gc_worker(config: &Config) {
 /// entry is flushed here and now. That costs what an inline fsync always
 /// cost, and it keeps a store that never sees a daemon from accumulating
 /// entries whose every hit re-reads them to verify.
-fn flush_or_hand_off_durability(config: &Config, store: &Store, cache_key: &str) {
+fn flush_or_hand_off_durability(
+    config: &Config,
+    store: &Store,
+    cache_key: &str,
+    put: &mut StorePutResult,
+) {
     let _trace = crate::phase_trace::phase("durability_flush");
     if !config.deferred_durability {
         return;
@@ -839,7 +844,7 @@ fn flush_or_hand_off_durability(config: &Config, store: &Store, cache_key: &str)
     if crate::transport::is_reachable(&config.socket_path()) {
         return;
     }
-    if let Err(error) = store.flush_entry_durability(cache_key) {
+    if let Err(error) = put.time_durability(|| store.flush_entry_durability(cache_key)) {
         tracing::debug!("durability flush failed for {cache_key}: {error:#}");
     }
 }
@@ -1749,7 +1754,7 @@ pub(crate) fn run_nvcc_for(
                 match put {
                     Ok(put) => {
                         store_put = put;
-                        flush_or_hand_off_durability(config, &store, &cache_key);
+                        flush_or_hand_off_durability(config, &store, &cache_key, &mut store_put);
                         maybe_enqueue_upload(config, &store, &cache_key, &crate_name, true);
                     }
                     Err(e) => {
@@ -2819,7 +2824,7 @@ fn run_cc_with_store(
                 match put {
                     Ok(result) => {
                         store_put = result;
-                        flush_or_hand_off_durability(config, store, &cache_key);
+                        flush_or_hand_off_durability(config, store, &cache_key, &mut store_put);
                         maybe_enqueue_upload(
                             config,
                             store,
@@ -5319,6 +5324,8 @@ fn run_parsed_rustc(
     }
 
     // 5. Store the output files
+    let prepare_start = std::time::Instant::now();
+    let trace_prepare = crate::phase_trace::phase("store_prepare");
     let target = args.target.as_deref().unwrap_or("host");
     let profile = match args.get_codegen_opt("opt-level") {
         Some("0") | None => "dev",
@@ -5360,6 +5367,8 @@ fn run_parsed_rustc(
     // the binary, where lldb prefers them over the stale debug map. The
     // staging TempDir must outlive `store.put*` below, which hashes the
     // staged files — same lifetime pattern as `prepare_cc_store_files`.
+    let debug_bundle_start = std::time::Instant::now();
+    let trace_debug_bundle = crate::phase_trace::phase("debug_bundle");
     let mut _debug_bundle_staging: Option<tempfile::TempDir> = None;
     if wants_debug_bundle(args)
         && let Some((exec_path, _)) = find_executable_output(compiler, args, &result.artifacts)
@@ -5397,6 +5406,8 @@ fn run_parsed_rustc(
             }
         }
     }
+    drop(trace_debug_bundle);
+    let debug_bundle = debug_bundle_start.elapsed();
 
     let prepared_store = match prepare_rustc_store_files_for(
         &result.artifacts,
@@ -5439,6 +5450,11 @@ fn run_parsed_rustc(
         complete_extra_inputs_dep_info(args, snapshot)
             .context("completing extra_inputs dep-info before cache publication")?;
     }
+    drop(trace_prepare);
+    let store_prepare_ms = prepare_start
+        .elapsed()
+        .saturating_sub(debug_bundle)
+        .as_millis() as u64;
 
     // A failed claim or peer wait must keep the normal remapped compile,
     // but publication requires ownership of the key's build lock.
@@ -5492,7 +5508,9 @@ fn run_parsed_rustc(
             store_put = result;
             let unit = args.get_codegen_opt("metadata").unwrap_or_default();
             let package = registry_package(args.invocation_env());
-            if let Err(e) = store.record_entry_unit(&entry_key.key, unit, package.as_deref()) {
+            if let Err(e) = store_put
+                .time_index(|| store.record_entry_unit(&entry_key.key, unit, package.as_deref()))
+            {
                 tracing::debug!("recording the unit of {crate_name}'s entry failed: {e}");
             }
             // A large executable just stored is the next build's restore.
@@ -5506,7 +5524,7 @@ fn run_parsed_rustc(
                 );
                 remember_prestaged_executables(config, compiler, args, &output_dir, shared, &meta);
             }
-            flush_or_hand_off_durability(config, &store, &entry_key.key);
+            flush_or_hand_off_durability(config, &store, &entry_key.key, &mut store_put);
         }
         // Name the crate, as the cc path already does: a failed store leaves that
         // unit re-compiling on every build while the aggregate hit rate barely
@@ -5526,6 +5544,8 @@ fn run_parsed_rustc(
     let store_ms = store_start.elapsed().as_millis() as u64;
 
     // 6. Queue remote publication through the shared durable upload path.
+    let post_store_start = std::time::Instant::now();
+    let trace_post_store = crate::phase_trace::phase("post_store");
     maybe_enqueue_upload(
         config,
         &store,
@@ -5538,6 +5558,8 @@ fn run_parsed_rustc(
 
     // 7. Remove Cargo's own incremental directory; see `clean_incremental_dir`.
     clean_incremental_dir(config, args);
+    drop(trace_post_store);
+    let post_store_ms = post_store_start.elapsed().as_millis() as u64;
 
     let elapsed = start.elapsed().as_millis() as u64;
     let size = result.artifacts.total_size();
@@ -5552,6 +5574,9 @@ fn run_parsed_rustc(
             .lookup_ms(lookup_ms)
             .store_ms(store_ms)
             .store_put(store_put)
+            .store_prepare_ms(store_prepare_ms)
+            .debug_bundle_ms(debug_bundle.as_millis() as u64)
+            .post_store_ms(post_store_ms)
             .store_error(store_error)
             .key_record(key_record),
     );
@@ -9769,6 +9794,9 @@ pub(crate) struct EventInputs<'a> {
     restore_ms: u64,
     store_ms: u64,
     store_put: StorePutResult,
+    store_prepare_ms: u64,
+    debug_bundle_ms: u64,
+    post_store_ms: u64,
     passthrough_reason: String,
     skip_reason: String,
     incremental_seed: String,
@@ -9806,6 +9834,9 @@ impl<'a> EventInputs<'a> {
             restore_ms: 0,
             store_ms: 0,
             store_put: StorePutResult::default(),
+            store_prepare_ms: 0,
+            debug_bundle_ms: 0,
+            post_store_ms: 0,
             passthrough_reason: String::new(),
             skip_reason: String::new(),
             incremental_seed: String::new(),
@@ -9905,6 +9936,21 @@ impl<'a> EventInputs<'a> {
 
     pub(crate) fn store_put(mut self, store_put: StorePutResult) -> Self {
         self.store_put = store_put;
+        self
+    }
+
+    fn store_prepare_ms(mut self, store_prepare_ms: u64) -> Self {
+        self.store_prepare_ms = store_prepare_ms;
+        self
+    }
+
+    fn debug_bundle_ms(mut self, debug_bundle_ms: u64) -> Self {
+        self.debug_bundle_ms = debug_bundle_ms;
+        self
+    }
+
+    fn post_store_ms(mut self, post_store_ms: u64) -> Self {
+        self.post_store_ms = post_store_ms;
         self
     }
 
@@ -10131,6 +10177,9 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         restore_ms,
         store_ms,
         store_put,
+        store_prepare_ms,
+        debug_bundle_ms,
+        post_store_ms,
         passthrough_reason,
         skip_reason,
         incremental_seed,
@@ -10217,7 +10266,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
             .then(|| cache_key.to_string()),
         rebuilt_path: rebuilt.primary,
         rebuilt_paths: rebuilt.paths,
-        schema: 29,
+        schema: 30,
         cargo_command: INVOCATION_SETTINGS
             .with_borrow(|settings| settings.as_ref().and_then(|s| s.cargo_command.clone())),
         demands: crate::demand::take(),
@@ -10229,6 +10278,15 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         lookup_ms,
         restore_ms,
         store_ms,
+        store_prepare_ms,
+        debug_bundle_ms,
+        store_stage_ms: store_put.stage.as_millis() as u64,
+        store_hash_ms: store_put.hash.as_millis() as u64,
+        store_publish_ms: store_put.publish.as_millis() as u64,
+        store_index_ms: store_put.index.as_millis() as u64,
+        store_lock_wait_ms: store_put.lock_wait.as_millis() as u64,
+        store_durability_ms: store_put.durability.as_millis() as u64,
+        post_store_ms,
         // Phases measured outside the wrapper's own timers (schema 17): the
         // process-global accumulators, read here like the op-counters below.
         startup_ms: crate::opcounts::startup_ms(),

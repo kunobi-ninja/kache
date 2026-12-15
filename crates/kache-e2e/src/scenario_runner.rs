@@ -91,6 +91,12 @@ struct Args {
     /// hk and eza enable it in both PR and nightly comparisons.
     #[arg(long)]
     warm_same_tree: bool,
+
+    /// Add a fresh-runner phase after the cross-clone warm: clone-a checked
+    /// out again at the same path with a new home and Cargo home, and only
+    /// the cold store carried over. Kache only; off by default.
+    #[arg(long)]
+    fresh_runner: bool,
 }
 
 impl Args {
@@ -109,6 +115,7 @@ impl Args {
             || self.retry
             || self.trace_keys
             || self.warm_same_tree
+            || self.fresh_runner
             || self.cache_backend != CacheBackend::Kache
     }
 }
@@ -203,6 +210,7 @@ pub fn main() -> Result<()> {
             retry: args.retry,
             trace_keys: args.trace_keys,
             warm_same_tree: args.warm_same_tree,
+            fresh_runner: args.fresh_runner,
         })?;
     }
 
@@ -313,6 +321,7 @@ mod tests {
             vec!["--retry"],
             vec!["--trace-keys"],
             vec!["--warm-same-tree"],
+            vec!["--fresh-runner"],
             vec!["--cache-backend", "sccache"],
         ] {
             let mut argv = vec!["kache-scenario", "--select", "suite:e2e"];

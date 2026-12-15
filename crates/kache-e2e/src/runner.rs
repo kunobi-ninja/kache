@@ -806,9 +806,9 @@ fn run_phase(
             .as_ref()
             .map(|spec| apply_metric_assertions(spec, &delta, &phase_misses_by_crate, new_events))
             .unwrap_or_default(),
-        // Clone-benchmark-only phase: `fixture_phases()` never emits it, and
-        // fixtures have no `[assertions.warm-same-tree]` table to apply.
-        Phase::WarmSameTree => Vec::new(),
+        // Clone-benchmark-only phases: `fixture_phases()` never emits them,
+        // and fixtures have no assertion tables for them.
+        Phase::WarmSameTree | Phase::FreshRunner => Vec::new(),
     };
 
     // Differential check: a cache-hit phase's restored artifact must
@@ -830,12 +830,13 @@ fn run_phase(
                             &bytes,
                         ));
                     }
-                    // `WarmSameTree` is clone-benchmark-only and never reaches
-                    // the fixture harness; it records no diff baseline either.
+                    // `WarmSameTree` and `FreshRunner` are clone-benchmark-only
+                    // and never reach the fixture harness.
                     Phase::Noop
                     | Phase::RelocateNoop
                     | Phase::RelocateModified
-                    | Phase::WarmSameTree => {}
+                    | Phase::WarmSameTree
+                    | Phase::FreshRunner => {}
                 },
                 Err(e) => {
                     if matches!(

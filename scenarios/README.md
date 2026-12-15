@@ -133,6 +133,36 @@ hk, eza and aube run all three phases through Kache, sccache, and mbx. See the
 per-PR perf gate in `.github/workflows/perf-gate.yml`, and `just bench-pr`
 to run one Kache side locally. Both warm phases start from the cold snapshot.
 
+### The fresh-runner phase
+
+`--fresh-runner` adds a phase after the cross-clone `warm` that measures a new
+CI machine which kept only the kache store, the way a CI action restores it
+from a tarball. Before the timed build:
+
+- clone-a is removed and checked out again at the same absolute path, so
+  every file has a new modification time;
+- the run's own home directory (`runner-home/` in the work dir, used as `HOME`
+  and `CARGO_HOME` by every phase of the run) is emptied, and the untimed
+  `prepare` runs again, so the registry is unpacked with new directory times;
+- the daemon of the earlier phases is stopped and a new one is started;
+- the store is replaced by the cold snapshot, without the event log, daemon
+  socket and session files.
+
+`RUSTUP_HOME` keeps pointing at the toolchain the harness found, and the
+scenario's `setup` does not run again: the toolchain belongs to the runner
+image. A scenario that keeps tools under the home directory needs them on
+`PATH` or in its `[env]` to use this phase.
+
+The phase reports its wall clock, wrapper calls, hits and misses, build-script
+runs replayed and run again, restored bytes and the mean wrapper time per hit.
+Its gates are `[checks.assert.fresh-runner]` and
+`[checks.measure.fresh-runner]`. It is kache-only, cannot be combined with a
+pull scenario, and no CI workflow passes it yet. Run it with:
+
+```sh
+just bench hk --fresh-runner
+```
+
 Every benchmark keeps root-level `report-*`, `build-*`, `wrapper-*`, and result
 JSON files as the latest run for `--retry`, and also archives those artifacts to
 `runs/<YYYYMMDDTHHMMSSZ>-<backend>-<pid>/` so repeated runs are preserved.

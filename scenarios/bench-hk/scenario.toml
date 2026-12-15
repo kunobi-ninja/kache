@@ -107,3 +107,16 @@ known_passthrough = [
   # aws-lc-sys assembly defines `.macro`s, which can build `.incbin` (#1015).
   "uncacheable|cc: the assembler may read a file the cache key cannot see",
 ]
+
+# The fresh-runner phase (`--fresh-runner`): a new checkout at clone-a's path,
+# an empty Cargo home and only the cold store. Advisory only; no CI job runs
+# it yet.
+[checks.measure.fresh-runner]
+known_passthrough = [
+  "unsupported|rustc build-script probe",
+  "unsupported|cc link mode",
+  "uncacheable|cc: the assembler may read a file the cache key cannot see",
+  # hk's own build script watches pkl/builtins_meta.json, which the checkout
+  # does not have, so Cargo reruns it on every build and kache cannot record it.
+  "refused|build-script run not recorded",
+]

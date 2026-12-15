@@ -219,6 +219,7 @@ enum BenchPhase {
     Cold,
     WarmSameTree,
     Warm,
+    FreshRunner,
     Pull,
 }
 
@@ -228,6 +229,7 @@ impl BenchPhase {
             BenchPhase::Cold => "cold",
             BenchPhase::WarmSameTree => "warm-same-tree",
             BenchPhase::Warm => "warm",
+            BenchPhase::FreshRunner => "fresh-runner",
             BenchPhase::Pull => "pull",
         }
     }
@@ -2967,6 +2969,7 @@ mod tests {
             ("cold", BenchPhase::Cold),
             ("warm-same-tree", BenchPhase::WarmSameTree),
             ("warm", BenchPhase::Warm),
+            ("fresh-runner", BenchPhase::FreshRunner),
             ("pull", BenchPhase::Pull),
         ] {
             let write =

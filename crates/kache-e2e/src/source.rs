@@ -253,6 +253,25 @@ pub fn clone_ref_at_ref(clone_ref: &Path, git_ref: &str) -> Result<bool> {
     ))
 }
 
+/// Check `git_ref` out again at `target` as a new worktree of `clone_ref`.
+/// Everything at `target` is removed first, so every file is written anew
+/// with a new modification time, as on a CI checkout.
+pub fn recreate_worktree(clone_ref: &Path, target: &Path, git_ref: &str) -> Result<()> {
+    reset_worktree_path(clone_ref, target)?;
+    let _ = Command::new("git")
+        .arg("-C")
+        .arg(clone_ref)
+        .args(["worktree", "prune"])
+        .status();
+    run(Command::new("git")
+        .args(["-c", "core.longpaths=true"])
+        .arg("-C")
+        .arg(clone_ref)
+        .args(["worktree", "add", "--detach"])
+        .arg(target)
+        .arg(git_ref))
+}
+
 /// Best-effort cleanup of a previous worktree at `target`.
 pub fn reset_worktree_path(clone_ref: &Path, target: &Path) -> Result<()> {
     if !target.exists() {

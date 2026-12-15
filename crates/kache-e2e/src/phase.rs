@@ -17,6 +17,11 @@ pub enum Phase {
     /// scenarios do not pay for a third full build.
     WarmSameTree,
     Warm,
+    /// Clone benchmarks only: a new machine that kept only the kache store.
+    /// clone-a is checked out again at the same path, with a new Cargo home,
+    /// a new home directory, an empty objdir and the store restored from the
+    /// cold snapshot. Opt-in (`--fresh-runner`).
+    FreshRunner,
     Pull,
     Noop,
     Relocate,
@@ -30,6 +35,7 @@ impl Phase {
             Phase::Cold => "cold",
             Phase::WarmSameTree => "warm-same-tree",
             Phase::Warm => "warm",
+            Phase::FreshRunner => "fresh-runner",
             Phase::Pull => "pull",
             Phase::Noop => "noop",
             Phase::Relocate => "relocate",
@@ -70,5 +76,13 @@ mod tests {
         // (`report-warm-same-tree.json`) and the `[checks.assert.…]` table key.
         assert_eq!(Phase::WarmSameTree.name(), "warm-same-tree");
         assert!(Phase::WarmSameTree.cleans_first());
+    }
+
+    #[test]
+    fn fresh_runner_phase_name_is_artifact_stable() {
+        // The artifact suffix (`report-fresh-runner.json`) and the
+        // `[checks.assert.fresh-runner]` table key.
+        assert_eq!(Phase::FreshRunner.name(), "fresh-runner");
+        assert!(Phase::FreshRunner.cleans_first());
     }
 }

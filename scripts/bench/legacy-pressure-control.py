@@ -56,6 +56,23 @@ def control_patch(root):
             '''    fn keep(&self, slots: Vec<(u32, StoreLock)>, _weight: u32) -> Permit {
         // The legacy policy held the full ordinary request until completion.
         Permit {''',
+        ), (
+            # The shared release helper also serves test leases. Only the
+            # compiler's ordinary permit should retain the extra slots.
+            '''    fn keep(&self, slots: Vec<(u32, StoreLock)>, weight: u32) -> Permit {
+        Permit {
+            root: self.root.clone(),
+            _slots: self.release_beyond(slots, weight),
+            _recovery: Vec::new(),
+        }
+    }''',
+            '''    fn keep(&self, slots: Vec<(u32, StoreLock)>, _weight: u32) -> Permit {
+        Permit {
+            root: self.root.clone(),
+            _slots: slots,
+            _recovery: Vec::new(),
+        }
+    }''',
         )],
     }
     chunks = []

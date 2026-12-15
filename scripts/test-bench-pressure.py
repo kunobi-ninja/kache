@@ -291,7 +291,9 @@ class PressureBenchTests(unittest.TestCase):
                        text=True, cwd=root, check=True, timeout=5)
         # Both the larger ordinary request and its retained slots are needed.
         self.assertIn("Some(Level::Warning | Level::Critical) => 1", patch)
-        self.assertIn("-            slots.truncate(keep);", patch)
+        self.assertIn("-            _slots: self.release_beyond(slots, weight),", patch)
+        self.assertIn("+            _slots: slots,", patch)
+        self.assertNotIn("-            slots.truncate(keep);", patch)
         with tempfile.TemporaryDirectory() as directory:
             changed = Path(directory)
             (changed / "src/scheduler").mkdir(parents=True)

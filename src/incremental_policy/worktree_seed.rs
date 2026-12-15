@@ -67,13 +67,16 @@ impl Lease {
         // A build directory outside the checkout (`build.build-dir`) is a
         // different absolute path in every checkout. Key its operands
         // relative to it; rustc still receives them as they are.
-        let Some(mut keyed) = portable_args(
-            &candidate,
-            args.source_file.as_deref(),
-            &cwd,
-            seed_target_anchor(args.target_dir().as_deref(), &cwd),
-        ) else {
-            return isolated;
+        let target = args.target_dir();
+        let mut keyed = if let Some(anchor) = seed_target_anchor(target.as_deref(), &cwd) {
+            let Some(values) =
+                portable_args(&candidate, args.source_file.as_deref(), &cwd, Some(anchor))
+            else {
+                return isolated;
+            };
+            Some(values)
+        } else {
+            None
         };
         // A mismatched invocation had incremental stripped by compiler_args.
         if strip_incremental_refs(&normalized).len() == normalized.len() {
@@ -110,7 +113,9 @@ impl Lease {
         if inject_bootstrap {
             // Bootstrap permits cwd remapping, not unstable source features.
             normalized.push("-Zallow-features=".into());
-            keyed.push("-Zallow-features=".into());
+            if let Some(values) = &mut keyed {
+                values.push("-Zallow-features=".into());
+            }
         }
         let Some(identity) =
             crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
@@ -118,10 +123,22 @@ impl Lease {
         else {
             return isolated;
         };
-        let key = portable_key(args, &keyed, &self.unit.policy_guard, bootstrap, &identity);
+        let key = portable_key(
+            args,
+            keyed.as_deref().unwrap_or(&normalized),
+            &self.unit.policy_guard,
+            bootstrap,
+            &identity,
+        );
         if empty_directory(&self.unit.rustc_dir) {
+            // Keep the original eight full profiles’ worth of directory entries
+            // across all profiles, even when most directories are sparse.
+            let mut remaining = 0..2048;
             for donor_profile in donor_profiles {
-                if import(&self.unit, donor_profile, &key, max_bytes) {
+                if remaining.is_empty() {
+                    break;
+                }
+                if import_with_budget(&self.unit, donor_profile, &key, max_bytes, &mut remaining) {
                     tracing::debug!(donor = %donor_profile.display(), "imported worktree incremental seed");
                     self.worktree_seed_donor = Some(donor_profile.clone());
                     break;
@@ -238,7 +255,13 @@ fn portable_key(
 /// Inside `cwd`, its operands are already relative.
 fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Path> {
     target.filter(|target| {
-        target.is_absolute() && !target.starts_with(cwd) && !cwd.starts_with(target)
+        target.is_absolute()
+            && target.parent().is_some()
+            && !target
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            && !target.starts_with(cwd)
+            && !cwd.starts_with(target)
     })
 }
 
@@ -248,7 +271,15 @@ fn relative(value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
         Ok(tail) if !tail.as_os_str().is_empty() => Some(tail.to_str()?.to_owned()),
         Ok(_) => Some(".".into()),
         Err(_) => match target.map(|target| path.strip_prefix(target)) {
-            Some(Ok(tail)) => Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?)),
+            Some(Ok(tail)) => {
+                if tail
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                {
+                    return None;
+                }
+                Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?))
+            }
             _ => Some(value.to_owned()),
         },
     }
@@ -402,7 +433,18 @@ pub(super) fn empty_directory(path: &Path) -> bool {
     real_directory(path) && fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+#[cfg(test)]
 fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) -> bool {
+    import_with_budget(receiver, profile, key, max_bytes, &mut (0..MAX_DONORS))
+}
+
+fn import_with_budget(
+    receiver: &AdaptiveUnit,
+    profile: &Path,
+    key: &str,
+    max_bytes: u64,
+    remaining: &mut std::ops::Range<usize>,
+) -> bool {
     // Require canonical input to exclude symlinked ancestors in a supplied
     // donor path. No directories or locks are created in the donor tree.
     if !safe_absolute_path(profile) || !canonical_spelling(profile) {
@@ -415,7 +457,10 @@ fn import(receiver: &AdaptiveUnit, profile: &Path, key: &str, max_bytes: u64) ->
     let Ok(entries) = fs::read_dir(root) else {
         return false;
     };
-    for entry in entries.take(MAX_DONORS).flatten() {
+    for (entry, _) in entries.take(MAX_DONORS).zip(remaining) {
+        let Ok(entry) = entry else {
+            continue;
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -932,6 +977,7 @@ mod tests {
             Path::new(root).join("work"),
             PathBuf::from(root),
             PathBuf::from("build/one"),
+            outside.join("../escaped"),
         ] {
             assert_eq!(
                 seed_target_anchor(Some(&refused), &work),
@@ -971,7 +1017,7 @@ mod tests {
             portable_args(&args, source, &cwd, Some(&target)).unwrap()
         };
         let one = keyed("one", "build-one", "libdep.rlib");
-        let deps = Path::new(TARGET_TOKEN).join("debug").join("deps");
+
         assert_eq!(
             one[1],
             format!(
@@ -982,7 +1028,15 @@ mod tests {
         assert!(one[3].starts_with("dep=\0kache-target/"), "{}", one[3]);
         assert_eq!(one[6], format!("native={TARGET_TOKEN}/"));
         assert!(!one[8].contains(TARGET_TOKEN), "{}", one[8]);
-        assert!(!deps.as_os_str().is_empty());
+        let escaped = temp.path().join("build/../lib.rlib");
+        assert_eq!(
+            relative(
+                escaped.to_str().unwrap(),
+                &temp.path().join("checkout"),
+                Some(&temp.path().join("build"))
+            ),
+            None
+        );
         assert_eq!(one, keyed("two/deeper", "x/build-two", "libdep.rlib"));
         assert_ne!(one, keyed("two", "build-two", "libdep-other.rlib"));
     }
@@ -1100,6 +1154,22 @@ mod tests {
         assert!(!import(&receiver, &profile, &key, SEED_BUDGET));
         assert!(empty_directory(&receiver.rustc_dir));
         fs::remove_dir(donor.rustc_dir.join("s-123-working")).unwrap();
+        let mut remaining = 0..1;
+        assert!(!import_with_budget(
+            &receiver,
+            &profile,
+            &"d".repeat(64),
+            SEED_BUDGET,
+            &mut remaining
+        ));
+        assert!(remaining.is_empty());
+        assert!(!import_with_budget(
+            &receiver,
+            &profile,
+            &key,
+            SEED_BUDGET,
+            &mut remaining
+        ));
         assert!(import(&receiver, &profile, &key, SEED_BUDGET));
         let copied = receiver
             .rustc_dir

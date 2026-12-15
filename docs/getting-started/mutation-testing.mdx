@@ -47,8 +47,8 @@ finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
 dependencies and build scripts keep their existing compilation paths.
 
-Kache looks for a compatible donor in every target directory the local cache
-index records as built, most recent first, up to 128 of them. A donor unit
+Kache searches up to 128 recently built target directories, newest first.
+It checks up to 256 units per directory and 2,048 units in total. A donor unit
 qualifies only when the key it published for its last successful compile
 matches the receiver's. Each receiver keeps its own compiler state and lock.
 The import clones files with copy-on-write where the filesystem supports it

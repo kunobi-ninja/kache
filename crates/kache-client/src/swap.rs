@@ -200,15 +200,12 @@ mod tests {
     #[test]
     fn steps_start_small_double_and_stop_at_the_budget() {
         let mut wait = Wait::default();
-        let mut steps = Vec::new();
-        while let Some(step) = wait.next_step() {
-            steps.push(step.as_millis());
+        for millis in [10, 10, 20, 40, 80, 160, 250, 250, 250, 250, 250, 250, 180] {
+            let step = Duration::from_millis(millis);
+            assert_eq!(wait.next_step(), Some(step));
             wait.waited += step;
         }
-        assert_eq!(
-            steps,
-            [10, 10, 20, 40, 80, 160, 250, 250, 250, 250, 250, 250, 180]
-        );
+        assert_eq!(wait.next_step(), None);
         assert_eq!(wait.waited, Duration::from_secs(2));
     }
 
@@ -230,7 +227,11 @@ mod tests {
     fn an_engine_that_stays_missing_fails_with_its_error_after_the_bound() {
         let started = Instant::now();
         let mut last = Wait::default();
+        let mut attempts = 0;
         let error = run(Wait::within(45 * MS), false, |wait| {
+            assert!(attempts == 0 || wait.waited > last.waited);
+            attempts += 1;
+            assert!(attempts <= 5, "the retry loop exceeded its bound");
             last = wait;
             anyhow::bail!("locating kache-engine")
         })

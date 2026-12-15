@@ -81,23 +81,12 @@ pub(crate) fn release_daemon_working_directory(
     Ok(manifest)
 }
 
-/// Ask Windows to run this process at full speed.
-///
-/// Windows treats a process that a service or scheduled task starts as
-/// background work and runs it on its efficiency cores at low clocks, unless
-/// the process opts out. The daemon hashes, looks up, restores and stores
-/// every crate a build compiles, so the build waits on it. A build that runs
-/// its own processes at full speed doesn't reach the daemon, which an earlier
-/// build, `kache daemon start` or the login task may have started. The opt-out
-/// lasts for the daemon's lifetime, and its child processes don't inherit it.
-///
-/// On a 16-thread Windows machine under full load, a build that missed the
-/// cache for all 264 of its compiles took 58 to 60 s with the daemon throttled
-/// and 51 s at full speed. Storing an entry took 255 ms instead of 60 ms. On
-/// an idle machine the two took the same time.
+/// Opt the daemon out of execution-speed throttling. A daemon started by a
+/// login task can serve many builds whose cache lookups wait on this process.
+/// Windows still controls core placement and clock speed.
 #[cfg(windows)]
 #[mutants::skip] // Windows API adapter; the Windows test below reads the state it sets.
-pub(crate) fn run_at_full_speed() -> std::io::Result<()> {
+pub(crate) fn disable_execution_speed_throttling() -> std::io::Result<()> {
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
@@ -1185,32 +1174,71 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn run_at_full_speed_turns_power_throttling_off() {
+    fn daemon_opts_out_of_execution_speed_throttling() {
+        // The policy affects every thread in the process, including other tests.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::tests::execution_speed_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "process-wide power policy fixture"]
+    fn execution_speed_fixture() {
         use windows_sys::Win32::System::Threading::{
             GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
             PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-            ProcessPowerThrottling,
+            ProcessPowerThrottling, SetProcessInformation,
         };
-        super::run_at_full_speed().unwrap();
-        let mut state = PROCESS_POWER_THROTTLING_STATE {
+        let speed = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        let size = std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32;
+        let throttled = PROCESS_POWER_THROTTLING_STATE {
             Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ..Default::default()
+            ControlMask: speed,
+            StateMask: speed,
         };
-        // SAFETY: `state` is a valid output slot of the size passed.
-        let read = unsafe {
-            GetProcessInformation(
+        // SAFETY: the current process handle and input buffer are valid for the call.
+        let set = unsafe {
+            SetProcessInformation(
                 GetCurrentProcess(),
                 ProcessPowerThrottling,
-                (&raw mut state).cast(),
-                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+                (&raw const throttled).cast(),
+                size,
             )
         };
-        assert_ne!(read, 0, "{}", std::io::Error::last_os_error());
-        assert_eq!(
-            (state.ControlMask, state.StateMask),
-            (PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0),
-            "execution speed is controlled and not throttled"
-        );
+        assert_ne!(set, 0, "{}", std::io::Error::last_os_error());
+        let read_speed = || {
+            let mut state = PROCESS_POWER_THROTTLING_STATE {
+                Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                ..Default::default()
+            };
+            // SAFETY: the output buffer is writable for the supplied size.
+            let read = unsafe {
+                GetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&raw mut state).cast(),
+                    size,
+                )
+            };
+            assert_ne!(read, 0, "{}", std::io::Error::last_os_error());
+            (state.ControlMask & speed, state.StateMask & speed)
+        };
+        assert_eq!(read_speed(), (speed, speed));
+        super::disable_execution_speed_throttling().unwrap();
+        assert_eq!(read_speed(), (speed, 0));
     }
 
     #[cfg(unix)]

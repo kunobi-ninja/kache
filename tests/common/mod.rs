@@ -262,6 +262,8 @@ pub fn hermetic_command(
         .env_remove("KACHE_CARGO_COMMAND")
         .env_remove("KACHE_UNSTABLE")
         .env_remove("KACHE_SCHEDULER_TEST_MEMORY_PRESSURE")
+        .env_remove("KACHE_SCHEDULER_WAIT_TIMEOUT_SECS")
+        .env_remove("KACHE_SCHEDULER_RECOVERY")
         .env_remove("KACHE_BUILD_SCRIPT_OMIT_CARGO_SOURCE_DIR_MTIME")
         .env_remove("KACHE_BUILD_SCRIPT_OMIT_CHECKOUT_MTIME")
         .env_remove("KACHE_BUILD_SCRIPT_OUT_DIR_MAX_SIZE")

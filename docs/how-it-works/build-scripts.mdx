@@ -441,7 +441,13 @@ The regular cache cannot check for such values.
   from, leaves them unchanged, writes nothing outside `OUT_DIR`, and creates
   only relative symlinks that climb no higher than `OUT_DIR` with leading `..`
   and then only descend (`lib/foo -> sub/../libfoo.so.1` does not). Otherwise
-  the script runs as usual.
+  Kache falls back to a regular run.
+- With hermetic mode enabled, a fallback can reuse a regular run only with
+  the same local roots, including the exact `OUT_DIR` and package directory.
+  A script can write a path into generated source and export its length
+  through `cargo:rustc-env`. Rewriting the path alone would leave the old
+  length in the binary. Moving the target directory therefore reruns the
+  script if Kache cannot share a sealed run.
 - A kept run is made read-only, and Cargo's `OUT_DIR` becomes a symlink to it.
   Before linking an existing run, Kache checks its contents against the digest
   recorded when the script finished. A missing or changed file, or an older
@@ -483,7 +489,7 @@ twice.
 
 ## Limits
 
-Without hermetic runs, a result restores in another target directory when each
+With hermetic mode disabled, a result restores in another target directory when each
 recorded file that names a machine-local root is text Kache rewrote, or that
 root has the same value there, such as a Cargo home both checkouts share.
 [Leftovers](#leftovers) nothing has read are rewritten too. A

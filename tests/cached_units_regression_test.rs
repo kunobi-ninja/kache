@@ -1984,6 +1984,65 @@ fn upgrading_a_sealed_run_preserves_a_consumers_writable_outputs() {
     assert!(!sealed.join("nested/expanded").exists());
 }
 
+#[test]
+fn declined_hermetic_runs_keep_generated_files_and_cargo_values_together() {
+    let fx = fixture_from(|root| {
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='path_values'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let dir = std::env::var("OUT_DIR").unwrap();
+    let path = std::path::Path::new(&dir);
+    // Writing beside OUT_DIR prevents sealing the hermetic run.
+    std::fs::write(path.parent().unwrap().join("side-file"), "").unwrap();
+    std::fs::write(path.join("values.rs"),
+        format!("const RECORDED: (&str, usize) = ({dir:?}, {});", dir.len())).unwrap();
+    println!("cargo:rustc-env=SCRIPT_DIR={dir}");
+    println!("cargo:rustc-env=SCRIPT_LEN={}", dir.len());
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main.rs"),
+            r#"include!(concat!(env!("OUT_DIR"), "/values.rs"));
+fn main() {
+    let dir = env!("OUT_DIR");
+    assert_eq!(RECORDED, (dir, dir.len()));
+    assert_eq!(env!("SCRIPT_DIR"), dir);
+    assert_eq!(env!("SCRIPT_LEN"), dir.len().to_string());
+}"#,
+        )
+        .unwrap();
+    });
+    let config = write_hermetic_config(&fx.cache);
+    for (name, expected) in [
+        ("a", "miss"),
+        ("longer-target", "miss"),
+        ("longer-target", "local_hit"),
+    ] {
+        let mark = event_count(&fx.cache);
+        run(&mut cargo(
+            "run",
+            &fx.workspace,
+            &fx.home,
+            &fx.cache,
+            &target(&fx, name),
+            &[("KACHE_CONFIG", &config)],
+        ));
+        assert_eq!(
+            results_for(&events_since(&fx.cache, mark), "build_script_run"),
+            [expected],
+            "{name}"
+        );
+    }
+}
+
 /// A build script that derives values from its `OUT_DIR` path (its length, a
 /// sum of its bytes) leaves no path in its outputs, so only a hermetic run can
 /// share it: the script sees the same `OUT_DIR` in every target directory,

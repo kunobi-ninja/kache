@@ -3460,6 +3460,25 @@ fn strip_runtime_state_keeps_the_store_and_drops_runtime_files() {
     strip_runtime_state(cache).unwrap();
 }
 
+/// Only a missing entry is skipped. Any other error stops the phase instead
+/// of leaving the old machine's state behind.
+#[cfg(unix)]
+#[test]
+fn strip_runtime_state_reports_errors_other_than_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_dir = dir.path().join("cache");
+    std::fs::write(&not_a_dir, "").unwrap();
+    assert!(strip_runtime_state(&not_a_dir).is_err());
+}
+
+#[test]
+fn only_fresh_runner_push_runs_use_the_runner_home() {
+    assert!(uses_runner_home(true, false));
+    assert!(!uses_runner_home(true, true));
+    assert!(!uses_runner_home(false, false));
+    assert!(!uses_runner_home(false, true));
+}
+
 /// Build-script runs are counted apart from compiles, by outcome. A
 /// passthrough run is seen but neither replayed nor stored.
 #[test]

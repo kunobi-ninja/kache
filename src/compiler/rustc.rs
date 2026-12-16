@@ -293,15 +293,20 @@ impl RustcCompiler {
         parsed: &RustcArgs,
         stderr: &'a str,
     ) -> Cow<'a, str> {
-        if parsed.skip_path_remap() {
-            return Cow::Borrowed(stderr);
+        let shown = if parsed.skip_path_remap() {
+            Cow::Borrowed(stderr)
+        } else {
+            restore_diagnostic_paths(
+                stderr,
+                || self.path_normalizer(parsed).diagnostic_roots(),
+                parsed,
+                &self.invocation_env,
+            )
+        };
+        match restore_private_cwd(&shown, parsed, &self.invocation_env) {
+            Some(restored) => Cow::Owned(restored),
+            None => shown,
         }
-        restore_diagnostic_paths(
-            stderr,
-            || self.path_normalizer(parsed).diagnostic_roots(),
-            parsed,
-            &self.invocation_env,
-        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -384,6 +389,11 @@ impl RustcCompiler {
             {
                 result.pending_stderr = Some(stderr);
             }
+            if let Some(stderr) =
+                restore_private_cwd(result.pending_stderr(), parsed, &self.invocation_env)
+            {
+                result.pending_stderr = Some(stderr);
+            }
             result
         });
         // Capture can succeed before a later output-discovery error. Keep
@@ -409,9 +419,46 @@ fn restore_diagnostic_paths<'a>(
         file.canonicalize()
             .is_ok_and(|file| sources.contains(&file))
     };
-    diagnostic_paths::restore(stderr, || {
-        diagnostic_paths::Resolver::new(roots(), &own_source)
-    })
+    diagnostic_paths::restore(
+        stderr,
+        crate::path_normalizer::may_contain_remapped_path,
+        || diagnostic_paths::Resolver::new(roots(), &own_source),
+    )
+}
+
+/// `stderr` with the files a private compile names under its remapped cwd
+/// named under the real one, or `None` when it shows none. The metadata of a
+/// privately compiled dependency carries such paths into every dependent, and
+/// Cargo runs both from the workspace root, so any file that exists there
+/// counts: rustc writes no dep-info for one it cannot parse. A file that
+/// exists as spelled is not a remapped one.
+fn restore_private_cwd(
+    stderr: &str,
+    parsed: &RustcArgs,
+    env: &crate::invocation::InvocationEnv,
+) -> Option<String> {
+    let prefix = crate::incremental_policy::private_cwd(parsed)?;
+    let cwd = env.cwd()?;
+    let remapped = |real: &std::path::Path| is_remapped(real, cwd, std::path::Path::new(prefix));
+    let root = crate::path_normalizer::DiagnosticRoot {
+        target: prefix.to_string(),
+        root: cwd.to_str()?.to_string(),
+        per_crate: true,
+    };
+    match diagnostic_paths::restore(
+        stderr,
+        crate::incremental_policy::may_show_private_cwd,
+        || diagnostic_paths::Resolver::new(vec![root], &remapped),
+    ) {
+        Cow::Owned(stderr) => Some(stderr),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// Whether `real`, a file under `cwd`, has no namesake under `prefix`.
+fn is_remapped(real: &std::path::Path, cwd: &std::path::Path, prefix: &std::path::Path) -> bool {
+    real.strip_prefix(cwd)
+        .is_ok_and(|file| !prefix.join(file).exists())
 }
 
 /// The compiled crate's own source files, from the dep-info rustc wrote.
@@ -832,6 +879,83 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    /// Shown after a compile and after a hit alike, with or without Kache's
+    /// own remapping.
+    #[test]
+    fn a_privately_compiled_file_is_named_under_the_real_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        std::fs::write(cwd.join("gen.rs"), "").unwrap();
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(cwd.clone()),
+            None,
+            cwd.join("tmp"),
+        );
+        let compiler = RustcCompiler::new_for(&env);
+        let mut parsed = compiler
+            .parse(&s(&["rustc", "src/lib.rs", "--crate-name=foo"]))
+            .unwrap();
+        let prefix = crate::incremental_policy::private_cwd(&parsed).unwrap();
+        let private = |file: &str| Path::new(prefix).join(file).display().to_string();
+        let record = |file: &str| {
+            serde_json::json!({
+                "$message_type": "diagnostic",
+                "message": format!("see {}", private("gen.rs")),
+                "spans": [{ "file_name": file }],
+                "rendered": format!("warning: w\n --> {file}:1:2\n"),
+            })
+            .to_string()
+        };
+        let text = |file: &str| format!("error: e\n --> {file}:1:2\n");
+        let real = cwd.join("gen.rs").display().to_string();
+        for disabled in [false, true] {
+            parsed.path_normalize_disabled = disabled;
+            let shown = |stderr: &str| {
+                compiler
+                    .diagnostics_for_display(&parsed, stderr)
+                    .into_owned()
+            };
+            assert_eq!(shown(&text(&private("gen.rs"))), text(&real));
+            assert_eq!(shown(&record(&private("gen.rs"))), record(&real));
+            for unchanged in [private("absent.rs"), "src/lib.rs".to_string()] {
+                assert_eq!(shown(&text(&unchanged)), text(&unchanged));
+            }
+        }
+    }
+
+    /// A checkout can itself lie under the directory private compiles use, as
+    /// in a container that builds in `/src/app`.
+    #[test]
+    fn a_file_that_exists_as_spelled_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let inner = cwd.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        for root in [&cwd, &inner] {
+            std::fs::write(root.join("gen.rs"), "").unwrap();
+        }
+        let roots = || {
+            vec![crate::path_normalizer::DiagnosticRoot {
+                target: cwd.to_str().unwrap().to_string(),
+                root: inner.to_str().unwrap().to_string(),
+                per_crate: true,
+            }]
+        };
+        let text = format!(" --> {}:1:2\n", cwd.join("gen.rs").display());
+        let restore = |remapped: &dyn Fn(&Path) -> bool| {
+            diagnostic_paths::restore(
+                &text,
+                |_| true,
+                || diagnostic_paths::Resolver::new(roots(), remapped),
+            )
+            .into_owned()
+        };
+        assert_eq!(restore(&|file| is_remapped(file, &inner, &cwd)), text);
+        std::fs::remove_file(cwd.join("gen.rs")).unwrap();
+        assert_ne!(restore(&|file| is_remapped(file, &inner, &cwd)), text);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::{Resolver, position_suffix, restore};
-use crate::path_normalizer::DiagnosticRoot;
+use crate::path_normalizer::{DiagnosticRoot, may_contain_remapped_path};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::Path;
@@ -72,7 +72,9 @@ fn restore_with<'a>(
     roots: &[DiagnosticRoot],
     own: impl Fn(&Path) -> bool,
 ) -> Cow<'a, str> {
-    restore(stderr, || Resolver::new(roots.to_vec(), &own))
+    restore(stderr, may_contain_remapped_path, || {
+        Resolver::new(roots.to_vec(), &own)
+    })
 }
 
 fn restore_all<'a>(stderr: &'a str, roots: &[DiagnosticRoot]) -> Cow<'a, str> {
@@ -208,9 +210,11 @@ fn builds_no_resolver_for_output_without_remapped_paths() {
         "emit": "metadata",
     });
     let stderr = format!("{artifact}\nwarning: unused variable\n --> src/main.rs:1:5\n");
-    let restored = restore(&stderr, || -> Resolver<'static> {
-        panic!("built a resolver for {stderr:?}")
-    });
+    let restored = restore(
+        &stderr,
+        may_contain_remapped_path,
+        || -> Resolver<'static> { panic!("built a resolver for {stderr:?}") },
+    );
     assert!(matches!(restored, Cow::Borrowed(_)));
 }
 

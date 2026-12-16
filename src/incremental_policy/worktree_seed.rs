@@ -134,6 +134,7 @@ impl Lease {
             // Keep the original eight full profiles’ worth of directory entries
             // across all profiles, even when most directories are sparse.
             let mut remaining = 0..2048;
+            let mut imported = false;
             for donor_profile in donor_profiles {
                 if remaining.is_empty() {
                     break;
@@ -141,8 +142,18 @@ impl Lease {
                 if import_with_budget(&self.unit, donor_profile, &key, max_bytes, &mut remaining) {
                     tracing::debug!(donor = %donor_profile.display(), "imported worktree incremental seed");
                     self.worktree_seed_donor = Some(donor_profile.clone());
+                    imported = true;
                     break;
                 }
+            }
+            // The seed store is the last resort, looked up by key outside the
+            // checkout scan's budget: a checkout donor is fresher.
+            if !imported
+                && let Some(store) = self.seed_store.as_ref().filter(|store| store.reads())
+                && super::seed_store::import(&self.unit, store, &key, max_bytes)
+            {
+                tracing::debug!(donor = %store.profile().display(), "imported incremental seed from the cache directory");
+                self.worktree_seed_donor = Some(store.profile().to_path_buf());
             }
         }
         self.worktree_seed_key = Some(key);
@@ -542,7 +553,7 @@ fn import_with_budget(
 }
 
 /// Whether a unit directory published `key` as its seed marker.
-fn holds_seed_key(unit_dir: &Path, key: &str) -> bool {
+pub(super) fn holds_seed_key(unit_dir: &Path, key: &str) -> bool {
     let marker = unit_dir.join(MARKER);
     fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file() && meta.len() == 64)
         && fs::read_to_string(marker).ok().as_deref() == Some(key)
@@ -1458,6 +1469,63 @@ mod tests {
         // Preparing the lease again imports nothing and keeps its donor.
         lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), Some(profile.as_path()));
+    }
+
+    /// A receiver whose checkouts hold no seed imports the one the cache
+    /// directory keeps, and only when its lease reads the store.
+    #[cfg(unix)]
+    #[test]
+    fn a_receiver_with_no_checkout_donor_imports_the_cache_directory_seed() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let _cache =
+            crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
+        let compiler = root.join("rustc-mock");
+        kache_fs::testutil::write_executable(
+            &compiler,
+            "#!/bin/sh\nprintf 'rustc test compiler\\n'\n",
+        );
+        fs::create_dir(root.join("cache")).unwrap();
+        let store = crate::incremental_policy::seed_store_profile(&root.join("cache")).unwrap();
+
+        let (mut args, _) = fixture(&root.join("receiver"));
+        args.rustc = compiler.clone();
+        let receiver = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+        let mut lease = receiver.try_immediate().unwrap();
+        lease.kind = LeaseKind::Seed;
+        lease.keep_seed_in(store.clone(), SEED_BUDGET, true);
+        lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
+        let key = lease
+            .worktree_seed_key
+            .clone()
+            .expect("a portable invocation");
+        assert_eq!(lease.worktree_seed_donor(), None, "an empty store");
+
+        // Another checkout keeps its session in the store, at the minimum size.
+        let (_, donor) = fixture(&root.join("donor"));
+        let mut donor_lease = donor.try_immediate().unwrap();
+        donor_lease.keep_seed_in(store.clone(), SEED_BUDGET, false);
+        donor_lease.worktree_seed_key = Some(key);
+        let session = donor.rustc_dir.join("crate/s-123-finished");
+        fs::create_dir_all(&session).unwrap();
+        fs::write(session.join("dep-graph.bin"), vec![7; 32 << 20]).unwrap();
+        assert!(donor_lease.finish(CompileOutcome::Success));
+
+        let missing = root.join("gone/target/debug");
+        lease.keep_seed_in(store.clone(), SEED_BUDGET, false);
+        lease.worktree_compiler_args_from(&args, std::slice::from_ref(&missing), true, SEED_BUDGET);
+        assert_eq!(lease.worktree_seed_donor(), None, "the store is not read");
+
+        lease.keep_seed_in(store.clone(), SEED_BUDGET, true);
+        lease.worktree_compiler_args_from(&args, &[missing], true, SEED_BUDGET);
+        assert_eq!(lease.worktree_seed_donor(), Some(store.as_path()));
+        let imported = fs::read(
+            receiver
+                .rustc_dir
+                .join("crate/s-123-finished/dep-graph.bin"),
+        );
+        assert_eq!(imported.unwrap().len(), 32 << 20);
     }
 
     #[test]

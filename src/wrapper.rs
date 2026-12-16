@@ -9131,19 +9131,16 @@ fn prepare_worktree_compiler_args(
         )
     } else {
         let looked = lease.needs_worktree_donor();
-        let store = crate::incremental_policy::seed_store_profile(&config.cache_dir);
         let donors = if let Some(profile) = &config.incremental_seed_from {
             vec![profile.clone()]
         } else if looked {
-            // The seed store is the last resort: a checkout donor is fresher.
-            let mut donors = automatic_worktree_donors(config, args);
-            donors.extend(store.clone());
-            donors
+            automatic_worktree_donors(config, args)
         } else {
             Vec::new()
         };
-        if let Some(store) = store {
-            lease.keep_seed_in(store, config.incremental_seed_max_size);
+        if let Some(store) = crate::incremental_policy::seed_store_profile(&config.cache_dir) {
+            let read = reads_seed_store(looked, config.incremental_seed_from.is_some());
+            lease.keep_seed_in(store, config.incremental_seed_max_size, read);
         }
         (
             lease.worktree_compiler_args_from(
@@ -9161,6 +9158,12 @@ fn prepare_worktree_compiler_args(
         lease.worktree_seed_donor().is_some(),
     );
     (compiler_args, attempt)
+}
+
+/// Only an automatic donor search falls back to the cache directory's seeds.
+/// An explicit donor stays the only one read.
+fn reads_seed_store(looked: bool, explicit_donor: bool) -> bool {
+    looked && !explicit_donor
 }
 
 fn automatic_seeding_enabled(config: &Config, args: &RustcArgs) -> bool {

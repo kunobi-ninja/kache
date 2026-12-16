@@ -15260,3 +15260,11 @@ fn only_a_registry_package_names_its_version_for_eviction() {
     );
     assert_eq!(registry_package(&unnamed), None);
 }
+
+#[test]
+fn only_an_automatic_donor_search_reads_the_seed_store() {
+    assert!(reads_seed_store(true, false));
+    assert!(!reads_seed_store(true, true));
+    assert!(!reads_seed_store(false, false));
+    assert!(!reads_seed_store(false, true));
+}

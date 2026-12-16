@@ -58,6 +58,17 @@ use proc_macro::TokenStream;
 /// a `const` that picks between two literals leaves both in the rlib, so the
 /// artifact could no longer be told apart.
 #[proc_macro]
+pub fn describe(_input: TokenStream) -> TokenStream {
+    let value = match std::env::var("CARGO_PKG_DESCRIPTION") {
+        Ok(v) if v == "first" => 1u32,
+        _ => 2u32,
+    };
+    format!("pub const MARK: &str = \"KACHE_TEST_MARK_{value}\";")
+        .parse()
+        .unwrap()
+}
+
+#[proc_macro]
 pub fn emit(_input: TokenStream) -> TokenStream {
     let value = match std::env::var("KACHE_TEST_PM_MODE") {
         Ok(v) if v == "expansion" => 1u32,
@@ -123,6 +134,22 @@ fn compile_consumer(
     out_dir: &Path,
     mode: Option<&str>,
 ) -> PathBuf {
+    compile_consumer_with(
+        cache_dir,
+        consumer_src,
+        pm_dylib,
+        out_dir,
+        &[(MODE_VAR, mode)],
+    )
+}
+
+fn compile_consumer_with(
+    cache_dir: &Path,
+    consumer_src: &Path,
+    pm_dylib: &Path,
+    out_dir: &Path,
+    vars: &[(&str, Option<&str>)],
+) -> PathBuf {
     let config_path = isolated_config_path(cache_dir);
     let mut command = hermetic_command(kache_binary(), cache_dir, Some(&config_path));
     command
@@ -146,15 +173,17 @@ fn compile_consumer(
         .env("KACHE_LOG", "kache=info")
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
-    match mode {
-        Some(value) => command.env(MODE_VAR, value),
-        None => command.env_remove(MODE_VAR),
-    };
+    for (name, value) in vars {
+        match value {
+            Some(value) => command.env(name, value),
+            None => command.env_remove(name),
+        };
+    }
 
     let output = command.output().expect("failed to run kache rustc");
     assert!(
         output.status.success(),
-        "kache rustc failed (mode {mode:?}).\nstderr: {}",
+        "kache rustc failed ({vars:?}).\nstderr: {}",
         String::from_utf8_lossy(&output.stderr),
     );
 
@@ -241,4 +270,46 @@ fn declared_env_var_separates_proc_macro_expansions() {
         (2, 2),
         "each mode should compile once and hit once"
     );
+}
+
+/// A proc macro can read the manifest fields Cargo sets. Cargo itself doesn't
+/// rerun rustc when one changes, but a build in a new target directory or
+/// checkout does run it, and must not get the old expansion back.
+#[test]
+fn manifest_fields_separate_proc_macro_expansions() {
+    build_kache();
+    let workspace = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache_dir.path());
+    let out = TempDir::new().unwrap();
+    std::fs::write(
+        isolated_config_path(cache_dir.path()),
+        "[cache]\nlocal_only = true\n",
+    )
+    .unwrap();
+    let pm_dylib = build_proc_macro(workspace.path());
+    let consumer_src = workspace.path().join("consumer.rs");
+    std::fs::write(&consumer_src, "pmenv::describe!();\n").unwrap();
+    let manifest_dir = workspace.path().to_str().unwrap();
+    let compile = |description: &str| {
+        compile_consumer_with(
+            cache_dir.path(),
+            &consumer_src,
+            &pm_dylib,
+            out.path(),
+            &[
+                ("CARGO_MANIFEST_DIR", Some(manifest_dir)),
+                ("CARGO_PKG_DESCRIPTION", Some(description)),
+            ],
+        )
+    };
+
+    assert_eq!(baked_value(&compile("first")), 1);
+    assert_eq!(baked_value(&compile("first")), 1);
+    assert_eq!(
+        baked_value(&compile("second")),
+        2,
+        "a changed description must not restore the old expansion"
+    );
+    assert_eq!(compiled_hit_counts(cache_dir.path()), (2, 1));
 }

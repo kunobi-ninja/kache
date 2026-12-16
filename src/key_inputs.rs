@@ -55,6 +55,8 @@ pub(crate) struct KeyInputs {
     pub diagnostic_flags: Vec<String>,
     pub outcome_lint_flags: Vec<String>,
     pub cargo_cfgs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_metadata: Vec<String>,
 }
 
 /// `rustc -vV` text from the flag or the file. Does not run rustc.
@@ -159,6 +161,10 @@ pub(crate) fn key_inputs_for(
         diagnostic_flags: args.cache_key_diagnostic_flags().cloned().collect(),
         outcome_lint_flags: args.outcome_lint_flags.clone(),
         cargo_cfgs: cargo_cfg_inputs(env),
+        package_metadata: cache_key::package_metadata(args, env)
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", value.to_string_lossy()))
+            .collect(),
         rustc_version,
     })
 }
@@ -255,14 +261,10 @@ fn link_search_inputs(
     env: &KeyEnv,
     path_normalizer: &PathNormalizer,
 ) -> Vec<String> {
-    const KNOWN_L_KINDS: [&str; 5] = ["dependency", "crate", "native", "framework", "all"];
     let out_dir = env.var_os("OUT_DIR");
     let mut values = Vec::new();
     for spec in &args.link_search {
-        let (kind, path) = match spec.split_once('=') {
-            Some((kind, path)) if KNOWN_L_KINDS.contains(&kind) => (Some(kind), path),
-            _ => (None, spec.as_str()),
-        };
+        let (kind, path) = cache_key::link_search_kind(spec);
         if matches!(kind, Some("dependency" | "crate")) {
             continue;
         }
@@ -461,6 +463,31 @@ mod tests {
         assert!(
             diff_key_input_documents(&gnu_doc, &gnu_doc).is_empty(),
             "equal documents"
+        );
+    }
+
+    #[test]
+    fn manifest_fields_show_as_the_key_holds_them() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_str().unwrap();
+        let document = |vars: &[(&str, &str)]| {
+            let env = fixture_env(root.path(), vars);
+            let argv = ["rustc", "--crate-name=demo", "--crate-type=lib"];
+            value(&sample(&env, &PathNormalizer::empty(), &argv, None))
+        };
+        let plain = document(&[("CARGO_MANIFEST_DIR", dir)]);
+        let described = document(&[
+            ("CARGO_MANIFEST_DIR", dir),
+            ("CARGO_PKG_DESCRIPTION", "a tool"),
+        ]);
+        assert!(plain.get("package_metadata").is_none());
+        assert_eq!(
+            described["package_metadata"],
+            json!(["CARGO_PKG_DESCRIPTION=a tool"])
+        );
+        assert_eq!(
+            diff_key_input_documents(&plain, &described),
+            vec!["package_metadata".to_string()]
         );
     }
 

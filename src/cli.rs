@@ -884,6 +884,7 @@ pub fn stats(
     let host_config = host_config_in_effect(&crate::config::host_config_status());
     let machine = machine_snapshot(config);
     let lifetime = crate::savings::lifetime(config);
+    let seed_bytes = crate::incremental_policy::seed_store_bytes(&config.cache_dir);
 
     if json {
         #[derive(serde::Serialize)]
@@ -905,6 +906,10 @@ pub fn stats(
             index_wal_bytes: Option<u64>,
             #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
             index_rowid_high_water: std::collections::BTreeMap<&'static str, u64>,
+            /// Incremental sessions kept for seeding, in `incremental-seeds/`.
+            /// Outside `cache.local_max_size`. Absent when there are none.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            incremental_seed_bytes: Option<u64>,
             /// The last GC run, from `gc_stats.json`.
             #[serde(skip_serializing_if = "Option::is_none")]
             gc: Option<crate::report::GcStatsPersisted>,
@@ -962,6 +967,7 @@ pub fn stats(
                 index_bytes: machine.index_bytes,
                 index_wal_bytes: machine.wal_bytes,
                 index_rowid_high_water: machine.rowid_high_water.iter().copied().collect(),
+                incremental_seed_bytes: seed_bytes,
                 gc: machine.gc.clone(),
                 lifetime,
                 entries: snap.entry_count,
@@ -1006,6 +1012,7 @@ pub fn stats(
     let mut compact_machine = machine.clone();
     compact_machine.rowid_high_water.clear();
     extras.cache.extend(machine_rows(&compact_machine));
+    extras.cache.extend(seed_bytes.map(seed_store_row));
     if let Some(path) = &host_config {
         extras
             .service
@@ -1160,6 +1167,15 @@ fn machine_rows(machine: &crate::otel::MachineSnapshot) -> Vec<StatsRow> {
         rows.push(("Last GC", when, note));
     }
     rows
+}
+
+/// The incremental sessions kept for seeding, which the cache limit leaves out.
+fn seed_store_row(bytes: u64) -> StatsRow {
+    (
+        "Incremental seeds",
+        term::bytes(bytes),
+        "incremental-seeds/, outside the cache limit".to_string(),
+    )
 }
 
 /// One `label   value   note` row of `kache stats`.
@@ -5237,9 +5253,13 @@ pub fn clean_cache(
     json: bool,
 ) -> Result<()> {
     let (entries, bytes) = cache_counts(&Store::open(config)?, &what)?;
-    let quarantine_notice = cache_quarantine_notice(config, &what)?;
+    let seed_notice = matches!(what, CacheClean::All)
+        .then(|| crate::incremental_policy::seed_store_bytes(&config.cache_dir))
+        .flatten()
+        .map(seed_store_notice);
+    let notice = join_notices(cache_quarantine_notice(config, &what)?, seed_notice);
     let action = cache_action(what, entries, bytes, dry_run, json)?;
-    if let Some(notice) = quarantine_notice.as_ref().filter(|_| !json) {
+    if let Some(notice) = notice.as_ref().filter(|_| !json) {
         println!("{notice}");
     }
     match action {
@@ -5260,7 +5280,7 @@ pub fn clean_cache(
                     entries,
                     bytes,
                     message,
-                    notice: quarantine_notice,
+                    notice,
                 },
                 Vec::new(),
             )
@@ -5286,6 +5306,23 @@ pub fn clean_cache(
             }
             purge(config, crate_name.as_deref())
         }
+    }
+}
+
+/// Full cache removal also deletes the incremental sessions kept for seeding,
+/// which the entry count and size leave out.
+fn seed_store_notice(bytes: u64) -> String {
+    format!(
+        "Full cache removal also deletes {} of incremental sessions kept for seeding, except any a running compile is using.",
+        term::bytes(bytes)
+    )
+}
+
+/// One notice from two, on separate lines.
+fn join_notices(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first}\n{second}")),
+        (first, second) => first.or(second),
     }
 }
 

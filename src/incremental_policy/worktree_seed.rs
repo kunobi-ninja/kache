@@ -571,7 +571,7 @@ fn import_with_budget(
         }
         // The receiver's unit lock has been held since before this method.
         // Rename replaces only its empty graph, never partially imports one.
-        if fs::rename(stage.path(), &receiver.rustc_dir).is_ok() {
+        if replace_empty_dir(stage.path(), &receiver.rustc_dir) {
             return true;
         }
     }
@@ -628,9 +628,47 @@ fn newest_session(entries: &[fs::DirEntry], depth: usize) -> Option<u64> {
     newest
 }
 
+/// Move a staged graph onto the receiver's empty graph directory. A
+/// directory that is not empty is never replaced.
+pub(super) fn replace_empty_dir(stage: &Path, dest: &Path) -> bool {
+    // Windows can refuse to rename onto an existing directory. Elsewhere the
+    // rename replaces it in one step.
+    replace_empty_dir_with(stage, dest, cfg!(windows))
+}
+
+/// With `remove_first`, the empty directory is removed before the rename and
+/// recreated if the rename fails.
+fn replace_empty_dir_with(stage: &Path, dest: &Path, remove_first: bool) -> bool {
+    let removed = remove_first && fs::remove_dir(dest).is_ok();
+    if fs::rename(stage, dest).is_ok() {
+        return true;
+    }
+    if removed {
+        let _ = fs::create_dir(dest);
+    }
+    false
+}
+
+/// Copy the files an import or a publish keeps from `source` into `dest`,
+/// within `budget`.
 pub(super) fn copy_tree(
     source: &Path,
     dest: &Path,
+    budget: &mut CopyBudget,
+    depth: usize,
+) -> io::Result<()> {
+    walk_tree(source, Some(dest), budget, depth)
+}
+
+/// Charge `budget` for what [`copy_tree`] would copy from `source`, without
+/// copying it.
+pub(super) fn measure_tree(source: &Path, budget: &mut CopyBudget) -> io::Result<()> {
+    walk_tree(source, None, budget, 0)
+}
+
+fn walk_tree(
+    source: &Path,
+    dest: Option<&Path>,
     budget: &mut CopyBudget,
     depth: usize,
 ) -> io::Result<()> {
@@ -651,7 +689,7 @@ pub(super) fn copy_tree(
             .files
             .checked_sub(1)
             .ok_or_else(|| io::Error::other("too many incremental files"))?;
-        let target = dest.join(name);
+        let target = dest.map(|dest| dest.join(name));
         if meta.is_dir() {
             if let Some(newest) = newest
                 && session_timestamp(&entry.path(), depth + 1)
@@ -659,13 +697,18 @@ pub(super) fn copy_tree(
             {
                 continue;
             }
-            fs::create_dir(&target)?;
-            copy_tree(&entry.path(), &target, budget, depth + 1)?;
+            if let Some(target) = &target {
+                fs::create_dir(target)?;
+            }
+            walk_tree(&entry.path(), target.as_deref(), budget, depth + 1)?;
         } else if meta.is_file() {
             budget.bytes = budget
                 .bytes
                 .checked_sub(meta.len())
                 .ok_or_else(|| io::Error::other("incremental state too large"))?;
+            let Some(target) = target else {
+                continue;
+            };
             let path = entry.path();
             // Codegen can rewrite inherited ThinLTO bitcode in place. Share
             // filesystem blocks where possible, never the donor's inode.
@@ -702,6 +745,87 @@ mod tests {
     #[test]
     fn the_remap_prefix_is_absolute_on_this_host() {
         assert!(Path::new(REMAP_PREFIX).is_absolute(), "{REMAP_PREFIX}");
+    }
+
+    #[test]
+    fn measuring_charges_what_a_copy_would_without_copying() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("rustc");
+        for (session, bytes) in [
+            ("s-1-aaa-old", &b"old"[..]),
+            ("s-2-bbb-new", &b"newest"[..]),
+        ] {
+            let dir = source.join("crate").join(session);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("dep-graph.bin"), bytes).unwrap();
+        }
+        let budget = || CopyBudget {
+            files: MAX_COPY_FILES,
+            bytes: 100,
+        };
+        let mut measured = budget();
+        measure_tree(&source, &mut measured).unwrap();
+        let dest = temp.path().join("copy");
+        fs::create_dir(&dest).unwrap();
+        let mut copied = budget();
+        copy_tree(&source, &dest, &mut copied, 0).unwrap();
+        assert_eq!(measured.bytes, 94, "only the newest session");
+        assert_eq!(
+            (measured.bytes, measured.files),
+            (copied.bytes, copied.files)
+        );
+        let mut small = CopyBudget {
+            files: MAX_COPY_FILES,
+            bytes: 5,
+        };
+        assert!(measure_tree(&source, &mut small).is_err());
+        fs::create_dir(source.join("crate/s-3-ccc-working")).unwrap();
+        assert!(measure_tree(&source, &mut budget()).is_err());
+    }
+
+    #[test]
+    fn only_an_empty_graph_directory_is_replaced() {
+        for remove_first in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let stage = temp.path().join("stage");
+            let dest = temp.path().join("rustc");
+            let staged = || {
+                fs::create_dir_all(&stage).unwrap();
+                fs::write(stage.join("graph"), b"seed").unwrap();
+            };
+            let replace = |stage: &Path| replace_empty_dir_with(stage, &dest, remove_first);
+
+            staged();
+            fs::create_dir(&dest).unwrap();
+            assert!(replace(&stage), "{remove_first}");
+            assert_eq!(fs::read(dest.join("graph")).unwrap(), b"seed");
+            assert!(!stage.exists());
+
+            staged();
+            assert!(!replace(&stage), "a graph already there");
+            assert_eq!(fs::read(dest.join("graph")).unwrap(), b"seed");
+            assert!(stage.join("graph").exists());
+
+            fs::remove_dir_all(&dest).unwrap();
+            assert!(replace(&stage), "no graph directory yet");
+
+            fs::remove_dir_all(&dest).unwrap();
+            fs::create_dir(&dest).unwrap();
+            let past = filetime::FileTime::from_unix_time(1_000_000, 0);
+            filetime::set_file_mtime(&dest, past).unwrap();
+            assert!(!replace(&temp.path().join("missing")));
+            assert!(dest.is_dir(), "the empty graph directory stays");
+            // Without removal first, the directory is never recreated.
+            let mtime =
+                filetime::FileTime::from_last_modification_time(&fs::metadata(&dest).unwrap());
+            assert_eq!(mtime == past, !remove_first);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("graph"), b"seed").unwrap();
+        fs::create_dir(temp.path().join("rustc")).unwrap();
+        assert!(replace_empty_dir(&stage, &temp.path().join("rustc")));
     }
 
     #[test]

@@ -29,8 +29,18 @@ impl Connection {
     }
 
     pub(super) fn commit_written(&self) -> Result<()> {
-        self.inner.set_recv_timeout(None)?;
+        clear_deadline_result(self.inner.set_recv_timeout(None), cfg!(target_os = "macos"))?;
         Ok(())
+    }
+}
+
+/// macOS refuses socket options once the peer has closed both directions.
+/// Reads then return the buffered reply or EOF at once, so the setup deadline
+/// can no longer cut a compile short and the reply decides the outcome.
+fn clear_deadline_result(result: std::io::Result<()>, macos: bool) -> std::io::Result<()> {
+    match result {
+        Err(error) if macos && error.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        result => result,
     }
 }
 
@@ -95,5 +105,30 @@ mod tests {
             timeout(&connection, libc::SO_SNDTIMEO),
             std::time::Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn commit_after_the_daemon_closed_still_reads_its_last_reply() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let path = root.path().join("control");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let connection = Connection::connect(&path).unwrap();
+        let (mut daemon, _) = listener.accept().unwrap();
+        daemon.write_all(b"handed back\n").unwrap();
+        drop(daemon);
+        connection.commit_written().unwrap();
+        let mut reply = String::new();
+        (&connection).read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "handed back\n");
+    }
+
+    #[test]
+    fn only_a_macos_closed_peer_error_is_tolerated() {
+        let einval = || Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        assert!(clear_deadline_result(einval(), true).is_ok());
+        assert!(clear_deadline_result(einval(), false).is_err());
+        let epipe = Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+        assert!(clear_deadline_result(epipe, true).is_err());
+        assert!(clear_deadline_result(Ok(()), false).is_ok());
     }
 }

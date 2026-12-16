@@ -26323,3 +26323,37 @@ fn manifest_fields_key_only_packages_that_can_change() {
     );
     assert!(fields(Some("/work/app"), &[("CARGO_PKG_VERSION", "1.0.0")]).is_empty());
 }
+
+#[test]
+fn key_target_cpu_native_follows_the_host_cpu() {
+    // The same `-C target-cpu=native` compiles for different CPUs on
+    // different machines, so their entries must not be shared.
+    let _lock = key_test_lock();
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("lib.rs");
+    std::fs::write(&src, "pub fn f() {}\n").unwrap();
+    let with = |extra: &[&str]| {
+        let mut args = base_args(&src);
+        args.extend(extra.iter().map(|arg| arg.to_string()));
+        args
+    };
+    let key_on = |identity: &str, args: &[String]| {
+        let _host = crate::host_cpu::override_identity(identity);
+        key_with(args, &KeyEnv::default())
+    };
+
+    let native = with(&["-C", "target-cpu=native"]);
+    assert_ne!(key_on("cpu-a", &native), key_on("cpu-b", &native));
+
+    // A named CPU, or `native` overridden by a later flag, compiles the same
+    // code everywhere.
+    for args in [
+        with(&["-C", "target-cpu=x86-64-v3"]),
+        with(&["-C", "target-cpu=native", "-C", "target-cpu=x86-64-v3"]),
+    ] {
+        assert_eq!(key_on("cpu-a", &args), key_on("cpu-b", &args));
+    }
+}

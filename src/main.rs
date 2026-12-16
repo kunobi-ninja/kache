@@ -29,6 +29,7 @@ mod extra_inputs;
 mod fallback;
 mod fallback_planner;
 mod heartbeat;
+mod host_cpu;
 mod identity;
 mod incremental_policy;
 mod index_compact;

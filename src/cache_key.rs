@@ -4511,6 +4511,18 @@ fn compute_key_into(
         }
     }
 
+    // `native` reads the same on every machine but compiles for this one.
+    let target_spec = crate::host_cpu::target_spec_path(target, invocation);
+    if crate::host_cpu::requests_native(
+        &args.codegen_opts,
+        &args.unstable_flags,
+        target_spec.as_deref(),
+    ) {
+        let identity = crate::host_cpu::native_identity()?;
+        fold_field(&mut hasher, b"native_cpu.v1:", identity.as_bytes());
+        tracing::trace!("[key:{}] native_cpu={}", crate_name, identity);
+    }
+
     // feature flags (already sorted in args parsing)
     for feat in &args.features {
         hasher.update(b"feature:");

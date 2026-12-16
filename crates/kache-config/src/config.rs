@@ -5766,8 +5766,19 @@ fn nearest_project_config_path(current_dir: Option<&std::path::Path>) -> Option<
 /// build compiles anyway), and not everyone can write it. A symbolic link
 /// must belong to one of them too, so another account cannot point it at a
 /// trusted file while it is checked and elsewhere when it is read.
-#[cfg(unix)]
 fn project_config_trusted(path: &Path, start: &Path) -> bool {
+    #[cfg(not(unix))]
+    {
+        // Windows has no owner ids to compare.
+        let _ = (path, start);
+        true
+    }
+    #[cfg(unix)]
+    project_config_trusted_unix(path, start)
+}
+
+#[cfg(unix)]
+fn project_config_trusted_unix(path: &Path, start: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Ok(link), Ok(file)) = (std::fs::symlink_metadata(path), std::fs::metadata(path)) else {
         return false;
@@ -5790,11 +5801,6 @@ const OVERFLOW_UID: u32 = 65534;
 #[cfg(unix)]
 fn project_config_owner_trusted(owner: u32, euid: u32, start_owner: Option<u32>) -> bool {
     owner == euid || owner == 0 || (owner != OVERFLOW_UID && Some(owner) == start_owner)
-}
-
-#[cfg(not(unix))]
-fn project_config_trusted(_path: &Path, _start: &Path) -> bool {
-    true
 }
 
 pub fn config_file_path() -> PathBuf {

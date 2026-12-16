@@ -42,8 +42,9 @@
 //! - The other checkout must have been built by the same `rustc`: the one
 //!   kache recorded while building into it, else the one Cargo's rustc info
 //!   cache names (Cargo does not write that cache when it cannot fingerprint
-//!   `rustc`). No build may hold either profile's lock while units are
-//!   copied.
+//!   `rustc`). Hold the receiver's profile lock exclusively and the donor's
+//!   profile lock for shared reads. A Cargo build cannot write to either
+//!   profile while units are copied.
 //!
 //! Both of Cargo's layouts are handled (see [`crate::cargo_layout`]). Only
 //! the host `debug` profile is seeded: the probe does not say which profile
@@ -809,7 +810,7 @@ pub(crate) fn seed(
         let Some(layout) = layout(&from) else {
             continue;
         };
-        let Some(_theirs) = try_lock(&from.join(".cargo-lock")) else {
+        let Some(_theirs) = try_read_lock(&from.join(".cargo-lock")) else {
             continue;
         };
         let deps = match layout {
@@ -971,16 +972,27 @@ impl Drop for Held {
     }
 }
 
-/// Lock `path` exclusively without waiting, creating it if needed. `None`
-/// when another process holds it or it cannot be opened.
-fn try_lock(path: &Path) -> Option<Held> {
-    let file = std::fs::OpenOptions::new()
+fn open_lock_file(path: &Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
+        .read(true)
         .write(true)
         .open(path)
-        .ok()?;
+        .ok()
+}
+
+/// Lock the receiver exclusively without waiting.
+fn try_lock(path: &Path) -> Option<Held> {
+    let file = open_lock_file(path)?;
     file.try_lock().ok()?;
+    Some(Held(file))
+}
+
+/// Keep Cargo writers out while allowing other receivers to use the donor.
+fn try_read_lock(path: &Path) -> Option<Held> {
+    let file = open_lock_file(path)?;
+    file.try_lock_shared().ok()?;
     Some(Held(file))
 }
 
@@ -3302,6 +3314,34 @@ source = "git+https://example.com/gitdep#abc"
         assert!(try_lock(&path).is_some(), "the lock was not released");
         drop(duplicate);
         assert!(try_lock(&dir.path().join("missing/.cargo-lock")).is_none());
+    }
+
+    #[test]
+    fn seeding_can_share_the_donor_lock_but_cannot_race_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let donor = donor(dir.path(), "donor", Layout::PerUnit);
+        let receiver = checkout(dir.path(), "receiver");
+        let path = donor.target_dir.join(PROFILE).join(".cargo-lock");
+        let cache = no_runs();
+        let copy_from_donor = || {
+            seed(
+                &receiver,
+                VERSION,
+                std::slice::from_ref(&donor),
+                cache.path(),
+                later(),
+            )
+        };
+
+        let writer = try_lock(&path).unwrap();
+        assert_eq!(copy_from_donor(), Seeded::default());
+        drop(writer);
+
+        let reader = try_read_lock(&path).unwrap();
+        assert_eq!(copy_from_donor().units, 1);
+        assert!(try_lock(&path).is_none());
+        drop(reader);
+        assert!(try_lock(&path).is_some());
     }
 
     #[test]

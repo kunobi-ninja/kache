@@ -1079,7 +1079,9 @@ fn managed_diagnostics_name_generated_files_on_disk() {
     let private = std::cell::Cell::new("worktree_probe,probe_dep");
     let command = |json: bool| {
         let mut command = managed_command(&root, &cache, true, false, false);
-        command.env("KACHE_INCREMENTAL_CRATES", private.get());
+        command
+            .env("KACHE_INCREMENTAL_CRATES", private.get())
+            .env("CARGO_TERM_COLOR", "never");
         if json {
             command.arg("--message-format=json");
         }

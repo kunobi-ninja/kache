@@ -5,19 +5,29 @@
 //! container, where the recorded path names the receiver's own target, and a
 //! checkout that has been deleted. After a successful portable compile, the
 //! newest finalized session is therefore also kept under the cache directory,
-//! laid out like a Cargo profile. A receiver with no donor of its own imports
-//! it through the ordinary donor checks (see [`super::worktree_seed`]): the
-//! same key, the same lock and the same independent copies.
+//! laid out like a Cargo profile. A receiver whose donor checkouts hold no
+//! seed for its key looks that key up here, with the same marker and the same
+//! independent copies as a checkout donor (see [`super::worktree_seed`]).
+//!
+//! A seed directory can be replaced or removed, so it carries no lock of its
+//! own: a lock opened inside it could belong to a directory already gone.
+//! Every import, publish, eviction and cleanup of a key takes one of 256
+//! lock files under `locks/` instead, chosen by the key's first two hex
+//! digits. Those files are never removed.
 
-use super::worktree_seed::{CopyBudget, MARKER, MAX_COPY_FILES, copy_tree};
+use super::worktree_seed::{
+    CopyBudget, MARKER, MAX_COPY_FILES, copy_tree, empty_directory, holds_seed_key,
+};
 use super::*;
 use std::io;
 use std::time::Duration;
 
 /// The seed store's directory under the cache directory.
 const SEED_STORE_DIR: &str = "incremental-seeds";
-/// Prefix of a seed still being written. Never a valid seed name, so the
-/// donor import skips it.
+/// Lock files, one per two-digit key prefix, beside the seeds.
+const LOCKS_DIR: &str = "locks";
+/// Prefix of a seed still being written or already retired. Never a valid
+/// seed name, so no lookup finds it.
 const SCRATCH_PREFIX: &str = "seed-";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,7 +38,7 @@ pub(super) struct Limits {
     max_bytes: u64,
     /// Bytes all seeds may hold together.
     store_bytes: u64,
-    /// Seeds kept, well below the 256 entries a donor scan reads.
+    /// Seeds kept.
     seeds: usize,
     /// A key's seed is replaced at most this often.
     republish_after: Duration,
@@ -45,38 +55,128 @@ fn limits(max_bytes: u64) -> Limits {
     }
 }
 
-/// Where a lease keeps its finalized session after a successful compile.
+/// Where a lease keeps its finalized session after a successful compile, and
+/// whether it may import one from there.
 #[derive(Clone, Debug)]
 pub(super) struct SeedStore {
     profile: PathBuf,
     limits: Limits,
+    read: bool,
 }
 
-/// The seed store, as the donor profile path the import reads. The import
-/// accepts only a canonical path, so the cache directory is resolved first.
+impl SeedStore {
+    pub(super) fn profile(&self) -> &Path {
+        &self.profile
+    }
+
+    /// Whether a receiver with no checkout donor looks its key up here.
+    pub(super) fn reads(&self) -> bool {
+        self.read
+    }
+}
+
+/// The seed store, as a donor profile path. The cache directory is resolved
+/// first, so the path names no symlinked ancestor.
 pub(crate) fn seed_store_profile(cache_dir: &Path) -> Option<PathBuf> {
     Some(fs::canonicalize(cache_dir).ok()?.join(SEED_STORE_DIR))
 }
 
-/// Remove every kept seed. An import copying one fails and its compile
-/// starts without a seed.
-pub(crate) fn clear_seed_store(cache_dir: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(cache_dir.join(SEED_STORE_DIR)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+fn seed_root(profile: &Path) -> PathBuf {
+    profile.join(AUTO_ROOT).join(POLICY_VERSION)
+}
+
+/// Remove every kept seed and interrupted publish. A seed an import or a
+/// publish holds stays; returns how many did. The lock files stay too.
+pub(crate) fn clear_seed_store(cache_dir: &Path) -> io::Result<usize> {
+    let profile = cache_dir.join(SEED_STORE_DIR);
+    let root = seed_root(&profile);
+    let entries = match fs::read_dir(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        result => result?,
+    };
+    let mut held = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if valid_hex_digest(&name) {
+            if !remove_seed(&profile, &name) {
+                held += 1;
+            }
+        } else if name.starts_with(SCRATCH_PREFIX) {
+            // A publish still staging here fails to install and keeps nothing.
+            remove_path_safely(&entry.path());
+        }
     }
+    Ok(held)
 }
 
 impl Lease {
     /// Keep this lease's finalized session in the seed store at `profile`
     /// once a portable compile succeeds. A seed holds at most `max_bytes`,
-    /// the import budget.
-    pub(crate) fn keep_seed_in(&mut self, profile: PathBuf, max_bytes: u64) {
+    /// the import budget. With `read`, a receiver whose donor checkouts hold
+    /// no seed imports the store's.
+    pub(crate) fn keep_seed_in(&mut self, profile: PathBuf, max_bytes: u64, read: bool) {
         self.seed_store = Some(SeedStore {
             profile,
             limits: limits(max_bytes),
+            read,
         });
     }
+}
+
+/// The lock for every seed whose key starts with the same two hex digits.
+/// Never waits: a busy key is skipped.
+fn lock_key(profile: &Path, key: &str) -> Option<UnitLock> {
+    let prefix = key.get(..2).filter(|_| valid_hex_digest(key))?;
+    let dir = profile.join(LOCKS_DIR);
+    if fs::create_dir_all(&dir).is_err() || !real_directory(profile) || !real_directory(&dir) {
+        return None;
+    }
+    let path = dir.join(format!("{prefix}.lock"));
+    if unsafe_file(&path) {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .ok()?;
+    file.try_lock().ok()?;
+    Some(UnitLock(file))
+}
+
+/// Copy the store's seed for `key` into the receiver's empty graph. The
+/// receiver's unit lock is held; the key's lock is held for the copy, so no
+/// publish, eviction or cleanup changes the seed underneath.
+pub(super) fn import(
+    receiver: &AdaptiveUnit,
+    store: &SeedStore,
+    key: &str,
+    max_bytes: u64,
+) -> bool {
+    let Some(_lock) = lock_key(&store.profile, key) else {
+        return false;
+    };
+    let seed = seed_root(&store.profile).join(key);
+    let rustc = seed.join("rustc");
+    if !holds_seed_key(&seed, key) || !real_directory(&rustc) {
+        return false;
+    }
+    let Ok(stage) = tempfile::Builder::new()
+        .prefix("worktree-seed-")
+        .tempdir_in(&receiver.unit_dir)
+    else {
+        return false;
+    };
+    let mut budget = CopyBudget {
+        files: MAX_COPY_FILES,
+        bytes: max_bytes,
+    };
+    copy_tree(&rustc, stage.path(), &mut budget, 0).is_ok()
+        && !empty_directory(stage.path())
+        && fs::rename(stage.path(), &receiver.rustc_dir).is_ok()
 }
 
 /// Keep the unit's newest finalized session as the seed for `key`. The
@@ -87,7 +187,9 @@ pub(super) fn publish(unit: &AdaptiveUnit, key: Option<&str>, store: Option<&See
     }
 }
 
-/// Returns whether a seed was installed for `key`.
+/// Returns whether a seed was installed for `key`. The key's lock is held
+/// from the age check to the install, so two publishers never both replace
+/// a seed inside one window.
 fn publish_with(
     unit: &AdaptiveUnit,
     key: &str,
@@ -95,20 +197,42 @@ fn publish_with(
     limits: Limits,
     now: SystemTime,
 ) -> bool {
-    let root = profile.join(AUTO_ROOT).join(POLICY_VERSION);
+    let root = seed_root(profile);
     let dest = root.join(key);
-    if !valid_hex_digest(key) || published_since(&dest, now, limits.republish_after) {
-        return false;
-    }
-    if fs::create_dir_all(&root).is_err() {
-        return false;
-    }
-    let Ok(stage) = tempfile::Builder::new()
-        .prefix(SCRATCH_PREFIX)
-        .tempdir_in(&root)
-    else {
-        return false;
+    let (installed, retired) = {
+        let Some(_lock) = lock_key(profile, key) else {
+            return false;
+        };
+        if published_since(&dest, now, limits.republish_after) {
+            return false;
+        }
+        let Some(stage) = stage_seed(unit, key, &root, limits) else {
+            return false;
+        };
+        install(stage.path(), &root, &dest)
     };
+    if let Some(retired) = retired {
+        remove_path_safely(&retired);
+    }
+    evict(profile, key, limits, now);
+    installed
+}
+
+/// Copy the unit's newest finalized session and the key's marker into
+/// scratch under `root`, within the store's size limits.
+fn stage_seed(
+    unit: &AdaptiveUnit,
+    key: &str,
+    root: &Path,
+    limits: Limits,
+) -> Option<tempfile::TempDir> {
+    if fs::create_dir_all(root).is_err() || !real_directory(root) {
+        return None;
+    }
+    let stage = tempfile::Builder::new()
+        .prefix(SCRATCH_PREFIX)
+        .tempdir_in(root)
+        .ok()?;
     let rustc = stage.path().join("rustc");
     let mut budget = CopyBudget {
         files: MAX_COPY_FILES,
@@ -117,54 +241,54 @@ fn publish_with(
     if fs::create_dir(&rustc).is_err()
         || copy_tree(&unit.rustc_dir, &rustc, &mut budget, 0).is_err()
         || limits.max_bytes - budget.bytes < limits.min_bytes
-        || File::create(stage.path().join("unit.lock")).is_err()
         || fs::write(stage.path().join(MARKER), key).is_err()
     {
-        return false;
+        return None;
     }
-    let installed = install(stage.path(), &dest);
-    evict(&root, key, limits, now);
-    installed
+    Some(stage)
 }
 
-/// Whether the seed at `dest` was published less than `window` before `now`.
+/// Whether the seed at `dest` was published less than `window` before `now`,
+/// or after it.
 fn published_since(dest: &Path, now: SystemTime, window: Duration) -> bool {
     fs::symlink_metadata(dest.join(MARKER))
         .and_then(|meta| meta.modified())
-        .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age < window))
+        .is_ok_and(|at| !now.duration_since(at).is_ok_and(|age| age >= window))
 }
 
-/// Move the staged seed to `dest`. An existing seed is replaced in place
-/// under its own lock, marker last, so an import never sees a mixture; a seed
-/// an import holds stays as it is.
-fn install(stage: &Path, dest: &Path) -> bool {
-    if !real_directory(dest) {
-        return fs::rename(stage, dest).is_ok();
-    }
-    let Some(_lock) = lock_seed(dest) else {
-        return false;
+/// Under the key's lock, move the current seed aside and the staged one into
+/// its place. Returns whether it was installed and the retired seed to delete.
+fn install(stage: &Path, root: &Path, dest: &Path) -> (bool, Option<PathBuf>) {
+    let retired = if path_exists(dest) {
+        match retire(root, dest) {
+            Some(retired) => Some(retired),
+            None => return (false, None),
+        }
+    } else {
+        None
     };
-    remove_path_safely(&dest.join(MARKER))
-        && remove_path_safely(&dest.join("rustc"))
-        && fs::rename(stage.join("rustc"), dest.join("rustc")).is_ok()
-        && fs::rename(stage.join(MARKER), dest.join(MARKER)).is_ok()
+    (fs::rename(stage, dest).is_ok(), retired)
 }
 
-/// The seed's lock, when no import holds it.
-fn lock_seed(seed: &Path) -> Option<UnitLock> {
-    let path = seed.join("unit.lock");
-    if unsafe_file(&path) {
-        return None;
-    }
-    let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
-    file.try_lock().ok()?;
-    Some(UnitLock(file))
+/// Rename a seed to a scratch name no lookup matches. An interrupted delete
+/// leaves only scratch, which a later eviction sweeps.
+fn retire(root: &Path, seed: &Path) -> Option<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let retired = root.join(format!(
+        "{SCRATCH_PREFIX}retired-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::rename(seed, &retired).ok()?;
+    Some(retired)
 }
 
 /// Keep the most recently published seeds within the store's limits, and
-/// sweep scratch an interrupted publish left behind. `keep` always stays.
-fn evict(root: &Path, keep: &str, limits: Limits, now: SystemTime) {
-    let Ok(entries) = fs::read_dir(root) else {
+/// sweep scratch an interrupted publish or removal left behind. `keep` always
+/// stays.
+fn evict(profile: &Path, keep: &str, limits: Limits, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(seed_root(profile)) else {
         return;
     };
     let mut seeds = Vec::new();
@@ -179,7 +303,7 @@ fn evict(root: &Path, keep: &str, limits: Limits, now: SystemTime) {
                         .is_ok_and(|age| age >= limits.republish_after)
                 });
             if stale {
-                let _ = fs::remove_dir_all(&path);
+                remove_path_safely(&path);
             }
         } else if valid_hex_digest(&name) && real_directory(&path) {
             let published = fs::symlink_metadata(path.join(MARKER))
@@ -193,23 +317,27 @@ fn evict(root: &Path, keep: &str, limits: Limits, now: SystemTime) {
     for (_, name, path) in seeds {
         let bytes = tree_bytes(&path, 0);
         let fits = kept < limits.seeds && total.saturating_add(bytes) <= limits.store_bytes;
-        if fits || name == keep || !remove_seed(&path) {
+        if fits || name == keep || !remove_seed(profile, &name) {
             kept += 1;
             total = total.saturating_add(bytes);
         }
     }
 }
 
-/// Remove a seed no import holds. Its marker goes first, so a partial removal
-/// is never imported.
-fn remove_seed(seed: &Path) -> bool {
-    let Some(_lock) = lock_seed(seed) else {
-        return false;
+/// Remove the seed for `key` unless an import or a publish holds its lock.
+fn remove_seed(profile: &Path, key: &str) -> bool {
+    let root = seed_root(profile);
+    let retired = {
+        let Some(_lock) = lock_key(profile, key) else {
+            return false;
+        };
+        let Some(retired) = retire(&root, &root.join(key)) else {
+            return false;
+        };
+        retired
     };
-    let removed = remove_path_safely(&seed.join(MARKER));
-    // The open lock file can outlive the directory on Windows; it is empty.
-    let _ = fs::remove_dir_all(seed);
-    removed
+    remove_path_safely(&retired);
+    true
 }
 
 /// Bytes of the regular files under `path`, to the depth a seed can have.
@@ -232,7 +360,6 @@ fn tree_bytes(path: &Path, depth: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::super::worktree_seed::import;
     use super::*;
 
     const SMALL: Limits = Limits {
@@ -272,17 +399,14 @@ mod tests {
         unit
     }
 
-    fn seed_root(profile: &Path) -> PathBuf {
-        profile.join(AUTO_ROOT).join(POLICY_VERSION)
-    }
+    const GRAPH: &str = "crate/s-123-finished/dep-graph.bin";
 
     fn stored(profile: &Path, key: &str) -> Option<Vec<u8>> {
-        fs::read(
-            seed_root(profile)
-                .join(key)
-                .join("rustc/crate/s-123-finished/dep-graph.bin"),
-        )
-        .ok()
+        fs::read(seed_root(profile).join(key).join("rustc").join(GRAPH)).ok()
+    }
+
+    fn received(unit: &AdaptiveUnit) -> Option<Vec<u8>> {
+        fs::read(unit.rustc_dir.join(GRAPH)).ok()
     }
 
     fn set_published(profile: &Path, key: &str, at: SystemTime) {
@@ -300,6 +424,22 @@ mod tests {
         (root, seed_store_profile(&cache).unwrap())
     }
 
+    fn reading(profile: &Path) -> SeedStore {
+        SeedStore {
+            profile: profile.to_path_buf(),
+            limits: SMALL,
+            read: true,
+        }
+    }
+
+    fn hex_key(prefix: &str, fill: char) -> String {
+        let mut key = prefix.to_owned();
+        while key.len() < 64 {
+            key.push(fill);
+        }
+        key
+    }
+
     #[test]
     fn the_store_profile_is_canonical_and_under_the_cache_directory() {
         let temp = tempfile::tempdir().unwrap();
@@ -312,25 +452,40 @@ mod tests {
         assert_eq!(seed_store_profile(&root.join("missing")), None);
     }
 
+    #[test]
+    fn a_lease_keeps_its_seed_within_the_store_limits_and_reads_only_when_asked() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = unit_at(&root.join("unit"));
+        let mut lease = unit.try_immediate().unwrap();
+        lease.keep_seed_in(profile.clone(), 3 << 30, true);
+        let kept = lease.seed_store.clone().unwrap();
+        assert_eq!(kept.profile(), profile.as_path());
+        assert!(kept.reads());
+        assert_eq!(
+            kept.limits,
+            Limits {
+                min_bytes: 32 << 20,
+                max_bytes: 3 << 30,
+                store_bytes: 8 << 30,
+                seeds: 128,
+                republish_after: Duration::from_secs(1800),
+            }
+        );
+        lease.keep_seed_in(profile, 3 << 30, false);
+        assert!(!lease.seed_store.as_ref().unwrap().reads());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_successful_portable_lease_publishes_a_seed_another_checkout_imports() {
         let temp = tempfile::tempdir().unwrap();
         let (root, profile) = store_in(&temp);
         let donor = unit_at(&root.join("donor"));
-        let key = "a".repeat(64);
+        let key = hex_key("a", 'a');
 
         let mut lease = donor.try_immediate().unwrap();
-        lease.keep_seed_in(profile.clone(), 3 << 30);
-        let kept = lease.seed_store.clone().unwrap();
-        assert_eq!(
-            (kept.profile.as_path(), kept.limits),
-            (profile.as_path(), limits(3 << 30))
-        );
-        lease.seed_store = Some(SeedStore {
-            profile: profile.clone(),
-            limits: SMALL,
-        });
+        lease.seed_store = Some(reading(&profile));
         lease.worktree_seed_key = Some(key.clone());
         let dir = donor.rustc_dir.join("crate/s-123-finished");
         fs::create_dir_all(&dir).unwrap();
@@ -343,13 +498,15 @@ mod tests {
 
         let receiver = unit_at(&root.join("receiver"));
         let _receiver_lease = receiver.try_immediate().unwrap();
-        assert!(!import(&receiver, &profile, &"b".repeat(64), 1 << 20));
-        assert!(import(&receiver, &profile, &key, 1 << 20));
-        let copied = receiver
-            .rustc_dir
-            .join("crate/s-123-finished/dep-graph.bin");
-        assert_eq!(fs::read(&copied).unwrap(), b"complete");
-        fs::write(&copied, b"changed").unwrap();
+        assert!(!import(
+            &receiver,
+            &reading(&profile),
+            &hex_key("b", 'b'),
+            1 << 20
+        ));
+        assert!(import(&receiver, &reading(&profile), &key, 1 << 20));
+        assert_eq!(received(&receiver).unwrap(), b"complete");
+        fs::write(receiver.rustc_dir.join(GRAPH), b"changed").unwrap();
         assert_eq!(stored(&profile, &key).unwrap(), b"complete");
     }
 
@@ -358,24 +515,24 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (root, profile) = store_in(&temp);
         let unit = unit_at(&root.join("unit"));
-        let store = SeedStore {
-            profile: profile.clone(),
-            limits: SMALL,
-        };
         let graph = || {
             let dir = unit.rustc_dir.join("crate/s-123-finished");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("dep-graph.bin"), b"complete").unwrap();
         };
         for (key, store, outcome) in [
-            (None, Some(store.clone()), CompileOutcome::Success),
-            (Some("b".repeat(64)), None, CompileOutcome::Success),
+            (None, Some(reading(&profile)), CompileOutcome::Success),
+            (Some(hex_key("b", 'b')), None, CompileOutcome::Success),
             (
-                Some("c".repeat(64)),
-                Some(store.clone()),
+                Some(hex_key("c", 'c')),
+                Some(reading(&profile)),
                 CompileOutcome::CompileError,
             ),
-            (Some("d".repeat(64)), Some(store), CompileOutcome::Abnormal),
+            (
+                Some(hex_key("d", 'd')),
+                Some(reading(&profile)),
+                CompileOutcome::Abnormal,
+            ),
         ] {
             let mut lease = unit.try_immediate().unwrap();
             graph();
@@ -399,28 +556,28 @@ mod tests {
         };
         assert!(!publish_with(
             &unit,
-            &"a".repeat(64),
+            &hex_key("a", 'a'),
             &profile,
             with(9, 64),
             now
         ));
         assert!(!publish_with(
             &unit,
-            &"b".repeat(64),
+            &hex_key("b", 'b'),
             &profile,
             with(1, 7),
             now
         ));
         assert!(publish_with(
             &unit,
-            &"c".repeat(64),
+            &hex_key("c", 'c'),
             &profile,
             with(8, 8),
             now
         ));
-        assert_eq!(stored(&profile, &"c".repeat(64)).unwrap(), b"12345678");
-        assert!(stored(&profile, &"a".repeat(64)).is_none());
-        assert!(stored(&profile, &"b".repeat(64)).is_none());
+        assert_eq!(stored(&profile, &hex_key("c", 'c')).unwrap(), b"12345678");
+        assert!(stored(&profile, &hex_key("a", 'a')).is_none());
+        assert!(stored(&profile, &hex_key("b", 'b')).is_none());
         assert!(!publish_with(&unit, "not-a-key", &profile, SMALL, now));
     }
 
@@ -429,16 +586,12 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (root, profile) = store_in(&temp);
         let unit = session(&root.join("unit"), b"first");
-        let key = "a".repeat(64);
+        let key = hex_key("a", 'a');
         let now = SystemTime::now();
         assert!(publish_with(&unit, &key, &profile, SMALL, now));
         let published = now - Duration::from_secs(3600);
         set_published(&profile, &key, published);
-        fs::write(
-            unit.rustc_dir.join("crate/s-123-finished/dep-graph.bin"),
-            b"second",
-        )
-        .unwrap();
+        fs::write(unit.rustc_dir.join(GRAPH), b"second").unwrap();
         let window = SMALL.republish_after;
         let just_inside = published + window - Duration::from_secs(1);
         assert!(!publish_with(&unit, &key, &profile, SMALL, just_inside));
@@ -452,31 +605,213 @@ mod tests {
         ));
         assert_eq!(stored(&profile, &key).unwrap(), b"second");
         let entries = fs::read_dir(seed_root(&profile)).unwrap().count();
-        assert_eq!(entries, 1, "no scratch is left behind");
+        assert_eq!(entries, 1, "no scratch or retired seed is left behind");
+
+        // A seed published after this publisher read the clock is recent.
+        set_published(&profile, &key, now + Duration::from_secs(60));
+        fs::write(unit.rustc_dir.join(GRAPH), b"third").unwrap();
+        assert!(!publish_with(&unit, &key, &profile, SMALL, now));
+        assert_eq!(stored(&profile, &key).unwrap(), b"second");
     }
 
+    /// The lock covers every key with the same two leading digits, for import,
+    /// publish, removal and cleanup alike.
+    #[cfg(unix)]
     #[test]
-    fn a_seed_an_import_holds_is_neither_replaced_nor_evicted() {
+    fn a_held_key_lock_stops_import_publish_removal_and_cleanup() {
         let temp = tempfile::tempdir().unwrap();
         let (root, profile) = store_in(&temp);
         let unit = session(&root.join("unit"), b"first");
-        let key = "a".repeat(64);
+        let key = hex_key("a", 'a');
+        let neighbour = hex_key("aa", 'b');
+        let other = hex_key("b", 'b');
         let now = SystemTime::now();
         assert!(publish_with(&unit, &key, &profile, SMALL, now));
-        let held = lock_seed(&seed_root(&profile).join(&key)).unwrap();
-        fs::write(
-            unit.rustc_dir.join("crate/s-123-finished/dep-graph.bin"),
-            b"second",
-        )
-        .unwrap();
+        let receiver = unit_at(&root.join("receiver"));
+        let _receiver_lease = receiver.try_immediate().unwrap();
+
+        let held = lock_key(&profile, &key).unwrap();
+        assert!(lock_key(&profile, &neighbour).is_none());
+        fs::write(unit.rustc_dir.join(GRAPH), b"second").unwrap();
         let later = now + 2 * SMALL.republish_after;
         assert!(!publish_with(&unit, &key, &profile, SMALL, later));
+        assert!(!publish_with(&unit, &neighbour, &profile, SMALL, later));
+        assert!(publish_with(&unit, &other, &profile, SMALL, later));
+        assert!(!import(&receiver, &reading(&profile), &key, 1 << 20));
+        assert!(!remove_seed(&profile, &key));
+        assert_eq!(clear_seed_store(&root.join("cache")).unwrap(), 1);
         assert_eq!(stored(&profile, &key).unwrap(), b"first");
-        assert!(!remove_seed(&seed_root(&profile).join(&key)));
-        assert_eq!(stored(&profile, &key).unwrap(), b"first");
+        assert!(stored(&profile, &other).is_none());
+
         drop(held);
+        assert!(import(&receiver, &reading(&profile), &key, 1 << 20));
+        assert_eq!(received(&receiver).unwrap(), b"first");
         assert!(publish_with(&unit, &key, &profile, SMALL, later));
         assert_eq!(stored(&profile, &key).unwrap(), b"second");
+    }
+
+    /// A lock file is never removed, so a lock opened by path is the one every
+    /// other process takes.
+    #[test]
+    fn lock_files_outlive_the_seeds_they_guard() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"graph");
+        let key = hex_key("c7", '0');
+        assert!(publish_with(
+            &unit,
+            &key,
+            &profile,
+            SMALL,
+            SystemTime::now()
+        ));
+        let lock = profile.join("locks/c7.lock");
+        assert!(lock.is_file());
+        assert!(remove_seed(&profile, &key));
+        assert!(stored(&profile, &key).is_none());
+        assert!(!remove_seed(&profile, &key), "nothing left to remove");
+        assert!(lock.is_file());
+        assert!(publish_with(
+            &unit,
+            &key,
+            &profile,
+            SMALL,
+            SystemTime::now()
+        ));
+        assert_eq!(clear_seed_store(&root.join("cache")).unwrap(), 0);
+        assert!(lock.is_file());
+        assert_eq!(fs::read_dir(profile.join("locks")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_lock_needs_a_hex_key_and_creates_the_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, profile) = store_in(&temp);
+        assert!(lock_key(&profile, "not-a-key").is_none());
+        assert!(!profile.exists());
+        assert!(lock_key(&profile, &hex_key("0f", '1')).is_some());
+        assert!(profile.join("locks/0f.lock").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_is_refused_through_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let key = hex_key("1", '2');
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(elsewhere.join("locks")).unwrap();
+
+        symlink(&elsewhere, &profile).unwrap();
+        assert!(lock_key(&profile, &key).is_none(), "symlinked store");
+        fs::remove_file(&profile).unwrap();
+
+        fs::create_dir(&profile).unwrap();
+        symlink(elsewhere.join("locks"), profile.join("locks")).unwrap();
+        assert!(
+            lock_key(&profile, &key).is_none(),
+            "symlinked lock directory"
+        );
+        fs::remove_file(profile.join("locks")).unwrap();
+
+        fs::create_dir(profile.join("locks")).unwrap();
+        fs::write(elsewhere.join("target"), b"").unwrap();
+        symlink(elsewhere.join("target"), profile.join("locks/12.lock")).unwrap();
+        assert!(lock_key(&profile, &key).is_none(), "symlinked lock file");
+        fs::remove_file(profile.join("locks/12.lock")).unwrap();
+        assert!(lock_key(&profile, &key).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_needs_the_key_marker_a_graph_and_room_for_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"12345678");
+        let key = hex_key("d", 'd');
+        assert!(publish_with(
+            &unit,
+            &key,
+            &profile,
+            SMALL,
+            SystemTime::now()
+        ));
+        let seed = seed_root(&profile).join(&key);
+        let receiver = unit_at(&root.join("receiver"));
+        let _receiver_lease = receiver.try_immediate().unwrap();
+
+        assert!(
+            !import(&receiver, &reading(&profile), &key, 7),
+            "over budget"
+        );
+        assert!(received(&receiver).is_none());
+
+        fs::write(seed.join(MARKER), hex_key("e", 'e')).unwrap();
+        assert!(
+            !import(&receiver, &reading(&profile), &key, 1 << 20),
+            "wrong marker"
+        );
+        fs::write(seed.join(MARKER), &key).unwrap();
+
+        fs::rename(seed.join("rustc"), root.join("graph")).unwrap();
+        assert!(
+            !import(&receiver, &reading(&profile), &key, 1 << 20),
+            "no graph"
+        );
+        fs::create_dir(seed.join("rustc")).unwrap();
+        assert!(
+            !import(&receiver, &reading(&profile), &key, 1 << 20),
+            "empty graph"
+        );
+        assert!(empty_directory(&receiver.rustc_dir));
+
+        fs::remove_dir(seed.join("rustc")).unwrap();
+        fs::rename(root.join("graph"), seed.join("rustc")).unwrap();
+        assert!(import(&receiver, &reading(&profile), &key, 8));
+        assert_eq!(received(&receiver).unwrap(), b"12345678");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_import_refuses_a_symlinked_graph() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"graph");
+        let key = hex_key("e", 'e');
+        assert!(publish_with(
+            &unit,
+            &key,
+            &profile,
+            SMALL,
+            SystemTime::now()
+        ));
+        let seed = seed_root(&profile).join(&key);
+        fs::rename(seed.join("rustc"), root.join("graph")).unwrap();
+        std::os::unix::fs::symlink(root.join("graph"), seed.join("rustc")).unwrap();
+        let receiver = unit_at(&root.join("receiver"));
+        let _receiver_lease = receiver.try_immediate().unwrap();
+        assert!(!import(&receiver, &reading(&profile), &key, 1 << 20));
+        assert!(received(&receiver).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_seed_is_staged_only_under_a_real_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"graph");
+        fs::create_dir_all(seed_root(&profile).parent().unwrap()).unwrap();
+        fs::create_dir(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), seed_root(&profile)).unwrap();
+        assert!(!publish_with(
+            &unit,
+            &hex_key("f", 'f'),
+            &profile,
+            SMALL,
+            SystemTime::now()
+        ));
+        assert_eq!(fs::read_dir(root.join("elsewhere")).unwrap().count(), 0);
     }
 
     #[test]
@@ -485,7 +820,9 @@ mod tests {
         let (root, profile) = store_in(&temp);
         let unit = session(&root.join("unit"), b"12345678");
         let now = SystemTime::now();
-        let keys: Vec<_> = ["a", "b", "c", "d"].map(|c| c.repeat(64)).into();
+        let keys: Vec<_> = ["a", "b", "c", "d"]
+            .map(|c| hex_key(c, c.chars().next().unwrap()))
+            .into();
         for (age, key) in keys.iter().enumerate() {
             assert!(publish_with(&unit, key, &profile, SMALL, now));
             let hours = Duration::from_secs(3600 * (4 - age as u64));
@@ -500,19 +837,9 @@ mod tests {
         // 8 graph bytes and the 64-byte marker.
         assert_eq!(seed_bytes, 72);
 
-        evict(
-            &seed_root(&profile),
-            &keys[0],
-            Limits { seeds: 3, ..SMALL },
-            now,
-        );
+        evict(&profile, &keys[0], Limits { seeds: 3, ..SMALL }, now);
         assert_eq!(present(), 4, "the seed being published always stays");
-        evict(
-            &seed_root(&profile),
-            &keys[3],
-            Limits { seeds: 3, ..SMALL },
-            now,
-        );
+        evict(&profile, &keys[3], Limits { seeds: 3, ..SMALL }, now);
         assert!(
             stored(&profile, &keys[0]).is_none(),
             "the oldest goes first"
@@ -522,10 +849,10 @@ mod tests {
             store_bytes: 2 * seed_bytes,
             ..SMALL
         };
-        evict(&seed_root(&profile), &keys[3], bytes, now);
+        evict(&profile, &keys[3], bytes, now);
         assert!(stored(&profile, &keys[1]).is_none());
         assert_eq!(present(), 2);
-        evict(&seed_root(&profile), &keys[3], bytes, now);
+        evict(&profile, &keys[3], bytes, now);
         assert_eq!(present(), 2, "exactly the budget fits");
     }
 
@@ -536,11 +863,11 @@ mod tests {
         let small = session(&root.join("small"), b"12345678");
         let large = session(&root.join("large"), &[0; 1000]);
         let now = SystemTime::now();
-        for (age, (unit, key)) in [(&small, "a"), (&large, "b"), (&small, "c")]
+        for (age, (unit, fill)) in [(&small, 'a'), (&large, 'b'), (&small, 'c')]
             .into_iter()
             .enumerate()
         {
-            let key = key.repeat(64);
+            let key = hex_key("", fill);
             assert!(publish_with(unit, &key, &profile, SMALL, now));
             set_published(
                 &profile,
@@ -552,10 +879,10 @@ mod tests {
             store_bytes: 150,
             ..SMALL
         };
-        evict(&seed_root(&profile), &"c".repeat(64), budget, now);
-        assert!(stored(&profile, &"b".repeat(64)).is_none());
-        assert!(stored(&profile, &"a".repeat(64)).is_some());
-        assert!(stored(&profile, &"c".repeat(64)).is_some());
+        evict(&profile, &hex_key("", 'c'), budget, now);
+        assert!(stored(&profile, &hex_key("", 'b')).is_none());
+        assert!(stored(&profile, &hex_key("", 'a')).is_some());
+        assert!(stored(&profile, &hex_key("", 'c')).is_some());
     }
 
     #[test]
@@ -571,38 +898,56 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_publishes_are_swept_once_stale() {
+    fn interrupted_publishes_and_removals_are_swept_once_stale() {
         let temp = tempfile::tempdir().unwrap();
         let (_, profile) = store_in(&temp);
         let root = seed_root(&profile);
-        fs::create_dir_all(root.join("seed-old")).unwrap();
-        fs::create_dir_all(root.join("seed-new")).unwrap();
         let now = SystemTime::now();
         let stale = now - SMALL.republish_after;
-        filetime::set_file_mtime(
-            root.join("seed-old"),
-            filetime::FileTime::from_system_time(stale),
-        )
-        .unwrap();
-        evict(&root, &"a".repeat(64), SMALL, now);
+        for name in ["seed-old", "seed-retired-1-2", "seed-new"] {
+            fs::create_dir_all(root.join(name).join("rustc")).unwrap();
+        }
+        for name in ["seed-old", "seed-retired-1-2"] {
+            filetime::set_file_mtime(root.join(name), filetime::FileTime::from_system_time(stale))
+                .unwrap();
+        }
+        evict(&profile, &hex_key("a", 'a'), SMALL, now);
         assert!(!root.join("seed-old").exists());
+        assert!(!root.join("seed-retired-1-2").exists());
         assert!(root.join("seed-new").exists());
     }
 
     #[test]
-    fn clearing_the_store_removes_every_seed() {
+    fn clearing_removes_seeds_and_scratch_but_not_other_entries() {
         let temp = tempfile::tempdir().unwrap();
         let (root, profile) = store_in(&temp);
+        let cache = root.join("cache");
+        assert_eq!(clear_seed_store(&cache).unwrap(), 0, "no store yet");
         let unit = session(&root.join("unit"), b"graph");
         assert!(publish_with(
             &unit,
-            &"a".repeat(64),
+            &hex_key("a", 'a'),
             &profile,
             SMALL,
             SystemTime::now()
         ));
-        clear_seed_store(&root.join("cache")).unwrap();
-        assert!(!profile.exists());
-        clear_seed_store(&root.join("cache")).unwrap();
+        let seeds = seed_root(&profile);
+        fs::create_dir(seeds.join("seed-staging")).unwrap();
+        fs::write(seeds.join("notes"), b"kept").unwrap();
+        assert_eq!(clear_seed_store(&cache).unwrap(), 0);
+        assert!(stored(&profile, &hex_key("a", 'a')).is_none());
+        assert!(!seeds.join("seed-staging").exists());
+        assert!(seeds.join("notes").is_file());
+        assert_eq!(clear_seed_store(&cache).unwrap(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_an_unreadable_store_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        fs::create_dir_all(seed_root(&profile).parent().unwrap()).unwrap();
+        fs::write(seed_root(&profile), b"not a directory").unwrap();
+        assert!(clear_seed_store(&root.join("cache")).is_err());
     }
 }

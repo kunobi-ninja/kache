@@ -12291,3 +12291,12 @@ fn doctor_memo_roots_name_this_workspace_and_cargo_home() {
     );
     assert_eq!(roots[1].1, cargo_home_dir());
 }
+
+#[test]
+fn clean_names_seeds_a_running_compile_kept() {
+    assert_eq!(held_seeds_message(0), None);
+    assert_eq!(
+        held_seeds_message(2).as_deref(),
+        Some("Kept 2 incremental seed(s) a running compile is using.")
+    );
+}

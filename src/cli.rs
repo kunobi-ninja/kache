@@ -4857,6 +4857,11 @@ pub fn gc(
 }
 
 /// Wipe the entire cache or entries for a specific crate.
+/// What `kache clean --cache` says about seeds a running compile kept.
+fn held_seeds_message(held: usize) -> Option<String> {
+    (held > 0).then(|| format!("Kept {held} incremental seed(s) a running compile is using."))
+}
+
 pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
     let store = Store::open(config)?;
 
@@ -4896,8 +4901,11 @@ pub fn purge(config: &Config, crate_filter: Option<&str>) -> Result<()> {
     } else {
         store.clear()?;
         println!("Cleared entire local store.");
-        crate::incremental_policy::clear_seed_store(&config.cache_dir)
+        let held = crate::incremental_policy::clear_seed_store(&config.cache_dir)
             .context("removing incremental seeds")?;
+        if let Some(message) = held_seeds_message(held) {
+            println!("{message}");
+        }
         // Runs a target directory still links to stay: removing them would
         // break its next build.
         let sweep = crate::build_script::sweep_hermetic_out_dirs(

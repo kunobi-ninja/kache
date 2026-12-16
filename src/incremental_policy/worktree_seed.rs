@@ -14,6 +14,32 @@ pub(super) const MAX_COPY_FILES: usize = 65_536;
 /// argument can hold a NUL byte, so no literal operand spells it.
 const TARGET_TOKEN: &str = "\0kache-target";
 
+/// The directory a private compile reports its cwd as, which any compile that
+/// reads its metadata can then show. `None` when the caller remaps paths there
+/// itself, as plain Cargo's output would show. Also `None` for an absolute
+/// source: Cargo passes one to a package outside the workspace root, and runs
+/// it from another cwd than the private compiles.
+pub(crate) fn private_cwd(args: &RustcArgs) -> Option<&'static str> {
+    let runs_at_root = args.source_file.as_deref().is_some_and(Path::is_relative);
+    let remaps_cwd = args
+        .unstable_flags
+        .iter()
+        .any(|flag| flag.starts_with("remap-cwd-prefix="));
+    let prefix = Path::new(REMAP_PREFIX);
+    let remaps_there = args.remap_path_prefixes.iter().any(|remap| {
+        remap
+            .rsplit_once('=')
+            .map(|(_, to)| Path::new(to))
+            .is_some_and(|to| to.has_root() && (to.starts_with(prefix) || prefix.starts_with(to)))
+    });
+    (runs_at_root && !remaps_cwd && !remaps_there).then_some(REMAP_PREFIX)
+}
+
+/// Whether `text`, plain or JSON, may show a path under [`REMAP_PREFIX`].
+pub(crate) fn may_show_private_cwd(text: &str) -> bool {
+    text.contains(if cfg!(windows) { r"\src" } else { "/src/" })
+}
+
 impl Lease {
     /// Normalize only modeled path operands. An unsupported invocation keeps
     /// its ordinary target-local behavior. The donor is a Cargo profile path,
@@ -676,6 +702,47 @@ mod tests {
     #[test]
     fn the_remap_prefix_is_absolute_on_this_host() {
         assert!(Path::new(REMAP_PREFIX).is_absolute(), "{REMAP_PREFIX}");
+    }
+
+    #[test]
+    fn a_caller_that_remaps_paths_itself_keeps_them() {
+        let private = |source: &str, flag: &str| {
+            let argv = ["rustc", source, flag].map(str::to_string);
+            private_cwd(&RustcArgs::parse(&argv).unwrap())
+        };
+        let prefix = Path::new(REMAP_PREFIX);
+        let below = prefix.join("app");
+        let root = prefix.ancestors().last().unwrap();
+        for (to, kept) in [
+            (prefix, true),
+            (below.as_path(), true),
+            (root, true),
+            (Path::new("/elsewhere"), false),
+            (Path::new("src"), false),
+            (Path::new(""), false),
+        ] {
+            let flag = format!("--remap-path-prefix=/work={}", to.display());
+            let expected = (!kept).then_some(REMAP_PREFIX);
+            assert_eq!(private("src/lib.rs", &flag), expected, "{flag}");
+        }
+        for (flag, expected) in [
+            ("-Zremap-cwd-prefix=/other", None),
+            ("-Zincremental-info", Some(REMAP_PREFIX)),
+        ] {
+            assert_eq!(private("src/lib.rs", flag), expected, "{flag}");
+        }
+        let absolute = prefix.join("lib.rs");
+        assert_eq!(private(absolute.to_str().unwrap(), "--test"), None);
+        assert_eq!(private("src/lib.rs", "--test"), Some(REMAP_PREFIX));
+    }
+
+    #[test]
+    fn a_private_path_is_noticed_in_plain_and_json_text() {
+        let path = Path::new(REMAP_PREFIX).join("gen.rs");
+        let path = path.to_str().unwrap();
+        assert!(may_show_private_cwd(&format!(" --> {path}:1:2")));
+        assert!(may_show_private_cwd(&serde_json::json!(path).to_string()));
+        assert!(!may_show_private_cwd(" --> src/lib.rs:1:2"));
     }
 
     /// A donor profile is accepted under its own canonical spelling; on

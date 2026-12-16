@@ -5,7 +5,7 @@
 //! cannot open them. The rewrite here applies only to the text shown to the
 //! user. Stored diagnostics keep the remapped form so entries stay portable.
 
-use crate::path_normalizer::{DiagnosticRoot, may_contain_remapped_path};
+use crate::path_normalizer::DiagnosticRoot;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::LazyCell;
@@ -15,7 +15,8 @@ use std::path::Path;
 /// Maps a remapped file name back to a real file of this invocation.
 pub(crate) struct Resolver<'a> {
     roots: Vec<DiagnosticRoot>,
-    /// Whether a real file is one of the compiled crate's own sources.
+    /// Whether a real file under a per-crate root is the one meant, as one of
+    /// the compiled crate's own sources is.
     own_source: &'a dyn Fn(&Path) -> bool,
 }
 
@@ -53,9 +54,10 @@ impl<'a> Resolver<'a> {
 
 /// Restore real files in rustc stderr. JSON lines are rewritten only in
 /// diagnostic records; any other line is treated as human-readable output.
-/// The resolver is built only once a line may show a remapped path.
+/// The resolver is built only once `may_show` a remapped path holds for a line.
 pub(crate) fn restore<'a, 'r>(
     stderr: &'a str,
+    may_show: impl Fn(&str) -> bool,
     resolver: impl FnOnce() -> Resolver<'r>,
 ) -> Cow<'a, str> {
     let resolver = LazyCell::new(resolver);
@@ -63,7 +65,8 @@ pub(crate) fn restore<'a, 'r>(
     let mut changed = false;
     for line in stderr.split_inclusive('\n') {
         let body = line.trim_end_matches(['\n', '\r']);
-        let new = match classify(body) {
+        let line_kind = may_show(body).then(|| classify(body)).flatten();
+        let new = match line_kind {
             Some(Line::Json) => restore_json_strings(body, &resolver),
             Some(Line::Text) => restore_location(body, &resolver),
             None => Cow::Borrowed(body),
@@ -83,7 +86,7 @@ pub(crate) fn restore<'a, 'r>(
     }
 }
 
-/// A stderr line that may show a remapped path.
+/// A stderr line that can show a file name.
 enum Line {
     /// A JSON diagnostic record.
     Json,
@@ -92,9 +95,6 @@ enum Line {
 }
 
 fn classify(line: &str) -> Option<Line> {
-    if !may_contain_remapped_path(line) {
-        return None;
-    }
     let Ok(record) = serde_json::from_str::<Value>(line) else {
         return Some(Line::Text);
     };

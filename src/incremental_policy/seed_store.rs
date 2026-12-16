@@ -405,6 +405,7 @@ mod tests {
         fs::read(seed_root(profile).join(key).join("rustc").join(GRAPH)).ok()
     }
 
+    #[cfg(unix)]
     fn received(unit: &AdaptiveUnit) -> Option<Vec<u8>> {
         fs::read(unit.rustc_dir.join(GRAPH)).ok()
     }

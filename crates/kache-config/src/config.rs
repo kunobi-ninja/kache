@@ -5742,10 +5742,54 @@ fn nearest_project_config_path(current_dir: Option<&std::path::Path>) -> Option<
     for dir in current_dir.ancestors() {
         let candidate = dir.join(PROJECT_CONFIG_NAME);
         if candidate.exists() {
-            return Some(candidate);
+            if project_config_trusted(&candidate, current_dir) {
+                return Some(candidate);
+            }
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    "ignoring {}: it belongs to another user or anyone can write it; \
+                     point KACHE_CONFIG at it to use it anyway",
+                    candidate.display()
+                );
+            });
         }
     }
     None
+}
+
+/// Whether a `.kache.toml` found by walking up from `start` may configure
+/// this build. Walking up can leave the project, into a directory such as
+/// `/tmp` where another account could have put a file that redirects the
+/// store or the remote. A file is trusted when it belongs to this user, to
+/// root, or to whoever owns the directory the build runs in (whose code the
+/// build compiles anyway), and no other user can write it.
+#[cfg(unix)]
+fn project_config_trusted(path: &Path, start: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let start_owner = std::fs::metadata(start).ok().map(|meta| meta.uid());
+    project_config_owner_trusted(meta.uid(), meta.mode(), euid, start_owner)
+}
+
+#[cfg(unix)]
+fn project_config_owner_trusted(
+    owner: u32,
+    mode: u32,
+    euid: u32,
+    start_owner: Option<u32>,
+) -> bool {
+    let owner_trusted = owner == euid || owner == 0 || Some(owner) == start_owner;
+    owner_trusted && mode & 0o002 == 0
+}
+
+#[cfg(not(unix))]
+fn project_config_trusted(_path: &Path, _start: &Path) -> bool {
+    true
 }
 
 pub fn config_file_path() -> PathBuf {
@@ -6301,6 +6345,47 @@ mod invocation_tests {
             Some(root.join("home")),
             root.join("tmp"),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_anyone_can_write_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join(PROJECT_CONFIG_NAME);
+        std::fs::write(&project, "[cache]\n").unwrap();
+        let nested = root.path().join("work");
+        std::fs::create_dir(&nested).unwrap();
+        let env = snapshot(&nested, &[]);
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_ne!(resolve_config_path_for(&env).unwrap(), project);
+        // Named explicitly, the user has chosen it.
+        let chosen = snapshot(&nested, &[("KACHE_CONFIG", project.to_str().unwrap())]);
+        assert_eq!(resolve_config_path_for(&chosen).unwrap(), project);
+
+        std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert_eq!(resolve_config_path_for(&env).unwrap(), project);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_project_file_must_belong_to_this_user_root_or_the_project() {
+        let (me, other, project_owner) = (501, 502, 503);
+        assert!(project_config_owner_trusted(me, 0o644, me, Some(me)));
+        assert!(project_config_owner_trusted(0, 0o644, me, Some(me)));
+        // A checkout another account owns, as in a container building a
+        // bind-mounted tree: its own file configures its build.
+        assert!(project_config_owner_trusted(
+            project_owner,
+            0o644,
+            me,
+            Some(project_owner)
+        ));
+        // A file left in a shared parent such as /tmp by a third account.
+        assert!(!project_config_owner_trusted(other, 0o644, me, Some(me)));
+        assert!(!project_config_owner_trusted(other, 0o644, me, None));
+        assert!(!project_config_owner_trusted(me, 0o646, me, Some(me)));
     }
 
     #[test]

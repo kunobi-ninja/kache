@@ -6242,16 +6242,27 @@ fn cc_macro_uses_in_order<'a>(
 /// One header's probe scan, or `None` for text the scanner cannot resolve.
 type CcParsedScan = std::sync::Arc<Option<CcHeaderProbeScan>>;
 
-/// Parsed scans by content hash, shared by every unit this process keys. A
-/// scan depends only on the bytes, so an entry never goes stale. Headers
-/// recur across a build's units, and loading and parsing their scans again
-/// for each unit was a large part of a warm C++ hit.
-#[derive(Default)]
-struct CcParsedScans {
-    scans: foldhash::HashMap<String, CcParsedScan>,
-    /// Estimated memory of the held scans, from their serialized size.
+/// Values shared by every unit this process keys, within a memory limit. A key
+/// says everything its value depends on, so an entry never goes stale.
+struct CcShared<K, V> {
+    held: foldhash::HashMap<K, V>,
+    /// Estimated memory of the held entries.
     weight: usize,
 }
+
+impl<K, V> Default for CcShared<K, V> {
+    fn default() -> Self {
+        Self {
+            held: foldhash::HashMap::default(),
+            weight: 0,
+        }
+    }
+}
+
+/// Parsed scans by content hash. Headers recur across a build's units, and
+/// loading and parsing their scans again for each unit was a large part of a
+/// warm C++ hit. Weighed by their serialized size.
+type CcParsedScans = CcShared<String, CcParsedScan>;
 
 /// 7: repeated uses without a probe, and repeated conditionals, are kept once.
 /// 8: macro definitions are stored apart, by name.
@@ -6296,7 +6307,7 @@ fn cc_parsed_header_scans(
             if held.contains_key(content) {
                 return true;
             }
-            let Some(scan) = cc_parsed_scans().scans.get(content).cloned() else {
+            let Some(scan) = cc_parsed_scans().held.get(content).cloned() else {
                 return false;
             };
             held.insert(content.to_owned(), scan);
@@ -6436,21 +6447,15 @@ fn cc_stored_macros_len(macros: &[(String, String)]) -> usize {
         .sum()
 }
 
-impl CcParsedScans {
-    /// Hold `scan` within `limit`, starting over when it would not fit.
+impl<K: Eq + std::hash::Hash, V> CcShared<K, V> {
+    /// Hold `value` within `limit`, starting over when it would not fit.
     /// Returns the map that made room, for the caller to drop.
-    fn admit(
-        &mut self,
-        content: String,
-        scan: CcParsedScan,
-        weight: usize,
-        limit: usize,
-    ) -> Option<Self> {
-        if weight > limit || self.scans.contains_key(&content) {
+    fn admit(&mut self, key: K, value: V, weight: usize, limit: usize) -> Option<Self> {
+        if weight > limit || self.held.contains_key(&key) {
             return None;
         }
         let evicted = (self.weight + weight > limit).then(|| std::mem::take(self));
-        self.scans.insert(content, scan);
+        self.held.insert(key, value);
         self.weight += weight;
         evicted
     }
@@ -7473,6 +7478,21 @@ impl CcListingStamp {
         }
     }
 
+    /// The fingerprint that vouches for a listing read now for as long as the
+    /// directory keeps it, and not only until this unit is stored. The ctime
+    /// must have settled too, so no second change can hide behind a reset
+    /// mtime. Never on Windows, where FAT leaves a directory's times alone
+    /// when its entries change.
+    fn lasting(&self, now_ns: i64) -> Option<&crate::cache_key::FileFingerprint> {
+        if cfg!(windows) {
+            return None;
+        }
+        let Self::Present(fingerprint) = self else {
+            return None;
+        };
+        crate::cache_key::stamp_is_settled(fingerprint, now_ns).then_some(fingerprint)
+    }
+
     /// Whether `path` still looks exactly as stamped.
     fn holds(&self, path: &Path) -> bool {
         match self {
@@ -7495,7 +7515,7 @@ fn cc_first_include_dir_providing(dirs: &[PathBuf], name: &Path) -> Result<Optio
     cc_first_include_dir_providing_cached(dirs, name, &mut CcDirectoryListings::default())
 }
 
-/// Directory listings read once per invocation. Resolving a few hundred
+/// Directory listings looked up once per invocation. Resolving a few hundred
 /// header names against a dozen include directories one `stat` at a time was
 /// the largest cost of a warm C hit; listing each directory once answers the
 /// same question from memory.
@@ -7521,21 +7541,81 @@ struct CcDirectoryListing {
 
 /// A listing, or its absence, with the stamp taken just before it was read.
 struct CcStampedListing {
-    listing: Option<CcDirectoryListing>,
+    listing: Option<CcHeldListing>,
     stamp: Option<CcListingStamp>,
 }
 
 impl CcStampedListing {
     fn read(directory: &Path) -> Result<Self> {
+        Self::read_through(
+            directory,
+            crate::cache_key::wall_clock_ns(),
+            &CC_SHARED_LISTINGS,
+            CcDirectoryListing::read,
+        )
+    }
+
+    /// [`Self::read`] at `now_ns`, calling `list` only when `shared` holds no
+    /// listing for the directory as it is now.
+    fn read_through(
+        directory: &Path,
+        now_ns: i64,
+        shared: &std::sync::Mutex<CcSharedListings>,
+        list: impl FnOnce(&Path) -> Result<Option<CcDirectoryListing>>,
+    ) -> Result<Self> {
+        let shared = || {
+            shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
         let stamp = CcListingStamp::take(directory);
-        Ok(Self {
-            listing: CcDirectoryListing::read(directory)?,
-            stamp,
-        })
+        let lasting = stamp.as_ref().and_then(|stamp| stamp.lasting(now_ns));
+        if let Some(fingerprint) = lasting
+            && let Some(listing) = shared().held.get(fingerprint).cloned()
+        {
+            return Ok(Self {
+                listing: Some(listing),
+                stamp,
+            });
+        }
+        let listing = list(directory)?.map(CcHeldListing::new);
+        // A symlink can lead elsewhere by the time it is listed.
+        let lasting =
+            lasting.filter(|_| stamp.as_ref().is_some_and(|stamp| stamp.holds(directory)));
+        if let (Some(fingerprint), Some(listing)) = (lasting, &listing) {
+            let weight = listing.weight() + fingerprint.path.len();
+            // A full map is dropped after the lock is released.
+            let evicted = shared().admit(
+                fingerprint.clone(),
+                listing.clone(),
+                weight,
+                CC_SHARED_LISTINGS_WEIGHT,
+            );
+            drop(evicted);
+        }
+        Ok(Self { listing, stamp })
     }
 }
 
+type CcHeldListing = std::sync::Arc<CcDirectoryListing>;
+
+/// Directory listings by the fingerprint they were read under. Units of a
+/// build search the same directories, and listing them again for each was a
+/// large part of a warm C hit. An unchanged directory now costs a `stat`.
+type CcSharedListings = CcShared<crate::cache_key::FileFingerprint, CcHeldListing>;
+
+const CC_SHARED_LISTINGS_WEIGHT: usize = 64 << 20;
+static CC_SHARED_LISTINGS: std::sync::LazyLock<std::sync::Mutex<CcSharedListings>> =
+    std::sync::LazyLock::new(Default::default);
+
 impl CcDirectoryListing {
+    /// Roughly the memory this takes: the text of each name, what a set spends
+    /// on an entry besides it, and the fixed parts of the listing and its key.
+    fn weight(&self) -> usize {
+        let names: usize = self.names.iter().map(|name| name.len() + 48).sum();
+        256 + names * (1 + usize::from(self.folded.is_some()))
+    }
+
     /// `None` when the directory cannot be listed as a directory: absent, or
     /// an intermediate component is a file, which the compiler skips too.
     fn read(directory: &Path) -> Result<Option<Self>> {

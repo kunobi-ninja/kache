@@ -66,13 +66,17 @@ the newest finalized session under the cache directory, in
 `incremental-seeds/`. A receiver whose donor checkouts hold no compatible
 session looks its key up there, with the same checks. Kache keeps a session
 there only when it holds at least 32 MiB, replaces a crate's session at most
-every 30 minutes, and keeps at most 128 sessions in 8 GiB, dropping the least
-recently kept first. That limit is separate from `cache.local_max_size`.
-Keeping a session copies it before the compile's wrapper exits, unless the
-filesystem can clone files. A session an import is copying is never replaced
-or removed. `kache explain --all` names that directory as the donor.
-`kache clean --cache` removes it too, except a session a running compile is
-using, and `seed_incremental = false` turns it off with the rest of seeding.
+every 6 hours, and keeps at most 128 sessions in 8 GiB, dropping the least
+recently kept first. That limit is separate from `cache.local_max_size`, and
+`kache stats` shows it as its own row. Keeping a session copies it before the
+compile's wrapper exits, unless the filesystem can clone files. A session
+outside the size limits is measured and skipped, never copied. A session an
+import is copying is never replaced or removed. `kache explain --all` names
+that directory as the donor. `kache clean --cache` removes it too, except a
+session a running compile is using, and says how much it holds before it asks.
+Other cleanups, such as `--stale` or `--crate`, leave it alone.
+`seed_incremental = false` turns off seeding, but sessions already kept stay
+until `kache clean --cache`.
 
 For recognized rustc layouts, the import keeps the newest finalized session
 per crate, using the timestamp in its name. Tied timestamps and unfamiliar

@@ -12300,3 +12300,25 @@ fn clean_names_seeds_a_running_compile_kept() {
         Some("Kept 2 incremental seed(s) a running compile is using.")
     );
 }
+
+#[test]
+fn full_clean_and_stats_name_the_seed_bytes() {
+    let size = term::bytes(3 << 20);
+    let notice = seed_store_notice(3 << 20);
+    assert!(
+        notice.contains(&format!("{size} of incremental sessions")),
+        "{notice}"
+    );
+    let (label, value, note) = seed_store_row(3 << 20);
+    assert_eq!((label, value), ("Incremental seeds", size));
+    assert!(note.contains("outside the cache limit"), "{note}");
+}
+
+#[test]
+fn clean_notices_join_on_separate_lines() {
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(join_notices(None, None), None);
+    assert_eq!(join_notices(some("a"), None), some("a"));
+    assert_eq!(join_notices(None, some("b")), some("b"));
+    assert_eq!(join_notices(some("a"), some("b")), some("a\nb"));
+}

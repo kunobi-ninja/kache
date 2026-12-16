@@ -16,11 +16,12 @@
 //! digits. Those files are never removed.
 
 use super::worktree_seed::{
-    CopyBudget, MARKER, MAX_COPY_FILES, copy_tree, empty_directory, holds_seed_key,
+    CopyBudget, MARKER, MAX_COPY_FILES, copy_tree, empty_directory, holds_seed_key, measure_tree,
+    replace_empty_dir,
 };
 use super::*;
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The seed store's directory under the cache directory.
 const SEED_STORE_DIR: &str = "incremental-seeds";
@@ -51,7 +52,10 @@ fn limits(max_bytes: u64) -> Limits {
         max_bytes,
         store_bytes: 8 << 30,
         seeds: 128,
-        republish_after: Duration::from_secs(30 * 60),
+        // Each republish copies the session while the compile waits, unless
+        // the filesystem clones files. A few hours' drift costs a receiver
+        // little reuse.
+        republish_after: Duration::from_secs(6 * 60 * 60),
     }
 }
 
@@ -83,6 +87,27 @@ pub(crate) fn seed_store_profile(cache_dir: &Path) -> Option<PathBuf> {
 
 fn seed_root(profile: &Path) -> PathBuf {
     profile.join(AUTO_ROOT).join(POLICY_VERSION)
+}
+
+/// Bytes of the kept seeds and scratch that [`clear_seed_store`] removes.
+/// `None` when there are none.
+pub(crate) fn seed_store_bytes(cache_dir: &Path) -> Option<u64> {
+    let profile = cache_dir.join(SEED_STORE_DIR);
+    let root = seed_root(&profile);
+    if ![&profile, &profile.join(AUTO_ROOT), &root]
+        .into_iter()
+        .all(|dir| real_directory(dir))
+    {
+        return None;
+    }
+    let bytes: u64 = fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| tree_bytes(&entry.path(), 0))
+        .sum();
+    Some(bytes).filter(|bytes| *bytes > 0)
 }
 
 /// Remove every kept seed and interrupted publish. A seed an import or a
@@ -176,7 +201,7 @@ pub(super) fn import(
     };
     copy_tree(&rustc, stage.path(), &mut budget, 0).is_ok()
         && !empty_directory(stage.path())
-        && fs::rename(stage.path(), &receiver.rustc_dir).is_ok()
+        && replace_empty_dir(stage.path(), &receiver.rustc_dir)
 }
 
 /// Keep the unit's newest finalized session as the seed for `key`. The
@@ -199,6 +224,7 @@ fn publish_with(
 ) -> bool {
     let root = seed_root(profile);
     let dest = root.join(key);
+    let started = Instant::now();
     let (installed, retired) = {
         let Some(_lock) = lock_key(profile, key) else {
             return false;
@@ -206,10 +232,17 @@ fn publish_with(
         if published_since(&dest, now, limits.republish_after) {
             return false;
         }
-        let Some(stage) = stage_seed(unit, key, &root, limits) else {
+        let Some((stage, bytes)) = stage_seed(unit, key, &root, limits) else {
             return false;
         };
-        install(stage.path(), &root, &dest)
+        let (installed, retired) = install(stage.path(), &root, &dest);
+        tracing::debug!(
+            bytes,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            installed,
+            "kept incremental seed in the cache directory"
+        );
+        (installed, retired)
     };
     if let Some(retired) = retired {
         remove_path_safely(&retired);
@@ -219,14 +252,19 @@ fn publish_with(
 }
 
 /// Copy the unit's newest finalized session and the key's marker into
-/// scratch under `root`, within the store's size limits.
+/// scratch under `root`, within the store's size limits. Returns the scratch
+/// and the bytes copied. A session outside the limits is measured, never
+/// copied.
 fn stage_seed(
     unit: &AdaptiveUnit,
     key: &str,
     root: &Path,
     limits: Limits,
-) -> Option<tempfile::TempDir> {
-    if fs::create_dir_all(root).is_err() || !real_directory(root) {
+) -> Option<(tempfile::TempDir, u64)> {
+    if !within_limits(&unit.rustc_dir, limits)
+        || fs::create_dir_all(root).is_err()
+        || !real_directory(root)
+    {
         return None;
     }
     let stage = tempfile::Builder::new()
@@ -245,7 +283,17 @@ fn stage_seed(
     {
         return None;
     }
-    Some(stage)
+    Some((stage, limits.max_bytes - budget.bytes))
+}
+
+/// Whether the session a publish would copy from `rustc` holds between the
+/// store's minimum and the seed budget.
+fn within_limits(rustc: &Path, limits: Limits) -> bool {
+    let mut budget = CopyBudget {
+        files: MAX_COPY_FILES,
+        bytes: limits.max_bytes,
+    };
+    measure_tree(rustc, &mut budget).is_ok() && limits.max_bytes - budget.bytes >= limits.min_bytes
 }
 
 /// Whether the seed at `dest` was published less than `window` before `now`,
@@ -405,7 +453,6 @@ mod tests {
         fs::read(seed_root(profile).join(key).join("rustc").join(GRAPH)).ok()
     }
 
-    #[cfg(unix)]
     fn received(unit: &AdaptiveUnit) -> Option<Vec<u8>> {
         fs::read(unit.rustc_dir.join(GRAPH)).ok()
     }
@@ -470,14 +517,15 @@ mod tests {
                 max_bytes: 3 << 30,
                 store_bytes: 8 << 30,
                 seeds: 128,
-                republish_after: Duration::from_secs(1800),
+                republish_after: Duration::from_secs(6 * 60 * 60),
             }
         );
         lease.keep_seed_in(profile, 3 << 30, false);
         assert!(!lease.seed_store.as_ref().unwrap().reads());
     }
 
-    #[cfg(unix)]
+    /// Runs on Windows too: the import replaces the receiver's empty graph
+    /// directory, which a plain rename onto it may not.
     #[test]
     fn a_successful_portable_lease_publishes_a_seed_another_checkout_imports() {
         let temp = tempfile::tempdir().unwrap();
@@ -580,6 +628,76 @@ mod tests {
         assert!(stored(&profile, &hex_key("a", 'a')).is_none());
         assert!(stored(&profile, &hex_key("b", 'b')).is_none());
         assert!(!publish_with(&unit, "not-a-key", &profile, SMALL, now));
+    }
+
+    /// The size check runs before any copy, and a staged seed reports what
+    /// it copied.
+    #[test]
+    fn a_session_is_measured_before_it_is_copied() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"12345678");
+        let with = |min_bytes, max_bytes| Limits {
+            min_bytes,
+            max_bytes,
+            ..SMALL
+        };
+        assert!(!within_limits(&unit.rustc_dir, with(9, 64)));
+        assert!(!within_limits(&unit.rustc_dir, with(1, 7)));
+        assert!(within_limits(&unit.rustc_dir, with(8, 8)));
+        let seeds = seed_root(&profile);
+        assert!(stage_seed(&unit, &hex_key("a", 'a'), &seeds, with(9, 64)).is_none());
+        assert!(stage_seed(&unit, &hex_key("a", 'a'), &seeds, with(1, 7)).is_none());
+        assert!(!seeds.exists(), "nothing staged for a rejected session");
+        let (stage, bytes) = stage_seed(&unit, &hex_key("a", 'a'), &seeds, with(1, 64)).unwrap();
+        assert_eq!(bytes, 8);
+        assert_eq!(
+            fs::read(stage.path().join("rustc").join(GRAPH)).unwrap(),
+            b"12345678"
+        );
+    }
+
+    #[test]
+    fn the_store_reports_the_bytes_it_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let cache = root.join("cache");
+        assert_eq!(seed_store_bytes(&cache), None);
+        fs::create_dir_all(seed_root(&profile)).unwrap();
+        assert_eq!(seed_store_bytes(&cache), None, "an empty store");
+        let unit = session(&root.join("unit"), b"12345678");
+        assert!(publish_with(
+            &unit,
+            &hex_key("a", 'a'),
+            &profile,
+            SMALL,
+            SystemTime::now()
+        ));
+        // The graph and the 64-byte marker.
+        assert_eq!(seed_store_bytes(&cache), Some(72));
+        let scratch = seed_root(&profile).join(format!("{SCRATCH_PREFIX}interrupted"));
+        fs::create_dir(&scratch).unwrap();
+        fs::write(scratch.join("partial"), b"12345").unwrap();
+        assert_eq!(seed_store_bytes(&cache), Some(77));
+        // Only what a clean removes: not the locks, an older layout or a stray file.
+        fs::write(profile.join(LOCKS_DIR).join("aa.lock"), b"held").unwrap();
+        fs::create_dir_all(profile.join(AUTO_ROOT).join("v1/old")).unwrap();
+        fs::write(profile.join(AUTO_ROOT).join("v1/old/graph"), b"old").unwrap();
+        fs::write(seed_root(&profile).join("stray"), b"stray").unwrap();
+        assert_eq!(seed_store_bytes(&cache), Some(77));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_bytes_never_follow_a_symlinked_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let elsewhere = root.join("elsewhere");
+        let seed = seed_root(&elsewhere).join(hex_key("a", 'a'));
+        fs::create_dir_all(&seed).unwrap();
+        fs::write(seed.join(MARKER), b"marker").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &profile).unwrap();
+        assert_eq!(seed_store_bytes(&root.join("cache")), None);
     }
 
     #[test]

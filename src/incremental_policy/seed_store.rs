@@ -857,6 +857,19 @@ mod tests {
     }
 
     #[test]
+    fn eviction_leaves_entries_that_are_not_seed_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, profile) = store_in(&temp);
+        let root = seed_root(&profile);
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join(hex_key("b", 'b')), b"not a seed").unwrap();
+        let none = Limits { seeds: 0, ..SMALL };
+        evict(&profile, &hex_key("a", 'a'), none, SystemTime::now());
+        assert!(root.join("notes").is_dir());
+        assert!(root.join(hex_key("b", 'b')).is_file());
+    }
+
+    #[test]
     fn a_removed_seed_frees_its_bytes_for_older_ones() {
         let temp = tempfile::tempdir().unwrap();
         let (root, profile) = store_in(&temp);
@@ -895,6 +908,15 @@ mod tests {
             fs::create_dir(&dir).unwrap();
         }
         assert_eq!(tree_bytes(temp.path(), 0), 11);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_size_counts_no_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("file"), b"x").unwrap();
+        std::os::unix::fs::symlink(temp.path().join("file"), temp.path().join("link")).unwrap();
+        assert_eq!(tree_bytes(temp.path(), 0), 1);
     }
 
     #[test]

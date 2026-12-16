@@ -195,6 +195,7 @@ fn read_xcr0() -> u64 {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[mutants::skip] // x86 macOS only; Linux mutation runs never compile it.
 fn translated_by_rosetta() -> bool {
     sysctl_u32("sysctl.proc_translated") == Some(1)
 }
@@ -210,6 +211,7 @@ fn translated_by_rosetta() -> bool {
 /// Apple chips: the family LLVM names the CPU from, and the OS release,
 /// which decides which features the kernel reports.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[mutants::skip] // Apple silicon only; the macOS test below runs it.
 fn host_fingerprint() -> Option<String> {
     let family = sysctl_u32("hw.cpufamily")?;
     let subfamily = sysctl_u32("hw.cpusubfamily").unwrap_or(0);
@@ -219,6 +221,7 @@ fn host_fingerprint() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+#[mutants::skip] // macOS only; Linux mutation runs never compile it.
 fn sysctl_u32(name: &str) -> Option<u32> {
     let name = std::ffi::CString::new(name).ok()?;
     let mut value: u32 = 0;
@@ -237,6 +240,7 @@ fn sysctl_u32(name: &str) -> Option<u32> {
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[mutants::skip] // macOS only; Linux mutation runs never compile it.
 fn sysctl_string(name: &str) -> Option<String> {
     let name = std::ffi::CString::new(name).ok()?;
     let mut buf = [0u8; 256];
@@ -263,6 +267,7 @@ fn sysctl_string(name: &str) -> Option<String> {
 /// `/proc/cpuinfo` and takes the first core's features, so every core's
 /// lines are kept in the kernel's order.
 #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+#[mutants::skip] // Arm Linux only; cpuinfo_identity_lines is tested on every host.
 fn host_fingerprint() -> Option<String> {
     let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
     let lines = cpuinfo_identity_lines(&text);
@@ -300,6 +305,7 @@ fn cpuinfo_identity_lines(text: &str) -> Vec<String> {
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm"))
 )))]
+#[mutants::skip] // Hosts with no identity; Linux mutation runs never compile it.
 fn host_fingerprint() -> Option<String> {
     None
 }
@@ -597,6 +603,42 @@ mod tests {
             identity_of(&fourth, 0xe7, false),
             identity_of(&base_cpu(), 0xe7, false)
         );
+    }
+
+    /// The identity is this CPU's: leaf 0 as cpuid reports it, and the
+    /// x87 and SSE state every OS with OSXSAVE enables.
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn x86_host_identity_reads_this_cpu() {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::__cpuid_count;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::__cpuid_count;
+        if translated_by_rosetta() {
+            return;
+        }
+        let identity = host_fingerprint().unwrap();
+        #[allow(unused_unsafe)]
+        // SAFETY: leaves 0 and 1 exist on every x86 CPU Rust supports.
+        let (leaf0, leaf1) = unsafe { (__cpuid_count(0, 0), __cpuid_count(1, 0)) };
+        let expected = [leaf0.eax, leaf0.ebx, leaf0.ecx, leaf0.edx];
+        assert!(
+            identity.starts_with(&format!("x86:0.0:{expected:x?},")),
+            "{identity}"
+        );
+        if leaf1.ecx & (1 << 27) != 0 {
+            let xcr0 = identity.rsplit("xcr0:").next().unwrap();
+            let xcr0 = u64::from_str_radix(xcr0, 16).unwrap();
+            assert_eq!(xcr0 & 0x3, 0x3, "{identity}");
+        }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn apple_host_identity_names_the_chip() {
+        let identity = host_fingerprint().unwrap();
+        assert!(identity.starts_with("apple:"), "{identity}");
+        assert!(identity.contains("Apple M"), "{identity}");
     }
 
     #[test]

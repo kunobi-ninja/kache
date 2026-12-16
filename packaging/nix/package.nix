@@ -68,6 +68,7 @@ rustPlatform.buildRustPackage {
     "--skip=sandbox_preflight_bypasses_denied_server_but_keeps_allowed_server"
     # Compiler handoff requires an unrestricted client. These fixtures run
     # in the regular macOS job; Nix's Seatbelt policy requires local execution.
+    "--skip=daemon::execution::tests::busy_workers_decline_to_local_execution"
     "--skip=daemon::execution::tests::disconnected_accepted_compiler_is_cancelled_and_reaped"
     "--skip=daemon::execution::tests::draining_after_output_lets_the_compiler_finish"
     "--skip=daemon::execution::tests::draining_before_commit_releases_worker_without_starting_a_compiler"

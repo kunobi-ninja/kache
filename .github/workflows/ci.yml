@@ -204,7 +204,7 @@ jobs:
     runs-on: ${{ fromJSON(!github.event.repository.private && '"ubuntu-latest"' || vars.CI_RUNNER_LINUX) }}
     needs: changes
     if: github.event_name != 'pull_request' || needs.changes.outputs.tests == 'true'
-    timeout-minutes: 40
+    timeout-minutes: 95
     env:
       FREEBSD_RELEASE: 14.5-RELEASE
       FREEBSD_BASE_SHA256: d16b68fe0e9e136ce67ab1084042c848bbffecd1eb295f206bd1c6785deb45a4
@@ -216,25 +216,34 @@ jobs:
           version: 2026.6.9
           install_args: rust
           cache: false
+      - name: Cache the FreeBSD base archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ runner.temp }}/freebsd-base.txz
+          key: freebsd-base-${{ env.FREEBSD_BASE_SHA256 }}
       - name: Prepare the FreeBSD sysroot
         run: |
           set -euo pipefail
           base="$RUNNER_TEMP/freebsd-base.txz"
+          verify_base() {
+            echo "$FREEBSD_BASE_SHA256  $base" | sha256sum -c -
+          }
           fetch_base() {
             echo "Downloading $1"
             curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 \
-              --max-time 210 --write-out 'HTTP %{http_code}, %{size_download} bytes in %{time_total}s\n' \
-              -o "$base" "$1" && echo "$FREEBSD_BASE_SHA256  $base" | sha256sum -c -
+              --max-time 1800 --write-out 'HTTP %{http_code}, %{size_download} bytes in %{time_total}s\n' \
+              -o "$base" "$1" && verify_base
           }
-          # Two bounded attempts leave three minutes to verify and unpack the sysroot.
-          fetch_base "https://download.freebsd.org/releases/amd64/$FREEBSD_RELEASE/base.txz" ||
-            fetch_base "https://archive.freebsd.org/old-releases/amd64/$FREEBSD_RELEASE/base.txz"
+          # At 100 KiB/s the 155 MiB archive takes about 27 minutes per mirror.
+          if [[ ! -f "$base" ]] || ! verify_base; then
+            fetch_base "https://download.freebsd.org/releases/amd64/$FREEBSD_RELEASE/base.txz" ||
+              fetch_base "https://archive.freebsd.org/old-releases/amd64/$FREEBSD_RELEASE/base.txz"
+          fi
           sysroot="$RUNNER_TEMP/freebsd-sysroot"
           mkdir -p "$sysroot"
           tar -xf "$base" -C "$sysroot" ./lib ./usr/include ./usr/lib
-          rm "$base"
           echo "FREEBSD_SYSROOT=$sysroot" >> "$GITHUB_ENV"
-        timeout-minutes: 10
+        timeout-minutes: 65
       - name: Clippy for x86_64-unknown-freebsd
         env:
           RUSTC_WRAPPER: ""

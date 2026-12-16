@@ -625,6 +625,41 @@ fn stats_on_empty_cache_succeeds() {
     e.cmd().args(["stats", "--since", "1h"]).assert().success();
 }
 
+/// Seeds sit outside the artifact store's size, so stats and the full clean
+/// name them on their own.
+#[test]
+fn stats_and_the_full_clean_report_incremental_seed_bytes() {
+    let e = env();
+    let output = e.cmd().args(["--json", "stats"]).output().unwrap();
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(value.get("incremental_seed_bytes").is_none(), "{value}");
+
+    let seed = e
+        .cache
+        .join("incremental-seeds/incremental.kache-auto/v2")
+        .join("ab".repeat(32));
+    std::fs::create_dir_all(seed.join("rustc")).unwrap();
+    std::fs::write(seed.join("worktree-seed-v1"), "ab".repeat(32)).unwrap();
+    std::fs::write(seed.join("rustc/dep-graph.bin"), [0u8; 936]).unwrap();
+
+    let output = e.cmd().args(["--json", "stats"]).output().unwrap();
+    assert!(output.status.success());
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["incremental_seed_bytes"], 1000, "{value}");
+    e.cmd()
+        .arg("stats")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Incremental seeds"));
+    e.cmd()
+        .args(["clean", "--cache", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(
+            "of incremental sessions kept for seeding",
+        ));
+}
+
 /// #897: a sub-hour window is accepted and named as requested, and a value
 /// that does not parse is an error rather than a silent 24h fallback.
 #[test]

@@ -21,14 +21,14 @@ serde_json = "1"
 tracing = "0.1"
 tokio = { version = "1", optional = true, features = ["time"] }
 anyhow = "1"
-interprocess = "2.4.8"
+interprocess = "2.4.11"
 kunobi-daemon = { version = "0.11.0", default-features = false, features = ["local"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-find-msvc-tools = "0.1.15"
+find-msvc-tools = "0.1.18"
 blake3 = { version = "1", features = ["pure"] }
 windows-link = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_Security"] }

@@ -14111,7 +14111,7 @@ async fn compile_download_connection_survives_the_download_thread() {
         }
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::planner_client::ensure_crypto_provider();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let second_started = Arc::new(Notify::new());

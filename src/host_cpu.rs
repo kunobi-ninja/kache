@@ -78,12 +78,6 @@ pub(crate) fn native_identity() -> Result<String> {
     }
 }
 
-/// Every cpuid leaf and subleaf, except the ones that describe a core rather
-/// than the CPU: topology and APIC ids, caches and TLBs, thermal and power
-/// management (leaf 6 holds the running core's feedback-table index), and
-/// performance monitoring, which differ between the cores of a hybrid CPU, and the XSAVE
-/// sizes, which follow what this process has enabled. Leaf 1 drops EBX (the
-/// running core's id) and the stepping.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn host_fingerprint() -> Option<String> {
     #[cfg(target_arch = "x86")]
@@ -95,7 +89,6 @@ fn host_fingerprint() -> Option<String> {
         // cpuid then describes Rosetta, not the chip an arm64 rustc targets.
         return None;
     }
-
     #[allow(unused_unsafe)]
     let cpuid = |leaf: u32, sub: u32| {
         // SAFETY: every x86 CPU Rust supports has cpuid; leaves above the
@@ -103,24 +96,23 @@ fn host_fingerprint() -> Option<String> {
         let r = unsafe { __cpuid_count(leaf, sub) };
         [r.eax, r.ebx, r.ecx, r.edx]
     };
-    let subleaves = |leaf: u32| -> u32 {
-        match leaf {
-            0xD => 63,
-            // Leaves whose subleaf 0 EAX counts the others.
-            0x7 | 0x14 | 0x17 | 0x1D | 0x1E | 0x20 | 0x24 => cpuid(leaf, 0)[0].min(15),
-            _ => 3,
-        }
-    };
-    let skipped = |leaf: u32| {
-        matches!(
-            leaf,
-            0x2 | 0x3 | 0x4 | 0x6 | 0xA | 0xB | 0x18 | 0x1A | 0x1C | 0x1F | 0x23
-        ) || matches!(
-            leaf,
-            0x8000_0005 | 0x8000_0006 | 0x8000_001D | 0x8000_001E | 0x8000_0026
-        )
-    };
+    // SAFETY: only called once cpuid reports OSXSAVE.
+    let xcr0 = || unsafe { read_xcr0() };
+    Some(x86_identity(cpuid, xcr0, cfg!(target_os = "macos")))
+}
 
+/// Every cpuid leaf and subleaf, except the ones that describe a core rather
+/// than the CPU: topology and APIC ids, caches and TLBs, thermal and power
+/// management (leaf 6 holds the running core's feedback-table index), and
+/// performance monitoring, which differ between the cores of a hybrid CPU,
+/// and the XSAVE sizes, which follow what this process has enabled. Leaf 1
+/// drops EBX (the running core's id) and the stepping.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+fn x86_identity(
+    cpuid: impl Fn(u32, u32) -> [u32; 4],
+    xcr0: impl FnOnce() -> u64,
+    macos: bool,
+) -> String {
     let mut words = Vec::new();
     for base in [0, 0x8000_0000u32] {
         let max = cpuid(base, 0)[0];
@@ -128,37 +120,64 @@ fn host_fingerprint() -> Option<String> {
             continue;
         }
         for leaf in base..=max.min(base + 0x40) {
-            if skipped(leaf) {
+            if x86_leaf_per_core(leaf) {
                 continue;
             }
-            for sub in 0..=subleaves(leaf) {
-                let mut regs = cpuid(leaf, sub);
-                match leaf {
-                    0x1 => {
-                        regs[0] &= !0xF;
-                        regs[1] = 0;
-                    }
-                    0xD => regs[1] = 0,
-                    // Core counts, which differ between VM sizes.
-                    0x8000_0008 => regs[2] = 0,
-                    _ => {}
-                }
+            for sub in 0..=x86_subleaves(leaf, &cpuid) {
+                let regs = x86_shared_registers(leaf, cpuid(leaf, sub));
                 words.push(format!("{leaf:x}.{sub:x}:{regs:x?}"));
             }
         }
     }
     // OSXSAVE: the OS decides which vector registers it saves.
     if cpuid(1, 0)[2] & (1 << 27) != 0 {
-        // SAFETY: OSXSAVE says xgetbv is available.
-        let mut xcr0 = unsafe { read_xcr0() };
-        if cfg!(target_os = "macos") {
+        let mut xcr0 = xcr0();
+        if macos {
             // macOS enables AVX-512 state per thread on first use; LLVM
             // treats it as available either way.
             xcr0 &= !0xE0;
         }
         words.push(format!("xcr0:{xcr0:x}"));
     }
-    Some(format!("x86:{}", words.join(",")))
+    format!("x86:{}", words.join(","))
+}
+
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+fn x86_leaf_per_core(leaf: u32) -> bool {
+    matches!(
+        leaf,
+        0x2 | 0x3 | 0x4 | 0x6 | 0xA | 0xB | 0x18 | 0x1A | 0x1C | 0x1F | 0x23
+    ) || matches!(
+        leaf,
+        0x8000_0005 | 0x8000_0006 | 0x8000_001D | 0x8000_001E | 0x8000_0026
+    )
+}
+
+/// The last subleaf to read.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+fn x86_subleaves(leaf: u32, cpuid: &impl Fn(u32, u32) -> [u32; 4]) -> u32 {
+    match leaf {
+        0xD => 63,
+        // Leaves whose subleaf 0 EAX counts the others.
+        0x7 | 0x14 | 0x17 | 0x1D | 0x1E | 0x20 | 0x24 => cpuid(leaf, 0)[0].min(15),
+        _ => 3,
+    }
+}
+
+/// A leaf's registers without the fields that differ between the cores of
+/// one machine, or between VM sizes of one CPU.
+#[cfg(any(test, target_arch = "x86", target_arch = "x86_64"))]
+fn x86_shared_registers(leaf: u32, mut regs: [u32; 4]) -> [u32; 4] {
+    match leaf {
+        0x1 => {
+            regs[0] &= !0xF;
+            regs[1] = 0;
+        }
+        0xD => regs[1] = 0,
+        0x8000_0008 => regs[2] = 0,
+        _ => {}
+    }
+    regs
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -407,6 +426,177 @@ mod tests {
             let other_thread = std::thread::spawn(host_fingerprint).join().unwrap();
             assert_eq!(other_thread.unwrap(), first);
         }
+    }
+
+    /// A CPU described by a table of (leaf, subleaf) -> registers; anything
+    /// else reads as zeros.
+    fn fake_cpu(table: &[((u32, u32), [u32; 4])]) -> impl Fn(u32, u32) -> [u32; 4] + '_ {
+        move |leaf, sub| {
+            table
+                .iter()
+                .find(|(at, _)| *at == (leaf, sub))
+                .map(|(_, regs)| *regs)
+                .unwrap_or_default()
+        }
+    }
+
+    const OSXSAVE: u32 = 1 << 27;
+
+    fn base_cpu() -> Vec<((u32, u32), [u32; 4])> {
+        vec![
+            ((0, 0), [0x24, 0x756e_6547, 0x6c65_746e, 0x4965_6e69]),
+            ((1, 0), [0x000b_06a2, 0x0010_0800, OSXSAVE, 0xbfeb_fbff]),
+            ((6, 0), [0x4, 0, 0, 0x0001_0000]),
+            ((7, 0), [1, 0x0029_c6fb, 0, 0]),
+            ((7, 1), [0x10, 0, 0, 0]),
+            ((0xB, 0), [1, 2, 0x100, 7]),
+            ((0xD, 0), [0x2e7, 0x340, 0xa88, 0]),
+            ((0x1E, 0), [1, 0, 0, 0]),
+            ((0x1E, 1), [0, 0, 0, 0]),
+            ((0x8000_0000, 0), [0x8000_0021, 0, 0, 0]),
+            ((0x8000_0008, 0), [0x3030, 0x200, 0x0f, 0]),
+            ((0x8000_0021, 0), [0, 0, 0, 0]),
+        ]
+    }
+
+    fn identity_of(table: &[((u32, u32), [u32; 4])], xcr0: u64, macos: bool) -> String {
+        x86_identity(fake_cpu(table), || xcr0, macos)
+    }
+
+    fn with(
+        mut table: Vec<((u32, u32), [u32; 4])>,
+        at: (u32, u32),
+        regs: [u32; 4],
+    ) -> Vec<((u32, u32), [u32; 4])> {
+        table.retain(|(key, _)| *key != at);
+        table.push((at, regs));
+        table
+    }
+
+    #[test]
+    fn x86_identity_ignores_what_differs_between_cores_of_one_machine() {
+        let base = identity_of(&base_cpu(), 0xe7, false);
+        let per_core = [
+            // Another core's APIC id, and a later stepping.
+            ((1, 0), [0x000b_06a3, 0x0420_0800, OSXSAVE, 0xbfeb_fbff]),
+            // Another core's feedback-table index.
+            ((6, 0), [0x4, 0, 0, 0x0002_0000]),
+            // Another core's x2APIC id.
+            ((0xB, 0), [1, 2, 0x100, 9]),
+            // XSAVE size for what this process enabled.
+            ((0xD, 0), [0x2e7, 0x980, 0xa88, 0]),
+            // A VM with more cores of the same CPU.
+            ((0x8000_0008, 0), [0x3030, 0x200, 0x1f, 0]),
+        ];
+        for (at, regs) in per_core {
+            assert_eq!(
+                identity_of(&with(base_cpu(), at, regs), 0xe7, false),
+                base,
+                "{at:x?}"
+            );
+        }
+    }
+
+    #[test]
+    fn x86_identity_follows_each_feature_leaf() {
+        let base = identity_of(&base_cpu(), 0xe7, false);
+        let features = [
+            // AVX2 masked by a hypervisor.
+            ((7, 0), [1, 0x0029_c6db, 0, 0]),
+            // A feature only subleaf 1 of leaf 7 reports.
+            ((7, 1), [0x30, 0, 0, 0]),
+            // An AMX extension in subleaf 1 of leaf 0x1E.
+            ((0x1E, 1), [0, 0, 0, 1]),
+            // An AMD extended feature.
+            ((0x8000_0021, 0), [1 << 20, 0, 0, 0]),
+            // Another model of the same family.
+            ((1, 0), [0x000b_06b2, 0x0010_0800, OSXSAVE, 0xbfeb_fbff]),
+            ((0x8000_0008, 0), [0x3030, 0x201, 0x0f, 0]),
+        ];
+        for (at, regs) in features {
+            assert_ne!(
+                identity_of(&with(base_cpu(), at, regs), 0xe7, false),
+                base,
+                "{at:x?}"
+            );
+        }
+        // The vector registers the OS saves.
+        assert_ne!(identity_of(&base_cpu(), 0x7, false), base);
+    }
+
+    #[test]
+    fn x86_identity_reads_xcr0_only_with_osxsave() {
+        let without = with(base_cpu(), (1, 0), [0x000b_06a2, 0, 0, 0xbfeb_fbff]);
+        let identity = x86_identity(
+            fake_cpu(&without),
+            || panic!("xgetbv without OSXSAVE"),
+            false,
+        );
+        assert!(!identity.contains("xcr0"));
+    }
+
+    #[test]
+    fn x86_identity_on_macos_ignores_lazily_enabled_avx512_state() {
+        let before_use = identity_of(&base_cpu(), 0x7, true);
+        let after_use = identity_of(&base_cpu(), 0xe7, true);
+        assert_eq!(before_use, after_use);
+        assert_ne!(identity_of(&base_cpu(), 0x3, true), before_use);
+    }
+
+    #[test]
+    fn x86_identity_stops_at_the_reported_maxima() {
+        // A leaf above the maximum is never read, and leaves past 0x40 above
+        // a base are not walked even when the maximum claims them.
+        let mut table = base_cpu();
+        table.push(((0x25, 0), [0xdead, 0, 0, 0]));
+        assert_eq!(
+            identity_of(&table, 0xe7, false),
+            identity_of(&base_cpu(), 0xe7, false)
+        );
+        let wild = with(
+            base_cpu(),
+            (0, 0),
+            [0xffff, 0x756e_6547, 0x6c65_746e, 0x4965_6e69],
+        );
+        let mut far = wild.clone();
+        far.push(((0x41, 0), [1, 0, 0, 0]));
+        assert_eq!(
+            identity_of(&far, 0xe7, false),
+            identity_of(&wild, 0xe7, false)
+        );
+        // No extended leaves at all.
+        let no_ext = with(base_cpu(), (0x8000_0000, 0), [0, 0, 0, 0]);
+        assert!(!identity_of(&no_ext, 0xe7, false).contains("80000008."));
+        // Only the extended base leaf itself.
+        let ext_base_only = with(base_cpu(), (0x8000_0000, 0), [0x8000_0000, 0, 0, 0]);
+        assert!(identity_of(&ext_base_only, 0xe7, false).contains("80000000.0:"));
+    }
+
+    #[test]
+    fn x86_identity_reads_counted_subleaves() {
+        // Leaf 7 reports one extra subleaf; a third is not read.
+        let mut table = base_cpu();
+        table.push(((7, 2), [0, 0, 0, 0xffff]));
+        assert_eq!(
+            identity_of(&table, 0xe7, false),
+            identity_of(&base_cpu(), 0xe7, false)
+        );
+        // Ordinary leaves are read up to subleaf 3, leaf 0xD to 63.
+        let deep = with(base_cpu(), (0xD, 63), [1, 0, 0, 0]);
+        assert_ne!(
+            identity_of(&deep, 0xe7, false),
+            identity_of(&base_cpu(), 0xe7, false)
+        );
+        let fifth = with(base_cpu(), (0x5, 4), [1, 0, 0, 0]);
+        assert_eq!(
+            identity_of(&fifth, 0xe7, false),
+            identity_of(&base_cpu(), 0xe7, false)
+        );
+        let fourth = with(base_cpu(), (0x5, 3), [1, 0, 0, 0]);
+        assert_ne!(
+            identity_of(&fourth, 0xe7, false),
+            identity_of(&base_cpu(), 0xe7, false)
+        );
     }
 
     #[test]

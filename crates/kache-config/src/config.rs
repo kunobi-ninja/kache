@@ -5748,8 +5748,8 @@ fn nearest_project_config_path(current_dir: Option<&std::path::Path>) -> Option<
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
-                    "ignoring {}: it belongs to another user or anyone can write it; \
-                     point KACHE_CONFIG at it to use it anyway",
+                    "ignoring {}: another account owns it, anyone can write it, \
+                     or it is not a file; point KACHE_CONFIG at it to use it anyway",
                     candidate.display()
                 );
             });
@@ -5763,28 +5763,33 @@ fn nearest_project_config_path(current_dir: Option<&std::path::Path>) -> Option<
 /// `/tmp` where another account could have put a file that redirects the
 /// store or the remote. A file is trusted when it belongs to this user, to
 /// root, or to whoever owns the directory the build runs in (whose code the
-/// build compiles anyway), and no other user can write it.
+/// build compiles anyway), and not everyone can write it. A symbolic link
+/// must belong to one of them too, so another account cannot point it at a
+/// trusted file while it is checked and elsewhere when it is read.
 #[cfg(unix)]
 fn project_config_trusted(path: &Path, start: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let Ok(meta) = std::fs::metadata(path) else {
+    let (Ok(link), Ok(file)) = (std::fs::symlink_metadata(path), std::fs::metadata(path)) else {
         return false;
     };
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     let start_owner = std::fs::metadata(start).ok().map(|meta| meta.uid());
-    project_config_owner_trusted(meta.uid(), meta.mode(), euid, start_owner)
+    let trusted_owner = |owner| project_config_owner_trusted(owner, euid, start_owner);
+    file.is_file()
+        && file.mode() & 0o002 == 0
+        && trusted_owner(file.uid())
+        && trusted_owner(link.uid())
 }
 
+/// The overflow id stands for every account a user namespace does not map,
+/// so owning the build directory as it proves nothing.
 #[cfg(unix)]
-fn project_config_owner_trusted(
-    owner: u32,
-    mode: u32,
-    euid: u32,
-    start_owner: Option<u32>,
-) -> bool {
-    let owner_trusted = owner == euid || owner == 0 || Some(owner) == start_owner;
-    owner_trusted && mode & 0o002 == 0
+const OVERFLOW_UID: u32 = 65534;
+
+#[cfg(unix)]
+fn project_config_owner_trusted(owner: u32, euid: u32, start_owner: Option<u32>) -> bool {
+    owner == euid || owner == 0 || (owner != OVERFLOW_UID && Some(owner) == start_owner)
 }
 
 #[cfg(not(unix))]
@@ -6366,26 +6371,39 @@ mod invocation_tests {
 
         std::fs::set_permissions(&project, std::fs::Permissions::from_mode(0o664)).unwrap();
         assert_eq!(resolve_config_path_for(&env).unwrap(), project);
+
+        // A link this user made to its own file is followed.
+        let linked = nested.join(PROJECT_CONFIG_NAME);
+        std::os::unix::fs::symlink(&project, &linked).unwrap();
+        assert_eq!(resolve_config_path_for(&env).unwrap(), linked);
+        // Something other than a file is not a config.
+        std::fs::remove_file(&linked).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        assert_eq!(resolve_config_path_for(&env).unwrap(), project);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_project_file_must_belong_to_this_user_root_or_the_project() {
         let (me, other, project_owner) = (501, 502, 503);
-        assert!(project_config_owner_trusted(me, 0o644, me, Some(me)));
-        assert!(project_config_owner_trusted(0, 0o644, me, Some(me)));
+        assert!(project_config_owner_trusted(me, me, Some(me)));
+        assert!(project_config_owner_trusted(0, me, Some(me)));
         // A checkout another account owns, as in a container building a
         // bind-mounted tree: its own file configures its build.
         assert!(project_config_owner_trusted(
             project_owner,
-            0o644,
             me,
             Some(project_owner)
         ));
         // A file left in a shared parent such as /tmp by a third account.
-        assert!(!project_config_owner_trusted(other, 0o644, me, Some(me)));
-        assert!(!project_config_owner_trusted(other, 0o644, me, None));
-        assert!(!project_config_owner_trusted(me, 0o646, me, Some(me)));
+        assert!(!project_config_owner_trusted(other, me, Some(me)));
+        assert!(!project_config_owner_trusted(other, me, None));
+        // Unmapped accounts all show as the overflow id.
+        assert!(!project_config_owner_trusted(
+            OVERFLOW_UID,
+            me,
+            Some(OVERFLOW_UID)
+        ));
     }
 
     #[test]

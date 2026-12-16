@@ -45,7 +45,7 @@ Or edit TOML directly. Kache chooses the first file in this order:
 
 Kache reads only that one file, plus the [host config](#host-config); a `.kache.toml` does not merge with your user config.
 
-On Linux and macOS, a `.kache.toml` found this way must belong to you, to root, or to the owner of the directory the build runs in, and must not be writable by everyone. Otherwise Kache skips it with a warning and keeps looking. This stops a file another account left in a shared parent such as `/tmp` from choosing your store or remote. Set `KACHE_CONFIG` to use such a file anyway.
+On Linux and macOS, a `.kache.toml` found this way must be a file that belongs to you, to root, or to the owner of the directory the build runs in, and must not be writable by everyone. A symbolic link to it must belong to one of them too. Otherwise Kache skips it with a warning and keeps looking. This stops a file another account left in a shared parent such as `/tmp` from choosing your store or remote. Set `KACHE_CONFIG` to use such a file anyway.
 
 Each process walks up from its own current directory. Cargo compiles packages under the workspace root from the workspace root, but compiles registry and git dependencies, and runs their build scripts, from each package's source directory under `$CARGO_HOME`, so those compiles do not see your project's `.kache.toml`. A daemon that a build starts resolves its file from the directory of the compile that started it, which can be a dependency's source directory. To apply a setting to every compile and to the daemon, put it in your user config or the host config, or point `KACHE_CONFIG` at the file.
 

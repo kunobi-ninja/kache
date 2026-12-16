@@ -133,7 +133,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 # `kache login` and planner bearer sessions. The -core features keep reqwest
 # on `rustls-no-provider`, so ring stays the only TLS provider (no aws-lc).
 kunobi-auth = { version = "2.0.0", default-features = false, features = ["client-core", "browser-login-core", "rust_crypto"] }
-interprocess = { version = "2.4.8", features = ["tokio"] }
+interprocess = { version = "2.4.11", features = ["tokio"] }
 unicode-normalization = "0.1.26"
 # Used by `src/compiler/flags.rs` (the cc / future Swift / future MSVC
 # flag classifier). The `regex` crate is linear-time by construction
@@ -183,7 +183,7 @@ serde_json = "1"
 bytes = "1"
 
 [target.'cfg(windows)'.dev-dependencies]
-jobserver = "0.1.35"
+jobserver = "0.1.36"
 
 # `{ archive-suffix }` resolves from each target's pkg-fmt (".tar.gz" for
 # tgz, ".zip" for zip) — never hardcode the extension here: the release

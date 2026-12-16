@@ -9,6 +9,7 @@ mod download_memory;
 mod oci;
 mod s3_credentials;
 
+use crate::planner_client::ensure_crypto_provider as ensure_rustls_provider;
 use download_memory::{BudgetedBody, DOWNLOAD_MEMORY, DownloadMemory};
 pub(crate) use s3_credentials::CredentialFailure;
 use s3_credentials::{CredentialStatus, KacheCredentialProvider};
@@ -988,13 +989,6 @@ fn without_retry_layer(operator: Operator) -> Operator {
     // and its backoff slept while callers held scarce concurrency permits.
     // One attempt per admission keeps queue/deadline/breaker accounting exact.
     operator
-}
-
-fn ensure_rustls_provider() {
-    // Kache's reqwest client is compiled with rustls-no-provider. Install ring
-    // before constructing the S3 transport; the operation is process-wide and
-    // idempotent.
-    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Re-lex reqsign's `credential_process` tokens and execute the result directly.

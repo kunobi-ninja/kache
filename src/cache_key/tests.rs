@@ -26267,3 +26267,59 @@ fn env_dep_use_accepts_a_second_spelling_of_a_hashed_source() {
         assert!(hasher.env_dep_use(path, "OUT_DIR").is_err());
     }
 }
+
+#[test]
+fn a_link_search_kind_splits_only_when_rustc_knows_it() {
+    for kind in ["dependency", "crate", "native", "framework", "all"] {
+        assert_eq!(
+            link_search_kind(&format!("{kind}=/a=b")),
+            (Some(kind), "/a=b")
+        );
+    }
+    assert_eq!(link_search_kind("/a=b"), (None, "/a=b"));
+    assert_eq!(link_search_kind("/plain"), (None, "/plain"));
+}
+
+/// Cargo treats a registry, Git or vendored package as fixed, so only a
+/// package whose manifest someone edits brings its fields to the key.
+#[test]
+fn manifest_fields_key_only_packages_that_can_change() {
+    let fields = |manifest_dir: Option<&str>, vars: &[(&str, &str)]| {
+        let mut vars = vars.to_vec();
+        vars.push(("CARGO_HOME", "/home/me/.cargo"));
+        vars.extend(manifest_dir.map(|dir| ("CARGO_MANIFEST_DIR", dir)));
+        let env =
+            InvocationEnv::from_parts(vars, Some(PathBuf::from("/work")), None, "/tmp".into());
+        let args = ["rustc", "src/lib.rs"].map(String::from);
+        let args = RustcArgs::parse_for(&args, &env).unwrap();
+        package_metadata(&args, &KeyEnv::from_invocation(&env))
+            .into_iter()
+            .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let described = [("CARGO_PKG_DESCRIPTION", "a tool")];
+    for (dir, keyed) in [
+        (Some("/work/app"), true),
+        (Some("/home/me/.cargo/git/checkouts/app-1/2"), false),
+        (
+            Some("/home/me/.cargo/registry/src/index-1/app-1.0.0"),
+            false,
+        ),
+        (Some("/elsewhere/registry/src/index-1/app-1.0.0"), false),
+        (None, false),
+    ] {
+        assert_eq!(!fields(dir, &described).is_empty(), keyed, "{dir:?}");
+    }
+
+    let every: Vec<_> = PACKAGE_METADATA_VARS.map(|name| (name, name)).into();
+    assert_eq!(
+        fields(Some("/work/app"), &every),
+        PACKAGE_METADATA_VARS.map(|name| format!("{name}={name}"))
+    );
+    // Cargo sets a field the manifest leaves out to nothing.
+    assert_eq!(
+        fields(Some("/work/app"), &[("CARGO_PKG_HOMEPAGE", "")]),
+        ["CARGO_PKG_HOMEPAGE="]
+    );
+    assert!(fields(Some("/work/app"), &[("CARGO_PKG_VERSION", "1.0.0")]).is_empty());
+}

@@ -1119,3 +1119,70 @@ fn option_env_presence_changes_cached_behavior() {
         }
     }
 }
+
+/// Build a one-constant crate with plain rustc into `dir`, as a library that
+/// was not built by Cargo.
+fn prebuilt_crate(root: &Path, dir: &Path, crate_type: &str, name: &str, value: u32) {
+    std::fs::create_dir_all(dir).unwrap();
+    let src = root.join(format!("{name}.rs"));
+    std::fs::write(&src, format!("pub const VALUE: u32 = {value};\n")).unwrap();
+    let status = std::process::Command::new(rustc_path())
+        .args(["--crate-type", crate_type, "-Cprefer-dynamic"])
+        .args(["--crate-name", name, "--out-dir"])
+        .arg(dir)
+        .arg(&src)
+        .env_remove("RUSTC_WRAPPER")
+        .status()
+        .unwrap();
+    assert!(status.success(), "building {name} failed");
+    common::settle_writes(&[root]);
+}
+
+/// rustc looks up an `extern crate` that no `--extern` names in the bare,
+/// `all=` and `crate=` search dirs, and an `--extern` without a path there
+/// too. Replacing the library it finds must not restore the old artifact.
+#[test]
+fn a_crate_found_through_a_search_dir_is_keyed_by_content() {
+    build_kache();
+    for (kind, name_only, crate_type) in [
+        ("", false, "rlib"),
+        ("all=", false, "rlib"),
+        ("crate=", false, "rlib"),
+        ("", true, "rlib"),
+        ("", false, "dylib"),
+    ] {
+        let cache_dir = TempDir::new().unwrap();
+        let _daemon = common::DaemonGuard::new(env!("CARGO_BIN_EXE_kache"), cache_dir.path());
+        let out = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let libs = work.path().join("libs");
+        let src = work.path().join("lib.rs");
+        let body = "pub static MARK: [u32; 1] = [found::VALUE];\n";
+        let declared = if name_only {
+            ""
+        } else {
+            "extern crate found;\n"
+        };
+        std::fs::write(&src, format!("{declared}{body}")).unwrap();
+        let search = format!("{kind}{}", libs.display());
+        let mut extra = vec!["-L", search.as_str()];
+        if name_only {
+            extra.extend(["--extern", "found"]);
+        }
+
+        prebuilt_crate(work.path(), &libs, crate_type, "found", 1);
+        run_kache_rustc(cache_dir.path(), out.path(), &src, &extra); // miss
+        run_kache_rustc(cache_dir.path(), out.path(), &src, &extra); // hit
+        // A library this crate never names is not one of its inputs.
+        prebuilt_crate(work.path(), &libs, crate_type, "unrelated", 1);
+        run_kache_rustc(cache_dir.path(), out.path(), &src, &extra); // hit
+        prebuilt_crate(work.path(), &libs, crate_type, "found", 2);
+        run_kache_rustc(cache_dir.path(), out.path(), &src, &extra); // miss
+
+        assert_eq!(
+            compiled_hit_counts(cache_dir.path()),
+            (2, 2),
+            "{crate_type} in -L {kind}<dir>, name-only --extern: {name_only}"
+        );
+    }
+}

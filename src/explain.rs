@@ -137,6 +137,7 @@ fn input_words(group: &str) -> &str {
         "env_deps" => "an environment variable it reads changed",
         "env_cfg" => "an environment variable in its build configuration changed",
         "externs" => "a dependency it links against changed",
+        "package_metadata" => "a field of its Cargo.toml changed",
         "link" => "its linker or link inputs changed",
         "remap" => "its path remapping changed",
         "crate" => "its name, edition or crate type changed",
@@ -745,6 +746,7 @@ mod tests {
             ("remap", "remapping"),
             ("crate", "edition"),
             ("build_script_inputs", "build script declared"),
+            ("package_metadata", "Cargo.toml"),
         ] {
             assert!(input_words(group).contains(words), "{group}");
         }

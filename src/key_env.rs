@@ -19,7 +19,15 @@ use std::path::{Path, PathBuf};
 pub(crate) const KEY_ENV_VARS: &[&str] = &[
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_MANIFEST_DIR",
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
     "CARGO_PKG_NAME",
+    "CARGO_PKG_README",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_RUST_VERSION",
     "CARGO_PKG_VERSION",
     "CLIPPY_ARGS",
     "CLIPPY_CONF_DIR",
@@ -151,7 +159,7 @@ mod tests {
                 ("OUT_DIR", "/t/out"),
                 ("PATH", "/usr/bin"),
                 ("CARGO_CFG_UNIX", ""),
-                ("CARGO_PKG_AUTHORS", "someone"),
+                ("CARGO_PRIMARY_PACKAGE", "1"),
             ],
             Some(PathBuf::from("/work")),
         );
@@ -162,7 +170,11 @@ mod tests {
             env.cargo_cfgs().collect::<Vec<_>>(),
             vec![(OsString::from("CARGO_CFG_UNIX"), OsString::new())]
         );
-        assert_eq!(env.vars.len(), 1, "PATH and CARGO_PKG_AUTHORS are dropped");
+        assert_eq!(
+            env.vars.len(),
+            1,
+            "PATH and CARGO_PRIMARY_PACKAGE are dropped"
+        );
         assert_eq!(env.cwd(), Some(Path::new("/work")));
     }
 

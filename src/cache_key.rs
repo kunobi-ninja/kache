@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::key_env::KeyEnv;
 
 mod apple_install_name;
+mod search_path_crates;
 
 /// Bump this when cache key logic changes in a way that could have produced
 /// incorrect entries. All entries from previous versions become unreachable.
@@ -3047,6 +3048,40 @@ fn prediction_sample_identity(
     .unwrap()
 }
 
+/// The manifest fields Cargo hands a compile, less the name and version, which
+/// `-C metadata` covers.
+const PACKAGE_METADATA_VARS: [&str; 8] = [
+    "CARGO_PKG_AUTHORS",
+    "CARGO_PKG_DESCRIPTION",
+    "CARGO_PKG_HOMEPAGE",
+    "CARGO_PKG_LICENSE",
+    "CARGO_PKG_LICENSE_FILE",
+    "CARGO_PKG_README",
+    "CARGO_PKG_REPOSITORY",
+    "CARGO_PKG_RUST_VERSION",
+];
+
+/// The manifest fields set for a workspace or path package. A proc macro can
+/// read them through `std::env`, which rustc does not report. The identity in
+/// `-C metadata` fixes those of a registry, Git or vendored package. An empty
+/// field counts: without it, a package that lost its description would match
+/// an entry from before the key held any.
+pub(crate) fn package_metadata(
+    args: &RustcArgs,
+    env: &KeyEnv,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    let var = |name: &str| args.invocation_env().var_os(name);
+    if var("CARGO_MANIFEST_DIR").is_none_or(|dir| {
+        crate::build_script_inputs::is_immutable_package(args, &var, env.cwd(), Path::new(&dir))
+    }) {
+        return Vec::new();
+    }
+    PACKAGE_METADATA_VARS
+        .into_iter()
+        .filter_map(|name| Some((name, env.var_os(name)?)))
+        .collect()
+}
+
 /// The name rustc knows a target by: a spec file goes by its stem.
 fn target_name(target: &str) -> &str {
     target
@@ -4648,6 +4683,23 @@ fn compute_key_into(
     }
     out.externs = Some(extern_digests);
     out.extern_units = Some(extern_units);
+    search_path_crates::fold(
+        &mut hasher,
+        args,
+        dep_info.as_ref().map(|info| info.source_files.as_slice()),
+        file_hasher,
+    )?;
+
+    hasher.set_group("package_metadata");
+    for (name, value) in package_metadata(args, env) {
+        fold_field(&mut hasher, b"package_metadata.v1:", name.as_bytes());
+        fold_field(
+            &mut hasher,
+            b"package_metadata_value:",
+            value.as_encoded_bytes(),
+        );
+        tracing::trace!("[key:{}] package_metadata:{}={:?}", crate_name, name, value);
+    }
 
     // RUSTFLAGS — normalize via PathNormalizer (canonical-prefix
     // sentinel substitution; supersedes the older CWD-only
@@ -4741,14 +4793,14 @@ fn compute_key_into(
         tracing::trace!("[key:{}] sysroot={}", crate_name, normalized);
     }
 
-    // Native link search paths (`-L [KIND=]PATH`). cargo's own
-    // `dependency=`/`crate=` entries are redundant with the
-    // content-hashed `--extern` rlibs and are machine-local, so they're
-    // skipped; build-script-supplied `native=`/`framework=`/bare paths
+    // Native link search paths (`-L [KIND=]PATH`). `dependency=`/`crate=`
+    // entries hold no native library and are machine-local, so their paths
+    // are skipped: the content-hashed `--extern` rlibs and
+    // `search_path_crates` above stand for the crates in them.
+    // Build-script-supplied `native=`/`framework=`/bare paths
     // DO change a linked artifact and are kept (path-normalized for
     // cross-machine stability). Order is preserved — link order is
     // significant, and a stable argv from cargo keeps the key stable.
-    const KNOWN_L_KINDS: [&str; 5] = ["dependency", "crate", "native", "framework", "all"];
     // Real (un-normalized) build-script search dirs, kept for resolving `-l`
     // static libs to a content hash below (#421). `native=`/bare entries are the
     // OUT_DIR dirs a `cc`/`cmake` build script emits; `dependency=`/`crate=` are
@@ -4757,12 +4809,7 @@ fn compute_key_into(
     // `framework=` dirs, the only ones rustc hands the linker as `-F`.
     let mut framework_search_dirs: Vec<PathBuf> = Vec::new();
     for spec in &args.link_search {
-        // Only split on a *recognized* kind so a path containing '='
-        // isn't mis-parsed (matches rustc's own `-L` parsing).
-        let (kind, path) = match spec.split_once('=') {
-            Some((k, p)) if KNOWN_L_KINDS.contains(&k) => (Some(k), p),
-            _ => (None, spec.as_str()),
-        };
+        let (kind, path) = link_search_kind(spec);
         if matches!(kind, Some("dependency") | Some("crate")) {
             continue;
         }
@@ -6158,6 +6205,16 @@ fn resolve_static_framework(name: &str, dirs: &[PathBuf]) -> Result<Option<PathB
         }
     }
     Ok(None)
+}
+
+/// The kind and path of a `-L [KIND=]PATH`. Only a kind rustc knows splits, so
+/// a path that contains `=` stays whole.
+pub(crate) fn link_search_kind(spec: &str) -> (Option<&str>, &str) {
+    const KINDS: [&str; 5] = ["dependency", "crate", "native", "framework", "all"];
+    match spec.split_once('=') {
+        Some((kind, path)) if KINDS.contains(&kind) => (Some(kind), path),
+        _ => (None, spec),
+    }
 }
 
 /// The entries of `dir`, sorted. A missing dir has none; any other read

@@ -22,6 +22,7 @@ The exact set depends on the invocation. It can include:
 - the library of a codegen backend selected by name, or a backend dylib passed as a path when `cache.trust_codegen_backends` allows it, by content
 - other rustc flags Kache does not model, with paths normalized (`KACHE_LOG=warn` names them)
 - the contents of `--extern` dependencies. A `.dll` or `.dylib` extern (a proc macro or a `dylib` crate) is keyed without the link stamps a relink of the same code rewrites: the PE time stamps, checksum and PDB GUID and age, and the Mach-O debug map's object names and times, code signature and UUID
+- the contents of a crate or proc macro rustc finds by name in an `-L <dir>`, `-L all=` or `-L crate=` directory, for an `extern crate` without an `--extern` or an `--extern` without a path
 - native static archives the unit links, found through `-L` directories, `-l` specs and `-C link-arg`
 - compile-time environment values rustc reports
 - `MACOSX_DEPLOYMENT_TARGET`, `IPHONEOS_DEPLOYMENT_TARGET`, `TVOS_DEPLOYMENT_TARGET`, `WATCHOS_DEPLOYMENT_TARGET`, and `XROS_DEPLOYMENT_TARGET` for Apple targets and custom target specs, including library and metadata compilations
@@ -29,6 +30,7 @@ The exact set depends on the invocation. It can include:
 - macOS SDK identity (version and build) and `MACOSX_DEPLOYMENT_TARGET`, when set, for host-loaded Darwin outputs. A driver that `-C linker` names is keyed by its own bytes too, unless it is the `cc` on `PATH`. A wrapper script is keyed by its own bytes only, not by files or variables it reads
 - for native Windows MSVC links: the linker (`link.exe`, `lld-link.exe`, or the `rust-lld.exe` in rustc's sysroot), the MSVC, SDK and UCRT environment for the architecture, and the import and static libraries
 - configured salt, extra inputs, and declared environment inputs
+- for a workspace or path package, the manifest fields Cargo sets as `CARGO_PKG_AUTHORS`, `CARGO_PKG_DESCRIPTION`, `CARGO_PKG_HOMEPAGE`, `CARGO_PKG_LICENSE`, `CARGO_PKG_LICENSE_FILE`, `CARGO_PKG_README`, `CARGO_PKG_REPOSITORY` and `CARGO_PKG_RUST_VERSION`, because a proc macro can read them
 - for a workspace or path package with a build script, the files and variables that script declares with `cargo:rerun-if-changed` and `cargo:rerun-if-env-changed`
 
 Host-loaded Linux and macOS links, and native Windows MSVC links, pass through if those inputs cannot be resolved, so no host receives a binary built against inputs the key did not record. Links for rustc-bundled self-contained WebAssembly targets (`wasm32-unknown-unknown`, the WASI family, `wasm32v1-none`, `wasm64-unknown-unknown`) are cached. Links with `-C link-self-contained=no`, links for a WebAssembly custom target spec or emscripten, and links for any other WebAssembly target that needs an external toolchain pass through. Libraries and metadata for these targets still cache.
@@ -346,6 +348,8 @@ Crates from the registry or Git appear under `/kache/.cargo` on every platform. 
 ## Inputs the compiler does not report
 
 A proc macro can read files and environment variables rustc never reports. Tauri's `generate_context!` reads `tauri.conf.json` and `TAURI_CONFIG`; an asset embedder lists a directory. When the package's own build script declares those inputs with `cargo:rerun-if-changed` or `cargo:rerun-if-env-changed`, Cargo reruns the script after a change and recompiles the package. Kache keys every Rust unit of a workspace or path package on what its build script declared, so that recompile misses instead of restoring the artifact built from the old inputs. A script that declares nothing makes the package's own files other than Rust sources the input, as Cargo does. [Build scripts](/docs/how-it-works/build-scripts#declared-inputs-in-the-rust-key) describes what is keyed and what is not.
+
+A crate found in an `-L` directory is keyed only when a source file names it in an `extern crate`. If a macro expands to that line, pass the crate with `--extern name=path`.
 
 For an input no build script declares, or one another package's build script declares, use these controls:
 

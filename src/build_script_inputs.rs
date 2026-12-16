@@ -102,10 +102,7 @@ pub(crate) fn locate(
     if !out_dir.is_absolute() || !manifest_dir.is_absolute() {
         return None;
     }
-    if crate::cache_key::is_registry_package(&manifest_dir)
-        || cargo_home(var).is_some_and(|home| under_cargo_home(&home, &manifest_dir))
-        || cwd.is_some_and(|cwd| crate::cache_key::vendored_source(args, &manifest_dir, cwd))
-    {
+    if is_immutable_package(args, var, cwd, &manifest_dir) {
         return None;
     }
     crate::cargo_layout::out_dir_unit_name(&out_dir, &package)?;
@@ -123,6 +120,19 @@ pub(crate) fn locate(
         out_dir,
         stdout,
     })
+}
+
+/// Whether Cargo takes the package at `manifest_dir` to never change: one from
+/// a registry or Git, or vendored.
+pub(crate) fn is_immutable_package(
+    args: &RustcArgs,
+    var: &dyn Fn(&str) -> Option<OsString>,
+    cwd: Option<&Path>,
+    manifest_dir: &Path,
+) -> bool {
+    crate::cache_key::is_registry_package(manifest_dir)
+        || cargo_home(var).is_some_and(|home| under_cargo_home(&home, manifest_dir))
+        || cwd.is_some_and(|cwd| crate::cache_key::vendored_source(args, manifest_dir, cwd))
 }
 
 /// Cargo's home, found as Cargo finds it.

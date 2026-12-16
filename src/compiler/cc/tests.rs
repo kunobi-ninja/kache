@@ -9466,6 +9466,103 @@ fn listing_stamps_break_on_any_entry_change() {
     assert!(!stamp.holds(&dir));
 }
 
+/// A held listing serves later units only while its directory is exactly as
+/// it was when read.
+#[cfg(unix)]
+#[test]
+fn a_held_listing_is_used_until_its_directory_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("include");
+    fs::create_dir(&dir).unwrap();
+    let stamp = || crate::cache_key::FileFingerprint::from_path(&dir).unwrap();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    let add = |name: &str| {
+        let before = stamp();
+        fs::write(dir.join(name), "").unwrap();
+        // The same mtime each time: only the ctime tells the changes apart,
+        // once the filesystem's clock has ticked.
+        loop {
+            fs::File::open(&dir).unwrap().set_modified(past).unwrap();
+            if stamp().ctime_ns != before.ctime_ns {
+                break;
+            }
+        }
+    };
+    let shared = std::sync::Mutex::new(CcSharedListings::default());
+    let listed = std::cell::Cell::new(0);
+    let read = |now_ns: i64| {
+        let list = |dir: &Path| {
+            listed.set(listed.get() + 1);
+            CcDirectoryListing::read(dir)
+        };
+        let listing = CcStampedListing::read_through(&dir, now_ns, &shared, list)
+            .unwrap()
+            .listing;
+        (listing.map(|listing| listing.names.len()), listed.get())
+    };
+    let now = crate::cache_key::wall_clock_ns();
+    let settled = now + 10_000_000_000;
+
+    add("a.h");
+    assert_eq!(read(now), (Some(1), 1));
+    assert_eq!(read(now), (Some(1), 2), "its ctime is still recent");
+    assert_eq!(read(settled), (Some(1), 3));
+    assert_eq!(read(settled), (Some(1), 3), "held");
+    let weight = dir.as_os_str().len() + CcDirectoryListing::read(&dir).unwrap().unwrap().weight();
+    assert_eq!(shared.lock().unwrap().weight, weight);
+
+    add("b.h");
+    assert_eq!(read(settled), (Some(2), 4));
+    assert_eq!(read(settled), (Some(2), 4), "held");
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(read(settled), (None, 5));
+}
+
+/// A symlink that leads elsewhere while it is listed must not leave the other
+/// directory's names under this one's fingerprint.
+#[cfg(unix)]
+#[test]
+fn a_listing_read_while_its_symlink_moved_is_not_held() {
+    let temp = tempfile::tempdir().unwrap();
+    let link = temp.path().join("include");
+    for (dir, header) in [("a", "a.h"), ("b", "b.h")] {
+        let dir = temp.path().join(dir);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(header), "").unwrap();
+        settle(&dir);
+    }
+    let lead_to = |dir: &str| {
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir, &link).unwrap();
+    };
+    let shared = std::sync::Mutex::new(CcSharedListings::default());
+    let settled = crate::cache_key::wall_clock_ns() + 10_000_000_000;
+    lead_to("a");
+    let moved = |dir: &Path| {
+        lead_to("b");
+        CcDirectoryListing::read(dir)
+    };
+    CcStampedListing::read_through(&link, settled, &shared, moved).unwrap();
+    lead_to("a");
+    let read = CcStampedListing::read_through(&link, settled, &shared, CcDirectoryListing::read);
+    let names = &read.unwrap().listing.unwrap().names;
+    assert!(names.contains(OsStr::new("a.h")), "{names:?}");
+}
+
+#[test]
+fn a_listing_weighs_its_names_once_per_set() {
+    let weight = |names: &[&str], folded: bool| {
+        CcDirectoryListing {
+            names: names.iter().map(std::ffi::OsString::from).collect(),
+            folded: folded.then(|| names.iter().map(|name| name.to_string()).collect()),
+        }
+        .weight()
+    };
+    assert_eq!(weight(&[], false), 256);
+    assert_eq!(weight(&["a", "bcd"], false), 256 + 49 + 51);
+    assert_eq!(weight(&["a", "bcd"], true), 256 + 2 * (49 + 51));
+}
+
 /// The case probe agrees with the filesystem, and a listing it cannot
 /// probe keeps the case-folded names.
 #[test]
@@ -11293,16 +11390,16 @@ fn parsed_scan_cache_stays_within_its_limit() {
     assert_eq!(cache.weight, 10);
     // Larger than the whole limit: never held.
     assert!(cache.admit("huge".into(), scan(), 11, 10).is_none());
-    assert!(!cache.scans.contains_key("huge"));
+    assert!(!cache.held.contains_key("huge"));
     // One more byte starts over with only the newcomer.
     let evicted = cache.admit("c".into(), scan(), 1, 10).unwrap();
-    assert_eq!(evicted.scans.len(), 2);
+    assert_eq!(evicted.held.len(), 2);
     assert_eq!(cache.weight, 1);
-    assert!(cache.scans.contains_key("c") && cache.scans.len() == 1);
+    assert!(cache.held.contains_key("c") && cache.held.len() == 1);
     // A scan weighing exactly the whole limit still fits.
     let mut whole = CcParsedScans::default();
     assert!(whole.admit("w".into(), scan(), 10, 10).is_none());
-    assert!(whole.scans.contains_key("w"));
+    assert!(whole.held.contains_key("w"));
 }
 
 #[test]
@@ -11421,7 +11518,7 @@ fn stored_scans_load_only_the_macros_a_conditional_reaches() {
         let content = blake3::hash(&fs::read(cwd.join(path)).unwrap())
             .to_hex()
             .to_string();
-        cc_parsed_scans().scans.remove(&content);
+        cc_parsed_scans().held.remove(&content);
     }
 
     // The unit's own source was scanned, never stored.

@@ -5189,6 +5189,7 @@ fn compute_key_into(
     // different object bytes then miss instead of sharing. If none of the
     // essentials resolve, fail closed — passthrough rather than a key that
     // claims to have pinned a runtime neither host identified. v29.
+    let search = crate::native_link_key::DriverSearch::default();
     fold_native_link_runtime_identity_for(
         &mut hasher,
         args,
@@ -5204,13 +5205,14 @@ fn compute_key_into(
                 &crate::config::probe_memo_dir_for(invocation)?,
                 driver,
                 |path| file_hasher.hash(path),
+                &search,
                 invocation,
             )
         },
         |driver, rustc_version| {
             let memo_dir = crate::config::probe_memo_dir_for(invocation)?;
-            let linker =
-                native_linker_for(args, rustc_version, driver, Some(&memo_dir), invocation)?;
+            let memo = Some((memo_dir.as_path(), &search));
+            let linker = native_linker_for(args, rustc_version, driver, memo, invocation)?;
             file_hasher.hash(&linker)
         },
         |sdkroot| match crate::native_link_key::sdk_identity_for_invocation(sdkroot, invocation)? {
@@ -13304,10 +13306,11 @@ fn native_linux_link_objects_for(
     memo_dir: &Path,
     driver: &Path,
     hash: impl Fn(&Path) -> Result<String>,
+    search: &crate::native_link_key::DriverSearch,
     invocation: &InvocationEnv,
 ) -> Result<BTreeMap<String, String>> {
     let mut objects = crate::native_link_key::probe_linux_crt_objects_memoized_for(
-        memo_dir, driver, &hash, invocation,
+        memo_dir, driver, &hash, search, invocation,
     )?;
     if !is_path_cc(driver, invocation) {
         objects.insert("link_driver".to_owned(), hash(driver)?);
@@ -13471,12 +13474,13 @@ fn probe_linux_libc_signature_for(
 /// The link's own `-fuse-ld`, `--ld-path` and `-B` arguments select it. When
 /// rustc links through its bundled `rust-lld` ([`rustc_defaults_to_bundled_lld`]),
 /// rustc's `gcc-ld` directory and `lld` come first, as rustc passes them
-/// ahead of the link arguments. `memo_dir` remembers the placement.
+/// ahead of the link arguments. `memo` is the directory that remembers the
+/// placement and what the driver already answered.
 pub(crate) fn native_linker_for(
     args: &RustcArgs,
     rustc_version: &str,
     driver: &Path,
-    memo_dir: Option<&Path>,
+    memo: Option<(&Path, &crate::native_link_key::DriverSearch)>,
     env: &InvocationEnv,
 ) -> Result<PathBuf> {
     let mut selection = crate::native_link_key::LinkerSelection::of(args)?;
@@ -13485,9 +13489,9 @@ pub(crate) fn native_linker_for(
     {
         selection = selection.with_bundled_lld(gcc_ld);
     }
-    match memo_dir {
-        Some(memo_dir) => {
-            crate::native_link_key::place_linker_memoized_for(memo_dir, driver, &selection, env)
+    match memo {
+        Some((dir, search)) => {
+            crate::native_link_key::place_linker_memoized_for(dir, driver, &selection, search, env)
         }
         None => crate::native_link_key::place_linker(driver, &selection, env),
     }

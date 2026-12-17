@@ -1767,10 +1767,13 @@ struct CcExpansionHash {
 /// reaches the object some other way must still separate two checkouts even
 /// when the expansion only names a root they share, such as a base dir.
 fn hash_cc_expansion(raw: Vec<u8>, prefix_maps: &[CcPrefixMap]) -> CcExpansionHash {
-    let mapped = apply_cc_prefix_maps_to_bytes(raw.clone(), prefix_maps);
-    if mapped == raw {
+    // A root must occur literally before any map can change the expansion.
+    // Keep the full token and precedence checks for possible matches.
+    if !bytes_embed_mapped_root(&raw, prefix_maps)
+        || apply_cc_prefix_maps_to_bytes(raw.clone(), prefix_maps) == raw
+    {
         return CcExpansionHash {
-            hash: blake3::hash(&mapped).to_hex().to_string(),
+            hash: blake3::hash(&raw).to_hex().to_string(),
             path_bound: false,
         };
     }
@@ -2180,21 +2183,17 @@ fn cc_directive_operands<'a>(
     expansion: &'a [u8],
     name: &'a [u8],
 ) -> impl Iterator<Item = &'a [u8]> + 'a {
-    expansion
-        .iter()
-        .enumerate()
-        .filter(|(_, byte)| **byte == b'.')
-        .filter_map(move |(start, _)| {
-            let candidate = expansion.get(start..start + name.len())?;
-            if !candidate.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let rest = &expansion[start + name.len()..];
-            let continues_word = rest
-                .first()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
-            (!continues_word).then_some(rest)
-        })
+    memchr::memchr_iter(b'.', expansion).filter_map(move |start| {
+        let candidate = expansion.get(start..start + name.len())?;
+        if !candidate.eq_ignore_ascii_case(name) {
+            return None;
+        }
+        let rest = &expansion[start + name.len()..];
+        let continues_word = rest
+            .first()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        (!continues_word).then_some(rest)
+    })
 }
 
 /// Whether `bytes` contain the raw spelling of any mapped root.
@@ -2207,13 +2206,7 @@ fn bytes_embed_mapped_root(bytes: &[u8], prefix_maps: &[CcPrefixMap]) -> bool {
         .iter()
         .map(|map| map.from.as_bytes())
         .filter(|from| !from.is_empty())
-        .any(|from| {
-            bytes
-                .iter()
-                .enumerate()
-                .filter(|(_, byte)| **byte == from[0])
-                .any(|(start, _)| bytes[start..].starts_with(from))
-        })
+        .any(|from| memchr::memmem::find(bytes, from).is_some())
 }
 
 /// Whether the object at `path` embeds a raw mapped root.
@@ -5602,11 +5595,13 @@ fn cc_mapped_content_hash(
 ) -> Option<crate::cache_key::CcContentHashes> {
     let bytes = std::fs::read(path).ok()?;
     let raw = blake3::hash(&bytes).to_hex().to_string();
-    let mapped = apply_cc_prefix_maps_to_bytes(bytes, prefix_maps);
-    Some(crate::cache_key::CcContentHashes {
-        raw,
-        mapped: blake3::hash(&mapped).to_hex().to_string(),
-    })
+    let mapped = if bytes_embed_mapped_root(&bytes, prefix_maps) {
+        let mapped = apply_cc_prefix_maps_to_bytes(bytes, prefix_maps);
+        blake3::hash(&mapped).to_hex().to_string()
+    } else {
+        raw.clone()
+    };
+    Some(crate::cache_key::CcContentHashes { raw, mapped })
 }
 
 /// Candidate real paths a mapped spelling could name in this invocation.
@@ -5959,12 +5954,30 @@ fn cc_shadowing_names_reusing(
         definitions_search_next: derivation.arguments_search_next,
         ..CcShadowingNames::default()
     };
+    // Headers in the same directory have the same enclosing include roots.
+    // Walk that directory's ancestors once, nearest first, instead of
+    // stripping every -I prefix from every header.
+    let roots: foldhash::HashSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+    let mut enclosing = foldhash::HashMap::default();
     for (absolute, content) in read_inputs.iter().zip(&contents) {
-        for dir in &dirs {
-            if let Ok(relative) = absolute.strip_prefix(dir) {
-                result.reached_as.insert(relative.to_path_buf());
-            }
-        }
+        let parent = absolute.parent();
+        let ancestors = enclosing.entry(parent).or_insert_with(|| {
+            parent
+                .into_iter()
+                .flat_map(Path::ancestors)
+                .filter(|ancestor| roots.contains(ancestor))
+                .collect::<Vec<_>>()
+        });
+        // An include operand may itself be a file (for example a header map).
+        let mut spellings = roots
+            .get(absolute.as_path())
+            .into_iter()
+            .chain(ancestors.iter())
+            .filter_map(|dir| absolute.strip_prefix(dir).ok());
+        let shortest = spellings.next();
+        result
+            .reached_as
+            .extend(shortest.into_iter().chain(spellings).map(Path::to_path_buf));
         if derivation.unplaced.contains(content) {
             result.unplaced = true;
         }
@@ -5973,14 +5986,12 @@ fn cc_shadowing_names_reusing(
         }
         // Keep the ordinary shadowing names as before: the most specific
         // relative path and the basename can both be used by an include.
-        if let Some(relative) = dirs
-            .iter()
-            .filter_map(|dir| absolute.strip_prefix(dir).ok())
-            .min_by_key(|relative| relative.components().count())
-        {
+        if let Some(relative) = shortest {
             result.names.insert(relative.to_path_buf());
         }
-        if let Some(file_name) = absolute.file_name() {
+        if let Some(file_name) = absolute.file_name()
+            && shortest != Some(Path::new(file_name))
+        {
             result.names.insert(PathBuf::from(file_name));
         }
         let probes = derivation
@@ -7753,8 +7764,13 @@ impl CcDirectoryListing {
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
     }
 
-    /// Whether `directory`, which this lists, has an entry named `file_name`.
     fn provides(&self, directory: &Path, file_name: &OsStr) -> Result<bool> {
+        self.provides_name(directory, &CcLookupName::new(file_name))
+    }
+
+    /// Whether `directory`, which this lists, has an entry named `file_name`.
+    fn provides_name(&self, directory: &Path, name: &CcLookupName<'_>) -> Result<bool> {
+        let file_name = name.raw;
         if self.names.contains(file_name) {
             return Ok(true);
         }
@@ -7765,7 +7781,10 @@ impl CcDirectoryListing {
         // ext4 or a mounted share on Linux) resolves `foo.h` to `Foo.h`; the
         // listing does not. When only the case differs, ask the filesystem,
         // which is what the compiler does.
-        if folded.contains(&file_name.to_string_lossy().to_lowercase()) {
+        if folded.contains(
+            name.folded
+                .get_or_init(|| file_name.to_string_lossy().to_lowercase()),
+        ) {
             return match std::fs::symlink_metadata(directory.join(file_name)) {
                 Ok(_) => Ok(true),
                 Err(error)
@@ -7781,6 +7800,22 @@ impl CcDirectoryListing {
             };
         }
         Ok(false)
+    }
+}
+
+/// Fold a spelling at most once while searching the include path. On
+/// case-sensitive volumes the search never needs the folded spelling.
+struct CcLookupName<'a> {
+    raw: &'a OsStr,
+    folded: std::cell::OnceCell<String>,
+}
+
+impl<'a> CcLookupName<'a> {
+    fn new(raw: &'a OsStr) -> Self {
+        Self {
+            raw,
+            folded: Default::default(),
+        }
     }
 }
 
@@ -7805,7 +7840,7 @@ impl CcDirectoryListings {
         &mut self,
         position: usize,
         directory: &Path,
-        file_name: &OsStr,
+        file_name: &CcLookupName<'_>,
     ) -> Result<bool> {
         if self.by_position.len() <= position {
             self.by_position.resize_with(position + 1, || None);
@@ -7820,7 +7855,7 @@ impl CcDirectoryListings {
             });
         }
         match slot.as_ref().and_then(|stamped| stamped.listing.as_ref()) {
-            Some(listing) => listing.provides(directory, file_name),
+            Some(listing) => listing.provides_name(directory, file_name),
             None => Ok(false),
         }
     }
@@ -7861,10 +7896,11 @@ fn cc_first_include_dir_providing_cached(
     let parent = name
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
+    let lookup = CcLookupName::new(file_name);
     for (index, dir) in dirs.iter().enumerate() {
         let provided = match parent {
             Some(parent) => listings.contains(&dir.join(parent), file_name)?,
-            None => listings.contains_at(index, dir, file_name)?,
+            None => listings.contains_at(index, dir, &lookup)?,
         };
         if provided {
             return Ok(Some(index));
@@ -8050,17 +8086,21 @@ fn cc_run_providers(
     let parent = name
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
-    let first = name.components().next().map(|first| first.as_os_str());
+    let first = name
+        .components()
+        .next()
+        .map(|first| CcLookupName::new(first.as_os_str()));
+    let lookup = CcLookupName::new(file_name);
     let mut providers = 0;
     for (position, dir) in run_dirs.iter().enumerate() {
-        let provided = match (parent, first) {
+        let provided = match (parent, &first) {
             // Most nested names do not start at a run directory's top level;
             // its listing answers that without joining a path.
             (Some(parent), Some(first)) => {
                 listings.contains_at(position, dir, first)?
                     && listings.contains(&dir.join(parent), file_name)?
             }
-            _ => listings.contains_at(position, dir, file_name)?,
+            _ => listings.contains_at(position, dir, &lookup)?,
         };
         providers += usize::from(provided);
     }
@@ -8103,7 +8143,7 @@ fn cc_include_order_free(
     }
     if !names.unplaced {
         let mut unique = true;
-        for name in names.names.iter().chain(&names.reached_as) {
+        for name in names.names.union(&names.reached_as) {
             if cc_run_providers(&order.run_dirs, name, listings)? > 1 {
                 unique = false;
                 break;

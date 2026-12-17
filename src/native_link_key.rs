@@ -746,11 +746,9 @@ fn location_stamp(path: &Path) -> Option<String> {
 /// `SDKROOT`, when set, is the SDK that is queried — reporting the default
 /// SDK's version beside another SDK's root would describe an SDK no link used.
 ///
-/// Apple's `xcrun` accepts a filesystem path as `--sdk`. xcbuild's `xcrun`
-/// only accepts a name such as `macosx`. When `xcrun` rejects a path that is
-/// still a real SDK directory, read the same version and build from
-/// `SystemVersion.plist` inside that root. For a named or default SDK, ask
-/// `xcrun` for its selected path before reading that manifest.
+/// An absolute SDKROOT supplies the SDK's metadata directly. For a named or
+/// default SDK, ask xcrun for its identity, falling back to the metadata at
+/// the path it selects if the version and build queries fail.
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn sdk_identity_for(root: Option<String>) -> Result<Option<String>> {
     sdk_identity_for_invocation(root, &InvocationEnv::capture())
@@ -770,6 +768,13 @@ fn sdk_identity_with_queries(
     env: &InvocationEnv,
     mut query: impl FnMut(&[&str]) -> Result<String>,
 ) -> Result<String> {
+    // Some xcrun implementations reject absolute paths as SDK names.
+    if let Some(path) = root.map(Path::new).filter(|path| path.is_absolute())
+        && let Ok(identity) = identity_from_sdk_root(path)
+    {
+        return Ok(identity);
+    }
+
     let sdk = root.unwrap_or("macosx");
     let metadata = (|| -> Result<String> {
         let version = query(&["--sdk", sdk, "--show-sdk-version"])?;
@@ -5072,6 +5077,39 @@ esac
                 "--show-sdk-version" => Ok("14.4".into()),
                 "--show-sdk-build-version" => Ok("23E208".into()),
                 _ => panic!("successful metadata probe must not locate a fallback"),
+            }
+        })
+        .unwrap();
+        assert_eq!(identity, "14.4 (23E208)");
+    }
+
+    #[test]
+    fn absolute_sdk_root_reads_current_metadata_without_querying_xcrun() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = sdk_invocation(directory.path());
+        let selected = directory.path().join("selected.sdk");
+        let root = selected.to_str().unwrap();
+        for version in ["14.4", "15.0"] {
+            write_system_version_plist(&selected, &SYSTEM_VERSION_PLIST.replace("14.4", version));
+            let identity = sdk_identity_with_queries(Some(root), &env, |_| {
+                panic!("an identified absolute SDK root needs no xcrun query")
+            })
+            .unwrap();
+            assert_eq!(identity, format!("{version} (23E208)"));
+        }
+    }
+
+    #[test]
+    fn absolute_sdk_root_without_metadata_still_queries_xcrun() {
+        let directory = tempfile::tempdir().unwrap();
+        let env = sdk_invocation(directory.path());
+        let root = directory.path().to_str().unwrap();
+        let identity = sdk_identity_with_queries(Some(root), &env, |arguments| {
+            assert_eq!(&arguments[..2], &["--sdk", root]);
+            match arguments[2] {
+                "--show-sdk-version" => Ok("14.4".into()),
+                "--show-sdk-build-version" => Ok("23E208".into()),
+                _ => panic!("successful metadata probe needs no fallback"),
             }
         })
         .unwrap();

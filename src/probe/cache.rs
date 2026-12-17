@@ -545,8 +545,9 @@ mod tests {
 
     #[test]
     fn probe_key_isolated_returns_valid_hash_and_bails_on_missing() {
-        let compiler = NamedTempFile::new().unwrap();
-        let path_str = compiler.path().to_str().unwrap();
+        // Only the executable path and metadata enter the key.
+        let compiler = std::env::current_exe().unwrap();
+        let path_str = compiler.to_str().unwrap();
 
         let k1 = probe_key_isolated("cc-family", path_str).unwrap();
         assert_eq!(k1.len(), 64, "Blake3 hex digest must be 64 characters");

@@ -15778,6 +15778,10 @@ fn env_dep_normalization_decision_trace_labels_are_stable() {
             "forced path-only (user-asserted)",
         ),
         (
+            EnvDepNormalizationDecision::SharedUnlessEmbedded,
+            "normalized unless an output names the path",
+        ),
+        (
             EnvDepNormalizationDecision::AliasedOutDir,
             "aliased OUT_DIR",
         ),
@@ -15877,6 +15881,7 @@ fn env_dep_bakes_out_dir_when_an_out_dir_path_stays_literal() {
         D::KeptAbsoluteNoIncludeProof,
         D::KeptAbsoluteRuntimeUse,
         D::KeptAbsoluteScanError,
+        D::SharedUnlessEmbedded,
         D::AliasedOutDir,
     ];
     for decision in literal {
@@ -15943,6 +15948,66 @@ fn key_computation_reports_whether_it_bakes_out_dir() {
     let mut no_source = args.clone();
     no_source.source_file = None;
     assert!(!bakes(&no_source), "a key with no closure bakes nothing");
+}
+
+/// Another crate's macro includes a file below OUT_DIR. Two checkouts share
+/// the key, and the alternate key holds the path each of them read. A compile
+/// whose outputs cannot be checked keeps the path in the key itself.
+#[test]
+fn an_include_from_another_crates_macro_keys_both_with_and_without_the_path() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let key = |checkout: &str, source_text: &str, flags: &[&str]| {
+        let workspace = dir.path().join(checkout);
+        let out_dir = workspace.join("target/debug/build/helper-0123456789abcdef/out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let source = workspace.join("lib.rs");
+        std::fs::write(&source, source_text).unwrap();
+        let generated = out_dir.join("code.rs");
+        std::fs::write(&generated, "pub const X: u8 = 1;").unwrap();
+        let mut argv = vec!["rustc", "--crate-name", "helper", source.to_str().unwrap()];
+        argv.extend(flags);
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        let args = RustcArgs::parse(&argv).unwrap();
+        provide_dep_info(
+            DepInfo {
+                source_files: vec![source.clone(), generated],
+                env_deps: vec![(
+                    "OUT_DIR".into(),
+                    Some(out_dir.to_str().unwrap().to_string()),
+                )],
+            },
+            None,
+        );
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &args,
+            &FileHasher::new(),
+            &PathNormalizer::from_env(Some(&workspace)),
+            &KeyEnv::from_parts([("OUT_DIR", out_dir.as_path())], None),
+        );
+        (key.unwrap(), outputs, out_dir)
+    };
+    let hidden = "generated::include_code!(\"code.rs\");";
+    let (first, first_outputs, first_out_dir) = key("one", hidden, &[]);
+    let (second, second_outputs, _) = key("two", hidden, &[]);
+    assert_eq!(first, second, "the checkouts share the key");
+    assert_eq!(first_outputs.unproven_paths, [first_out_dir]);
+    let literal = first_outputs.literal_paths_key.unwrap();
+    assert_ne!(literal, first);
+    assert_ne!(Some(literal), second_outputs.literal_paths_key);
+
+    let shown = r#"include!(concat!(env!("OUT_DIR"), "/code.rs"));"#;
+    let (_, proven, _) = key("one", shown, &[]);
+    assert_eq!(proven.literal_paths_key, None, "the source is proof enough");
+    assert!(proven.unproven_paths.is_empty());
+
+    for flags in [["-C", "linker-plugin-lto"], ["-C", "instrument-coverage"]] {
+        let (first, outputs, _) = key("one", hidden, &flags);
+        let (second, _, _) = key("two", hidden, &flags);
+        assert_ne!(first, second, "{flags:?}");
+        assert_eq!(outputs.literal_paths_key, None);
+        assert!(outputs.unproven_paths.is_empty());
+    }
 }
 
 /// The unit's OUT_DIR comes from the snapshot: a value under it is baked
@@ -26237,6 +26302,58 @@ fn separate_native_archive_transcripts_preserve_the_full_raw_key() {
         key.loose_coff.unwrap().finalize(),
         blake3::hash(b"firstloose-1bothloose-2trailer")
     );
+}
+
+#[test]
+fn the_literal_path_key_is_the_one_kept_before_outputs_were_checked() {
+    let mut key = GroupedHasher::new("env_deps");
+    key.update(b"first");
+    key.fold_unproven_path("<OUT>/a", "/w/a");
+    key.update(b"between");
+    key.fold_unproven_path("<OUT>/b", "/w/b");
+    key.update_variants(b"raw", b"loose");
+    key.update(b"last");
+
+    let expected = |label: &[u8], values: [&str; 2], archive: &[u8]| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"first");
+        fold_field(&mut hasher, label, values[0].as_bytes());
+        hasher.update(b"between");
+        fold_field(&mut hasher, label, values[1].as_bytes());
+        hasher.update(archive);
+        hasher.update(b"last");
+        hasher.finalize()
+    };
+    let shared = ["<OUT>/a", "<OUT>/b"];
+    assert_eq!(
+        key.literal_paths.unwrap().finalize(),
+        expected(b"env_dep_val:", ["/w/a", "/w/b"], b"raw")
+    );
+    assert_eq!(
+        key.main.finalize(),
+        expected(b"env_dep_unembedded.v1:", shared, b"raw")
+    );
+    assert_eq!(
+        key.loose_coff.unwrap().finalize(),
+        expected(b"env_dep_unembedded.v1:", shared, b"loose")
+    );
+}
+
+#[test]
+fn alternate_keys_list_every_other_key_an_entry_can_have() {
+    let keys = |loose: Option<&str>, literal: Option<&str>| {
+        KeyOutputs {
+            loose_coff_key: loose.map(String::from),
+            literal_paths_key: literal.map(String::from),
+            ..KeyOutputs::default()
+        }
+        .alternate_keys()
+        .join(",")
+    };
+    assert_eq!(keys(None, None), "");
+    assert_eq!(keys(Some("loose"), None), "loose");
+    assert_eq!(keys(None, Some("literal")), "literal");
+    assert_eq!(keys(Some("loose"), Some("literal")), "loose,literal");
 }
 
 /// One closure can name a file as `src\decode\x.rs` (a module) and as

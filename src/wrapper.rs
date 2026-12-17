@@ -1266,13 +1266,13 @@ fn claim_rustc_build(
     store: &Store,
     args: &RustcArgs,
     cache_key: &str,
-    loose_coff: Option<&str>,
+    alternates: &[&str],
 ) -> Result<RustcClaim> {
     let Some(lock) = store.try_lock(cache_key)? else {
         return Ok(RustcClaim::Contended);
     };
     for entry_key in std::iter::once(cache_key)
-        .chain(loose_coff)
+        .chain(alternates.iter().copied())
         .flat_map(|key| rustc_diagnostics::local_lookup_keys(args, key))
     {
         match store.get(&entry_key.key)? {
@@ -1300,10 +1300,10 @@ fn wait_for_rustc_peer(
     store: &Store,
     args: &RustcArgs,
     cache_key: &str,
-    loose_coff: Option<&str>,
+    alternates: &[&str],
 ) -> Option<(rustc_diagnostics::EntryKey, EntryMeta)> {
     let usable = || {
-        rustc_diagnostics::usable_entry(store, args, cache_key, loose_coff)
+        rustc_diagnostics::usable_entry(store, args, cache_key, alternates)
             .ok()
             .flatten()
     };
@@ -1326,15 +1326,15 @@ fn wait_then_claim_rustc(
     store: &Store,
     args: &RustcArgs,
     cache_key: &str,
-    loose_coff: Option<&str>,
+    alternates: &[&str],
 ) -> (
     Option<crate::store::KeyLock>,
     Option<(rustc_diagnostics::EntryKey, EntryMeta)>,
 ) {
-    if let Some(hit) = wait_for_rustc_peer(store, args, cache_key, loose_coff) {
+    if let Some(hit) = wait_for_rustc_peer(store, args, cache_key, alternates) {
         return (None, Some(hit));
     }
-    match claim_rustc_build(store, args, cache_key, loose_coff) {
+    match claim_rustc_build(store, args, cache_key, alternates) {
         Ok(RustcClaim::Acquired(lock)) => (Some(lock), None),
         Ok(RustcClaim::Committed(key, meta)) => (None, Some((key, *meta))),
         Ok(RustcClaim::Contended) | Err(_) => (None, None),
@@ -4721,7 +4721,7 @@ fn run_parsed_rustc(
         // A re-derivation is the opposite case: its closure is what the record
         // should have said, so writing it is what repairs a stale row.
         for entry_key in std::iter::once(cache_key.as_str())
-            .chain(key_outputs.loose_coff_key.as_deref())
+            .chain(key_outputs.alternate_keys())
             .flat_map(|key| rustc_diagnostics::local_lookup_keys(args, key))
         {
             let lookup_start = std::time::Instant::now();
@@ -4951,7 +4951,7 @@ fn run_parsed_rustc(
                     &store,
                     args,
                     &cache_key,
-                    key_outputs.loose_coff_key.as_deref(),
+                    &key_outputs.alternate_keys(),
                 )
                 .ok()
                 .flatten()
@@ -4963,12 +4963,7 @@ fn run_parsed_rustc(
     let (lock, committed) = if let Some(hit) = scheduled_hit {
         (None, Some(hit))
     } else {
-        match claim_rustc_build(
-            &store,
-            args,
-            &cache_key,
-            key_outputs.loose_coff_key.as_deref(),
-        ) {
+        match claim_rustc_build(&store, args, &cache_key, &key_outputs.alternate_keys()) {
             Ok(RustcClaim::Acquired(lock)) => (Some(lock), None),
             Ok(RustcClaim::Committed(key, meta)) => (None, Some((key, *meta))),
             Err(e) => {
@@ -4982,12 +4977,7 @@ fn run_parsed_rustc(
             Ok(RustcClaim::Contended) => {
                 // Another process is building this key — wait for it
                 tracing::debug!("waiting for {} to be built by another process", crate_name);
-                wait_then_claim_rustc(
-                    &store,
-                    args,
-                    &cache_key,
-                    key_outputs.loose_coff_key.as_deref(),
-                )
+                wait_then_claim_rustc(&store, args, &cache_key, &key_outputs.alternate_keys())
             }
         }
     };
@@ -5263,6 +5253,19 @@ fn run_parsed_rustc(
         }
         Err(reason) => Some(reason),
     };
+    // Another crate's macro located an include through these values, and may
+    // have written one into the code it generates.
+    let mut names_unproven_path = false;
+    let checks_unproven_paths = || match crate::embedded_checkout::outputs_name_path(
+        &result.artifacts,
+        &key_outputs.unproven_paths,
+    ) {
+        Ok(named) => {
+            names_unproven_path = named;
+            None
+        }
+        Err(reason) => Some(reason),
+    };
     // A source literal may still contain a build path after remapping.
     let names_build_dir = || {
         precompiled_incremental
@@ -5279,6 +5282,7 @@ fn run_parsed_rustc(
         .or(unpaired)
         .or_else(names_build_dir)
         .or_else(names_checkout)
+        .or_else(checks_unproven_paths)
     {
         tracing::warn!("not caching {crate_name}: {reason}");
         let elapsed = start.elapsed().as_millis() as u64;
@@ -5300,9 +5304,10 @@ fn run_parsed_rustc(
     // Rendered diagnostics from a terminal-width invocation go under that
     // width's key; everything else under the shared key.
     let storage_key = key_outputs
-        .loose_coff_key
+        .literal_paths_key
         .as_deref()
-        .filter(|_| loose_coff)
+        .filter(|_| names_unproven_path)
+        .or(key_outputs.loose_coff_key.as_deref().filter(|_| loose_coff))
         .unwrap_or(&cache_key);
     let entry_key = rustc_diagnostics::store_key(args, storage_key, &result.stdout, &result.stderr);
     let entry_key = match &bound_checkout {
@@ -7003,7 +7008,7 @@ fn adaptive_compile_before_key(
             ctx.store,
             ctx.args,
             &keyed.cache_key,
-            keyed.outputs.loose_coff_key.as_deref(),
+            &keyed.outputs.alternate_keys(),
         );
         lookup_ms = lookup_ms.saturating_add(lookup_start.elapsed().as_millis() as u64);
         (key_ms, key_hash_stats, _) = combine_key_measurements(
@@ -7240,7 +7245,7 @@ fn compile_before_key(
                 ctx.store,
                 args,
                 &keyed.cache_key,
-                keyed.outputs.loose_coff_key.as_deref(),
+                &keyed.outputs.alternate_keys(),
             )
             .is_ok_and(|entry| entry.is_some());
             if stored {
@@ -8077,7 +8082,7 @@ fn try_rustc_remote_hit(
     key_record: &KeyEventRecord,
 ) -> Option<Result<()>> {
     for entry_key in std::iter::once(cache_key)
-        .chain(key.loose_coff_key.as_deref())
+        .chain(key.alternate_keys())
         .flat_map(|candidate| rustc_diagnostics::lookup_keys(hit.args, candidate))
     {
         let Some((meta, result)) = acquire_entry(

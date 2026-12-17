@@ -623,9 +623,17 @@ conditions failed next to the `env_dep:` line.
 
 A crate that includes generated code through another crate's macro, such as
 `tonic::include_proto!` or `lalrpop_mod!`, never spells `env!("OUT_DIR")`
-itself, so the check finds no proof and the absolute path stays in the key.
-For example, `wgsl-parse` 0.4.0 loads its generated parsers with
-`lalrpop_mod!`. Use rustc's crate name with underscores to scope the setting.
+itself. Kache then looks for the path in what rustc wrote. If no output holds
+it, other checkouts can reuse the result. If one does, only a build at the same
+path can. Code that compares or measures the path without storing it is not
+detected. Add the variable to `key_env_vars` if a macro you use does that.
+
+The outputs cannot be checked when rustc writes only LLVM bitcode, as it does
+for the dependencies of an `lto = true` build, or when the crate is a `dylib`.
+The absolute path then stays in the key. If you know the crate only uses the
+path to find the file, say so with a `crate:VAR` entry. For example,
+`wgsl-parse` 0.4.0 loads its generated parsers with `lalrpop_mod!`. Use rustc's
+crate name with underscores.
 
 ```toml
 [cache]

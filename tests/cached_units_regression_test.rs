@@ -501,6 +501,133 @@ fn a_declared_absolute_symlink_does_not_split_checkouts() {
     assert_eq!(build(second.path(), &two), "dup", "a changed header");
 }
 
+/// A crate whose generated code is included by another crate's macro, as with
+/// `tonic::include_proto!`. `located` uses `OUT_DIR` for nothing else; `baked`
+/// also returns it. Neither crate's source names `OUT_DIR`.
+fn write_macro_include_workspace(root: &Path) {
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"generated\", \"located\", \"baked\", \"app\"]\nresolver = \"2\"\n\
+         [profile.release]\nlto = true\n",
+    );
+    let manifest = |name: &str, dependencies: &str| {
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dependencies}"
+        )
+    };
+    write("generated/Cargo.toml", &manifest("generated", ""));
+    write(
+        "generated/src/lib.rs",
+        r#"#[macro_export]
+macro_rules! include_code {
+    ($name:literal) => { include!(concat!(env!("OUT_DIR"), "/", $name)); };
+}
+#[macro_export]
+macro_rules! code_dir { () => { env!("OUT_DIR") }; }
+"#,
+    );
+    for (name, extra) in [
+        ("located", ""),
+        (
+            "baked",
+            "#[inline(never)]\npub fn dir() -> &'static str { generated::code_dir!() }\n",
+        ),
+    ] {
+        write(
+            &format!("{name}/Cargo.toml"),
+            &manifest(name, "generated = { path = \"../generated\" }\n"),
+        );
+        write(
+            &format!("{name}/build.rs"),
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=value.txt");
+    let value = std::fs::read_to_string("value.txt").unwrap();
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("code.rs"), format!("pub const VALUE: u32 = {};\n", value.trim())).unwrap();
+}
+"#,
+        );
+        write(&format!("{name}/value.txt"), "7\n");
+        write(
+            &format!("{name}/src/lib.rs"),
+            &format!("generated::include_code!(\"code.rs\");\n{extra}"),
+        );
+    }
+    write(
+        "app/Cargo.toml",
+        &manifest(
+            "app",
+            "located = { path = \"../located\" }\nbaked = { path = \"../baked\" }\n",
+        ),
+    );
+    write(
+        "app/src/main.rs",
+        "fn main() { println!(\"{} {}\", located::VALUE, baked::dir()); }\n",
+    );
+}
+
+#[test]
+fn code_included_by_another_crates_macro_is_shared_unless_it_keeps_the_path() {
+    let fx = fixture_from(write_macro_include_workspace);
+    let second = TempDir::new().unwrap();
+    write_macro_include_workspace(second.path());
+    let build_profile = |profile: &str, workspace: &Path, target: &Path| {
+        common::settle_writes(&[workspace]);
+        let mark = event_count(&fx.cache);
+        run(cargo("build", workspace, &fx.home, &fx.cache, target, &[])
+            .args(["--profile", profile]));
+        let folder = if profile == "dev" { "debug" } else { profile };
+        let output = run(&mut Command::new(target.join(folder).join("app")));
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let (value, dir) = printed.trim().split_once(' ').unwrap();
+        // A baked path from another build would name another target directory.
+        assert!(Path::new(dir).starts_with(target), "{dir} in {target:?}");
+        let events = events_since(&fx.cache, mark);
+        let result = |name| results_for(&events, name).join(",");
+        (value.to_owned(), result("located"), result("baked"))
+    };
+    let build = |workspace: &Path, target: &Path| build_profile("dev", workspace, target);
+    let outcome = |value: &str, located: &str, baked: &str| {
+        (value.to_owned(), located.to_owned(), baked.to_owned())
+    };
+    let (one, two) = (target(&fx, "one"), target(&fx, "two"));
+    assert_eq!(build(&fx.workspace, &one), outcome("7", "miss", "miss"));
+    assert_eq!(
+        build(second.path(), &two),
+        outcome("7", "local_hit", "miss")
+    );
+
+    // The same directory again: the path it keeps is the right one.
+    std::fs::remove_dir_all(&two).unwrap();
+    assert_eq!(
+        build(second.path(), &two),
+        outcome("7", "local_hit", "local_hit")
+    );
+
+    // LTO compiles both to bitcode, which does not show the path it holds.
+    assert_eq!(
+        build_profile("release", &fx.workspace, &one),
+        outcome("7", "miss", "miss")
+    );
+    assert_eq!(
+        build_profile("release", second.path(), &two),
+        outcome("7", "dup", "miss"),
+        "both compile again; `located` to the same bytes"
+    );
+
+    // Changed generated code is a different input, whoever includes it.
+    for name in ["located", "baked"] {
+        std::fs::write(second.path().join(name).join("value.txt"), "8\n").unwrap();
+    }
+    std::fs::remove_dir_all(&two).unwrap();
+    assert_eq!(build(second.path(), &two), outcome("8", "miss", "miss"));
+}
+
 /// Discovery can time out on a different tree before the owner knows its
 /// final key. Both checkouts can then compile; only one may publish.
 fn raced_other_checkout(first: &Value, second: &Value) -> bool {

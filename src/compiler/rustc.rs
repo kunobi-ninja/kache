@@ -147,10 +147,9 @@ impl RustcCompiler {
                     .to_string(),
             );
         }
-        outputs.loose_coff_key = outputs
-            .loose_coff_key
-            .take()
-            .map(|key| finish_key(parsed, ctx, key));
+        for alternate in [&mut outputs.loose_coff_key, &mut outputs.literal_paths_key] {
+            *alternate = alternate.take().map(|key| finish_key(parsed, ctx, key));
+        }
         (key.map(|key| finish_key(parsed, ctx, key)), outputs)
     }
 

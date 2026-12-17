@@ -787,6 +787,9 @@ impl KeyFold for GroupedHasher {
             .loose_coff
             .get_or_insert_with(|| Box::new(self.main.clone()));
         alternate.update(loose);
+        if let Some(alternate) = &mut self.literal_paths {
+            alternate.update(raw);
+        }
         self.main.update(raw);
         self.groups.entry(self.current).or_default().update(raw);
     }
@@ -809,6 +812,11 @@ pub(crate) const KEY_FIELD_HEX: usize = 16;
 /// sub-hasher just keeps accumulating.
 struct GroupedHasher {
     loose_coff: Option<Box<blake3::Hasher>>,
+    /// The key with every [`SharedUnlessEmbedded`] path folded as rustc saw
+    /// it.
+    ///
+    /// [`SharedUnlessEmbedded`]: EnvDepNormalizationDecision::SharedUnlessEmbedded
+    literal_paths: Option<Box<blake3::Hasher>>,
     main: blake3::Hasher,
     groups: std::collections::BTreeMap<&'static str, blake3::Hasher>,
     current: &'static str,
@@ -818,6 +826,7 @@ impl GroupedHasher {
     fn new(initial_group: &'static str) -> Self {
         GroupedHasher {
             loose_coff: None,
+            literal_paths: None,
             main: blake3::Hasher::new(),
             groups: std::collections::BTreeMap::new(),
             current: initial_group,
@@ -830,10 +839,26 @@ impl GroupedHasher {
 
     fn update(&mut self, bytes: &[u8]) {
         self.main.update(bytes);
-        if let Some(alternate) = &mut self.loose_coff {
+        for alternate in [&mut self.loose_coff, &mut self.literal_paths]
+            .into_iter()
+            .flatten()
+        {
             alternate.update(bytes);
         }
         self.groups.entry(self.current).or_default().update(bytes);
+    }
+
+    /// Fold an env value whose path the outputs may or may not embed:
+    /// `shared` into the key, `literal` into the alternate key. The label
+    /// keeps entries stored without the output check out of reach.
+    fn fold_unproven_path(&mut self, shared: &str, literal: &str) {
+        let mut alternate = self
+            .literal_paths
+            .take()
+            .unwrap_or_else(|| Box::new(self.main.clone()));
+        fold_field(&mut *alternate, b"env_dep_val:", literal.as_bytes());
+        fold_field(self, b"env_dep_unembedded.v1:", shared.as_bytes());
+        self.literal_paths = Some(alternate);
     }
 
     /// Final key digest + the per-group hex prefixes for event persistence.
@@ -862,6 +887,13 @@ impl GroupedHasher {
 pub struct KeyOutputs {
     /// Secondary lookup for a previously verified, loose COFF bundle.
     pub(crate) loose_coff_key: Option<String>,
+    /// The key with [`KeyOutputs::unproven_paths`] as rustc saw them. A
+    /// compile whose outputs name one of them is stored here, not under the
+    /// shared key.
+    pub(crate) literal_paths_key: Option<String>,
+    /// Env values the shared key holds in normalized form on condition that
+    /// no output names them (see [`EnvDepNormalizationDecision`]).
+    pub(crate) unproven_paths: Vec<PathBuf>,
     /// Per-group digests of the key, for the event log and `explain_miss`
     /// (kunobi-ninja/kache#131). Set only once the whole key was hashed.
     pub fields: Option<BTreeMap<String, String>>,
@@ -920,6 +952,17 @@ pub struct KeyOutputs {
     /// slow way before anything reaches the remote, the scheduler or the
     /// store.
     pub used_prediction: bool,
+}
+
+impl KeyOutputs {
+    /// The other keys an entry for this compile can be under, in lookup order.
+    pub(crate) fn alternate_keys(&self) -> Vec<&str> {
+        self.loose_coff_key
+            .as_deref()
+            .into_iter()
+            .chain(self.literal_paths_key.as_deref())
+            .collect()
+    }
 }
 
 /// The tree guard a key computation took before rustc ran: a digest of the
@@ -4588,7 +4631,10 @@ fn compute_key_into(
 
         hasher.set_group("env_deps");
         let aliased_out_dir = crate::out_dir_alias::active_alias();
-        let env_dep_paths = EnvDepPaths::new(out_dir.as_deref(), &dep_info.source_files);
+        // Without remapping rustc writes local paths of its own, and a search
+        // of the outputs would find those.
+        let env_dep_paths = EnvDepPaths::new(out_dir.as_deref(), &dep_info.source_files)
+            .with_checked_outputs(!args.skip_path_remap() && !args.may_pack_strings());
         let mut bakes_out_dir = false;
         let mut env_fields = BTreeMap::new();
         for (var, val) in &dep_info.env_deps {
@@ -4625,11 +4671,16 @@ fn compute_key_into(
                 blake3::hash(normalized_env_dep.value.as_bytes()).to_hex()[..KEY_FIELD_HEX]
                     .to_string(),
             );
-            fold_field(
-                &mut hasher,
-                b"env_dep_val:",
-                normalized_env_dep.value.as_bytes(),
-            );
+            if normalized_env_dep.decision == EnvDepNormalizationDecision::SharedUnlessEmbedded {
+                hasher.fold_unproven_path(&normalized_env_dep.value, val);
+                out.unproven_paths.push(PathBuf::from(val));
+            } else {
+                fold_field(
+                    &mut hasher,
+                    b"env_dep_val:",
+                    normalized_env_dep.value.as_bytes(),
+                );
+            }
             tracing::trace!(
                 "[key:{}] env_dep:{}={} ({})",
                 crate_name,
@@ -5334,6 +5385,10 @@ fn compute_key_into(
         .loose_coff
         .as_ref()
         .map(|alternate| alternate.finalize().to_hex().to_string());
+    out.literal_paths_key = hasher
+        .literal_paths
+        .as_ref()
+        .map(|alternate| alternate.finalize().to_hex().to_string());
     let (hash, fields) = hasher.finalize_with_fields();
     out.fields = Some(fields);
     let key = hash.to_hex().to_string();
@@ -5504,8 +5559,8 @@ enum EnvDepNormalizationDecision {
     /// path-only.
     KeptAbsoluteManifestDir,
     /// Kept absolute: dep-info lists no include under the value, or no Rust
-    /// source shows the var inside an include argument (for example when the
-    /// include comes from another crate's macro).
+    /// source shows the var inside an include argument and the outputs of
+    /// this compile cannot be checked for it.
     KeptAbsoluteNoIncludeProof,
     /// Kept absolute: a source uses the var outside an include argument, or
     /// has an env macro whose var name the scanner cannot read.
@@ -5515,6 +5570,13 @@ enum EnvDepNormalizationDecision {
     /// Normalized because the var (optionally crate-scoped) is in the
     /// user-asserted force list, bypassing the source scans.
     ForcedPathOnly,
+    /// Normalized on one condition. Dep-info lists a file under the value,
+    /// but no source of this crate shows the include, as when a macro from
+    /// another crate reads the var. The outputs show whether the value was
+    /// stored, and a compile whose outputs name the path goes under a key that
+    /// holds it ([`KeyOutputs::literal_paths_key`]). A macro that only derives
+    /// something from the value, such as its length, goes unnoticed.
+    SharedUnlessEmbedded,
     /// Kept raw: the value is at or under the shared read-only OUT_DIR this
     /// unit compiles with (see `out_dir_alias`), the same string in every
     /// checkout.
@@ -5522,7 +5584,7 @@ enum EnvDepNormalizationDecision {
 }
 
 impl EnvDepNormalizationDecision {
-    /// Does the key hold the value as rustc sees it, rather than a sentinel?
+    /// Can the key hold the value as rustc sees it, rather than a sentinel?
     fn keeps_literal_value(self) -> bool {
         !matches!(self, Self::NormalizedPathOnly | Self::ForcedPathOnly)
     }
@@ -5537,6 +5599,7 @@ impl EnvDepNormalizationDecision {
             Self::KeptAbsoluteRuntimeUse => "kept absolute: value use in source",
             Self::KeptAbsoluteScanError => "kept absolute: source scan failed",
             Self::ForcedPathOnly => "forced path-only (user-asserted)",
+            Self::SharedUnlessEmbedded => "normalized unless an output names the path",
             Self::AliasedOutDir => "aliased OUT_DIR",
         }
     }
@@ -7075,7 +7138,11 @@ fn normalize_env_dep_value_with_hasher(
         path_normalizer.path_only_env_vars(),
         file_hasher,
     );
-    if decision == EnvDepNormalizationDecision::NormalizedPathOnly {
+    if matches!(
+        decision,
+        EnvDepNormalizationDecision::NormalizedPathOnly
+            | EnvDepNormalizationDecision::SharedUnlessEmbedded
+    ) {
         // A value under the build's own OUT_DIR normalizes relative to
         // OUT_DIR itself (kunobi-ninja/kache#330): the generic prefix rules
         // keep per-LOCATION path components inside the sentinel'd value
@@ -7089,7 +7156,7 @@ fn normalize_env_dep_value_with_hasher(
         // unit hash are not interchangeable (cross-model review finding).
         return NormalizedEnvDep {
             value: sentinelized_env_dep_value(paths, resolved_value, &normalized),
-            decision: EnvDepNormalizationDecision::NormalizedPathOnly,
+            decision,
         };
     }
 
@@ -7213,7 +7280,12 @@ fn env_dep_path_only_decision(
     if !path_is_only_used_for_includes(value.probe(), paths.source_probes()) {
         return EnvDepNormalizationDecision::KeptAbsoluteNoIncludeProof;
     }
-    env_dep_source_decision(var, paths.source_files, file_hasher)
+    match env_dep_source_decision(var, paths.source_files, file_hasher) {
+        EnvDepNormalizationDecision::KeptAbsoluteNoIncludeProof if paths.checks_outputs => {
+            EnvDepNormalizationDecision::SharedUnlessEmbedded
+        }
+        decision => decision,
+    }
 }
 
 /// A scoped entry asserts that this crate only uses the variable as a locator.
@@ -7297,6 +7369,9 @@ struct EnvDepPaths<'a> {
     out_probe: OnceCell<Option<PathBuf>>,
     source_files: &'a [PathBuf],
     source_probes: OnceCell<Vec<PathBuf>>,
+    /// Whether the compile's outputs are checked for the values before they
+    /// are stored.
+    checks_outputs: bool,
 }
 
 impl<'a> EnvDepPaths<'a> {
@@ -7306,7 +7381,13 @@ impl<'a> EnvDepPaths<'a> {
             out_probe: OnceCell::new(),
             source_files,
             source_probes: OnceCell::new(),
+            checks_outputs: false,
         }
+    }
+
+    fn with_checked_outputs(mut self, checks_outputs: bool) -> Self {
+        self.checks_outputs = checks_outputs;
+        self
     }
 
     fn out_probe(&self) -> Option<&Path> {
@@ -7381,7 +7462,10 @@ fn path_is_only_used_for_includes(value_probe: &Path, source_probes: &[PathBuf])
 /// The proof must be positive. An env macro expanded from another crate's
 /// `macro_rules!` resolves in this crate, so dep-info reports the env dep while
 /// this crate's sources never name the var; without a visible include use, its
-/// value may be baked into the artifact. Such crates keep the absolute value.
+/// value may be baked into the artifact. Such crates share an entry only once
+/// their outputs were checked for the path
+/// ([`EnvDepNormalizationDecision::SharedUnlessEmbedded`]), and otherwise keep
+/// the absolute value.
 /// Proof comes only from UTF-8 files whose path ends in `.rs`, so an `include_str!`'d
 /// README that quotes an include is not proof. The test is the path, not what
 /// rustc did with the file: a `.rs` file read as text (`include_str!` of a

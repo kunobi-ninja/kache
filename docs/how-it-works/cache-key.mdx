@@ -358,7 +358,7 @@ For an input no build script declares, or one another package's build script dec
 - crate `kache.toml` for files read during compilation but absent from dep-info
 - `workspace.extra_inputs` for workspace-root provider inputs
 - `cache.key_env_vars` for environment read by proc macros through `std::env`
-- `cache.path_only_env_vars` for locator variables proven not to affect emitted bytes, and for the `crate:VAR` assertion that keeps a crate whose include comes from another crate's macro (`tonic::include_proto!`, `lalrpop_mod!`) reusable across checkouts
+- `cache.path_only_env_vars` for locator variables proven not to affect emitted bytes, and for the `crate:VAR` assertion that keeps a crate reusable across checkouts when its include comes from another crate's macro (`tonic::include_proto!`, `lalrpop_mod!`) and Kache cannot check its outputs for the path, as in an `lto = true` build
 
 See [Configuration](/docs/getting-started/configuration) for syntax and safety limits.
 

@@ -4248,11 +4248,10 @@ fn run_parsed_rustc(
     // User bypass rules (#222). Same fail-closed contract as `exclude`, and
     // gating the incremental fast path on it too: a bypassed unit must not
     // slip back into caching through the managed-incremental route.
-    let user_bypass = config.project_rules.user_bypass_reason_for(
-        crate_name,
-        &args.all_args,
-        args.invocation_env(),
-    );
+    let user_bypass = config
+        .project_rules
+        .user_bypass_reason_for(crate_name, &args.all_args, args.invocation_env())
+        .or_else(|| crate::sqlx_online::bypass_reason(&args.externs, args.invocation_env()));
     let skip_user_facing = skips_uncached_executable(args, config.cache_executables);
     // Read before the key takes the closure a stopped compile left.
     let reentered = reentered_after_deferred_compile(

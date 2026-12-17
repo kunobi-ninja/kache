@@ -720,6 +720,8 @@ propagate_to_dependents = true
 
 Workspace rules are accepted only from the `.kache.toml` beside the active Cargo workspace manifest. After adding a declaration to a target Cargo already considers fresh, rebuild that package once.
 
+These declarations cover sqlx offline mode. In online mode, sqlx query macros check each query against a live database, and Kache cannot key a database schema. A crate that depends on `sqlx` or `sqlx_macros`, under any name, therefore compiles uncached when `DATABASE_URL` is non-empty and `SQLX_OFFLINE` is not `true` or `1` in the environment. Kache also looks for `DATABASE_URL` in `.env` files above the crate and the working directory, and for a `database-url-var` set in `sqlx.toml`. Set `SQLX_OFFLINE=true` in the environment to keep these crates cached; a `SQLX_OFFLINE` in a `.env` file does not count, because sqlx releases differ in which `.env` files they read. A crate that reaches the macros only through another crate's re-export is not detected; list it in `cache.bypass_crates`.
+
 ## Tool output in the workspace
 
 Kache reuses a workspace crate's recorded inputs only while the workspace holds what the recording build saw (see [Rust key inputs](/docs/how-it-works/cache-key#rust-key-inputs)). Tools that write into the tree, such as pnpm installing `node_modules`, leave files that differ between checkouts. A new worktree then runs dependency discovery for every workspace crate, even when each crate then restores from the cache.

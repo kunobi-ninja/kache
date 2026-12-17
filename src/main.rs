@@ -83,6 +83,7 @@ mod service;
 mod shards;
 mod shim_diagnostics;
 mod since;
+mod sqlx_online;
 mod windows_manifest;
 // Both callers (`clean`'s classifier and `compute_link_stats`) are `cfg(unix)`,
 // because `nlink` is the signal they combine with. Windows ReFS block-cloning

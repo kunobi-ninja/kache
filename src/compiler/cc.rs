@@ -6585,6 +6585,7 @@ fn cc_header_probe_pastes_are_resolved<'a>(
         macros: &macro_bodies,
         pastes: &paste_patterns,
         verdicts: Default::default(),
+        bare_verdicts: Default::default(),
     };
     // Only a macro a conditional can reach through bodies can carry a
     // constructor to it. A header that defines thousands of macros nothing
@@ -6608,12 +6609,30 @@ fn cc_header_probe_pastes_are_resolved<'a>(
         }
     }
     let mut visiting = HashSet::new();
-    let mut edges = std::collections::HashMap::<&str, Vec<&str>>::new();
+    let mut users = std::collections::HashMap::<&str, Vec<_>>::new();
     for &(name, parameters, uses) in macro_uses {
         if !reachable.contains(name) {
             continue;
         }
         for used in uses {
+            users
+                .entry(used.name.as_str())
+                .or_default()
+                .push((name, parameters, used));
+        }
+    }
+    let mut pending = Vec::new();
+    for (name, pattern) in scans.iter().flat_map(|scan| &scan.pastes) {
+        if reachable.contains(name.as_str()) && forwarding.spells_probe(pattern, aliases)? {
+            pending.push(name.as_str());
+        }
+    }
+    let mut constructors = HashSet::new();
+    while let Some(name) = pending.pop() {
+        if !constructors.insert(name) {
+            continue;
+        }
+        for &(user, parameters, used) in users.get(name).into_iter().flatten() {
             if cc_paste_use_can_name_probe(
                 used,
                 parameters,
@@ -6623,22 +6642,8 @@ fn cc_header_probe_pastes_are_resolved<'a>(
                 &forwarding,
                 &mut visiting,
             )? {
-                edges.entry(&used.name).or_default().push(name);
+                pending.push(user);
             }
-        }
-    }
-    let mut pending = Vec::new();
-    for (name, pattern) in scans.iter().flat_map(|scan| &scan.pastes) {
-        if reachable.contains(name.as_str()) && forwarding.spells_alias(pattern, aliases)? {
-            pending.push(name.as_str());
-        }
-    }
-    let mut constructors = HashSet::new();
-    while let Some(name) = pending.pop() {
-        if constructors.insert(name)
-            && let Some(users) = edges.get(name)
-        {
-            pending.extend(users);
         }
     }
     for used in scans.iter().flat_map(|scan| &scan.conditionals) {
@@ -6682,6 +6687,9 @@ struct CcPasteForwarding<'a> {
     /// Whether each paste pattern can spell an alias. The same patterns are
     /// reached from many uses, and compiling them again dominated a C++ hit.
     verdicts: std::cell::RefCell<foldhash::HashMap<String, bool>>,
+    /// Whether each macro used without arguments can name a probe. Macros
+    /// that share helpers would otherwise follow them again on every path.
+    bare_verdicts: std::cell::RefCell<foldhash::HashMap<String, bool>>,
 }
 
 impl CcPasteForwarding<'_> {
@@ -6705,6 +6713,28 @@ impl CcPasteForwarding<'_> {
             .borrow_mut()
             .insert(pattern.to_owned(), verdict);
         Ok(verdict)
+    }
+
+    /// Whether a paste in any definition of `name` can spell an alias.
+    fn pastes_alias(&self, name: &str, aliases: &HashSet<String>) -> Result<bool> {
+        for pattern in self.pastes.get(name).into_iter().flatten() {
+            if self.spells_alias(pattern, aliases)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a paste can spell an alias, or the name of a macro that
+    /// pastes one: `CAT(FO, O)` is a probe when `FOO` is `__has_##include`.
+    fn spells_probe(&self, pattern: &str, aliases: &HashSet<String>) -> Result<bool> {
+        if self.spells_alias(pattern, aliases)? {
+            return Ok(true);
+        }
+        match cc_paste_wildcards(pattern).as_deref() {
+            Some([name]) => self.pastes_alias(name, aliases),
+            _ => Ok(false),
+        }
     }
 }
 
@@ -6767,7 +6797,12 @@ fn cc_paste_use_can_name_probe(
     forwarding: &CcPasteForwarding<'_>,
     visiting: &mut HashSet<String>,
 ) -> Result<bool> {
-    let Some(candidates) = forwarders.get(used.name.as_str()) else {
+    // Binding arguments proves something only when every definition is such
+    // a helper. Otherwise check each definition by what its body can paste.
+    let candidates = forwarders
+        .get(used.name.as_str())
+        .filter(|candidates| definitions.get(used.name.as_str()) == Some(&candidates.len()));
+    let Some(candidates) = candidates else {
         return cc_indirect_paste_can_name_probe(
             used,
             parameters,
@@ -6778,10 +6813,6 @@ fn cc_paste_use_can_name_probe(
             visiting,
         );
     };
-    // An alternative definition may construct a name by another route.
-    if definitions.get(used.name.as_str()) != Some(&candidates.len()) {
-        return Ok(true);
-    }
     for forwarder in candidates {
         let arguments = match &forwarder.parameters {
             Some(formals) => match &used.arguments {
@@ -6810,16 +6841,19 @@ fn cc_paste_use_can_name_probe(
             }
         }
         pattern.push('$');
-        if forwarding.spells_alias(&pattern, aliases)? {
+        if forwarding.spells_probe(&pattern, aliases)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// A use that is not itself `##`. Follow macros that pass their arguments
-/// on, and refuse when a reachable paste can spell a probe alias or its
-/// operands are not single literals visible here.
+/// How many macros deep the paste proof follows a use.
+const CC_PASTE_FOLLOW_DEPTH: usize = 256;
+
+/// A use that is not itself `##`. Follow its definitions into the macros
+/// they use, and refuse when a reachable paste can spell a probe alias or
+/// its operands are not single literals visible here.
 fn cc_indirect_paste_can_name_probe(
     used: &CcHeaderMacroUse,
     parameters: &[String],
@@ -6831,18 +6865,30 @@ fn cc_indirect_paste_can_name_probe(
 ) -> Result<bool> {
     if let Some(patterns) = forwarding.pastes.get(used.name.as_str()) {
         for pattern in patterns {
-            if forwarding.spells_alias(pattern, aliases)? {
+            if forwarding.spells_probe(pattern, aliases)? {
                 return Ok(true);
             }
         }
     }
     let Some(bodies) = forwarding.macros.get(used.name.as_str()) else {
-        return Ok(true);
+        // Every definition the proof can meet is at hand, so this is no
+        // macro, or one the compiler provides: a plain value unless called.
+        return Ok(used.arguments.is_some());
     };
-    let Some(actuals) = &used.arguments else {
-        return Ok(true);
+    let (actuals, parameters) = match &used.arguments {
+        Some(actuals) => (actuals.as_slice(), parameters),
+        // The body takes nothing from the caller. A definition that wants
+        // arguments gets them from text not seen here, and is refused below.
+        None => (&[][..], &[][..]),
     };
-    if !visiting.insert(used.name.clone()) {
+    if used.arguments.is_none()
+        && let Some(verdict) = forwarding.bare_verdicts.borrow().get(&used.name)
+    {
+        return Ok(*verdict);
+    }
+    // Real headers nest a few dozen macros; a chain that goes on is refused
+    // before it can exhaust the stack.
+    if visiting.len() == CC_PASTE_FOLLOW_DEPTH || !visiting.insert(used.name.clone()) {
         return Ok(true);
     }
     let mut names_probe = false;
@@ -6852,7 +6898,9 @@ fn cc_indirect_paste_can_name_probe(
             break;
         }
         for body_use in uses {
-            let bound = cc_bind_paste_arguments(body_use, formals, actuals);
+            let bound = cc_bind_paste_arguments(body_use, formals, actuals, |token| {
+                !definitions.contains_key(token) && !parameters.iter().any(|name| name == token)
+            });
             if cc_paste_use_can_name_probe(
                 &bound,
                 parameters,
@@ -6871,29 +6919,42 @@ fn cc_indirect_paste_can_name_probe(
         }
     }
     visiting.remove(used.name.as_str());
+    if used.arguments.is_none() {
+        forwarding
+            .bare_verdicts
+            .borrow_mut()
+            .insert(used.name.clone(), names_probe);
+    }
     Ok(names_probe)
 }
 
 /// Replace each argument that is one formal with the actual tokens from
-/// this invocation. Anything else stays as written, so the paste proof
-/// still treats it as unknown.
+/// this invocation, and one that pastes a number with that number. Anything
+/// else stays as written, so the paste proof still treats it as unknown.
 fn cc_bind_paste_arguments(
     used: &CcHeaderMacroUse,
     formals: &[String],
     actuals: &[Vec<String>],
+    is_literal: impl Fn(&str) -> bool,
 ) -> CcHeaderMacroUse {
+    let actual = |token: &String| {
+        let index = formals.iter().position(|formal| formal == token)?;
+        Some(&actuals[index])
+    };
     let arguments = used.arguments.as_ref().map(|arguments| {
         arguments
             .iter()
             .map(|argument| match argument.as_slice() {
-                [token] => {
-                    if let Some(index) = formals.iter().position(|formal| formal == token) {
-                        actuals[index].clone()
-                    } else {
-                        argument.clone()
-                    }
-                }
-                _ => argument.clone(),
+                [token] => actual(token).unwrap_or(argument).clone(),
+                _ => cc_pasted_number(argument, |token| {
+                    let token = match actual(token).map(Vec::as_slice) {
+                        None => token,
+                        Some([token]) => token,
+                        Some(_) => return None,
+                    };
+                    is_literal(token).then_some(token)
+                })
+                .map_or_else(|| argument.clone(), |number| vec![number]),
             })
             .collect()
     });
@@ -6901,6 +6962,26 @@ fn cc_bind_paste_arguments(
         name: used.name.clone(),
         arguments,
     }
+}
+
+/// The number an argument such as `v##U` pastes, once `operand` has resolved
+/// its parts. Only a number is certain to stay as pasted: any other token
+/// may name a macro whose definition nothing asked for.
+fn cc_pasted_number<'a>(
+    argument: &'a [String],
+    operand: impl Fn(&'a String) -> Option<&'a String>,
+) -> Option<String> {
+    let mut number = String::new();
+    for (index, token) in argument.iter().enumerate() {
+        if index % 3 == 0 {
+            number.push_str(operand(token)?);
+        } else if token != "#" {
+            return None;
+        }
+    }
+    number
+        .starts_with(|first: char| first.is_ascii_digit())
+        .then_some(number)
 }
 
 /// `bytes` with every backslash-newline removed, the line splice the

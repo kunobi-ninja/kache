@@ -16628,26 +16628,29 @@ fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
         fs::metadata(dir.path().join("index.db")).unwrap().ino()
     );
     let pid = std::process::id().to_string();
-    let locks = || {
+    let listed = || {
         fs::read_to_string("/proc/locks")
             .unwrap()
             .lines()
-            .filter(|line| {
+            .any(|line| {
                 let fields: Vec<&str> = line.split_whitespace().collect();
                 fields.get(4) == Some(&pid.as_str())
                     && fields.get(5).is_some_and(|file| file.ends_with(&inode))
             })
-            .count()
     };
+    // The kernel lists locks a page at a time and resumes by position, so a
+    // lock another test releases between two pages can hide ours from one
+    // reading. A lock that was dropped is in none of them.
+    let holds_lock = || (0..100).any(|_| listed());
     assert!(
-        locks() > 0,
+        holds_lock(),
         "the owner's WAL connection holds a shared lock"
     );
     let ro = Store::open_read_only(&config).unwrap();
     assert!(ro.contains("k"));
     drop(ro);
     assert!(
-        locks() > 0,
+        holds_lock(),
         "a read-only open in the owner's process must not drop the owner's lock"
     );
 
@@ -16659,7 +16662,7 @@ fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
         fs::rename(&saved, &side).unwrap();
         let err = result.err().expect("a live index needs both side files");
         assert!(err.to_string().contains(name), "{err}");
-        assert!(locks() > 0, "a missing {name} must not drop the lock");
+        assert!(holds_lock(), "a missing {name} must not drop the lock");
     }
 }
 

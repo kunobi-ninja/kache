@@ -3770,3 +3770,92 @@ fn test_cc_direct_key_binds_a_root_spelling_object_to_its_checkout() {
     let report = kache_report(cache_dir.path());
     assert_last_cc_event(&report, "local_hit", 0);
 }
+
+/// sqlx query macros in online mode read a live database schema that no
+/// compile input records, so a crate that depends on sqlx compiles uncached.
+/// Offline mode keeps caching.
+#[test]
+fn test_sqlx_online_mode_compiles_uncached() {
+    build_kache();
+    let project = TempDir::new().unwrap();
+    let cache_dir = TempDir::new().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache_dir.path());
+    let root = project.path();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"app\", \"sqlx\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for (name, deps, body) in [
+        ("sqlx", "", "pub fn query() -> u8 { 1 }\n"),
+        (
+            "app",
+            "sqlx = { path = \"../sqlx\" }\n",
+            "pub fn run() -> u8 { sqlx::query() }\n",
+        ),
+    ] {
+        std::fs::create_dir_all(root.join(name).join("src")).unwrap();
+        std::fs::write(
+            root.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{deps}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join(name).join("src/lib.rs"), body).unwrap();
+    }
+    let build = |target: &Path, offline: &str| {
+        let output = hermetic_command(
+            "cargo",
+            cache_dir.path(),
+            Some(&isolated_config_path(cache_dir.path())),
+        )
+        .args(["build", "--lib", "-p", "app"])
+        .current_dir(root)
+        .env("RUSTC_WRAPPER", kache_binary())
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
+        .env("CARGO_INCREMENTAL", "0")
+        .env("DATABASE_URL", "postgres://kache-test/db")
+        .env("SQLX_OFFLINE", offline)
+        .output()
+        .expect("failed to run cargo build with kache");
+        assert!(
+            output.status.success(),
+            "cargo build failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let sqlx_bypasses = || {
+        kache_report(cache_dir.path())["bypass"]["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| {
+                entry["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.starts_with("sqlx query macros"))
+            })
+            .map(|entry| entry["count"].as_u64().unwrap())
+            .sum::<u64>()
+    };
+
+    let online = TempDir::new().unwrap();
+    build(online.path(), "false");
+    // Only `app` uses sqlx; the `sqlx` crate itself stays cacheable.
+    assert_eq!(sqlx_bypasses(), 1);
+
+    let offline = TempDir::new().unwrap();
+    build(offline.path(), "true");
+    assert_eq!(sqlx_bypasses(), 1);
+    // Offline, `app` was stored: a fresh target restores both crates.
+    let hits = || {
+        kache_report(cache_dir.path())["summary"]["local_hits"]
+            .as_u64()
+            .unwrap()
+    };
+    let before = hits();
+    let again = TempDir::new().unwrap();
+    build(again.path(), "true");
+    assert_eq!(hits() - before, 2);
+}

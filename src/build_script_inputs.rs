@@ -300,6 +300,10 @@ pub(crate) fn resolve(located: &Located, resolver: &Resolver<'_, '_>) -> Result<
     let declared = cargo_declarations(&stdout, relocated);
 
     let trees = RefCell::new(Vec::new());
+    let roots = Roots::of(located);
+    // Named as a declared path is, so a link into the checkout counts the
+    // same in every checkout.
+    let link_target = |target: &Path| roots.spell(target, resolver.outside);
     let walk = Walk {
         excluded: resolver.excluded,
         skip_metadata: true,
@@ -308,9 +312,9 @@ pub(crate) fn resolve(located: &Located, resolver: &Resolver<'_, '_>) -> Result<
         stop_when_too_large: true,
         memo: Some((resolver.cache_dir, "build-script-inputs-v1")),
         stamps: Some(&trees),
+        link_target: Some(&link_target),
         ..Walk::default()
     };
-    let roots = Roots::of(located);
     let cargo_home = cargo_home(resolver.var);
     let mut paths: BTreeMap<Vec<u8>, String> = BTreeMap::new();
     let mut budget = resolver.max_entries;

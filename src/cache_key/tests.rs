@@ -901,7 +901,9 @@ fn a_new_linker_behind_the_same_driver_changes_the_native_link_key() {
                 ]))
             },
             |driver, rustc_version| {
-                let linker = native_linker_for(&args, rustc_version, driver, Some(&memo), &env)?;
+                let search = Default::default();
+                let memo = Some((memo.as_path(), &search));
+                let linker = native_linker_for(&args, rustc_version, driver, memo, &env)?;
                 hasher.hash(&linker)
             },
             |_| unreachable!("linux fold must not probe the macOS SDK"),
@@ -962,7 +964,9 @@ esac
     let hash = |path: &Path| -> Result<String> {
         Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string())
     };
-    let objects = |driver: &Path| native_linux_link_objects_for(&memo, driver, hash, &env).unwrap();
+    let objects = |driver: &Path| {
+        native_linux_link_objects_for(&memo, driver, hash, &Default::default(), &env).unwrap()
+    };
 
     assert_eq!(objects(&no_pie)["crt1.o"], objects(&relr)["crt1.o"]);
     assert_ne!(
@@ -977,6 +981,7 @@ esac
             &memo,
             &bin.join("cc"),
             hash,
+            &Default::default(),
             &env
         )
         .unwrap(),

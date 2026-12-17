@@ -93,7 +93,12 @@ pub(crate) struct Walk<'a> {
     pub(crate) memo: Option<(&'a Path, &'a str)>,
     /// Receives the path and stamp of the tree at the top of the walk.
     pub(crate) stamps: Option<&'a RefCell<Vec<(PathBuf, String)>>>,
+    /// Names the absolute target of a symlink. Without it the digest holds
+    /// the target as written, which can name the checkout.
+    pub(crate) link_target: Option<&'a LinkTarget<'a>>,
 }
+
+type LinkTarget<'a> = dyn Fn(&Path) -> Result<Vec<u8>> + 'a;
 
 impl Walk<'_> {
     /// Whether the walk leaves out `child`, the path of `entry`.
@@ -431,12 +436,13 @@ fn walked_state(
                 within,
             )?
         };
-        return with_input_mtime(
-            path,
-            &metadata,
-            walk,
-            format!("symlink:{}:{referent}", target.to_string_lossy()),
-        );
+        let link = match walk.link_target {
+            Some(name) if target.is_absolute() => {
+                format!("named-symlink:{}", blake3::hash(&name(&target)?).to_hex())
+            }
+            _ => format!("symlink:{}", target.to_string_lossy()),
+        };
+        return with_input_mtime(path, &metadata, walk, format!("{link}:{referent}"));
     }
     if metadata.is_file() {
         if let Some(environment) = text
@@ -806,6 +812,44 @@ mod tests {
         assert_ne!(run(), original);
         stamp(1_700_000_000, 100);
         assert_eq!(run(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_absolute_link_targets_are_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        write(&file, "bytes");
+        let absolute = temp.path().join("absolute");
+        let relative = temp.path().join("relative");
+        std::os::unix::fs::symlink(&file, &absolute).unwrap();
+        std::os::unix::fs::symlink("file", &relative).unwrap();
+        let name = |target: &Path| {
+            assert_eq!(target, file);
+            Ok(b"place".to_vec())
+        };
+        let written = Walk::default();
+        let named = Walk {
+            link_target: Some(&name),
+            ..written
+        };
+        let hasher = crate::cache_key::FileHasher::new();
+        let state = |path: &Path, walk| state_in(path, walk, &hasher, &mut 10).unwrap();
+        let content = state(&file, &named);
+        assert_eq!(
+            state(&absolute, &named),
+            format!(
+                "named-symlink:{}:{content}",
+                blake3::hash(b"place").to_hex()
+            )
+        );
+        assert_eq!(
+            state(&absolute, &written),
+            format!("symlink:{}:{content}", file.display())
+        );
+        for walk in [&named, &written] {
+            assert_eq!(state(&relative, walk), format!("symlink:file:{content}"));
+        }
     }
 
     #[test]

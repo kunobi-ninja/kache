@@ -346,7 +346,7 @@ and keys:
   too, as in Cargo: in a git worktree `.git` is a file, so a declared
   `.git/HEAD` is missing there. A path in the package or in `OUT_DIR` is named
   by its place there, so another checkout or target directory gets the same
-  key. A path under the Cargo home's `registry` or `git` directory counts by
+  key. The absolute target of a symlink is named the same way. A path under the Cargo home's `registry` or `git` directory counts by
   name only, since Cargo treats those as immutable;
 - each `cargo:rerun-if-env-changed` variable, by its exact value or as unset.
   A [crate-scoped path-only variable](/docs/getting-started/configuration#cache-key-controls) can share a declared path across checkouts.

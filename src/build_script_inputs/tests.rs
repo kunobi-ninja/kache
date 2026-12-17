@@ -728,6 +728,43 @@ fn a_canonical_spelling_of_the_package_or_out_dir_is_the_same_path() {
     assert_eq!(linked.digest(&[]), out_dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn an_absolute_link_is_named_by_where_it_leads() {
+    use std::os::unix::fs::symlink;
+    let first = Fixture::new();
+    let second = Fixture::new();
+    for fixture in [&first, &second] {
+        let real = fixture.write("real/a.h", "v1");
+        fixture.write("real/b.h", "v1");
+        let generated = fixture.out_dir.join("gen.h");
+        std::fs::write(&generated, "generated").unwrap();
+        std::fs::create_dir(fixture.package.join("include")).unwrap();
+        symlink(real, fixture.package.join("include/a.h")).unwrap();
+        symlink(generated, fixture.package.join("include/gen.h")).unwrap();
+        fixture.declare("cargo:rerun-if-changed=include/a.h\ncargo:rerun-if-changed=include\n");
+    }
+    let shared = first.digest(&[]);
+    assert_eq!(second.digest(&[]), shared, "the same links elsewhere");
+
+    second.write("real/a.h", "v2");
+    assert_ne!(second.digest(&[]), shared, "other content behind the link");
+    second.write("real/a.h", "v1");
+    assert_eq!(second.digest(&[]), shared);
+
+    let link = second.package.join("include/a.h");
+    let relink = |target: &Path| {
+        std::fs::remove_file(&link).unwrap();
+        symlink(target, &link).unwrap();
+    };
+    relink(&second.package.join("real/b.h"));
+    assert_ne!(second.digest(&[]), shared, "another file, same content");
+    relink(&first.package.join("real/a.h"));
+    assert_ne!(second.digest(&[]), shared, "a file of the other checkout");
+    relink(&second.package.join("real/a.h"));
+    assert_eq!(second.digest(&[]), shared);
+}
+
 #[test]
 fn a_script_that_declares_nothing_is_keyed_by_its_packages_other_files() {
     let fixture = Fixture::new();

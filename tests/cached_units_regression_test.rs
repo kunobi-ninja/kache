@@ -444,6 +444,63 @@ fn concurrent_checkout_builds(changed_source: bool) {
     }
 }
 
+/// A crate whose build script declares a header through an absolute symlink,
+/// as a build system's installed include directory holds them.
+#[cfg(unix)]
+fn write_linked_header_workspace(root: &Path) {
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        "app/build.rs",
+        "fn main() { println!(\"cargo:rerun-if-changed=../include/value.h\"); }\n",
+    );
+    write("app/src/lib.rs", "pub const VALUE: u32 = 7;\n");
+    write("headers/value.h", "#define VALUE 7\n");
+    std::fs::create_dir(root.join("include")).unwrap();
+    let header = root.canonicalize().unwrap().join("headers/value.h");
+    std::os::unix::fs::symlink(header, root.join("include/value.h")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_declared_absolute_symlink_does_not_split_checkouts() {
+    let fx = fixture_from(write_linked_header_workspace);
+    let second = TempDir::new().unwrap();
+    write_linked_header_workspace(second.path());
+    let build = |workspace: &Path, target: &Path| {
+        common::settle_writes(&[workspace]);
+        let mark = event_count(&fx.cache);
+        run(&mut cargo(
+            "build",
+            workspace,
+            &fx.home,
+            &fx.cache,
+            target,
+            &[],
+        ));
+        results_for(&events_since(&fx.cache, mark), "app").join(",")
+    };
+    let (one, two) = (target(&fx, "one"), target(&fx, "two"));
+    assert_eq!(build(&fx.workspace, &one), "miss");
+    assert_eq!(build(second.path(), &two), "local_hit");
+
+    std::fs::write(second.path().join("headers/value.h"), "#define VALUE 8\n").unwrap();
+    // Compiled again, to the bytes the store already holds: the crate does
+    // not use the header.
+    assert_eq!(build(second.path(), &two), "dup", "a changed header");
+}
+
 /// Discovery can time out on a different tree before the owner knows its
 /// final key. Both checkouts can then compile; only one may publish.
 fn raced_other_checkout(first: &Value, second: &Value) -> bool {

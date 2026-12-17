@@ -1295,6 +1295,22 @@ impl RustcArgs {
             || self.is_trybuild_unit()
     }
 
+    /// Whether an output can hold a string constant in a form a search for its
+    /// bytes misses. LLVM bitcode packs text into fewer bits per character,
+    /// and `-C linker-plugin-lto`, which Cargo passes to the dependencies of
+    /// an `lto = true` build, writes nothing else. A `dylib` compresses its
+    /// metadata.
+    pub(crate) fn may_pack_strings(&self) -> bool {
+        self.codegen_opts
+            .iter()
+            .any(|(key, _)| key.replace('_', "-") == "linker-plugin-lto")
+            || self.has_crate_type(|kind| kind == "dylib")
+            || !self
+                .emit
+                .iter()
+                .all(|kind| matches!(kind.as_str(), "dep-info" | "metadata" | "link" | "obj"))
+    }
+
     /// Get a codegen option value by key.
     pub fn get_codegen_opt(&self, key: &str) -> Option<&str> {
         self.codegen_opts
@@ -2869,6 +2885,29 @@ mod tests {
         assert!(!opted_out.has_coverage_instrumentation());
         assert!(!opted_out.is_trybuild_unit());
         assert!(opted_out.skip_path_remap());
+    }
+
+    #[test]
+    fn bitcode_and_compressed_metadata_may_pack_strings() {
+        for plain in [
+            &[][..],
+            &["--emit=dep-info,metadata,link"],
+            &["--emit=obj"],
+            &["-C", "embed-bitcode=no"],
+            &["--crate-type", "cdylib"],
+        ] {
+            assert!(!parsed_lib_with(plain).may_pack_strings(), "{plain:?}");
+        }
+        for packed in [
+            &["-C", "linker-plugin-lto"][..],
+            &["-C", "linker_plugin_lto"],
+            &["-Clinker-plugin-lto=/usr/lib/LLVMgold.so"],
+            &["--crate-type", "dylib"],
+            &["--emit=link,llvm-bc"],
+            &["--emit=asm"],
+        ] {
+            assert!(parsed_lib_with(packed).may_pack_strings(), "{packed:?}");
+        }
     }
 
     fn layout_path(path: &str) -> PathBuf {

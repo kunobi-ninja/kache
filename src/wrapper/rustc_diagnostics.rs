@@ -179,10 +179,10 @@ pub(super) fn usable_entry(
     store: &Store,
     args: &RustcArgs,
     shared: &str,
-    loose_coff: Option<&str>,
+    alternates: &[&str],
 ) -> Result<Option<(EntryKey, EntryMeta)>> {
     for key in std::iter::once(shared)
-        .chain(loose_coff)
+        .chain(alternates.iter().copied())
         .flat_map(|key| local_lookup_keys(args, key))
     {
         if let Some(meta) = store.get(&key.key)?

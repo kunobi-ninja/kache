@@ -24,6 +24,10 @@ use crate::compiler::{ArtifactKind, ArtifactSet};
 const CHUNK: usize = 1 << 20;
 /// Bytes past a match the target-directory check may read.
 const PATH_TAIL: usize = 512;
+/// How much of a path [`outputs_name_path`] looks for. Optimized code can
+/// compare a string with a constant in vector-sized pieces. The output then
+/// holds the first 16 bytes together, but not the whole constant.
+const CONSTANT_PIECE: usize = 16;
 /// Whether this compile's outputs name its checkout.
 ///
 /// `Ok(Some(checkout))` when one does: the entry may only be stored under a
@@ -52,10 +56,53 @@ pub(crate) fn embedded_checkout(
         .target_dir()
         .map(|dir| spellings(&dir))
         .unwrap_or_default();
+    let Some(named_by) = first_output_naming(artifacts, &checkout.spellings, &target)
+        .map_err(|error| format!("{error} to check for this checkout's directory"))?
+    else {
+        return Ok(None);
+    };
+    tracing::debug!(
+        "`{named_by}` names this checkout's directory; storing it for this checkout only"
+    );
+    Ok(Some(checkout.identity))
+}
+
+/// Whether an output may name one of `paths`, wherever it is: unlike a
+/// checkout path, one below the target directory counts too. `Err` with the
+/// reason when an output cannot be read, and the entry is not stored.
+///
+/// Code that only compares, measures or hashes a path may leave no trace of
+/// it. [`RustcArgs::may_pack_strings`] names the compiles this cannot check.
+pub(crate) fn outputs_name_path(
+    artifacts: &ArtifactSet,
+    paths: &[PathBuf],
+) -> Result<bool, String> {
+    let needles: Vec<Vec<u8>> = paths
+        .iter()
+        .flat_map(|path| spellings(path))
+        .map(|mut spelling| {
+            spelling.truncate(CONSTANT_PIECE);
+            spelling
+        })
+        .collect();
+    let named_by = first_output_naming(artifacts, &needles, &[])
+        .map_err(|error| format!("{error} to check for a path a macro read"))?;
+    if let Some(name) = named_by {
+        tracing::debug!("`{name}` names a path a macro read; storing it for that path only");
+    }
+    Ok(named_by.is_some())
+}
+
+/// The first output a program runs or links that names one of `needles`
+/// outside `target`. Dep-info is rewritten on restore, and debug info and
+/// linker side files (`.pdb`, `.exp`) record the build's own paths without the
+/// program reading them.
+fn first_output_naming<'a>(
+    artifacts: &'a ArtifactSet,
+    needles: &[Vec<u8>],
+    target: &[Vec<u8>],
+) -> Result<Option<&'a str>, String> {
     for artifact in artifacts.outputs() {
-        // Only what a program runs or links: dep-info is rewritten on
-        // restore, and debug info and linker side files (`.pdb`, `.exp`)
-        // record the build's own paths without the program reading them.
         if !matches!(
             artifact.kind,
             ArtifactKind::Library
@@ -70,18 +117,12 @@ pub(crate) fn embedded_checkout(
         {
             continue;
         }
-        match file_names_checkout(&artifact.path, &checkout.spellings, &target) {
+        match file_names_checkout(&artifact.path, needles, target) {
             Ok(false) => {}
-            Ok(true) => {
-                tracing::debug!(
-                    "`{}` names this checkout's directory; storing it for this checkout only",
-                    artifact.store_name
-                );
-                return Ok(Some(checkout.identity));
-            }
+            Ok(true) => return Ok(Some(&artifact.store_name)),
             Err(error) => {
                 return Err(format!(
-                    "`{}` could not be read to check for this checkout's directory: {error}",
+                    "`{}` could not be read ({error})",
                     artifact.store_name
                 ));
             }
@@ -443,6 +484,45 @@ mod tests {
             kind,
             required: true,
         }
+    }
+
+    #[test]
+    fn outputs_naming_a_path_or_its_first_piece_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from("/work/checkout-one/target/debug/build/a/out");
+        let write = |name: &str, bytes: &[u8]| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, bytes).unwrap();
+            file
+        };
+        let set = |file: &Path, kind| ArtifactSet::new(vec![artifact(file, kind)]);
+        let named = |bytes: &[u8]| {
+            let file = write("liba.rlib", bytes);
+            outputs_name_path(
+                &set(&file, ArtifactKind::Library),
+                std::slice::from_ref(&path),
+            )
+        };
+        assert_eq!(
+            named(b"x\0/work/checkout-one/target/debug/build/a/out\0"),
+            Ok(true)
+        );
+        assert_eq!(named(b"x\0/work/checkout-o\xff\0"), Ok(true), "split");
+        assert_eq!(named(b"x\0/work/checkout-\xff\0"), Ok(false));
+        assert_eq!(named(b"x\0/kache/profile/build/a/out\0"), Ok(false));
+
+        let depinfo = write("a.d", b"/work/checkout-one/target/debug/build/a/out");
+        assert_eq!(
+            outputs_name_path(
+                &set(&depinfo, ArtifactKind::DepInfo),
+                std::slice::from_ref(&path)
+            ),
+            Ok(false)
+        );
+        let gone = set(&dir.path().join("gone.rlib"), ArtifactKind::Library);
+        let reason = outputs_name_path(&gone, std::slice::from_ref(&path)).unwrap_err();
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert_eq!(outputs_name_path(&gone, &[]), Ok(false), "nothing to find");
     }
 
     #[test]

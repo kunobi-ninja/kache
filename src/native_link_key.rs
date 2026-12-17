@@ -37,7 +37,7 @@
 
 use crate::invocation::process::CommandExt as _;
 use anyhow::{Context, Result, bail};
-use std::cell::RefCell;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -105,21 +105,16 @@ pub(crate) fn probe_linux_crt_objects(
 /// through `hash` on every call, as before.
 ///
 /// Cargo runs each registry crate from that crate's own directory, so a memo
-/// for one working directory serves one crate. [`DriverSearch`] lets the
-/// others reuse it for the price of one question to the driver.
+/// for one working directory serves one crate. See [`shared_crt_memo_digest`]
+/// for how the others reuse it.
 #[cfg(all(test, unix))]
 pub(crate) fn probe_linux_crt_objects_memoized(
     memo_dir: &Path,
     driver: &Path,
     hash: impl Fn(&Path) -> Result<String>,
 ) -> Result<BTreeMap<String, String>> {
-    probe_linux_crt_objects_memoized_for(
-        memo_dir,
-        driver,
-        hash,
-        &DriverSearch::default(),
-        &InvocationEnv::capture(),
-    )
+    let search = DriverSearch::default();
+    probe_linux_crt_objects_memoized_for(memo_dir, driver, hash, &search, &InvocationEnv::capture())
 }
 
 pub(crate) fn probe_linux_crt_objects_memoized_for(
@@ -136,38 +131,55 @@ pub(crate) fn probe_linux_crt_objects_memoized_for(
     let memo_dir = env
         .resolve(memo_dir)
         .context("resolving CRT memo directory")?;
-    let memo = PlacementMemo {
-        dir: &memo_dir,
-        prefix: "crt-placements",
-        driver: &driver,
-        selection: None,
-        search,
-        env,
-    };
-    let placements = match memo.read() {
+    let placements = match crt_placement_memo_for(&memo_dir, &driver, search, env) {
         Some(placed) => placed,
         None => {
-            let placed = place_linux_crt_objects(&driver, env);
-            let parents = placed.values().filter_map(|path| path.parent());
-            let mut locations = search.directories(&driver, "libraries:", env);
-            // Clang looks for files in its program prefixes too.
-            locations.extend(search.directories(&driver, "programs:", env));
-            locations.extend(parents.map(Path::to_path_buf));
-            memo.write(&placed, locations);
+            let (placed, answered) = place_linux_crt_objects(&driver, env);
+            // A call that failed says nothing about the file it asked for.
+            if answered {
+                record_crt_placement_memo(&memo_dir, &driver, &placed, search, env);
+            }
             placed
         }
     };
     probe_files_with_hash(LINUX_PROBES, |name| placements.get(name).cloned(), hash)
 }
 
-fn place_linux_crt_objects(driver: &Path, env: &InvocationEnv) -> BTreeMap<String, PathBuf> {
-    LINUX_PROBES
+/// The files the driver places, and whether it answered for every name.
+fn place_linux_crt_objects(
+    driver: &Path,
+    env: &InvocationEnv,
+) -> (BTreeMap<String, PathBuf>, bool) {
+    let mut placed = BTreeMap::new();
+    let mut answered = true;
+    for name in LINUX_PROBES
         .startup
         .iter()
         .chain(LINUX_PROBES.libc)
         .chain(LINUX_PROBES.rest)
-        .filter_map(|name| Some((name.to_string(), print_file_name_for(driver, name, env)?)))
-        .collect()
+    {
+        match print_file_name_for(driver, name, env) {
+            Ok(Some(path)) => {
+                placed.insert(name.to_string(), path);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(driver = %driver.display(), name, %error, "link driver failed");
+                answered = false;
+            }
+        }
+    }
+    (placed, answered)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CrtPlacementMemo {
+    /// Name to absolute path, for the names the driver placed.
+    placed: BTreeMap<String, PathBuf>,
+    /// Directory to [`location_stamp`] for every directory that decides a
+    /// placement: the driver's search directories and the parent of each
+    /// placed file.
+    stamps: BTreeMap<PathBuf, String>,
 }
 
 /// Variables that change where a GCC or Clang driver looks for files.
@@ -179,85 +191,11 @@ const CRT_SEARCH_ENV: &[&str] = &["LIBRARY_PATH", "GCC_EXEC_PREFIX", "COMPILER_P
 /// places differently, under the same `PATH`, when `CC` names another one.
 const FORWARDING_DRIVER_ENV: &[&str] = &["CC"];
 
-/// What a driver answers to `-print-search-dirs` in this invocation, asked at
-/// most once per driver while a key is built.
-///
-/// A placement can depend on the working directory: a relative search path,
-/// or a driver that is a script and picks its compiler there. No memo key can
-/// name everything a script reads, so a memo written from one directory is
-/// only used in another when the driver, run there, gives the same answer.
-#[derive(Default)]
-pub(crate) struct DriverSearch(RefCell<BTreeMap<PathBuf, Option<String>>>);
-
-impl DriverSearch {
-    fn answer(&self, driver: &Path, env: &InvocationEnv) -> Option<String> {
-        self.0
-            .borrow_mut()
-            .entry(driver.to_path_buf())
-            .or_insert_with(|| print_search_dirs(driver, env))
-            .clone()
-    }
-
-    /// The absolute directories on one line of the answer (`libraries:` or
-    /// `programs:`), whether or not they exist yet.
-    fn directories(&self, driver: &Path, line: &str, env: &InvocationEnv) -> Vec<PathBuf> {
-        let answer = self.answer(driver, env).unwrap_or_default();
-        listed_directories(&answer, line)
-            .filter(|directory| directory.is_absolute())
-            .collect()
-    }
-
-    /// The answer, when nothing the search reads is relative to the working
-    /// directory.
-    fn answer_for_any_cwd(
-        &self,
-        driver: &Path,
-        selection: Option<&LinkerSelection>,
-        env: &InvocationEnv,
-    ) -> Option<String> {
-        let searched = CRT_SEARCH_ENV
-            .iter()
-            .chain(&["PATH"])
-            .filter_map(|name| env.var_os(name))
-            .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>());
-        let selected = selection
-            .into_iter()
-            .flat_map(LinkerSelection::driver_search_dirs)
-            .map(PathBuf::from);
-        if !searched.chain(selected).all(|dir| dir.is_absolute()) {
-            return None;
-        }
-        self.answer(driver, env).filter(|answer| {
-            let mut listed = ["programs:", "libraries:"]
-                .into_iter()
-                .flat_map(|line| listed_directories(answer, line))
-                .peekable();
-            listed.peek().is_some() && listed.all(|dir| dir.is_absolute())
-        })
-    }
-}
-
-fn listed_directories<'a>(answer: &'a str, line: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
-    answer
-        .lines()
-        .find_map(move |text| text.strip_prefix(line))
-        .map(|list| list.trim().trim_start_matches('='))
-        .into_iter()
-        .flat_map(std::env::split_paths)
-}
-
-/// What places a name: the driver, the linker selection, the variables that
-/// steer the search, and either the working directory it ran in or, for a
-/// memo other directories may use, its answer to `-print-search-dirs`.
-fn placement_digest(
-    driver: &Path,
-    selection: Option<&LinkerSelection>,
-    shared_answer: Option<&str>,
-    env: &InvocationEnv,
-) -> Option<String> {
+/// Everything a placement memo is keyed by except the working directory.
+fn crt_memo_material(driver: &Path, env: &InvocationEnv) -> Option<Material> {
     let canonical = std::fs::canonicalize(driver).ok()?;
     let metadata = std::fs::metadata(&canonical).ok()?;
-    let mut material = Material::new("linux-link-placements-v1");
+    let mut material = Material::new("linux-crt-placements-v4");
     // Both spellings: a driver that dispatches on its own name (`ccache`,
     // `clang` via `aarch64-linux-gnu-clang`) canonicalizes to one binary and
     // places differently under each name.
@@ -274,108 +212,58 @@ fn placement_digest(
         );
     }
     material.push(env.var_os("PATH").unwrap_or_default().as_encoded_bytes());
-    match shared_answer {
-        Some(answer) => material.push(b"answer").push(answer.as_bytes()),
-        None => material
-            .push(b"cwd")
-            .push(env.cwd()?.as_os_str().as_encoded_bytes()),
-    };
-    if let Some(selection) = selection {
-        for dir in selection.driver_search_dirs() {
-            material.push(b"-B");
-            material.push(dir.as_bytes());
-        }
-        material.push(selection.fuse_ld.as_deref().unwrap_or("").as_bytes());
-        material.push(selection.ld_path.as_deref().unwrap_or("").as_bytes());
-    }
+    Some(material)
+}
+
+/// The memo of one working directory, where relative search paths start.
+fn crt_memo_digest(driver: &Path, env: &InvocationEnv) -> Option<String> {
+    let mut material = crt_memo_material(driver, env)?;
+    material.push(b"cwd");
+    material.push(env.cwd()?.as_os_str().as_encoded_bytes());
     Some(material.digest())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Placements {
-    /// Name to absolute path, for the names the driver placed.
-    placed: BTreeMap<String, PathBuf>,
-    /// Searched location to its [`location_stamp`] when the memo was written.
-    locations: BTreeMap<PathBuf, String>,
-}
+/// The file every Linux libc installs, asked for in each working directory.
+const SHARED_MEMO_PROBE: &str = "crt1.o";
 
-/// Where the placements of one driver are remembered: in a file for this
-/// working directory, and in one any directory with the same answer may use.
-struct PlacementMemo<'a> {
-    dir: &'a Path,
-    prefix: &'static str,
-    driver: &'a Path,
-    selection: Option<&'a LinkerSelection>,
-    search: &'a DriverSearch,
-    env: &'a InvocationEnv,
-}
+/// A directory added to `-print-search-dirs` to see whether the driver reports
+/// the ones it is given. Clang before 12 uses `-B` directories without listing
+/// them, so a script that adds one per project would go unnoticed.
+const ADDED_SEARCH_DIR: &str = "/kache-added-search-dir";
 
-impl PlacementMemo<'_> {
-    fn own_digest(&self) -> Option<String> {
-        placement_digest(self.driver, self.selection, None, self.env)
+/// The memo any working directory may use in which the driver gives these two
+/// answers: the directories it searches and where it finds `crt1.o`.
+///
+/// Both are asked because a driver can be a script that picks a toolchain by
+/// directory. One that selects another compiler reports other directories;
+/// one that only adds a search path to the calls it forwards finds another
+/// file. `None`, and so no sharing, when a search path is relative or the
+/// driver does not report [`ADDED_SEARCH_DIR`].
+fn shared_crt_memo_digest(
+    driver: &Path,
+    search: &DriverSearch,
+    crt1: &Path,
+    env: &InvocationEnv,
+) -> Option<String> {
+    let relative = CRT_SEARCH_ENV
+        .iter()
+        .chain(&["PATH"])
+        .filter_map(|name| env.var_os(name))
+        .any(|value| std::env::split_paths(&value).any(|dir| dir.is_relative()));
+    let answer = search.answer(driver, env)?;
+    let listed: Vec<PathBuf> = ["programs:", "libraries:"]
+        .into_iter()
+        .flat_map(|line| listed_directories(answer, line))
+        .collect();
+    let reports_added = listed.iter().any(|dir| dir.starts_with(ADDED_SEARCH_DIR));
+    if relative || !reports_added || listed.iter().any(|dir| dir.is_relative()) {
+        return None;
     }
-
-    fn shared_digest(&self) -> Option<String> {
-        let answer = self
-            .search
-            .answer_for_any_cwd(self.driver, self.selection, self.env)?;
-        placement_digest(self.driver, self.selection, Some(&answer), self.env)
-    }
-
-    fn path(&self, digest: &str) -> PathBuf {
-        probe_memo::memo_path(self.dir, self.prefix, "json", digest)
-    }
-
-    /// The remembered placements, if every searched location still looks as it
-    /// did. A memo found through the shared file is copied to this working
-    /// directory's, so the next call here asks the driver nothing.
-    fn read(&self) -> Option<BTreeMap<String, PathBuf>> {
-        let own = self.own_digest()?;
-        if let Some((_, placed)) = self.read_valid(&own) {
-            return Some(placed);
-        }
-        let (body, placed) = self.read_valid(&self.shared_digest()?)?;
-        probe_memo::write_verified(&self.path(&own), &own, &body);
-        Some(placed)
-    }
-
-    fn read_valid(&self, digest: &str) -> Option<(String, BTreeMap<String, PathBuf>)> {
-        let body = probe_memo::read_verified(&self.path(digest), digest)?;
-        let memo: Placements = serde_json::from_str(&body).ok()?;
-        let unchanged = memo
-            .locations
-            .iter()
-            .all(|(location, stamp)| location_stamp(location).as_ref() == Some(stamp));
-        (unchanged && memo.placed.values().all(|path| path.is_file()))
-            .then_some((body, memo.placed))
-    }
-
-    fn write(&self, placed: &BTreeMap<String, PathBuf>, searched: Vec<PathBuf>) {
-        // A location that cannot be described cannot validate a memo.
-        let Some(locations) = searched
-            .into_iter()
-            .map(|location| location_stamp(&location).map(|stamp| (location, stamp)))
-            .collect::<Option<BTreeMap<_, _>>>()
-        else {
-            return;
-        };
-        if locations.is_empty() {
-            return;
-        }
-        let memo = Placements {
-            placed: placed.clone(),
-            locations,
-        };
-        let Ok(body) = serde_json::to_string(&memo) else {
-            return;
-        };
-        for digest in [self.own_digest(), self.shared_digest()]
-            .into_iter()
-            .flatten()
-        {
-            probe_memo::write_verified(&self.path(&digest), &digest, &body);
-        }
-    }
+    let mut material = crt_memo_material(driver, env)?;
+    material.push(b"shared");
+    material.push(answer);
+    material.push(crt1.as_os_str().as_encoded_bytes());
+    Some(material.digest())
 }
 
 fn directory_stamp(directory: &Path) -> Option<String> {
@@ -394,29 +282,149 @@ fn directory_stamp(directory: &Path) -> Option<String> {
     Some(stamp)
 }
 
-/// The whole answer of `driver -print-search-dirs`.
-fn print_search_dirs(driver: &Path, env: &InvocationEnv) -> Option<String> {
-    let output = env
-        .command(driver)
-        .and_then(|mut command| {
-            command
-                .arg("-print-search-dirs")
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .invocation_output()
-        })
-        .inspect_err(|error| {
+#[cfg(all(test, unix))]
+fn crt_placement_memo(memo_dir: &Path, driver: &Path) -> Option<BTreeMap<String, PathBuf>> {
+    let search = DriverSearch::default();
+    crt_placement_memo_for(memo_dir, driver, &search, &InvocationEnv::capture())
+}
+
+/// The placements remembered for this working directory, or else those another
+/// one shares. The latter are copied to this directory's memo, so the next
+/// link from here asks the driver nothing.
+fn crt_placement_memo_for(
+    memo_dir: &Path,
+    driver: &Path,
+    search: &DriverSearch,
+    env: &InvocationEnv,
+) -> Option<BTreeMap<String, PathBuf>> {
+    let own = crt_memo_digest(driver, env)?;
+    if let Some(memo) = read_crt_memo(memo_dir, &own) {
+        return Some(memo.placed);
+    }
+    // The directories first: without them there is nothing to share.
+    search.answer(driver, env)?;
+    let crt1 = print_file_name_for(driver, SHARED_MEMO_PROBE, env).ok()??;
+    let shared = shared_crt_memo_digest(driver, search, &crt1, env)?;
+    let memo = read_crt_memo(memo_dir, &shared)?;
+    write_crt_memo(memo_dir, &own, &memo);
+    Some(memo.placed)
+}
+
+fn crt_memo_path(memo_dir: &Path, digest: &str) -> PathBuf {
+    probe_memo::memo_path(memo_dir, "crt-placements", "json", digest)
+}
+
+fn read_crt_memo(memo_dir: &Path, digest: &str) -> Option<CrtPlacementMemo> {
+    let body = probe_memo::read_verified(&crt_memo_path(memo_dir, digest), digest)?;
+    let memo: CrtPlacementMemo = serde_json::from_str(&body).ok()?;
+    if memo.stamps.is_empty() {
+        return None;
+    }
+    for (directory, stamp) in &memo.stamps {
+        if location_stamp(directory).as_ref() != Some(stamp) {
+            return None;
+        }
+    }
+    memo.placed
+        .values()
+        .all(|path| path.is_file())
+        .then_some(memo)
+}
+
+fn write_crt_memo(memo_dir: &Path, digest: &str, memo: &CrtPlacementMemo) {
+    if let Ok(body) = serde_json::to_string(memo) {
+        probe_memo::write_verified(&crt_memo_path(memo_dir, digest), digest, &body);
+    }
+}
+
+fn record_crt_placement_memo(
+    memo_dir: &Path,
+    driver: &Path,
+    placed: &BTreeMap<String, PathBuf>,
+    search: &DriverSearch,
+    env: &InvocationEnv,
+) {
+    let mut directories = search.directories(driver, "libraries:", env);
+    // Clang looks for files in its program prefixes too.
+    directories.extend(search.directories(driver, "programs:", env));
+    directories.extend(
+        placed
+            .values()
+            .filter_map(|path| path.parent().map(Path::to_path_buf)),
+    );
+    let mut stamps = BTreeMap::new();
+    for directory in directories {
+        let Some(stamp) = location_stamp(&directory) else {
+            // A directory that cannot be described cannot validate a memo.
+            return;
+        };
+        stamps.insert(directory, stamp);
+    }
+    if stamps.is_empty() {
+        return;
+    }
+    let memo = CrtPlacementMemo {
+        placed: placed.clone(),
+        stamps,
+    };
+    let shared = placed
+        .get(SHARED_MEMO_PROBE)
+        .and_then(|crt1| shared_crt_memo_digest(driver, search, crt1, env));
+    for digest in crt_memo_digest(driver, env).into_iter().chain(shared) {
+        write_crt_memo(memo_dir, &digest, &memo);
+    }
+}
+
+/// What one driver answers to `-print-search-dirs`, asked at most once while
+/// a key is built. The CRT and linker placements of a link both need it.
+#[derive(Default)]
+pub(crate) struct DriverSearch(OnceCell<Option<Vec<u8>>>);
+
+impl DriverSearch {
+    fn answer(&self, driver: &Path, env: &InvocationEnv) -> Option<&[u8]> {
+        self.0
+            .get_or_init(|| print_search_dirs(driver, env))
+            .as_deref()
+    }
+
+    /// The absolute directories on one line of the answer (`libraries:` or
+    /// `programs:`), whether or not they exist yet.
+    fn directories(&self, driver: &Path, line: &str, env: &InvocationEnv) -> Vec<PathBuf> {
+        listed_directories(self.answer(driver, env).unwrap_or_default(), line)
+            .into_iter()
+            .filter(|directory| directory.is_absolute())
+            .collect()
+    }
+}
+
+fn listed_directories(answer: &[u8], line: &str) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(answer);
+    let Some(list) = text.lines().find_map(|text| text.strip_prefix(line)) else {
+        return Vec::new();
+    };
+    std::env::split_paths(list.trim().trim_start_matches('=')).collect()
+}
+
+fn print_search_dirs(driver: &Path, env: &InvocationEnv) -> Option<Vec<u8>> {
+    let output = match env.command(driver).and_then(|mut command| {
+        command
+            .arg("-print-search-dirs")
+            .arg(format!("-B{ADDED_SEARCH_DIR}"))
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .invocation_output()
+    }) {
+        Ok(output) => output,
+        Err(error) => {
             tracing::debug!(
                 driver = %driver.display(),
                 %error,
                 "could not run the driver for -print-search-dirs"
             );
-        })
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+            return None;
+        }
+    };
+    output.status.success().then_some(output.stdout)
 }
 
 /// Resolve each probe, hash what came back, and insist on the ones a key
@@ -465,32 +473,26 @@ fn probe_files_with_hash(
 
 #[cfg(all(test, unix))]
 fn print_file_name(driver: &Path, name: &str) -> Option<PathBuf> {
-    print_file_name_for(driver, name, &InvocationEnv::capture())
+    print_file_name_for(driver, name, &InvocationEnv::capture()).ok()?
 }
 
-fn print_file_name_for(driver: &Path, name: &str, env: &InvocationEnv) -> Option<PathBuf> {
+/// Where the driver places `name`, `None` when it finds no such file, and an
+/// error when it did not answer.
+fn print_file_name_for(driver: &Path, name: &str, env: &InvocationEnv) -> Result<Option<PathBuf>> {
     let _trace = crate::phase_trace::phase("native_crt_resolve");
     let output = env
-        .command(driver)
-        .ok()?
+        .command(driver)?
         .arg(format!("-print-file-name={name}"))
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .invocation_output()
-        .ok()?;
+        .invocation_output()?;
     if !output.status.success() {
-        return None;
+        bail!("the link driver exited with {}", output.status);
     }
     let reported = String::from_utf8_lossy(&output.stdout);
-    let reported = reported.trim();
-    if reported.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(reported);
+    let path = PathBuf::from(reported.trim());
     // The driver echoes the name back when it cannot place it.
-    path.is_absolute()
-        .then_some(path)
-        .filter(|path| path.is_file())
+    Ok((path.is_absolute() && path.is_file()).then_some(path))
 }
 
 /// The driver arguments of a link that choose which linker the driver runs.
@@ -673,8 +675,7 @@ pub(crate) fn linker_banner(linker: &Path, env: &InvocationEnv) -> Option<String
 /// directory the search could look in (the driver's program directories,
 /// each `-B` directory, every PATH entry, the placed linker's directory)
 /// and the linker's name inside each of them must look as they did. See
-/// [`location_stamp`], and [`DriverSearch`] for how working directories share
-/// a memo. The caller probes the placed linker's release
+/// [`location_stamp`]. The caller probes the placed linker's release
 /// identity on every call. A linker given by path needs no driver and is not memoised.
 pub(crate) fn place_linker_memoized_for(
     memo_dir: &Path,
@@ -692,34 +693,19 @@ pub(crate) fn place_linker_memoized_for(
     let memo_dir = env
         .resolve(memo_dir)
         .context("resolving linker memo directory")?;
-    let memo = PlacementMemo {
-        dir: &memo_dir,
-        prefix: "linker-placement",
-        driver: &driver,
-        selection: Some(selection),
-        search,
-        env,
-    };
-    if let Some(placed) = memo.read().and_then(|mut placed| placed.remove(&name)) {
+    if let Some(placed) = linker_placement_memo_for(&memo_dir, &driver, selection, env) {
         return Ok(placed);
     }
     let placed = place_linker(&driver, selection, env)?;
-    let mut directories = search.directories(&driver, "programs:", env);
-    directories.extend(
-        selection
-            .driver_search_dirs()
-            .filter_map(|dir| env.resolve(Path::new(dir))),
-    );
-    if let Some(path) = env.var_os("PATH") {
-        directories.extend(std::env::split_paths(&path).filter_map(|dir| env.resolve(&dir)));
-    }
-    directories.extend(placed.parent().map(Path::to_path_buf));
-    let locations = directories
-        .into_iter()
-        .flat_map(|directory| [directory.join(&name), directory])
-        .collect();
-    memo.write(&BTreeMap::from([(name, placed.clone())]), locations);
+    record_linker_placement_memo(&memo_dir, &driver, selection, &name, &placed, search, env);
     Ok(placed)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LinkerPlacementMemo {
+    placed: PathBuf,
+    /// Searched location to its [`location_stamp`] when the memo was written.
+    locations: BTreeMap<PathBuf, String>,
 }
 
 /// What a search location looks like, so a memo can tell it changed.
@@ -736,6 +722,89 @@ fn location_stamp(path: &Path) -> Option<String> {
             directory_stamp(&target)?
         )),
         Err(_) => Some("absent".to_string()),
+    }
+}
+
+fn linker_memo_digest(
+    driver: &Path,
+    selection: &LinkerSelection,
+    env: &InvocationEnv,
+) -> Option<String> {
+    let crt_digest = crt_memo_digest(driver, env)?;
+    let mut material = Material::new("linux-linker-placement-v1");
+    material.push(crt_digest.as_bytes());
+    for dir in selection.driver_search_dirs() {
+        material.push(b"-B");
+        material.push(dir.as_bytes());
+    }
+    material.push(selection.fuse_ld.as_deref().unwrap_or("").as_bytes());
+    material.push(selection.ld_path.as_deref().unwrap_or("").as_bytes());
+    Some(material.digest())
+}
+
+fn linker_placement_memo_for(
+    memo_dir: &Path,
+    driver: &Path,
+    selection: &LinkerSelection,
+    env: &InvocationEnv,
+) -> Option<PathBuf> {
+    let digest = linker_memo_digest(driver, selection, env)?;
+    let path = probe_memo::memo_path(memo_dir, "linker-placement", "json", &digest);
+    let body = probe_memo::read_verified(&path, &digest)?;
+    let memo: LinkerPlacementMemo = serde_json::from_str(&body).ok()?;
+    if memo.locations.is_empty() {
+        return None;
+    }
+    for (location, stamp) in &memo.locations {
+        if location_stamp(location).as_ref() != Some(stamp) {
+            return None;
+        }
+    }
+    memo.placed.is_file().then_some(memo.placed)
+}
+
+fn record_linker_placement_memo(
+    memo_dir: &Path,
+    driver: &Path,
+    selection: &LinkerSelection,
+    name: &str,
+    placed: &Path,
+    search: &DriverSearch,
+    env: &InvocationEnv,
+) {
+    let Some(digest) = linker_memo_digest(driver, selection, env) else {
+        return;
+    };
+    let mut directories = search.directories(driver, "programs:", env);
+    directories.extend(
+        selection
+            .driver_search_dirs()
+            .filter_map(|dir| env.resolve(Path::new(dir))),
+    );
+    if let Some(path) = env.var_os("PATH") {
+        directories.extend(std::env::split_paths(&path).filter_map(|dir| env.resolve(&dir)));
+    }
+    directories.extend(placed.parent().map(Path::to_path_buf));
+    let mut locations = BTreeMap::new();
+    for directory in directories {
+        for location in [directory.join(name), directory] {
+            let Some(stamp) = location_stamp(&location) else {
+                // A location that cannot be described cannot validate a memo.
+                return;
+            };
+            locations.insert(location, stamp);
+        }
+    }
+    let memo = LinkerPlacementMemo {
+        placed: placed.to_path_buf(),
+        locations,
+    };
+    if let Ok(body) = serde_json::to_string(&memo) {
+        probe_memo::write_verified(
+            &probe_memo::memo_path(memo_dir, "linker-placement", "json", &digest),
+            &digest,
+            &body,
+        );
     }
 }
 
@@ -3434,14 +3503,12 @@ done
                 root.clone(),
             )
         };
+        let digest = |cc: &str| crt_memo_digest(&driver, &with_cc(cc)).unwrap();
+        assert_ne!(digest("gcc"), digest("clang"));
+        assert_eq!(digest("gcc"), digest("gcc"));
         let selection = LinkerSelection::from_words(&words(&[])).unwrap();
-        for selection in [None, Some(&selection)] {
-            for answer in [None, Some("libraries: =/lib")] {
-                let digest = |cc| placement_digest(&driver, selection, answer, &with_cc(cc));
-                assert_ne!(digest("gcc").unwrap(), digest("clang").unwrap());
-                assert_eq!(digest("gcc"), digest("gcc"));
-            }
-        }
+        let linker = |cc: &str| linker_memo_digest(&driver, &selection, &with_cc(cc)).unwrap();
+        assert_ne!(linker("gcc"), linker("clang"));
     }
 
     #[cfg(unix)]
@@ -3498,9 +3565,8 @@ done
         let memo = memo_root.path().join("probes");
         let mold = LinkerSelection::from_words(&words(&["-fuse-ld=mold"])).unwrap();
         let identity = || {
-            let placed =
-                place_linker_memoized_for(&memo, &driver, &mold, &DriverSearch::default(), &env)
-                    .unwrap();
+            let search = DriverSearch::default();
+            let placed = place_linker_memoized_for(&memo, &driver, &mold, &search, &env).unwrap();
             (placed.clone(), hash_file(&placed).unwrap())
         };
         let placed_from_memo = || {
@@ -3558,10 +3624,13 @@ done
         assert!(place_linker_memoized_for(&memo, &driver, &lld, &search, &env).is_err());
     }
 
-    /// Compiler 1 or 2, as a version-manager shim picks it from a file in the
-    /// working directory. Each has its own libraries and its own `ld`.
+    /// A link driver that is a script, with two toolchains. `version` in the
+    /// working directory picks the compiler that answers everything, as a
+    /// version manager's shim does. `local` picks one for the links and the
+    /// placements only, and the driver still reports the first one's search
+    /// directories.
     #[cfg(unix)]
-    fn shim_driver(root: &Path) -> (PathBuf, PathBuf) {
+    fn project_driver(root: &Path) -> (PathBuf, PathBuf) {
         for version in ["1", "2"] {
             let toolchain = root.join(version);
             std::fs::create_dir(&toolchain).unwrap();
@@ -3579,8 +3648,9 @@ done
 echo "$*" >> "{log}"
 dir="{root}/$(cat version)"
 case "$1" in
-    -print-search-dirs) printf 'programs: =%s\nlibraries: =%s\n' "$dir" "$dir" ;;
+    -print-search-dirs) printf 'programs: =%s:%s\nlibraries: =%s\n' "${{2#-B}}" "$dir" "$dir" ;;
     -print-*)
+        if [ -f local ]; then dir="{root}/$(cat local)"; fi
         name="${{1#*=}}"
         if [ -f "$dir/$name" ]; then echo "$dir/$name"; else echo "$name"; fi ;;
 esac
@@ -3592,15 +3662,15 @@ esac
         (driver, log)
     }
 
-    /// Cargo links every registry crate from its own directory. The first
-    /// one pays for the placements and the others ask the driver once, which
-    /// is enough to see that it picked another compiler.
+    /// Cargo links each registry crate from that crate's directory. The first
+    /// one pays for every CRT placement, and the others ask enough to see
+    /// whether the driver would place them the same way.
     #[cfg(unix)]
     #[test]
-    fn working_directories_share_placements_while_the_driver_answers_the_same() {
+    fn working_directories_share_crt_placements_the_driver_confirms() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let (driver, log) = shim_driver(&root);
+        let (driver, log) = project_driver(&root);
         let memo = root.join("probes");
         // The shim uses cat. In a Nix build it lives in the store, outside /usr/bin.
         let cat = {
@@ -3610,10 +3680,14 @@ esac
                 .unwrap()
         };
         let plain = LinkerSelection::default();
-        let link_in = |name: &str, version: &str| {
+        // Links in the directory `name` and returns what the driver was asked.
+        let link_in = |name: &str, picks: &[(&str, &str)]| {
             let cwd = root.join(name);
             std::fs::create_dir_all(&cwd).unwrap();
-            std::fs::write(cwd.join("version"), version).unwrap();
+            for (file, version) in picks {
+                std::fs::write(cwd.join(file), version).unwrap();
+            }
+            let expected = root.join(picks.last().unwrap().1);
             let env = InvocationEnv::from_parts(
                 [("PATH", cat.parent().unwrap())],
                 Some(cwd.clone()),
@@ -3625,84 +3699,183 @@ esac
             let objects =
                 probe_linux_crt_objects_memoized_for(&memo, &driver, hash_file, &search, &env)
                     .unwrap();
-            let linker = place_linker_memoized_for(&memo, &driver, &plain, &search, &env).unwrap();
             for file in ["crt1.o", "libc.so"] {
-                assert_eq!(
-                    objects[file],
-                    hash_file(&root.join(version).join(file)).unwrap(),
-                    "{name} links with compiler {version}"
-                );
+                let placed = hash_file(&expected.join(file)).unwrap();
+                assert_eq!(objects[file], placed, "{name}: {file}");
             }
-            assert_eq!(linker, root.join(version).join("ld"));
-            driver_calls(&log) - before
+            let linker = place_linker_memoized_for(&memo, &driver, &plain, &search, &env).unwrap();
+            assert_eq!(linker, expected.join("ld"), "{name}");
+            let asked = std::fs::read_to_string(&log).unwrap();
+            asked
+                .lines()
+                .skip(before)
+                .map(str::to_string)
+                .collect::<Vec<_>>()
         };
+        let confirmed = [
+            "-print-search-dirs -B/kache-added-search-dir",
+            "-print-file-name=crt1.o",
+            "-print-prog-name=ld",
+        ];
 
-        let names = 13;
-        assert_eq!(
-            link_in("first", "1"),
-            names + 1 + 1,
-            "one search, one linker"
+        let first = link_in("first", &[("version", "1")]);
+        assert!(first.contains(&"-print-file-name=libc.so".to_string()));
+        assert_eq!(link_in("second", &[("version", "1")]), confirmed);
+        assert!(
+            link_in("second", &[("version", "1")]).is_empty(),
+            "a directory that shared a memo remembers it"
         );
-        assert_eq!(link_in("second", "1"), 1, "only the search directories");
-        assert_eq!(link_in("second", "1"), 0, "remembered for this directory");
-        assert_eq!(link_in("third", "2"), names + 1 + 1, "another compiler");
-        assert_eq!(link_in("fourth", "2"), 1);
+        // The same files in both: only the answers tell these apart.
+        assert_eq!(link_in("shim", &[("version", "2")]).len(), first.len());
+        assert_eq!(
+            link_in("local", &[("version", "1"), ("local", "2")]).len(),
+            first.len()
+        );
     }
 
-    /// An answer is only good for other directories when no search path, asked
-    /// for or reported, starts from the working directory.
+    /// A placement is only shared when no search path, given to the driver or
+    /// reported by it, starts from the working directory.
     #[cfg(unix)]
     #[test]
-    fn a_relative_search_path_keeps_a_placement_in_its_directory() {
+    fn a_relative_search_path_keeps_crt_placements_in_their_directory() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
-        let driver = |name: &str, body: &str| {
-            let driver = root.join(name);
-            kache_fs::testutil::write_executable(&driver, format!("#!/bin/sh\n{body}\n"));
-            driver
-        };
-        let absolute = "programs: =/a:/b\nlibraries: =/c";
-        let good = driver("good", &format!("printf '{absolute}'"));
-        let shared = |driver: &Path, flags: &[&str], vars: &[(&str, &str)]| {
+        let shared = |answer: &str, vars: &[(&str, &str)]| {
+            let driver = root.join("cc");
+            kache_fs::testutil::write_executable(&driver, format!("#!/bin/sh\n{answer}\n"));
             let env = InvocationEnv::from_parts(
                 vars.iter().copied(),
                 Some(root.clone()),
                 None,
                 root.clone(),
             );
-            let selection = LinkerSelection::from_words(&words(flags)).unwrap();
-            DriverSearch::default().answer_for_any_cwd(driver, Some(&selection), &env)
+            let search = DriverSearch::default();
+            shared_crt_memo_digest(&driver, &search, Path::new("/c/crt1.o"), &env).is_some()
         };
         let path = ("PATH", "/usr/bin:/bin");
-        assert_eq!(
-            shared(&good, &["-B/x"], &[path, ("LIBRARY_PATH", "/y")]),
-            Some(absolute.replace("\\n", "\n"))
-        );
-        assert_eq!(shared(&good, &["-Bx"], &[path]), None);
-        assert_eq!(shared(&good, &[], &[("PATH", "/usr/bin:/bin:tools")]), None);
+        // As Clang and GCC print the directory they are given with `-B`.
+        let absolute = "echo \"programs: =${2#-B}:/b\"; echo 'libraries: =/c'";
+        assert!(shared(absolute, &[path]));
+        assert!(shared(
+            "echo \"libraries: =${2#-B}/x86_64/12/:/c\"",
+            &[path]
+        ));
+        assert!(!shared(absolute, &[("PATH", "/usr/bin:tools")]));
         for name in CRT_SEARCH_ENV {
-            assert_eq!(shared(&good, &[], &[path, (name, "lib")]), None, "{name}");
+            assert!(shared(absolute, &[path, (name, "/lib")]), "{name}");
+            assert!(!shared(absolute, &[path, (name, "lib")]), "{name}");
         }
-        for (name, body) in [
-            (
-                "relative-program",
-                "printf 'programs: =/a:b\\nlibraries: =/c'",
-            ),
-            (
-                "relative-library",
-                "printf 'programs: =/a\\nlibraries: =/c:./d'",
-            ),
-            ("silent", ":"),
-            ("failing", "echo 'libraries: =/c'; exit 1"),
+        for answer in [
+            "echo \"programs: =${2#-B}:b\"; echo 'libraries: =/c'",
+            "echo \"programs: =${2#-B}\"; echo 'libraries: =/c:./d'",
+            "echo 'programs: =/a'; echo 'libraries: =/c'",
+            "echo \"install: ${2#-B}\"",
+            "echo \"libraries: =${2#-B}\"; exit 1",
         ] {
-            assert_eq!(shared(&driver(name, body), &[], &[path]), None, "{name}");
+            assert!(!shared(answer, &[path]), "{answer}");
         }
+    }
+
+    /// The C compiler of a Linux machine reports what sharing needs to see.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_system_compiler_can_share_its_crt_placements() {
+        let env = InvocationEnv::from_parts(
+            [("PATH", "/usr/local/bin:/usr/bin:/bin")],
+            Some(PathBuf::from("/")),
+            None,
+            PathBuf::from("/"),
+        );
+        let Some(cc) = env.resolve_program(Path::new("cc")) else {
+            return;
+        };
+        let search = DriverSearch::default();
+        let crt1 = print_file_name_for(&cc, SHARED_MEMO_PROBE, &env)
+            .unwrap()
+            .unwrap();
+        let answer = search.answer(&cc, &env).map(String::from_utf8_lossy);
+        assert!(
+            shared_crt_memo_digest(&cc, &search, &crt1, &env).is_some(),
+            "{answer:?}"
+        );
+    }
+
+    /// A placement is an absolute path to a file that exists. Anything else a
+    /// driver prints means it has no such file, and only a failure is an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_answer_is_a_placement_only_when_the_file_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let file = root.join("crt1.o");
+        std::fs::write(&file, "").unwrap();
+        let driver = root.join("cc");
+        let env = InvocationEnv::from_parts(
+            [("PATH", "/usr/bin:/bin")],
+            Some(root.clone()),
+            None,
+            root.clone(),
+        );
+        let answer = |body: &str| {
+            kache_fs::testutil::write_executable(&driver, format!("#!/bin/sh\n{body}\n"));
+            print_file_name_for(&driver, "crt1.o", &env)
+        };
+        let placed = format!("echo '{}'", file.display());
+        assert_eq!(answer(&placed).unwrap(), Some(file.clone()));
+        assert_eq!(answer("echo \"${1#*=}\"").unwrap(), None, "echoed name");
+        assert_eq!(answer("echo /nowhere/crt1.o").unwrap(), None, "no file");
+        assert_eq!(answer("").unwrap(), None, "no answer");
+        assert!(answer(&format!("{placed}; exit 1")).is_err());
+    }
+
+    /// A driver that could not answer once is asked again, not remembered as
+    /// having no such file.
+    #[cfg(unix)]
+    #[test]
+    fn crt_placements_are_not_remembered_after_a_failed_call() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        for file in ["crt1.o", "libc.so", "crti.o"] {
+            std::fs::write(root.join(file), file).unwrap();
+        }
+        let driver = root.join("cc");
+        kache_fs::testutil::write_executable(
+            &driver,
+            format!(
+                r#"#!/bin/sh
+name="${{1#*=}}"
+case "$1" in
+    -print-search-dirs) echo "libraries: ={root}" ;;
+    -print-file-name=crti.o) [ -f busy ] && exit 1; echo "{root}/crti.o" ;;
+    *) if [ -f "{root}/$name" ]; then echo "{root}/$name"; else echo "$name"; fi ;;
+esac
+"#,
+                root = root.display()
+            ),
+        );
+        let cwd = root.join("crate");
+        std::fs::create_dir(&cwd).unwrap();
+        std::fs::write(cwd.join("busy"), "").unwrap();
+        let env = InvocationEnv::from_parts(
+            [("PATH", "/usr/bin:/bin")],
+            Some(cwd.clone()),
+            None,
+            cwd.clone(),
+        );
+        let memo = root.join("crate/probes");
+        let probe = || {
+            let search = DriverSearch::default();
+            probe_linux_crt_objects_memoized_for(&memo, &driver, hash_file, &search, &env).unwrap()
+        };
+        assert!(!probe().contains_key("crti.o"));
+        std::fs::remove_file(cwd.join("busy")).unwrap();
+        assert!(probe().contains_key("crti.o"));
     }
 
     /// A driver that names no directory leaves nothing to check a memo by.
     #[cfg(unix)]
     #[test]
-    fn a_placement_without_searched_locations_is_not_remembered() {
+    fn crt_placements_without_searched_directories_are_not_remembered() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let driver = root.join("cc");
@@ -3771,8 +3944,10 @@ esac
         assert_ne!(left, right);
         assert_eq!(left, resolve(&first));
         assert_eq!(right, resolve(&second));
-        assert!(crt_placement_memo(&memo, &driver, &first).is_some());
-        assert!(crt_placement_memo(&memo, &driver, &second).is_some());
+        for env in [&first, &second] {
+            let search = DriverSearch::default();
+            assert!(crt_placement_memo_for(&memo, &driver, &search, env).is_some());
+        }
     }
 
     #[cfg(unix)]
@@ -4766,23 +4941,6 @@ esac
         assert_eq!(identity.linker, banner);
     }
 
-    #[cfg(unix)]
-    fn crt_placement_memo(
-        dir: &Path,
-        driver: &Path,
-        env: &InvocationEnv,
-    ) -> Option<BTreeMap<String, PathBuf>> {
-        PlacementMemo {
-            dir,
-            prefix: "crt-placements",
-            driver,
-            selection: None,
-            search: &DriverSearch::default(),
-            env,
-        }
-        .read()
-    }
-
     /// The placement memo answers from disk while the searched directories
     /// are unchanged, and forgets itself when one of them gains or loses a
     /// file or a placed file disappears.
@@ -4819,35 +4977,34 @@ esac
             memoized.keys().collect::<Vec<_>>(),
             ["crt1.o", "crti.o", "libc.so"]
         );
-        let placed = crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture())
-            .expect("memo written and valid");
+        let placed = crt_placement_memo(&memo_dir, &driver).expect("memo written and valid");
         assert_eq!(placed["crt1.o"], lib.join("crt1.o"));
 
         // A file appearing in a searched directory changes what the driver
         // would place; the memo must step aside.
         std::fs::write(lib.join("crtn.o"), "n").unwrap();
-        assert!(crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture()).is_none());
+        assert!(crt_placement_memo(&memo_dir, &driver).is_none());
         let refreshed = probe_linux_crt_objects_memoized(&memo_dir, &driver, hash_file).unwrap();
         assert!(refreshed.contains_key("crtn.o"));
-        assert!(crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture()).is_some());
+        assert!(crt_placement_memo(&memo_dir, &driver).is_some());
 
         // So must a searched directory that did not exist before.
         std::fs::create_dir(&late).unwrap();
-        assert!(crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture()).is_none());
+        assert!(crt_placement_memo(&memo_dir, &driver).is_none());
         let _ = probe_linux_crt_objects_memoized(&memo_dir, &driver, hash_file).unwrap();
 
         // A placed file that is gone is a miss, and then a failed probe: the
         // essentials must resolve.
         std::fs::remove_file(lib.join("libc.so")).unwrap();
-        assert!(crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture()).is_none());
+        assert!(crt_placement_memo(&memo_dir, &driver).is_none());
         assert!(probe_linux_crt_objects_memoized(&memo_dir, &driver, hash_file).is_err());
 
         // The search variables are part of the identity.
         std::fs::write(lib.join("libc.so"), "libc").unwrap();
         let _ = probe_linux_crt_objects_memoized(&memo_dir, &driver, hash_file).unwrap();
-        assert!(crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture()).is_some());
+        assert!(crt_placement_memo(&memo_dir, &driver).is_some());
         unsafe { std::env::set_var("LIBRARY_PATH", "/opt/other") };
-        assert!(crt_placement_memo(&memo_dir, &driver, &InvocationEnv::capture()).is_none());
+        assert!(crt_placement_memo(&memo_dir, &driver).is_none());
         unsafe { std::env::remove_var("LIBRARY_PATH") };
     }
 
@@ -7949,10 +8106,12 @@ esac
         assert_eq!(listed("libraries:"), ["/l", "/m"].map(PathBuf::from));
         assert_eq!(listed("programs:"), ["/p"].map(PathBuf::from));
         assert_eq!(driver_calls(&log), 1);
-        assert!(
-            search
-                .directories(&dir.path().join("absent"), "libraries:", &env)
-                .is_empty()
-        );
+
+        let failing = dir.path().join("failing");
+        kache_fs::testutil::write_executable(&failing, "#!/bin/sh\necho 'libraries: =/'; exit 1\n");
+        for driver in [&failing, &dir.path().join("absent")] {
+            let search = DriverSearch::default();
+            assert!(search.directories(driver, "libraries:", &env).is_empty());
+        }
     }
 }

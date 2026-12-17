@@ -13559,7 +13559,7 @@ fn probe_linux_libc_signature_for(
 /// rustc links through its bundled `rust-lld` ([`rustc_defaults_to_bundled_lld`]),
 /// rustc's `gcc-ld` directory and `lld` come first, as rustc passes them
 /// ahead of the link arguments. `memo` is the directory that remembers the
-/// placement and what the driver already answered.
+/// placement and what this driver already answered for this key.
 pub(crate) fn native_linker_for(
     args: &RustcArgs,
     rustc_version: &str,

@@ -8309,6 +8309,126 @@ fn header_probe_indirect_paste_that_can_spell_has_include_is_refused() {
     }
 }
 
+/// Clang's stdint.h builds its limits by pasting a suffix to a number, next to
+/// glibc's definitions of the same names. `#if INT64_MAX == ...` left hundreds
+/// of Firefox's C and C++ units uncached.
+#[test]
+fn header_probe_paste_onto_a_number_cannot_spell_a_probe() {
+    let stdint = "#define __int_c_join(a, b) a ## b\n\
+        #define __int_c(v, suffix) __int_c_join(v, suffix)\n\
+        #define __uint_c(v, suffix) __int_c_join(v##U, suffix)\n\
+        #define __int64_c_suffix __INT64_C_SUFFIX__\n\
+        #define INT64_C(v) __int_c(v, __int64_c_suffix)\n\
+        #define UINT64_C(v) __uint_c(v, __int64_c_suffix)\n\
+        #define INT64_C(c) c ## L\n\
+        #define UINT64_C(c) c ## UL\n\
+        #define INT64_MAX INT64_C(9223372036854775807)\n\
+        #define INT64_MIN (-INT64_C(9223372036854775807)-1)\n\
+        #define UINT64_MAX UINT64_C(18446744073709551615)\n\
+        #define __UINTPTR_MAX UINT64_MAX\n\
+        #define UINTPTR_MAX __UINTPTR_MAX\n";
+    for condition in [
+        "INT64_MAX == 1",
+        "INT64_MIN == 1",
+        "UINT64_MAX == 1",
+        "UINTPTR_MAX == UINT64_MAX",
+    ] {
+        assert_indirect_paste_resolved(&format!("{stdint}#if {condition}\n#endif\n"));
+    }
+    // The same helpers can still spell a probe, with or without `##` in the
+    // argument.
+    for probe in [
+        "__int_c(__has_, include)(<optional.h>)",
+        "__int_c_join(__has##_, include)(<optional.h>)",
+    ] {
+        assert_indirect_paste_refused(&format!(
+            "{stdint}#define PROBE {probe}\n#if PROBE\n#endif\n"
+        ));
+    }
+}
+
+/// A macro used without arguments is followed into its body, and every way its
+/// body can still reach a probe is refused.
+#[test]
+fn header_probe_paste_behind_an_object_macro_is_refused_when_it_can_spell_a_probe() {
+    let helpers = "#define JOIN(a, b) a##b\n#define CALL(f) f(<optional.h>)\n";
+    for text in [
+        // The operator itself, one and two macros away.
+        "#define OP JOIN(__has_, include)\n#if CALL(OP)\n#endif\n",
+        "#define OP JOIN(__has_, include)\n#define OUTER OP\n#if CALL(OUTER)\n#endif\n",
+        // An operand that is a macro may expand to any text.
+        "#define TAIL include\n#define OP JOIN(__has_, TAIL)\n#if CALL(OP)\n#endif\n",
+        // The helper's name alone: its arguments come from somewhere else.
+        "#define OP JOIN\n#define APPLY(f, args) f args\n#if APPLY(OP, (__has_, include))(<optional.h>)\n#endif\n",
+        // Only the second definition can spell it.
+        "#define OP 1\n#define OP JOIN(__has_, include)\n#if CALL(OP)\n#endif\n",
+        // A macro that reaches itself is not followed forever.
+        "#define OP JOIN(1, 2) LOOP\n#define LOOP OP JOIN(__has_, include)\n#if CALL(OP)\n#endif\n",
+        // An operand pasted in the argument, by name and by value.
+        "#define HALF(x) JOIN(x##has_, include)\n#if HALF(__)(<optional.h>)\n#endif\n",
+        "#define AB __has_\n#define TWICE(x, y) JOIN(x, y)\n#define OP TWICE(A##B, include)\n#if CALL(OP)\n#endif\n",
+        // Nothing asks the store for `AB`, so it may be a macro not seen here.
+        "#define TWICE(x, y) JOIN(x, y)\n#define OP TWICE(A##B, include)\n#if CALL(OP)\n#endif\n",
+        "#define HALF(x) JOIN(x##_, include)\n#if HALF(1 + 2)\n#endif\n",
+        // The pasted name is a macro that pastes the probe. `ZERO` is there
+        // because a bare use beside the paste must not decide the answer.
+        "#define FOO(x) __has_ ## include(x)\n#if JOIN(FO, O)(<optional.h>)\n#endif\n",
+        "#define FOO(x) __has_ ## include(x)\n#define ZERO 0\n#define WRAP(a, b) ZERO + JOIN(a, b)\n#if WRAP(FO, O)(<optional.h>)\n#endif\n",
+        "#define FOO __has_ ## include\n#define OP FO ## O\n#if CALL(OP)\n#endif\n",
+        // The number is followed by the half that the next paste completes.
+        "#define TAIL 2 __has_\n#define HALF(p) JOIN(1##p, include)\n#define OUTER(x) HALF(x)\n#if CALL(OUTER(TAIL))\n#endif\n",
+    ] {
+        assert_indirect_paste_refused(&format!("{helpers}{text}"));
+    }
+    for text in [
+        "#define OP JOIN(1, 2)\n#define OUTER OP\n#if OUTER\n#endif\n",
+        "#define SUFFIX L\n#define OP JOIN(1, SUFFIX)\n#if OP\n#endif\n",
+        "#define HALF(x) JOIN(x##U, L)\n#if HALF(7)\n#endif\n",
+        // Passed by name, so only its body shows that it pastes a number.
+        "#define HALF(x, y) JOIN(x##U, y)\n#define OVER(n) (n > HALF(7, include))\n#if CALL(OVER)\n#endif\n",
+        // Passed by name, and no argument can make its paste a probe.
+        "#define FIX(x) FIXED_ ## x\n#if CALL(FIX)\n#endif\n",
+        // The pasted name is a macro whose own paste is harmless.
+        "#define FOO(x) FIXED_ ## x\n#if JOIN(FO, O)(1)\n#endif\n",
+    ] {
+        assert_indirect_paste_resolved(&format!("{helpers}{text}"));
+    }
+}
+
+/// Macros that share helpers form a graph with 2^40 paths here. Each is
+/// followed once, so a key is not held up by walking them all.
+#[test]
+fn header_probe_paste_follows_a_shared_object_macro_once() {
+    let mut text = String::from("#define JOIN(a, b) a##b\n#define A0 1\n#define B0 1\n");
+    for level in 1..=40 {
+        let below = level - 1;
+        text.push_str(&format!(
+            "#define A{level} A{below} B{below}\n#define B{level} B{below} A{below}\n"
+        ));
+    }
+    text.push_str("#define CALL(f) f(<optional.h>)\n#define OP A40 JOIN(__has_, include)\n#if CALL(OP)\n#endif\n");
+    assert_indirect_paste_refused(&text);
+}
+
+#[test]
+fn header_probe_paste_refuses_a_macro_chain_too_deep_to_follow() {
+    let chain = |depth: usize| {
+        let mut text = String::from("#define JOIN(a, b) a##b\n#define Z1 JOIN(1, 2)\n");
+        for level in 2..=depth {
+            text.push_str(&format!("#define Z{level} Z{}\n", level - 1));
+        }
+        // Its arguments could spell a probe, so `WRAP` is followed.
+        text.push_str(&format!(
+            "#define WRAP(a, b) Z{depth} JOIN(a, b)\n#if WRAP(3, 4)\n#endif\n"
+        ));
+        text
+    };
+    // `WRAP` itself is the first of the macros followed.
+    assert_indirect_paste_resolved(&chain(CC_PASTE_FOLLOW_DEPTH - 1));
+    assert_indirect_paste_refused(&chain(CC_PASTE_FOLLOW_DEPTH));
+    assert_indirect_paste_refused(&chain(100_000));
+}
+
 #[test]
 fn header_probe_scanner_binds_constant_arguments_to_token_paste_helpers() {
     let text = b"#define JOIN3(a,b,c) a##b##c\n#define INT_MAX_FOR(n) JOIN3(INT,n,_MAX)\n#define INT64_MAX 1\n#define HAS(x) __has_include(x)\n#if INT_MAX_FOR(64) && HAS(<optional.h>)\n#endif\n";
@@ -11427,6 +11547,7 @@ fn a_newline_alias_keeps_regex_semantics() {
             macros: &macros,
             pastes: &pastes,
             verdicts: Default::default(),
+            bare_verdicts: Default::default(),
         }
         .spells_alias("^a.*b$", &HashSet::from([alias.to_owned()]))
         .unwrap()

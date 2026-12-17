@@ -264,6 +264,9 @@ mod tests {
         std::fs::create_dir(dir.path().join(".env")).unwrap();
         assert!(bypass_reason(&sqlx(), &env).is_some());
         std::fs::remove_dir(dir.path().join(".env")).unwrap();
+        std::fs::create_dir(dir.path().join("sqlx.toml")).unwrap();
+        assert!(bypass_reason(&sqlx(), &env).is_some());
+        std::fs::remove_dir(dir.path().join("sqlx.toml")).unwrap();
         std::fs::write(dir.path().join("sqlx.toml"), "not toml [").unwrap();
         assert!(bypass_reason(&sqlx(), &env).is_some());
         std::fs::write(

@@ -3602,13 +3602,20 @@ esac
         let root = directory.path().canonicalize().unwrap();
         let (driver, log) = shim_driver(&root);
         let memo = root.join("probes");
+        // The shim uses cat. In a Nix build it lives in the store, outside /usr/bin.
+        let cat = {
+            let _lock = process_state_test_lock();
+            InvocationEnv::capture()
+                .resolve_program(Path::new("cat"))
+                .unwrap()
+        };
         let plain = LinkerSelection::default();
         let link_in = |name: &str, version: &str| {
             let cwd = root.join(name);
             std::fs::create_dir_all(&cwd).unwrap();
             std::fs::write(cwd.join("version"), version).unwrap();
             let env = InvocationEnv::from_parts(
-                [("PATH", "/usr/bin:/bin")],
+                [("PATH", cat.parent().unwrap())],
                 Some(cwd.clone()),
                 None,
                 cwd,

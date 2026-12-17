@@ -16617,37 +16617,35 @@ fn read_only_store_hits_after_the_last_writer_closed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::fd::AsRawFd;
     let dir = tempfile::tempdir().unwrap();
     let src = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let owner = Store::open(&config).unwrap();
     ro_put(&owner, src.path(), "k", b"bytes");
-    let inode = format!(
-        ":{}",
-        fs::metadata(dir.path().join("index.db")).unwrap().ino()
-    );
-    let pid = std::process::id().to_string();
-    let locks = || {
-        fs::read_to_string("/proc/locks")
-            .unwrap()
-            .lines()
-            .filter(|line| {
-                let fields: Vec<&str> = line.split_whitespace().collect();
-                fields.get(4) == Some(&pid.as_str())
-                    && fields.get(5).is_some_and(|file| file.ends_with(&inode))
-            })
-            .count()
+    // A global /proc/locks scan can miss entries as unrelated locks change.
+    // Query this inode instead. An OFD request conflicts even with our own
+    // POSIX locks. Keep the descriptor open until the owner has closed.
+    let index = fs::File::open(config.index_db_path()).unwrap();
+    let owner_holds_lock = || {
+        // SAFETY: zero selects the entire file from SEEK_SET with l_pid = 0.
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as libc::c_short;
+        // SAFETY: the descriptor and writable flock outlive the query.
+        let rc = unsafe { libc::fcntl(index.as_raw_fd(), libc::F_OFD_GETLK, &mut lock) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        lock.l_type == libc::F_RDLCK as libc::c_short
+            && lock.l_pid == std::process::id() as libc::pid_t
     };
     assert!(
-        locks() > 0,
+        owner_holds_lock(),
         "the owner's WAL connection holds a shared lock"
     );
     let ro = Store::open_read_only(&config).unwrap();
     assert!(ro.contains("k"));
     drop(ro);
     assert!(
-        locks() > 0,
+        owner_holds_lock(),
         "a read-only open in the owner's process must not drop the owner's lock"
     );
 
@@ -16659,8 +16657,16 @@ fn read_only_open_in_the_owners_process_keeps_its_shared_lock() {
         fs::rename(&saved, &side).unwrap();
         let err = result.err().expect("a live index needs both side files");
         assert!(err.to_string().contains(name), "{err}");
-        assert!(locks() > 0, "a missing {name} must not drop the lock");
+        assert!(
+            owner_holds_lock(),
+            "a missing {name} must not drop the lock"
+        );
     }
+    drop(owner);
+    assert!(
+        !owner_holds_lock(),
+        "closing the owner must release the lock"
+    );
 }
 
 #[cfg(target_os = "linux")]

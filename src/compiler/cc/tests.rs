@@ -12872,3 +12872,67 @@ fn unused_arguments_switch_is_raw_keyed_and_cacheable() {
         .collect();
     assert_ne!(raw(&args), raw(&without));
 }
+
+#[test]
+fn directive_search_checks_each_dot_and_preserves_word_boundaries() {
+    let text = b".include2 .include_more ..InClUdE \"x\"\n.include";
+    assert_eq!(
+        cc_directive_operands(text, b".include").collect::<Vec<_>>(),
+        [b" \"x\"\n.include".as_slice(), b"".as_slice()]
+    );
+}
+
+#[test]
+fn shadow_names_match_a_full_search_of_include_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let parsed = CcArgs::parse_for(
+        &s(&[
+            "clang",
+            "-Isrc",
+            "-Isrc/lib",
+            "-Iother/map.h",
+            "-c",
+            "src/unit.c",
+        ]),
+        &env,
+    )
+    .unwrap();
+    let inputs = [
+        "src/unit.c",
+        "src/lib/sub/a.h",
+        "src/lib/sub/b.h",
+        "other/map.h",
+        "other/x.h",
+    ]
+    .map(|name| root.join(name));
+    for input in &inputs {
+        fs::create_dir_all(input.parent().unwrap()).unwrap();
+        fs::write(input, "/* header */\n").unwrap();
+    }
+    let names = cc_shadowing_names(
+        &parsed,
+        &inputs,
+        &crate::cache_key::FileHasher::new_for(&env),
+    )
+    .unwrap();
+    let dirs = cc_user_include_dirs(&parsed, &root);
+    let mut expected = std::collections::BTreeSet::new();
+    let mut reached = std::collections::BTreeSet::new();
+    for input in &inputs {
+        expected.insert(PathBuf::from(input.file_name().unwrap()));
+        let matches = dirs.iter().filter_map(|dir| input.strip_prefix(dir).ok());
+        reached.extend(matches.clone().map(Path::to_path_buf));
+        if let Some(shortest) = matches.min_by_key(|path| path.components().count()) {
+            expected.insert(shortest.to_path_buf());
+        }
+    }
+    assert_eq!(names.names, expected);
+    assert_eq!(names.reached_as, reached);
+}

@@ -8664,25 +8664,34 @@ fn cc_memo_identity_portable(parsed: &CcArgs, cwd: &Path, prefix_maps: &[CcPrefi
         })
         .cloned()
         .collect();
-    // A directory under the sysroot the invocation names is the toolchain's,
-    // like one under `/usr`: pkg-config flags point there. `/` as the
-    // sysroot says nothing about a path.
-    let sysroots: Vec<PathBuf> = ["--sysroot", "-isysroot"]
-        .into_iter()
-        .flat_map(|flag| cc_flag_dir_values(&parsed.rest, flag))
-        .map(|root| absolutize_path(cwd, Path::new(root)))
-        .filter(|root| root.parent().is_some())
-        .collect();
     let portable = |path: &Path| {
         let absolute = absolutize_path(cwd, path);
         let raw = absolute.to_string_lossy().into_owned();
-        cc_mapped_path(&absolute, &rooted) != raw
-            || cc_system_path(&raw)
-            || sysroots.iter().any(|root| absolute.starts_with(root))
+        cc_mapped_path(&absolute, &rooted) != raw || cc_system_path(&raw)
+    };
+    // An `-I` directory under the sysroot the invocation names is the
+    // toolchain's, like one under `/usr`: pkg-config flags point there. The
+    // last flag of a kind is the one in effect. `/` as the sysroot says
+    // nothing about a path, and a `..` may climb back out of one.
+    let sysroots: Vec<PathBuf> = ["--sysroot", "-isysroot"]
+        .into_iter()
+        .filter_map(|flag| cc_flag_dir_values(&parsed.rest, flag).pop())
+        .map(|root| absolutize_path(cwd, Path::new(root)))
+        .filter(|root| root.parent().is_some())
+        .collect();
+    let in_sysroot = |path: &Path| {
+        let absolute = absolutize_path(cwd, path);
+        !absolute
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+            && sysroots.iter().any(|root| absolute.starts_with(root))
     };
     portable(cwd)
         && parsed.sources.iter().all(|source| portable(source))
-        && parsed.includes.iter().all(|include| portable(include))
+        && parsed
+            .includes
+            .iter()
+            .all(|include| portable(include) || in_sysroot(include))
 }
 
 /// A path the toolchain owns, the same on every checkout of one machine.

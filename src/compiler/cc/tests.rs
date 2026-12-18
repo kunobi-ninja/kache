@@ -13630,3 +13630,33 @@ fn nested_search_drops_positions_when_switching_from_run_to_digest_order() {
         Some(1)
     );
 }
+
+#[test]
+fn capture_reuses_the_assembler_verdict_from_the_unmapped_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unit.h");
+    let maps = [CcPrefixMap {
+        from: "/src".to_owned(),
+        to: "/mapped".to_owned(),
+    }];
+    let mut scans = CcCaptureScans::default();
+    assert!(scans.mapped(&path, &maps).is_none());
+    assert!(scans.scan(&path).is_none());
+
+    let original = b"#define ROOT \"/src/path\"\n.incbin \"payload\"\n";
+    fs::write(&path, original).unwrap();
+    let hashes = scans.mapped(&path, &maps).unwrap();
+    assert_eq!(hashes.raw, blake3::hash(original).to_hex().to_string());
+    assert_ne!(hashes.raw, hashes.mapped);
+
+    // A later read would see clean text. The verdict must travel with
+    // the exact hash the fingerprint pass checked.
+    let clean = b"int x;\n";
+    fs::write(&path, clean).unwrap();
+    assert_eq!(scans.scan(&path), Some((hashes.raw, Some(".incbin"))));
+    let fresh = CcCaptureScans::default();
+    assert_eq!(
+        fresh.scan(&path),
+        Some((blake3::hash(clean).to_hex().to_string(), None))
+    );
+}

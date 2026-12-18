@@ -5706,7 +5706,13 @@ fn cc_mapped_content_hash(
     path: &Path,
     prefix_maps: &[CcPrefixMap],
 ) -> Option<crate::cache_key::CcContentHashes> {
-    let bytes = std::fs::read(path).ok()?;
+    Some(cc_hash_content(std::fs::read(path).ok()?, prefix_maps))
+}
+
+fn cc_hash_content(
+    bytes: Vec<u8>,
+    prefix_maps: &[CcPrefixMap],
+) -> crate::cache_key::CcContentHashes {
     let raw = blake3::hash(&bytes).to_hex().to_string();
     let mapped = if bytes_embed_mapped_root(&bytes, prefix_maps) {
         let mapped = apply_cc_prefix_maps_to_bytes(bytes, prefix_maps);
@@ -5714,7 +5720,40 @@ fn cc_mapped_content_hash(
     } else {
         raw.clone()
     };
-    Some(crate::cache_key::CcContentHashes { raw, mapped })
+    crate::cache_key::CcContentHashes { raw, mapped }
+}
+
+/// Retain the verdict, never the header bytes. The fingerprint pass checks
+/// the raw hash and the assembler pass checks it again before recording.
+#[derive(Default)]
+struct CcCaptureScans {
+    scans: HashMap<PathBuf, (String, Option<&'static str>)>,
+}
+
+impl CcCaptureScans {
+    fn mapped(
+        &mut self,
+        path: &Path,
+        maps: &[CcPrefixMap],
+    ) -> Option<crate::cache_key::CcContentHashes> {
+        let bytes = fs::read(path).ok()?;
+        let verdict = cc_raw_assembler_hidden_input(&bytes);
+        let hashes = cc_hash_content(bytes, maps);
+        self.scans
+            .insert(path.to_path_buf(), (hashes.raw.clone(), verdict));
+        Some(hashes)
+    }
+
+    fn scan(&self, path: &Path) -> Option<(String, Option<&'static str>)> {
+        // A mapped hash from the store did not need a file read.
+        self.scans.get(path).cloned().or_else(|| {
+            let bytes = fs::read(path).ok()?;
+            Some((
+                blake3::hash(&bytes).to_hex().to_string(),
+                cc_raw_assembler_hidden_input(&bytes),
+            ))
+        })
+    }
 }
 
 /// Candidate real paths a mapped spelling could name in this invocation.
@@ -10519,26 +10558,21 @@ impl CcCompiler {
             .into_iter()
             .map(|path| (cc_mapped_path(&path, &prefix_maps), path))
             .collect();
+        let mut scans = CcCaptureScans::default();
         let inputs = file_hasher.cc_preprocess_fingerprints_recording(
             &mapped,
             &cc_prefix_maps_key(&prefix_maps),
-            &|path| cc_mapped_content_hash(path, &prefix_maps),
+            |path| scans.mapped(path, &prefix_maps),
             &|path| sources.iter().any(|source| source == path),
         )?;
         file_hasher.forget_pending_memo(&|path| sources.iter().any(|source| source == path));
         // After the fingerprints: the scan is memoised by the content hash
         // they carry, so a header shared by every unit is read once.
-        if let Some(found) = file_hasher.cc_inputs_hide_assembler_input(
-            &inputs,
-            &|path| {
-                let bytes = fs::read(path).ok()?;
-                Some((
-                    blake3::hash(&bytes).to_hex().to_string(),
-                    cc_raw_assembler_hidden_input(&bytes),
-                ))
-            },
-            &|path| sources.iter().any(|source| source == path),
-        ) {
+        if let Some(found) =
+            file_hasher.cc_inputs_hide_assembler_input(&inputs, &|path| scans.scan(path), &|path| {
+                sources.iter().any(|source| source == path)
+            })
+        {
             let why = if found == crate::cache_key::CC_INPUT_CHANGED_WHILE_SCANNED {
                 found
             } else {

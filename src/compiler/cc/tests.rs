@@ -10707,6 +10707,50 @@ fn a_memo_identity_is_portable_only_when_every_root_is_mapped() {
         ),
         "a working directory the catch-all sentinel stands for is this checkout's"
     );
+    let source_only = vec![
+        CcPrefixMap {
+            from: "/tmp/oot-build".to_string(),
+            to: CC_BUILD_SENTINEL.to_string(),
+        },
+        CcPrefixMap {
+            from: "/src/lib".to_string(),
+            to: CC_SOURCE_SENTINEL.to_string(),
+        },
+        CcPrefixMap {
+            from: "/tmp/checkout".to_string(),
+            to: CC_BASE_SENTINEL.to_string(),
+        },
+    ];
+    assert!(
+        !cc_memo_identity_portable(
+            &parse(&["cc", "-I/tmp/checkout/include", "-c", "/src/lib/a.c"]),
+            Path::new("/tmp/checkout/build"),
+            &source_only
+        ),
+        "a source only the source sentinel covers"
+    );
+    // The maps the wrapper derives for a build directory beside the sources:
+    // the working directory takes the build sentinel, and the root covers it.
+    #[cfg(unix)]
+    {
+        let beside = parse(&[
+            "cc",
+            "-I/work/checkout/include",
+            "-I.",
+            "-c",
+            "/work/checkout/src/a.c",
+        ]);
+        let derived = cc_prefix_maps_for(&beside, cwd);
+        assert_eq!(
+            cc_mapped_path(cwd, &derived),
+            CC_BUILD_SENTINEL,
+            "{derived:?}"
+        );
+        assert!(
+            cc_memo_identity_portable(&beside, cwd, &derived),
+            "{derived:?}"
+        );
+    }
 }
 
 #[test]

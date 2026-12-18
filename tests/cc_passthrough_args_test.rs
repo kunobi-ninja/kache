@@ -1363,6 +1363,77 @@ fn deferred_cc_records_its_memo_when_the_entry_already_exists() {
     assert_eq!(next["compiler_runs"], 0, "{next}");
 }
 
+/// A build directory beside the sources (CMake's `build/`, an objdir) is the
+/// working directory, so it takes the build sentinel. The checkout root
+/// covers it too, so the unit compiles before it is keyed, and a second
+/// checkout laid out the same way finds the memo that compile left.
+#[test]
+fn a_build_directory_beside_the_sources_compiles_before_its_key() {
+    let dir = FixtureDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("kache.toml"), "").unwrap();
+    for checkout in ["one", "two"] {
+        let tree = root.join(checkout);
+        for sub in ["src", "include", "build"] {
+            fs::create_dir_all(tree.join(sub)).unwrap();
+        }
+        fs::write(tree.join("include/value.h"), "#define VALUE 42\n").unwrap();
+        fs::write(
+            tree.join("src/unit.c"),
+            "#include <value.h>\nint value(void) { return VALUE; }\n",
+        )
+        .unwrap();
+    }
+    let compile = |checkout: &str| {
+        let tree = root.join(checkout);
+        let build = tree.join("build");
+        let _ = fs::remove_file(build.join("unit.o"));
+        // Absolute, as CMake and Firefox spell a source outside the build
+        // directory. `../src/unit.c` would read as nested under it.
+        let include = format!("-I{}", tree.join("include").display());
+        let source = tree.join("src/unit.c");
+        let output = cacheable_cc_command(&root)
+            .current_dir(&build)
+            .args([
+                "cc",
+                &include,
+                "-c",
+                source.to_str().unwrap(),
+                "-o",
+                "unit.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{checkout}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(build.join("unit.o").is_file(), "{checkout}");
+        last_cc_event(&root)
+    };
+
+    let cold = compile("one");
+    assert_eq!(cold["result"], "miss", "{cold}");
+    assert_eq!(cold["compiler_runs"], 1, "{cold}");
+    assert_eq!(cold["preprocessor_runs"], 0, "{cold}");
+
+    for checkout in ["one", "two"] {
+        let warm = compile(checkout);
+        assert_eq!(warm["result"], "local_hit", "{checkout}: {warm}");
+        assert_eq!(warm["preprocessor_runs"], 0, "{checkout}: {warm}");
+        assert_eq!(warm["cache_key"], cold["cache_key"], "{checkout}");
+    }
+
+    // A change in the second checkout is still seen there.
+    fs::write(root.join("two/include/value.h"), "#define VALUE 7\n").unwrap();
+    let changed = compile("two");
+    assert_eq!(changed["result"], "miss", "{changed}");
+    assert_ne!(changed["cache_key"], cold["cache_key"]);
+    let unchanged = compile("one");
+    assert_eq!(unchanged["result"], "local_hit", "{unchanged}");
+}
+
 /// Two byte-identical sources are still two translation units: each object
 /// spells its own path, so they must not share an entry.
 #[test]

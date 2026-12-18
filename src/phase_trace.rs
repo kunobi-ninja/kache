@@ -171,19 +171,28 @@ impl Drop for Invocation {
                     .prefix("wrapper-")
                     .suffix(".trace.json")
                     .tempfile_in(&recorder.directory)?;
-                serde_json::to_writer(
-                    &mut file,
-                    &json!({
-                        "traceEvents": recorder.events,
-                        "displayTimeUnit": "ms",
-                        "kache_trace": {"version": 1, "clock": "monotonic", "scope": scope},
-                    }),
-                )?;
+                write_trace(&mut file, recorder.events, scope)?;
                 file.keep().map_err(|error| error.error)?;
                 Ok(())
             })();
         }
     }
+}
+
+/// Write a finished trace with a single call. Serializing straight into the
+/// file issues one write per JSON token, and the trace of a C++ unit holds
+/// thousands of events.
+fn write_trace(
+    mut out: impl std::io::Write,
+    events: Vec<Value>,
+    scope: &str,
+) -> std::io::Result<()> {
+    let trace = json!({
+        "traceEvents": events,
+        "displayTimeUnit": "ms",
+        "kache_trace": {"version": 1, "clock": "monotonic", "scope": scope},
+    });
+    out.write_all(&serde_json::to_vec(&trace)?)
 }
 
 #[cfg(test)]
@@ -214,6 +223,29 @@ mod tests {
             }
         }
         assert_eq!(lanes.len(), 2);
+    }
+
+    #[test]
+    fn a_trace_reaches_its_file_in_one_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl std::io::Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let events = (0..500)
+            .map(|ts| json!({"name": "input_hash", "ph": "X", "ts": ts, "dur": 1}))
+            .collect();
+        let mut writes = Writes(Vec::new());
+        write_trace(&mut writes, events, "wrapper-thread").unwrap();
+        assert_eq!(writes.0.len(), 1);
+        let data: Value = serde_json::from_slice(&writes.0[0]).unwrap();
+        assert_eq!(data["traceEvents"].as_array().unwrap().len(), 500);
+        assert_eq!(data["kache_trace"]["scope"], "wrapper-thread");
     }
 
     #[test]

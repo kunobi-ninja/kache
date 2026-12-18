@@ -10766,6 +10766,71 @@ fn a_memo_identity_is_portable_only_when_every_root_is_mapped() {
     }
 }
 
+/// pkg-config flags name directories under the sysroot. They are the
+/// toolchain's, so they do not make the identity this checkout's own.
+#[test]
+fn a_directory_under_the_named_sysroot_keeps_a_memo_identity_portable() {
+    let parse = |argv: &[&str]| {
+        CcArgs::parse(&argv.iter().map(|a| (*a).to_string()).collect::<Vec<_>>()).unwrap()
+    };
+    let maps = vec![CcPrefixMap {
+        from: "/work/checkout".to_string(),
+        to: CC_ROOT_SENTINEL.to_string(),
+    }];
+    let cwd = Path::new("/work/checkout/build");
+    let portable = |argv: &[&str]| cc_memo_identity_portable(&parse(argv), cwd, &maps);
+    let gtk = "-I/toolchain/sysroot/usr/include/gtk-3.0";
+
+    assert!(portable(&[
+        "cc",
+        "--sysroot",
+        "/toolchain/sysroot",
+        gtk,
+        "-c",
+        "a.c"
+    ]));
+    assert!(portable(&[
+        "cc",
+        "--sysroot=/toolchain/sysroot",
+        gtk,
+        "-c",
+        "a.c"
+    ]));
+    assert!(portable(&[
+        "cc",
+        "-isysroot",
+        "/toolchain/sysroot",
+        gtk,
+        "-c",
+        "a.c"
+    ]));
+    assert!(!portable(&["cc", gtk, "-c", "a.c"]), "no sysroot named");
+    assert!(
+        !portable(&[
+            "cc",
+            "--sysroot=/toolchain/sysroot",
+            "-I/tmp/gen",
+            "-c",
+            "a.c"
+        ]),
+        "a directory outside the sysroot"
+    );
+    assert!(
+        !portable(&[
+            "cc",
+            "--sysroot=/toolchain/sysroot",
+            "-I/toolchain/sysroot-other/include",
+            "-c",
+            "a.c"
+        ]),
+        "a sibling whose name starts the same"
+    );
+    assert!(
+        !portable(&["cc", "--sysroot=/", "-I/tmp/gen", "-c", "a.c"]),
+        "`/` as the sysroot covers every path and vouches for none"
+    );
+}
+
 #[test]
 fn a_memo_hash_carries_the_path_bound_flag() {
     let digest = "a".repeat(64);

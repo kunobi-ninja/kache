@@ -8664,10 +8664,21 @@ fn cc_memo_identity_portable(parsed: &CcArgs, cwd: &Path, prefix_maps: &[CcPrefi
         })
         .cloned()
         .collect();
+    // A directory under the sysroot the invocation names is the toolchain's,
+    // like one under `/usr`: pkg-config flags point there. `/` as the
+    // sysroot says nothing about a path.
+    let sysroots: Vec<PathBuf> = ["--sysroot", "-isysroot"]
+        .into_iter()
+        .flat_map(|flag| cc_flag_dir_values(&parsed.rest, flag))
+        .map(|root| absolutize_path(cwd, Path::new(root)))
+        .filter(|root| root.parent().is_some())
+        .collect();
     let portable = |path: &Path| {
         let absolute = absolutize_path(cwd, path);
         let raw = absolute.to_string_lossy().into_owned();
-        cc_mapped_path(&absolute, &rooted) != raw || cc_system_path(&raw)
+        cc_mapped_path(&absolute, &rooted) != raw
+            || cc_system_path(&raw)
+            || sysroots.iter().any(|root| absolute.starts_with(root))
     };
     portable(cwd)
         && parsed.sources.iter().all(|source| portable(source))

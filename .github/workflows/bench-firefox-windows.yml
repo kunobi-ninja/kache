@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         timeout-minutes: 10
         with:
-          fetch-depth: 4
+          fetch-depth: 12
       - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4 # v1.5.2
       - name: Verify build tools
         run: |
@@ -87,7 +87,7 @@ jobs:
           path: |
             ${{ runner.temp }}/bin-pr
             ${{ runner.temp }}/bin-base
-          key: winlab-bins-${{ hashFiles('src/**', 'crates/**', 'Cargo.lock') }}
+          key: winlab-bins-v2-${{ hashFiles('src/**', 'crates/**', 'Cargo.lock') }}
       - name: Build kache (this branch's base, with the probe-key change)
         if: steps.bins.outputs.cache-hit != 'true'
         run: |
@@ -100,7 +100,8 @@ jobs:
       - name: Build kache without the probe-key change
         if: steps.bins.outputs.cache-hit != 'true'
         run: |
-          git checkout HEAD~2 -- src/probe/cache.rs
+          git checkout 839bf7eb51ab355f0f4c20af01608fe049617100 -- src/probe/cache.rs
+          git diff --cached --stat
           git log --oneline -3
           cargo build --release -p kache
           mkdir -p "$RUNNER_TEMP/bin-base"

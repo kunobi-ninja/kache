@@ -299,6 +299,8 @@ jobs:
 
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         timeout-minutes: 10
+        with:
+          fetch-depth: 6
 
       - name: Set up Node for Kartero
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
@@ -452,13 +454,26 @@ jobs:
           # step's limit and report what they finished; a killed step
           # reports nothing. Other arms ignore it.
           export BENCH_DEADLINE_AT=$(( $(date +%s) + (${{ matrix.timeout }} - 5) * 60 ))
-          # EXTRA_ARGS is passed via env (not interpolated into the command line)
-          # so a dispatch input can't inject shell. Unquoted on purpose: the
-          # bench flags (e.g. `--skip-clone --retry`) must word-split. matrix.cmd
-          # is the full recipe + profile, e.g. "bench firefox" or
-          # "bench-sccache firefox".
-          # shellcheck disable=SC2086
-          just ${{ matrix.cmd }} $EXTRA_ARGS
+          set -euo pipefail
+          test "${{ matrix.name }}" = firefox
+          reports=tmp/bench/bench-firefox
+          base=c91776fc3734d24994eb7dd6ab59c9fb32a4bf0a
+          candidate=efde09bdcd08236a2cbfea92ea757d6cf7156645
+          sample=0
+          for rev in "$base" "$candidate" "$candidate" "$base"; do
+            sample=$((sample+1))
+            git restore --source="$rev" -- src/cache_key.rs src/compiler/cc.rs src/compiler/cc/tests.rs
+            git diff --quiet "$rev" -- . ':(exclude).github/workflows/bench.yml'
+            dest="tmp/paired/$sample-$rev"
+            mkdir -p "$dest"
+            echo "Measuring $rev on $RUNNER_NAME"
+            cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat > "$dest/before.txt"
+            just bench firefox
+            cat /sys/fs/cgroup/cpu.max /sys/fs/cgroup/cpu.stat > "$dest/after.txt"
+            git -C "$reports/clone-a" rev-parse HEAD > "$dest/firefox.txt"
+            sha256sum target/release/kache target/release/kache-engine > "$dest/binaries.txt"
+            cp "$reports"/{bench-firefox,report-cold,report-warm,trace-cold,trace-warm}.json "$dest/"
+          done
         env:
           # Empty on schedule; the dispatch input otherwise (`--skip-clone`, …).
           EXTRA_ARGS: ${{ github.event.inputs.extra_args }}
@@ -470,6 +485,13 @@ jobs:
           RUSTC_WRAPPER: ""
           # The subject uses its own pinned Rust toolchain.
           RUSTUP_TOOLCHAIN: ""
+
+      - name: Upload same-runner measurements
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: firefox-paired
+          path: tmp/paired/
 
       - name: Upload bench reports
         # always(): a failed/leaky run's reports + build/wrapper logs are the most

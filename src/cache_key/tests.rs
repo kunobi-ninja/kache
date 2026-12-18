@@ -26552,3 +26552,106 @@ fn relocated_cc_units_share_small_header_hashes_and_guard_the_new_tree() {
             .is_none()
     );
 }
+
+/// A unit generated in the build directory reaches most headers through a
+/// root that shares its sentinel with that directory, so every recorded name
+/// has several candidate paths.
+#[test]
+fn relocated_cc_units_share_header_hashes_when_a_name_has_several_candidates() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let first = dir.path().join("first");
+    let next = dir.path().join("next");
+    let names = ["a.h", "b.h"];
+    for tree in [&first, &next] {
+        std::fs::create_dir(tree).unwrap();
+        for name in names {
+            std::fs::write(tree.join(name), "int shared;\n").unwrap();
+        }
+    }
+    let writer = FileHasher::persistent(&db);
+    let inputs = writer
+        .cc_preprocess_fingerprints(
+            &names.map(|name| (name.to_owned(), first.join(name))),
+            "",
+            &no_mapping,
+        )
+        .unwrap();
+    let digest = "a".repeat(64);
+    writer.cc_preprocess_memo_record_if_unchanged("memo", &digest, &inputs, &no_mapping);
+    let generated = next.join("generated");
+    std::fs::create_dir(&generated).unwrap();
+    let resolve = |name: &str| vec![generated.join(name), next.join(name)];
+    let reader = FileHasher::persistent(&db);
+    let (_, paths) = reader
+        .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+        .unwrap();
+    assert_eq!(paths, names.map(|name| next.join(name)));
+    reader.flush_memo_as_if_settled();
+
+    let mut warm = FileHasher::persistent(&db);
+    warm.arm_too_new_guard(i64::MAX, 0);
+    assert_eq!(
+        warm.cc_preprocess_memo_lookup("memo", resolve, &no_mapping),
+        Some((digest.clone(), paths.clone()))
+    );
+    assert_eq!(warm.stats().cache_hits, 2);
+    assert_eq!(warm.stats().bytes_hashed, 0);
+    assert!(!warm.inputs_changed_since_keyed());
+
+    // An earlier candidate with other bytes is read and passed over, with
+    // or without a mapped read of it.
+    std::fs::write(generated.join("a.h"), "int other;\n").unwrap();
+    let shadowed = FileHasher::persistent(&db);
+    assert_eq!(
+        shadowed.cc_preprocess_memo_lookup("memo", resolve, &no_mapping),
+        Some((digest.clone(), paths.clone()))
+    );
+    assert_eq!(shadowed.stats().cache_hits, 2);
+    assert_eq!(
+        FileHasher::persistent(&db).cc_preprocess_memo_lookup("memo", resolve, &|_: &Path| None),
+        Some((digest.clone(), paths.clone()))
+    );
+    // It wins when one read of it maps to the recorded content, and only a
+    // read of the bytes that were hashed counts.
+    let first_wins = [generated.join("a.h"), next.join("b.h")];
+    let maps_to_recorded = |path: &Path| {
+        let bytes = std::fs::read(path).ok()?;
+        Some(content_hashes(&bytes, b"int shared;\n"))
+    };
+    let (_, mapped) = FileHasher::persistent(&db)
+        .cc_preprocess_memo_lookup("memo", resolve, &maps_to_recorded)
+        .unwrap();
+    assert_eq!(mapped, first_wins);
+    let changed_during_mapping = |_: &Path| Some(content_hashes(b"unrelated", b"int shared;\n"));
+    assert_eq!(
+        FileHasher::persistent(&db).cc_preprocess_memo_lookup(
+            "memo",
+            resolve,
+            &changed_during_mapping
+        ),
+        Some((digest.clone(), paths))
+    );
+    // So does one with the recorded bytes, as before the lookup was batched.
+    std::fs::write(generated.join("a.h"), "int shared;\n").unwrap();
+    let (_, paths) = FileHasher::persistent(&db)
+        .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+        .unwrap();
+    assert_eq!(paths, first_wins);
+
+    // Both names reach `a.h`, which is edited between the two stats. The
+    // batch is keyed by path and still has a row for the first stamp; it
+    // must not answer the second.
+    std::fs::remove_file(generated.join("a.h")).unwrap();
+    let edited_between_stats = |name: &str| {
+        if name == "b.h" {
+            std::fs::write(next.join("a.h"), "int edited_header;\n").unwrap();
+        }
+        vec![generated.join(name), next.join("a.h")]
+    };
+    assert!(
+        FileHasher::persistent(&db)
+            .cc_preprocess_memo_lookup("memo", edited_between_stats, &no_mapping)
+            .is_none()
+    );
+}

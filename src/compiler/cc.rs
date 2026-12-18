@@ -1958,11 +1958,12 @@ fn cc_read_token(
     let word_end = cc_word_end(src, i);
     let word = &src[i..word_end];
     let quote = src.get(word_end).copied();
-    let plain = word.is_empty() || CC_LITERAL_PREFIXES.contains(&word);
+    // Most tokens in a preprocessed unit have no following quote.
+    let plain = || word.is_empty() || CC_LITERAL_PREFIXES.contains(&word);
     let raw_paren = (quote == Some(b'"') && CC_RAW_STRING_PREFIXES.contains(&word))
         .then(|| cc_raw_delimiter(src, word_end))
         .flatten();
-    if raw_paren.is_some() || (quote == Some(b'"') && plain) {
+    if raw_paren.is_some() || (quote == Some(b'"') && plain()) {
         if !*joining {
             literals.text.push(b'\n');
         }
@@ -1973,7 +1974,7 @@ fn cc_read_token(
         };
     }
     *joining = false;
-    if quote == Some(b'\'') && plain {
+    if quote == Some(b'\'') && plain() {
         return cc_skip_char_literal(src, word_end);
     }
     if word.is_empty() {
@@ -1990,11 +1991,11 @@ fn cc_read_token(
 /// otherwise read as a character literal.
 fn cc_word_end(src: &[u8], start: usize) -> usize {
     let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-    if !src.get(start).is_some_and(is_word) {
+    let Some(first) = src.get(start).filter(|byte| is_word(byte)) else {
         return start;
-    }
-    let number = src[start].is_ascii_digit();
-    let mut i = start;
+    };
+    let number = first.is_ascii_digit();
+    let mut i = start + 1;
     while let Some(byte) = src.get(i) {
         let separator = number && *byte == b'\'' && src.get(i + 1).is_some_and(is_word);
         if !is_word(byte) && !separator {

@@ -266,7 +266,7 @@ Options:
 | Flag | Effect |
 | --- | --- |
 | `--manifest-path <PATH>` | Cargo manifest whose workspace members filter what is pushed and, with `--workspace`, what is pulled. Defaults to `./Cargo.toml` when it exists; without one, pushes are not filtered and `--workspace` fails |
-| `--pull` | Skip uploads |
+| `--pull` | Skip uploads. Pulls the entries of this lockfile's [build manifest](/docs/remote-cache/sync#filtering) when the remote has one |
 | `--push` | Skip downloads |
 | `--dry-run`, `-n` | Plan without transfer |
 | `--all` | Ignore normal pull filtering |

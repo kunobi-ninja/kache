@@ -6727,6 +6727,122 @@ async fn sync_with_client_workspace_pull_scopes_listing_to_workspace_members() {
     assert_eq!(backend.list_calls(), vec!["prefix/v3/manifests/wsfoo/"]);
 }
 
+fn pull_manifest_json(entries: &[(&str, &str)]) -> Vec<u8> {
+    let entries = entries
+        .iter()
+        .map(|(key, name)| {
+            serde_json::json!({
+                "cache_key": key, "crate_name": name, "compile_time_ms": 1, "artifact_size": 1
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_vec(&serde_json::json!({
+        "version": 3, "created": "2026-12-18T00:00:00Z", "manifest_key": "id/m", "entries": entries
+    }))
+    .unwrap()
+}
+
+#[test]
+fn manifest_pull_keys_keep_the_lockfile_crates() {
+    let manifest: crate::remote::BuildManifest =
+        serde_json::from_slice(&pull_manifest_json(&[("k1", "dep_a"), ("k2", "gone")])).unwrap();
+    let lock = std::collections::HashSet::from(["dep_a".to_string()]);
+    assert_eq!(
+        manifest_pull_keys(manifest.clone(), Some(&lock)),
+        std::collections::HashMap::from([("k1".to_string(), "dep_a".to_string())])
+    );
+    assert_eq!(manifest_pull_keys(manifest, None).len(), 2);
+}
+
+/// A dry-run sync for `Cargo.lock` that the caller found `manifest` for:
+/// returns the LIST calls it made.
+async fn planned_pull_lists(
+    pull_only: bool,
+    manifest: Option<(String, crate::remote::BuildManifest)>,
+) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
+    let store = Store::open(&config).unwrap();
+    let remote = test_remote_cfg();
+    let lock = std::collections::HashSet::from(["dep_a".to_string(), "dep_b".to_string()]);
+    let backend = TestBackend::memory();
+    sync_with_client_planned(
+        &as_cache_remote(as_remote_backend(&backend), &remote),
+        &config,
+        &store,
+        None,
+        pull_only,
+        false,
+        true,
+        false,
+        Some(&lock),
+        false,
+        false,
+        manifest,
+    )
+    .await
+    .unwrap();
+    let mut lists = backend.list_calls();
+    lists.sort();
+    lists
+}
+
+fn found_manifest() -> Option<(String, crate::remote::BuildManifest)> {
+    let a = sync_test_cache_key("a");
+    let manifest = serde_json::from_slice(&pull_manifest_json(&[(&a, "dep_a")])).unwrap();
+    Some(("id/lock/target/release".into(), manifest))
+}
+
+#[tokio::test]
+async fn first_build_manifest_tries_keys_in_order() {
+    let remote = test_remote_cfg();
+    let backend = TestBackend::memory();
+    backend
+        .seed(
+            "prefix/_manifests/id/lock/target/release.json",
+            pull_manifest_json(&[("k1", "dep_a")]),
+        )
+        .await;
+    let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
+    let keys = [
+        "id/missing/target/release".to_string(),
+        "id/lock/target/release".to_string(),
+    ];
+    let (key, manifest) = first_build_manifest(&v3, &keys).await.unwrap();
+    assert_eq!(key, "id/lock/target/release");
+    assert_eq!(manifest.entries.len(), 1);
+    assert_eq!(
+        backend.get_calls(),
+        vec![
+            "prefix/_manifests/id/missing/target/release.json",
+            "prefix/_manifests/id/lock/target/release.json",
+        ]
+    );
+    assert!(first_build_manifest(&v3, &keys[..1]).await.is_none());
+}
+
+#[tokio::test]
+async fn a_pull_follows_a_build_manifest_without_listing() {
+    let lists = planned_pull_lists(true, found_manifest()).await;
+    assert!(
+        lists.is_empty(),
+        "a manifest-driven pull must not list: {lists:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pull_without_a_build_manifest_lists_each_lockfile_crate() {
+    assert_eq!(
+        planned_pull_lists(true, None).await,
+        vec!["prefix/v3/manifests/dep_a/", "prefix/v3/manifests/dep_b/"]
+    );
+}
+
+#[tokio::test]
+async fn a_two_way_sync_lists_the_remote_even_with_a_build_manifest() {
+    assert_eq!(planned_pull_lists(false, found_manifest()).await.len(), 2);
+}
+
 #[tokio::test]
 async fn sync_with_client_workspace_pull_errors_when_no_workspace_resolved() {
     // `--workspace` with an unresolved (None) or empty workspace set must

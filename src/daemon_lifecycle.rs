@@ -18,6 +18,9 @@ pub enum Ensured {
     Started,
     /// Another process owns startup. The compiler client can proceed locally.
     StartingElsewhere,
+    /// A start for a compiler invocation ran out its budget a moment ago,
+    /// and the next one is not due yet. The compiler client proceeds locally.
+    Paused,
     /// No daemon became ready in time.
     TimedOut,
 }
@@ -45,14 +48,187 @@ fn ensured_after_replacement(
 }
 
 pub(super) fn ensure_outcome(config: &Config, force: bool) -> Result<Ensured> {
-    ensure_with_lock(config, force, true)
+    ensure_with_lock(config, force, true, StartPolicy::Always)
 }
 
 pub(super) fn start_for_compiler(config: &Config) -> Result<Ensured> {
-    ensure_with_lock(config, false, false)
+    start_for_invocation(config, false)
 }
 
-fn ensure_with_lock(config: &Config, force: bool, wait_for_starter: bool) -> Result<Ensured> {
+/// The first wait after a start for a compiler invocation ran out its budget.
+const START_RETRY_FIRST: Duration = Duration::from_secs(30);
+/// The longest wait between two such starts.
+const START_RETRY_MAX: Duration = Duration::from_secs(600);
+/// A failed start that took less than this is cheap enough to repeat.
+const START_FAILURE_COST: Duration = Duration::from_secs(1);
+
+/// Starts for compiler invocations that failed slowly in a row, kept beside
+/// the start lock and changed only under it.
+///
+/// A daemon that cannot come up costs each start its whole budget. A build
+/// asks once per compiler invocation, so without this record a configure
+/// step of a few hundred compiles waited that budget a few hundred times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StartFailures {
+    /// The release and executable that failed. Another one starts over.
+    version: String,
+    build_epoch: u64,
+    /// Failed starts in a row.
+    count: u32,
+    failed_at_ms: u64,
+}
+
+impl StartFailures {
+    fn read(record: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(record).ok()?).ok()
+    }
+
+    /// How long ago this executable failed, if it did and the clock agrees.
+    /// A time in the future is a clock that moved, not a recent failure.
+    fn age_ms(&self, version: &str, build_epoch: u64, now_ms: u64) -> Option<u64> {
+        (self.version == version && self.build_epoch == build_epoch)
+            .then(|| now_ms.checked_sub(self.failed_at_ms))
+            .flatten()
+    }
+
+    /// True while a compiler invocation should run locally and not try again.
+    fn pauses(&self, version: &str, build_epoch: u64, now_ms: u64) -> bool {
+        self.age_ms(version, build_epoch, now_ms)
+            .is_some_and(|age_ms| u128::from(age_ms) < start_retry_delay(self.count).as_millis())
+    }
+
+    /// True while this executable's failures still count as one streak. A
+    /// failure older than twice the longest wait belongs to an earlier one:
+    /// a daemon has run since, or nothing asked for one.
+    fn in_streak(&self, version: &str, build_epoch: u64, now_ms: u64) -> bool {
+        self.age_ms(version, build_epoch, now_ms)
+            .is_some_and(|age_ms| u128::from(age_ms) < 2 * START_RETRY_MAX.as_millis())
+    }
+
+    /// The record after this executable failed once more.
+    fn after(earlier: Option<&Self>, version: &str, build_epoch: u64, now_ms: u64) -> Self {
+        let count = earlier
+            .filter(|earlier| earlier.in_streak(version, build_epoch, now_ms))
+            .map_or(1, |earlier| earlier.count.saturating_add(1));
+        Self {
+            version: version.to_owned(),
+            build_epoch,
+            count,
+            failed_at_ms: now_ms,
+        }
+    }
+}
+
+/// How long compiler invocations leave startup alone after `count` slow
+/// failures in a row: 30 seconds, doubling up to ten minutes.
+fn start_retry_delay(count: u32) -> Duration {
+    let doublings = count.saturating_sub(1).min(16);
+    START_RETRY_FIRST
+        .saturating_mul(1 << doublings)
+        .min(START_RETRY_MAX)
+}
+
+pub(super) fn start_failures_path(socket: &Path) -> PathBuf {
+    socket.with_extension("start-failures.json")
+}
+
+/// Who asks for the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartPolicy {
+    /// `kache daemon start` and the other commands: always try.
+    Always,
+    /// A compiler invocation: leave startup alone for a while after a start
+    /// ran out its budget, and record one that does.
+    Pausable,
+}
+
+/// What a finished start means for the record of failures.
+#[derive(Debug, PartialEq, Eq)]
+enum StartVerdict {
+    /// A daemon is ready: forget earlier failures.
+    Clear,
+    /// A failure cheap enough to repeat.
+    Keep,
+    /// The start cost real time and produced no daemon.
+    Record,
+}
+
+fn start_verdict(outcome: &Result<Ensured>, elapsed: Duration) -> StartVerdict {
+    match outcome {
+        Ok(ensured) if ensured.is_ready() => StartVerdict::Clear,
+        _ if elapsed >= START_FAILURE_COST => StartVerdict::Record,
+        _ => StartVerdict::Keep,
+    }
+}
+
+/// Start the daemon for a compiler invocation, unless such a start failed
+/// slowly a moment ago. `kache daemon start` and the other commands never
+/// take this path: they always try.
+pub(super) fn start_for_invocation(config: &Config, wait_for_starter: bool) -> Result<Ensured> {
+    // Most invocations of a paused build stop here, without the start lock.
+    let earlier = StartFailures::read(&start_failures_path(&config.socket_path()));
+    let (epoch, now_ms) = (build_epoch(), unix_time_ms());
+    if earlier
+        .as_ref()
+        .is_some_and(|earlier| earlier.pauses(VERSION, epoch, now_ms))
+    {
+        return Ok(Ensured::Paused);
+    }
+    // After a failure one invocation tries again. The rest of a parallel
+    // build does not wait for it.
+    let retrying = earlier.is_some_and(|earlier| earlier.in_streak(VERSION, epoch, now_ms));
+    ensure_with_lock(
+        config,
+        false,
+        wait_for_starter && !retrying,
+        StartPolicy::Pausable,
+    )
+}
+
+/// Run `start` for the holder of the start lock and bring the failures
+/// recorded at `record` up to date with how it went and how long it took.
+///
+/// A pausable start looks at the record again first: the previous holder may
+/// have failed while this one waited for the lock.
+fn start_under_lock(
+    record: &Path,
+    policy: StartPolicy,
+    start: impl FnOnce() -> (Result<Ensured>, Duration),
+) -> Result<Ensured> {
+    let earlier = StartFailures::read(record);
+    if policy == StartPolicy::Pausable
+        && earlier
+            .as_ref()
+            .is_some_and(|earlier| earlier.pauses(VERSION, build_epoch(), unix_time_ms()))
+    {
+        return Ok(Ensured::Paused);
+    }
+    let (outcome, elapsed) = start();
+    match (start_verdict(&outcome, elapsed), policy) {
+        (StartVerdict::Clear, _) => {
+            let _ = std::fs::remove_file(record);
+        }
+        (StartVerdict::Record, StartPolicy::Pausable) => {
+            let failures =
+                StartFailures::after(earlier.as_ref(), VERSION, build_epoch(), unix_time_ms());
+            tracing::warn!(
+                failures = failures.count,
+                retry_in_secs = start_retry_delay(failures.count).as_secs(),
+                "the daemon did not start; compiler invocations run locally until the next attempt"
+            );
+            let _ = write_json_atomically(record, &failures);
+        }
+        _ => {}
+    }
+    outcome
+}
+
+fn ensure_with_lock(
+    config: &Config,
+    force: bool,
+    wait_for_starter: bool,
+    policy: StartPolicy,
+) -> Result<Ensured> {
     // Fail before starting a daemon that could never bind its sockets. The
     // control endpoint's path is derived from the socket's, so check both.
     let socket = config.available_socket_path()?;
@@ -83,32 +259,36 @@ fn ensure_with_lock(config: &Config, force: bool, wait_for_starter: bool) -> Res
         };
         lock
     };
-    let mut driver = KacheReplacement {
-        config,
-        force,
-        child: None,
-        executable: None,
-        stopping: false,
-        retiring_pid: None,
-        log_start: None,
-    };
-    match replacement::run(
-        &lock,
-        Mode::Exclusive,
-        Budgets::new(DAEMON_START_TIMEOUT, Some(Duration::from_secs(35))),
-        &mut driver,
-    ) {
-        Ok(outcome) => Ok(ensured_after_replacement(outcome, || {
-            current(config, Instant::now() + Duration::from_secs(2))
-                .ok()
-                .flatten()
-                .map(|health| health.version)
-        })),
-        Err(error) if matches!(error.reason, replacement::Reason::Deadline) => {
-            Ok(Ensured::TimedOut)
-        }
-        Err(error) => Err(anyhow::anyhow!(error.to_string())),
-    }
+    start_under_lock(&start_failures_path(&socket), policy, || {
+        let began = Instant::now();
+        let mut driver = KacheReplacement {
+            config,
+            force,
+            child: None,
+            executable: None,
+            stopping: false,
+            retiring_pid: None,
+            log_start: None,
+        };
+        let outcome = match replacement::run(
+            &lock,
+            Mode::Exclusive,
+            Budgets::new(DAEMON_START_TIMEOUT, Some(Duration::from_secs(35))),
+            &mut driver,
+        ) {
+            Ok(outcome) => Ok(ensured_after_replacement(outcome, || {
+                current(config, Instant::now() + Duration::from_secs(2))
+                    .ok()
+                    .flatten()
+                    .map(|health| health.version)
+            })),
+            Err(error) if matches!(error.reason, replacement::Reason::Deadline) => {
+                Ok(Ensured::TimedOut)
+            }
+            Err(error) => Err(anyhow::anyhow!(error.to_string())),
+        };
+        (outcome, began.elapsed())
+    })
 }
 
 /// Legacy readiness adapter. New lifecycle control uses its own identity proof;
@@ -436,6 +616,215 @@ mod tests {
         let config = super::super::tests::test_config(root);
         prepare_daemon_socket_dir(&config, &config.socket_path()).unwrap();
         config
+    }
+
+    fn failures(count: u32, failed_at_ms: u64) -> StartFailures {
+        StartFailures {
+            version: "2.0.0".into(),
+            build_epoch: 7,
+            count,
+            failed_at_ms,
+        }
+    }
+
+    #[test]
+    fn the_wait_between_failed_starts_doubles_up_to_ten_minutes() {
+        let secs = |count| start_retry_delay(count).as_secs();
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6, 7, u32::MAX].map(secs),
+            [30, 30, 60, 120, 240, 480, 600, 600, 600]
+        );
+    }
+
+    #[test]
+    fn a_failed_start_pauses_its_own_executable_until_the_wait_is_over() {
+        let at = 1_000_000;
+        let first = failures(1, at);
+        assert!(first.pauses("2.0.0", 7, at));
+        assert!(first.pauses("2.0.0", 7, at + 29_999));
+        assert!(!first.pauses("2.0.0", 7, at + 30_000));
+        // The second failure in a row waits twice as long.
+        assert!(failures(2, at).pauses("2.0.0", 7, at + 59_999));
+        assert!(!failures(2, at).pauses("2.0.0", 7, at + 60_000));
+        // Another release or another build of this one may have the fix.
+        assert!(!first.pauses("2.0.1", 7, at));
+        assert!(!first.pauses("2.0.0", 8, at));
+        // A clock set back says nothing about how long ago it failed.
+        assert!(!first.pauses("2.0.0", 7, at - 1));
+    }
+
+    #[test]
+    fn failures_count_up_only_for_the_same_executable_and_a_recent_streak() {
+        let first = StartFailures::after(None, "2.0.0", 7, 5);
+        assert_eq!(first, failures(1, 5));
+        assert_eq!(
+            StartFailures::after(Some(&first), "2.0.0", 7, 9),
+            failures(2, 9)
+        );
+        for (version, build_epoch) in [("2.0.1", 7), ("2.0.0", 8)] {
+            let other = StartFailures::after(Some(&first), version, build_epoch, 9);
+            assert_eq!((other.count, other.failed_at_ms), (1, 9));
+            assert_eq!(
+                (other.version.as_str(), other.build_epoch),
+                (version, build_epoch)
+            );
+        }
+        let many = failures(u32::MAX, 5);
+        assert_eq!(
+            StartFailures::after(Some(&many), "2.0.0", 7, 9).count,
+            u32::MAX
+        );
+        // Twenty minutes on, a daemon has run since or nothing asked for one.
+        let capped = failures(6, 1_000_000);
+        let streak = |now_ms| StartFailures::after(Some(&capped), "2.0.0", 7, now_ms).count;
+        assert_eq!(streak(1_000_000 + 1_199_999), 7);
+        assert_eq!(streak(1_000_000 + 1_200_000), 1);
+        assert_eq!(streak(999_999), 1, "a clock set back");
+    }
+
+    #[test]
+    fn only_a_start_that_cost_time_and_gave_no_daemon_is_recorded() {
+        let slow = START_FAILURE_COST;
+        let fast = START_FAILURE_COST - Duration::from_millis(1);
+        let verdict = |outcome: Result<Ensured>, elapsed| start_verdict(&outcome, elapsed);
+        for ready in [Ensured::Started, Ensured::AlreadyRunning(None)] {
+            assert_eq!(verdict(Ok(ready.clone()), slow), StartVerdict::Clear);
+            assert_eq!(verdict(Ok(ready), fast), StartVerdict::Clear);
+        }
+        assert_eq!(verdict(Ok(Ensured::TimedOut), slow), StartVerdict::Record);
+        assert_eq!(
+            verdict(Err(anyhow::anyhow!("no")), slow),
+            StartVerdict::Record
+        );
+        assert_eq!(verdict(Ok(Ensured::TimedOut), fast), StartVerdict::Keep);
+        assert_eq!(
+            verdict(Err(anyhow::anyhow!("no")), fast),
+            StartVerdict::Keep
+        );
+    }
+
+    #[test]
+    fn a_slow_failed_start_pauses_the_next_ones_until_a_daemon_is_ready() {
+        use StartPolicy::{Always, Pausable};
+        let root = tempfile::tempdir().unwrap();
+        let record = root.path().join("kache.start-failures.json");
+        let recorded = || StartFailures::read(&record);
+        let slow = START_FAILURE_COST;
+        let timed_out = |policy, elapsed| {
+            start_under_lock(&record, policy, || (Ok(Ensured::TimedOut), elapsed)).unwrap()
+        };
+        let untried = || {
+            start_under_lock(&record, Pausable, || {
+                unreachable!("a paused start is not tried")
+            })
+        };
+
+        // Cheap to repeat: nothing is recorded. Nor is a command's failure.
+        assert_eq!(
+            timed_out(Pausable, slow - Duration::from_millis(1)),
+            Ensured::TimedOut
+        );
+        assert_eq!(timed_out(Always, slow), Ensured::TimedOut);
+        assert_eq!(recorded(), None);
+
+        assert_eq!(timed_out(Pausable, slow), Ensured::TimedOut);
+        let first = recorded().unwrap();
+        assert_eq!(
+            (first.version.as_str(), first.build_epoch, first.count),
+            (VERSION, build_epoch(), 1)
+        );
+        // The holder of the lock before this one failed while it waited.
+        assert_eq!(untried().unwrap(), Ensured::Paused);
+        assert_eq!(recorded(), Some(first.clone()), "a pause is not a failure");
+        // A command tries all the same, and its failure changes nothing.
+        assert_eq!(timed_out(Always, slow), Ensured::TimedOut);
+        assert_eq!(recorded(), Some(first.clone()));
+
+        // The wait is over. An error that took as long counts like a timeout.
+        let due = StartFailures {
+            failed_at_ms: first.failed_at_ms - 30_000,
+            ..first
+        };
+        write_json_atomically(&record, &due).unwrap();
+        assert!(
+            start_under_lock(&record, Pausable, || (Err(anyhow::anyhow!("no")), slow)).is_err()
+        );
+        let second = recorded().unwrap();
+        assert_eq!(second.count, 2);
+        assert!(second.failed_at_ms > due.failed_at_ms);
+        assert_eq!(untried().unwrap(), Ensured::Paused);
+
+        // A ready daemon ends the streak, whoever asked for it.
+        for policy in [Pausable, Always] {
+            write_json_atomically(&record, &due).unwrap();
+            assert_eq!(
+                start_under_lock(&record, policy, || (Ok(Ensured::Started), slow)).unwrap(),
+                Ensured::Started
+            );
+            assert_eq!(recorded(), None, "{policy:?}");
+        }
+
+        // An unreadable record pauses nothing and is replaced.
+        std::fs::write(&record, b"{").unwrap();
+        assert_eq!(timed_out(Pausable, slow), Ensured::TimedOut);
+        assert_eq!(recorded().map(|failures| failures.count), Some(1));
+    }
+
+    /// A unit test cannot start a daemon: `ensure_with_lock` fails at once
+    /// there, which tells a start that was tried from one that was not.
+    #[test]
+    fn a_recent_failure_keeps_a_compiler_invocation_from_starting_the_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let config = fixture_config(root.path());
+        let record = start_failures_path(&config.socket_path());
+        let mine = StartFailures {
+            version: VERSION.to_owned(),
+            build_epoch: build_epoch(),
+            count: 1,
+            failed_at_ms: unix_time_ms(),
+        };
+        write_json_atomically(&record, &mine).unwrap();
+        for wait_for_starter in [false, true] {
+            assert_eq!(
+                start_for_invocation(&config, wait_for_starter).unwrap(),
+                Ensured::Paused
+            );
+        }
+        // `kache daemon start` tries all the same.
+        assert!(ensure_outcome(&config, false).is_err());
+        assert_eq!(StartFailures::read(&record), Some(mine));
+        // So does a compiler invocation once a daemon has been ready.
+        daemon_became_ready(&config.socket_path());
+        assert!(!record.exists());
+        assert!(start_for_invocation(&config, false).is_err());
+    }
+
+    #[test]
+    fn a_retry_after_a_failed_start_is_not_waited_for_by_other_invocations() {
+        let root = tempfile::tempdir().unwrap();
+        let config = fixture_config(root.path());
+        let _starter = ProcessLock::try_acquire(config.socket_path().with_extension("lock"))
+            .unwrap()
+            .unwrap();
+        // No failure on record: an invocation that does not wait says so.
+        assert_eq!(
+            start_for_invocation(&config, false).unwrap(),
+            Ensured::StartingElsewhere
+        );
+        // The pause is over and another invocation is trying again.
+        let due = StartFailures {
+            version: VERSION.to_owned(),
+            build_epoch: build_epoch(),
+            count: 1,
+            failed_at_ms: unix_time_ms() - 30_000,
+        };
+        write_json_atomically(&start_failures_path(&config.socket_path()), &due).unwrap();
+        let began = Instant::now();
+        assert_eq!(
+            start_for_invocation(&config, true).unwrap(),
+            Ensured::StartingElsewhere
+        );
+        assert!(began.elapsed() < DAEMON_START_TIMEOUT);
     }
 
     /// A daemon another process started while this one waited for the

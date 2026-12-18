@@ -10766,68 +10766,74 @@ fn a_memo_identity_is_portable_only_when_every_root_is_mapped() {
     }
 }
 
-/// pkg-config flags name directories under the sysroot. They are the
+/// pkg-config flags name `-I` directories under the sysroot. They are the
 /// toolchain's, so they do not make the identity this checkout's own.
 #[test]
-fn a_directory_under_the_named_sysroot_keeps_a_memo_identity_portable() {
-    let parse = |argv: &[&str]| {
-        CcArgs::parse(&argv.iter().map(|a| (*a).to_string()).collect::<Vec<_>>()).unwrap()
-    };
+fn an_include_under_the_named_sysroot_keeps_a_memo_identity_portable() {
     let maps = vec![CcPrefixMap {
         from: "/work/checkout".to_string(),
         to: CC_ROOT_SENTINEL.to_string(),
     }];
-    let cwd = Path::new("/work/checkout/build");
-    let portable = |argv: &[&str]| cc_memo_identity_portable(&parse(argv), cwd, &maps);
+    let portable_from = |cwd: &str, flags: &[&str], source: &str| {
+        let mut argv = vec!["cc".to_string()];
+        argv.extend(flags.iter().map(|flag| (*flag).to_string()));
+        argv.extend(["-c".to_string(), source.to_string()]);
+        cc_memo_identity_portable(&CcArgs::parse(&argv).unwrap(), Path::new(cwd), &maps)
+    };
+    let portable = |flags: &[&str]| portable_from("/work/checkout/build", flags, "a.c");
     let gtk = "-I/toolchain/sysroot/usr/include/gtk-3.0";
 
-    assert!(portable(&[
-        "cc",
-        "--sysroot",
-        "/toolchain/sysroot",
-        gtk,
-        "-c",
-        "a.c"
-    ]));
-    assert!(portable(&[
-        "cc",
-        "--sysroot=/toolchain/sysroot",
-        gtk,
-        "-c",
-        "a.c"
-    ]));
-    assert!(portable(&[
-        "cc",
-        "-isysroot",
-        "/toolchain/sysroot",
-        gtk,
-        "-c",
-        "a.c"
-    ]));
-    assert!(!portable(&["cc", gtk, "-c", "a.c"]), "no sysroot named");
+    assert!(portable(&["--sysroot", "/toolchain/sysroot", gtk]));
+    assert!(portable(&["--sysroot=/toolchain/sysroot", gtk]));
+    assert!(portable(&["-isysroot", "/toolchain/sysroot", gtk]));
+    assert!(!portable(&[gtk]), "no sysroot named");
     assert!(
-        !portable(&[
-            "cc",
-            "--sysroot=/toolchain/sysroot",
-            "-I/tmp/gen",
-            "-c",
-            "a.c"
-        ]),
+        !portable(&["--sysroot=/toolchain/sysroot", "-I/tmp/gen"]),
         "a directory outside the sysroot"
     );
     assert!(
         !portable(&[
-            "cc",
             "--sysroot=/toolchain/sysroot",
-            "-I/toolchain/sysroot-other/include",
-            "-c",
-            "a.c"
+            "-I/toolchain/sysroot-other/include"
         ]),
         "a sibling whose name starts the same"
     );
     assert!(
-        !portable(&["cc", "--sysroot=/", "-I/tmp/gen", "-c", "a.c"]),
+        !portable(&["--sysroot=/", "-I/tmp/gen"]),
         "`/` as the sysroot covers every path and vouches for none"
+    );
+    assert!(
+        !portable(&[
+            "--sysroot=/toolchain/sysroot",
+            "-I/toolchain/sysroot/../../tmp/gen"
+        ]),
+        "a `..` that climbs out of the sysroot"
+    );
+    assert!(
+        !portable(&[
+            "--sysroot=/toolchain/old",
+            "--sysroot=/toolchain/sysroot",
+            "-I/toolchain/old/include"
+        ]),
+        "a sysroot a later flag replaced"
+    );
+    // Only `-I` directories: a working directory or a source under the
+    // sysroot is still this checkout's.
+    assert!(
+        !portable_from(
+            "/toolchain/sysroot/work",
+            &["--sysroot=/toolchain/sysroot"],
+            "/work/checkout/a.c"
+        ),
+        "a working directory under the sysroot"
+    );
+    assert!(
+        !portable_from(
+            "/work/checkout/build",
+            &["--sysroot=/toolchain/sysroot"],
+            "/toolchain/sysroot/src/a.c"
+        ),
+        "a source under the sysroot"
     );
 }
 

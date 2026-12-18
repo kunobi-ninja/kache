@@ -1434,6 +1434,63 @@ fn a_build_directory_beside_the_sources_compiles_before_its_key() {
     assert_eq!(unchanged["result"], "local_hit", "{unchanged}");
 }
 
+/// pkg-config points `-I` at directories under the sysroot, outside every
+/// checkout. They belong to the toolchain the command names, so the unit
+/// still compiles before it is keyed, and a header there is still an input.
+#[test]
+fn an_include_directory_under_the_sysroot_compiles_before_its_key() {
+    let dir = FixtureDir::new();
+    let root = dir.path().canonicalize().unwrap();
+    fs::write(root.join("kache.toml"), "").unwrap();
+    fs::write(
+        root.join("unit.c"),
+        "#include <pkg.h>\nint value(void) { return PKG; }\n",
+    )
+    .unwrap();
+    let toolchain = tempfile::tempdir().unwrap();
+    let sysroot = toolchain.path().canonicalize().unwrap();
+    let include = sysroot.join("usr/include/pkg");
+    fs::create_dir_all(&include).unwrap();
+    fs::write(include.join("pkg.h"), "#define PKG 42\n").unwrap();
+
+    let compile = || {
+        let _ = fs::remove_file(root.join("unit.o"));
+        common::settle_writes(&[&sysroot]);
+        let output = cacheable_cc_command(&root)
+            .args([
+                "cc",
+                &format!("--sysroot={}", sysroot.display()),
+                &format!("-I{}", include.display()),
+                "-c",
+                "unit.c",
+                "-o",
+                "unit.o",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join("unit.o").is_file());
+        last_cc_event(&root)
+    };
+
+    let cold = compile();
+    assert_eq!(cold["result"], "miss", "{cold}");
+    assert_eq!(cold["compiler_runs"], 1, "{cold}");
+    assert_eq!(cold["preprocessor_runs"], 0, "{cold}");
+    let warm = compile();
+    assert_eq!(warm["result"], "local_hit", "{warm}");
+    assert_eq!(warm["cache_key"], cold["cache_key"]);
+
+    fs::write(include.join("pkg.h"), "#define PKG 7\n").unwrap();
+    let changed = compile();
+    assert_eq!(changed["result"], "miss", "{changed}");
+    assert_ne!(changed["cache_key"], cold["cache_key"]);
+}
+
 /// Two byte-identical sources are still two translation units: each object
 /// spells its own path, so they must not share an entry.
 #[test]

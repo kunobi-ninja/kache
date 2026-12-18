@@ -10143,7 +10143,7 @@ impl<'db> FileHasher<'db> {
         &self,
         paths: &[(String, PathBuf)],
         maps_key: &str,
-        mapped_content: &impl Fn(&Path) -> Option<CcContentHashes>,
+        mut mapped_content: impl FnMut(&Path) -> Option<CcContentHashes>,
         unrecorded: &dyn Fn(&Path) -> bool,
     ) -> Option<Vec<CcPreprocessMemoInput>> {
         let paths = paths

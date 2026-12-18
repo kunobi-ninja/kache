@@ -5,6 +5,7 @@ through <root>/obj/dist/include, and every unit takes a forced include from
 the objdir, as a Firefox objdir build does.
 
 usage: gen.py <root> <units> <headers> <includes per unit>
+LAB_NO_STL=1 leaves the C++ standard library out of the units.
 """
 import os
 import random
@@ -14,6 +15,7 @@ import sys
 root, units, headers, per = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 root = os.path.abspath(root).replace("\\", "/")
 rnd = random.Random(7)
+stl = not os.environ.get("LAB_NO_STL")
 os.makedirs(f"{root}/include/lab", exist_ok=True)
 os.makedirs(f"{root}/obj/dist/include/lab", exist_ok=True)
 linked = copied = 0
@@ -47,20 +49,32 @@ for t in range(units):
     with open(f"{root}/obj/d{k}/Unified_{t}.cpp", "w", newline="\n") as f:
         f.write('#include "local.h"\n')
         f.write("#ifdef _WIN32\n#include <windows.h>\n#else\nstatic int GetTickCount() { return 0; }\n#endif\n")
-        f.write("#include <algorithm>\n#include <memory>\n#include <string>\n")
-        f.write("#include <unordered_map>\n#include <vector>\n")
+        if stl:
+            f.write("#include <algorithm>\n#include <memory>\n#include <string>\n")
+            f.write("#include <unordered_map>\n#include <vector>\n")
+        else:
+            f.write("#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n")
         for h in inc:
             f.write(f"#include <lab/h{h}.h>\n")
         calls = " + ".join(f"lab_h{h}_f{h % 40}(x)" for h in inc[:8])
-        f.write(
-            f"int lab_tu{t}(int x) {{\n"
-            "  std::vector<int> v{x, LAB_LOCAL, LAB_CONFIG};\n"
-            "  std::unordered_map<std::string, int> m;\n"
-            "  m[std::to_string(x)] = static_cast<int>(GetTickCount());\n"
-            "  std::sort(v.begin(), v.end());\n"
-            f"  return v.front() + static_cast<int>(m.size()) + {calls};\n"
-            "}\n"
-        )
+        if stl:
+            f.write(
+                f"int lab_tu{t}(int x) {{\n"
+                "  std::vector<int> v{x, LAB_LOCAL, LAB_CONFIG};\n"
+                "  std::unordered_map<std::string, int> m;\n"
+                "  m[std::to_string(x)] = static_cast<int>(GetTickCount());\n"
+                "  std::sort(v.begin(), v.end());\n"
+                f"  return v.front() + static_cast<int>(m.size()) + {calls};\n"
+                "}\n"
+            )
+        else:
+            f.write(
+                f"int lab_tu{t}(int x) {{\n"
+                "  char b[32];\n"
+                '  snprintf(b, sizeof b, "%d", x + LAB_LOCAL + LAB_CONFIG);\n'
+                f"  return static_cast<int>(strlen(b)) + static_cast<int>(GetTickCount()) + {calls};\n"
+                "}\n"
+            )
     name = f"Unified_{t}"
     objs.append(f"d{k}/{name}.obj")
     rules.append(
@@ -79,4 +93,5 @@ with open(f"{root}/obj/Makefile", "w", newline="\n") as f:
     f.write("else\ndepflags =\nendif\n")
     f.write("all: " + " ".join(objs) + "\n" + "".join(rules))
     f.write("show-env:\n\t@echo \"MAKEFLAGS=$$MAKEFLAGS\"\n")
-print(f"generated {units} units, {headers} headers ({linked} symlinked, {copied} copied) in {root}")
+shape = "with the STL" if stl else "without the STL"
+print(f"generated {units} units {shape}, {headers} headers ({linked} symlinked, {copied} copied) in {root}")

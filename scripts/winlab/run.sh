@@ -23,14 +23,27 @@ df -h "$temp" | tail -1
 powershell -NoProfile -Command "(Get-MpComputerStatus).RealTimeProtectionEnabled" 2>/dev/null |
   sed 's/^/Defender real-time protection: /' || true
 
+# The runner's STL can be newer than its clang. Take the STL's own escape
+# hatch, and drop the STL from the units when that is not enough.
+direct() { (cd "$lab/pre/obj" && make -j2 CC=clang-cl ROOT="$lab/pre" FLAGS="$1") > "$out/direct.log" 2>&1; }
 python3 "$here/gen.py" "$lab/pre" 2 12 5
+defs="-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+if ! direct "$defs"; then
+  grep -m3 'error' "$out/direct.log" || true
+  defs=""
+  export LAB_NO_STL=1
+  rm -rf "$lab/pre"
+  python3 "$here/gen.py" "$lab/pre" 2 12 5
+  direct "" || { tail -20 "$out/direct.log"; exit 1; }
+fi
+echo "extra defines: [$defs]"
 python3 "$here/gen.py" "$lab/a" "$units" 220 170
 python3 "$here/gen.py" "$lab/b" "$units" 220 170
 (cd "$lab/a/obj" && make -j"$jobs" show-env && make -j"$jobs" show-env) || true
 
 # The same tree with no cache in front of the compiler, for scale.
 start=$(date +%s%3N)
-(cd "$lab/a/obj" && make -j"$jobs" CC=clang-cl ROOT="$lab/a" FLAGS="-O1 -MD") > "$out/no-kache.log" 2>&1 ||
+(cd "$lab/a/obj" && make -j"$jobs" CC=clang-cl ROOT="$lab/a" FLAGS="-O1 -MD $defs") > "$out/no-kache.log" 2>&1 ||
   { tail -20 "$out/no-kache.log"; exit 1; }
 echo "no kache, $units units at -j$jobs: $(($(date +%s%3N) - start)) ms"
 
@@ -44,7 +57,7 @@ build() { # tree, jobs, log
 kache="$temp/bin-pr/kache.exe"
 hits=0
 for candidate in "-O1 -MD -ffile-reproducible -Xclang -fansi-escape-codes|1" "-ffile-reproducible|1" "|"; do
-  flags=${candidate%|*}
+  flags="${candidate%|*} $defs"
   deps=${candidate#*|}
   export KACHE_CACHE_DIR="$temp/kc-pre"
   rm -rf "$temp/kc-pre"

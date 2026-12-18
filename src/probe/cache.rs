@@ -281,17 +281,22 @@ fn fingerprint_env(vars: impl Iterator<Item = (String, String)>) -> String {
 ///
 /// This excludes kache-internal variables (`KACHE_*`) which configure kache
 /// or tests, as well as Windows' hidden cmd.exe bookkeeping variables whose
-/// names begin with `=` (`=C:`, `=ExitCode`, …).
+/// names begin with `=` (`=C:`, `=ExitCode`, …). `MACH_MAIN_PID` is the
+/// process id Firefox's `mach` exports to everything it runs: keyed, every
+/// build probed each directory and flag set again.
 fn is_volatile_env_name(name: &str) -> bool {
-    name.starts_with('=') || name.starts_with("KACHE_")
+    name.starts_with('=') || name.starts_with("KACHE_") || name == "MACH_MAIN_PID"
 }
 
-/// The value a jobserver variable contributes to the key, with its
-/// descriptor numbers blanked. The daemon hands every compile it runs new
-/// descriptors, so `--jobserver-auth=82,83` became `120,121` on the next
-/// file and each compile got its own probe. Everything else in the value
-/// (`-j`, FIFO paths, other flags) still counts: a GCC specs file can read
-/// these variables with `%:getenv`.
+/// The value a jobserver variable contributes to the key, with the
+/// jobserver it names blanked. That name lasts one run at most. The daemon
+/// hands every compile it runs new descriptors, so `--jobserver-auth=82,83`
+/// became `120,121` on the next file and each compile got its own probe.
+/// GNU make 4.4 names a FIFO after its process id (`fifo:/tmp/GmFIFO4242`)
+/// and on Windows a semaphore (`gmake_semaphore_4242`), so each build did.
+/// Everything else in the value (`-j`, other flags, a jobserver value in
+/// no such form) still counts: a GCC specs file can read these variables
+/// with `%:getenv`.
 fn fingerprint_env_value(name: &str, value: String) -> String {
     if !matches!(name, "CARGO_MAKEFLAGS" | "MAKEFLAGS" | "MFLAGS") {
         return value;
@@ -302,15 +307,33 @@ fn fingerprint_env_value(name: &str, value: String) -> String {
             ["--jobserver-auth=", "--jobserver-fds="]
                 .iter()
                 .find_map(|flag| {
-                    let (read, write) = token.strip_prefix(flag)?.split_once(',')?;
-                    let numeric =
-                        |fd: &str| !fd.is_empty() && fd.bytes().all(|b| b.is_ascii_digit());
-                    (numeric(read) && numeric(write)).then(|| format!("{flag}fds"))
+                    let jobserver = token.strip_prefix(flag)?;
+                    // Descriptors were written as `fds` before the other
+                    // forms were blanked: their records keep their keys.
+                    names_one_run_jobserver(jobserver).then(|| format!("{flag}fds"))
                 })
                 .unwrap_or_else(|| token.to_string())
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Whether a jobserver token's value is a pair of descriptors, a FIFO or a
+/// semaphore name, the forms GNU make hands out for one run.
+fn names_one_run_jobserver(jobserver: &str) -> bool {
+    // Make separates flags with a space. Other blank space means the split
+    // above left more than the jobserver in this token.
+    if jobserver.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return false;
+    }
+    if jobserver.starts_with("fifo:") {
+        return true;
+    }
+    let numeric = |fd: &str| !fd.is_empty() && fd.bytes().all(|byte| byte.is_ascii_digit());
+    match jobserver.split_once(',') {
+        Some((read, write)) => numeric(read) && numeric(write),
+        None => !jobserver.is_empty(),
+    }
 }
 
 /// Load a probe record by key, or `None` on any miss: file absent,
@@ -674,8 +697,9 @@ mod tests {
     }
 
     #[test]
-    fn jobserver_descriptors_do_not_split_the_probe_key() {
-        let compile = |fds: &str| {
+    fn a_one_run_jobserver_does_not_split_the_probe_key() {
+        // `--jobserver-fds` is the older spelling and only holds descriptors.
+        let compile = |auth: &str, fds: &str| {
             [
                 ("SDKROOT".to_string(), "/sdk".to_string()),
                 (
@@ -684,39 +708,78 @@ mod tests {
                 ),
                 (
                     "MAKEFLAGS".to_string(),
-                    format!("-j4 --jobserver-auth={fds}"),
+                    format!("-j4 --jobserver-auth={auth}"),
                 ),
-                ("MFLAGS".to_string(), format!("-j4 --jobserver-auth={fds}")),
+                ("MFLAGS".to_string(), format!("-j4 --jobserver-auth={auth}")),
             ]
         };
+        let first = fingerprint_env(compile("82,83", "82,83").into_iter());
+        // The daemon's next descriptors, GNU make 4.4's FIFO, the one mach
+        // makes in a new directory, make's semaphore on Windows and mach's.
+        for (auth, fds) in [
+            ("120,121", "120,121"),
+            ("fifo:/tmp/GmFIFO4242", "3,4"),
+            ("fifo:/tmp/jobserver7x2k/fifo", "3,4"),
+            ("fifo:/tmp/a,b/GmFIFO4242", "3,4"),
+            ("gmake_semaphore_4242", "5,6"),
+            ("gmake_semaphore_4243_0f3a9c", "5,6"),
+        ] {
+            assert_eq!(
+                fingerprint_env(compile(auth, fds).into_iter()),
+                first,
+                "{auth}"
+            );
+        }
+        // Records written for descriptors keep their keys.
         assert_eq!(
-            fingerprint_env(compile("82,83").into_iter()),
-            fingerprint_env(compile("120,121").into_iter()),
+            fingerprint_env_value("MAKEFLAGS", "-j4 --jobserver-auth=82,83".to_string()),
+            "-j4 --jobserver-auth=fds"
         );
     }
 
     #[test]
-    fn jobserver_variables_still_key_everything_but_descriptors() {
+    fn machs_process_id_does_not_split_the_probe_key() {
+        let build = |pid: &str| {
+            fingerprint_env(
+                [
+                    ("MACH_MAIN_PID".to_string(), pid.to_string()),
+                    ("SDKROOT".to_string(), "/sdk".to_string()),
+                ]
+                .into_iter(),
+            )
+        };
+        assert_eq!(build("4242"), build("4243"));
+    }
+
+    #[test]
+    fn jobserver_variables_still_key_everything_but_a_one_run_jobserver() {
         let fingerprint = |name: &str, value: &str| {
             fingerprint_env([(name.to_string(), value.to_string())].into_iter())
         };
         for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"] {
-            assert_ne!(
-                fingerprint(name, "-j2 --jobserver-auth=3,4"),
-                fingerprint(name, "-j4 --jobserver-auth=3,4")
-            );
-            assert_ne!(
-                fingerprint(name, "--jobserver-auth=fifo:/tmp/a"),
-                fingerprint(name, "--jobserver-auth=fifo:/tmp/b")
-            );
-            assert_ne!(
-                fingerprint(name, "--jobserver-auth=3,x"),
-                fingerprint(name, "--jobserver-auth=4,x")
-            );
-            assert_ne!(
-                fingerprint(name, "--jobserver-auth=x,3"),
-                fingerprint(name, "--jobserver-auth=x,4")
-            );
+            for (one, other) in [
+                ("-j2 --jobserver-auth=3,4", "-j4 --jobserver-auth=3,4"),
+                // A value in no form make hands out stays as written.
+                ("--jobserver-auth=3,x", "--jobserver-auth=4,x"),
+                ("--jobserver-auth=x,3", "--jobserver-auth=x,4"),
+                ("--jobserver-auth=3,", "--jobserver-auth=4,"),
+                ("--jobserver-auth=,3", "--jobserver-auth=,4"),
+                ("--jobserver-auth=-2,-2", "--jobserver-auth=3,4"),
+                ("--jobserver-auth=", "--jobserver-auth=3,4"),
+                // A tab separates no flags: the token holds more than a jobserver.
+                (
+                    "--jobserver-auth=fifo:/tmp/a\t-j2",
+                    "--jobserver-auth=fifo:/tmp/a\t-j8",
+                ),
+                (
+                    "--jobserver-auth=semaphore\t-j2",
+                    "--jobserver-auth=semaphore\t-j8",
+                ),
+                // Only a token that starts with the flag names a jobserver.
+                ("X=--jobserver-auth=3,4", "X=--jobserver-auth=5,6"),
+            ] {
+                assert_ne!(fingerprint(name, one), fingerprint(name, other), "{one}");
+            }
             assert_ne!(
                 fingerprint(name, "--jobserver-auth=3,4"),
                 fingerprint("OTHER", "x")
@@ -736,6 +799,8 @@ mod tests {
         assert!(is_volatile_env_name("KACHE_FAMILY_PROBE_ACTIVE"));
         assert!(is_volatile_env_name("KACHE_CACHE_DIR"));
         assert!(is_volatile_env_name("KACHE_CONFIG"));
+        assert!(is_volatile_env_name("MACH_MAIN_PID"));
+        assert!(!is_volatile_env_name("MACH"));
         assert!(!is_volatile_env_name("PATH"));
         assert!(!is_volatile_env_name("SDKROOT"));
         assert!(!is_volatile_env_name("A=B"));

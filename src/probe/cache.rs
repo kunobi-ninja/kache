@@ -50,6 +50,89 @@ pub(crate) fn probe_key_for(
     )
 }
 
+/// Schema of a [`VersionRecord`]. A record under another schema is a miss.
+const VERSION_MEMO_SCHEMA: u32 = 1;
+
+/// What `<compiler> --version` printed first.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VersionRecord {
+    schema_version: u32,
+    version_line: String,
+}
+
+/// Key for the first line of `<compiler> --version`, given the `banner` the
+/// same compiler printed for `-###` in this environment and directory.
+///
+/// A probe is per directory and flag set, and `--version` cost every one of
+/// them a second compiler launch. The banner replaces the working directory
+/// in this key: a wrapper that picks its compiler by directory prints another
+/// compiler's banner and gets another key. `PWD` and `OLDPWD` are left out for
+/// the same reason. The name the compiler was run under stays in, because gcc
+/// repeats it in the line.
+pub(crate) fn version_key_for(
+    prober_id: &str,
+    compiler: &str,
+    banner: &str,
+    env: &InvocationEnv,
+) -> Option<String> {
+    let resolved = env
+        .resolve_program(Path::new(compiler))?
+        .canonicalize()
+        .ok()?;
+    let meta = std::fs::metadata(&resolved).ok()?;
+    let env_fp = fingerprint_env(
+        env.vars_os()
+            .map(fingerprint_env_pair)
+            .filter(|(name, _)| !names_the_working_directory(name)),
+    );
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"probe_version_memo:");
+    h.update(VERSION_MEMO_SCHEMA.to_string().as_bytes());
+    h.update(b"\nprober:");
+    h.update(prober_id.as_bytes());
+    h.update(b"\ncompiler:");
+    h.update(compiler.as_bytes());
+    h.update(b"\ncompiler_path:");
+    h.update(resolved.to_string_lossy().as_bytes());
+    h.update(b"\ncompiler_stat:");
+    h.update(compiler_fingerprint(&meta).as_bytes());
+    h.update(b"\nenv:");
+    h.update(env_fp.as_bytes());
+    h.update(b"\nbanner:\n");
+    h.update(banner.as_bytes());
+    Some(h.finalize().to_hex().to_string())
+}
+
+fn names_the_working_directory(name: &str) -> bool {
+    matches!(name, "PWD" | "OLDPWD")
+}
+
+/// The remembered version line, or `None` when it is absent, unreadable,
+/// corrupt or written under another schema.
+pub(crate) fn load_version(cache_dir: &Path, key: &str) -> Option<String> {
+    let bytes = std::fs::read(version_record_path(cache_dir, key)).ok()?;
+    let record: VersionRecord = serde_json::from_slice(&bytes).ok()?;
+    (record.schema_version == VERSION_MEMO_SCHEMA).then_some(record.version_line)
+}
+
+/// Remember a version line. Best-effort, like [`store`].
+pub(crate) fn store_version(cache_dir: &Path, key: &str, version_line: &str) {
+    let record = VersionRecord {
+        schema_version: VERSION_MEMO_SCHEMA,
+        version_line: version_line.to_string(),
+    };
+    if let Ok(json) = serde_json::to_vec(&record) {
+        publish(cache_dir, &version_record_path(cache_dir, key), &json);
+    }
+}
+
+fn version_record_path(cache_dir: &Path, key: &str) -> PathBuf {
+    cache_dir
+        .join(PROBE_SUBDIR)
+        .join(format!("version-{key}.json"))
+}
+
 /// A `vars_os` pair as fingerprint text. Converted here rather than via
 /// `std::env::vars()`, which panics if *any* environment variable holds
 /// non-UTF-8 — even one the fingerprint would ignore.
@@ -227,23 +310,27 @@ pub fn load(cache_dir: &Path, key: &str) -> Option<ResolvedConfig> {
 /// Write a probe record. Best-effort: any failure is swallowed — a
 /// missed write just means the next process re-probes.
 pub fn store(cache_dir: &Path, key: &str, config: &ResolvedConfig) {
+    if let Ok(json) = serde_json::to_vec_pretty(config) {
+        publish(cache_dir, &record_path(cache_dir, key), &json);
+    }
+}
+
+/// Write `json` to `path` under the probe directory. Any failure is swallowed.
+fn publish(cache_dir: &Path, path: &Path, json: &[u8]) {
     let dir = cache_dir.join(PROBE_SUBDIR);
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let Ok(json) = serde_json::to_vec_pretty(config) else {
-        return;
-    };
     // Atomic publish: write a temp file in the destination dir, then
     // rename it over the final name. Readers see either the old record
     // or the new one, never a half-written file.
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir) else {
         return;
     };
-    if tmp.write_all(&json).is_err() {
+    if tmp.write_all(json).is_err() {
         return;
     }
-    let _ = tmp.persist(record_path(cache_dir, key));
+    let _ = tmp.persist(path);
 }
 
 fn record_path(cache_dir: &Path, key: &str) -> PathBuf {
@@ -377,6 +464,97 @@ mod tests {
         assert_eq!(probe_key_for("cc", &request, &first), Some(key.clone()));
         assert_ne!(probe_key_for("cc", &request, &other_cwd), Some(key.clone()));
         assert_ne!(probe_key_for("cc", &request, &other_env), Some(key));
+    }
+
+    fn env_in(root: &TempDir, vars: &[(&str, &str)], cwd: &str) -> InvocationEnv {
+        InvocationEnv::from_parts(
+            vars.iter().copied(),
+            Some(root.path().join(cwd)),
+            None,
+            root.path().join("tmp"),
+        )
+    }
+
+    #[test]
+    fn a_version_key_follows_the_banner_and_not_the_directory() {
+        let root = TempDir::new().unwrap();
+        let compiler = NamedTempFile::new().unwrap();
+        let compiler = compiler.path().to_str().unwrap();
+        let banner = "clang version 19.1.7\n";
+        let first = env_in(&root, &[("SDKROOT", "/sdk"), ("PWD", "/one")], "one");
+        let key = version_key_for("cc", compiler, banner, &first).unwrap();
+
+        let elsewhere = env_in(
+            &root,
+            &[("SDKROOT", "/sdk"), ("PWD", "/two"), ("OLDPWD", "/one")],
+            "two",
+        );
+        assert_eq!(
+            version_key_for("cc", compiler, banner, &elsewhere),
+            Some(key.clone())
+        );
+
+        let other_sdk = env_in(&root, &[("SDKROOT", "/other"), ("PWD", "/one")], "one");
+        for other in [
+            version_key_for("cc", compiler, "clang version 20.1.0\n", &first),
+            version_key_for("cc", compiler, banner, &other_sdk),
+            version_key_for("nvcc", compiler, banner, &first),
+        ] {
+            assert_ne!(other, Some(key.clone()));
+            assert_eq!(other.map(|key| key.len()), Some(64));
+        }
+        assert_eq!(
+            version_key_for("cc", "/nonexistent/kache-cc", banner, &first),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_version_key_keeps_the_name_the_compiler_ran_under() {
+        let root = TempDir::new().unwrap();
+        let real = root.path().join("x86_64-linux-gnu-gcc-12");
+        std::fs::write(&real, "compiler").unwrap();
+        let cc = root.path().join("cc");
+        std::os::unix::fs::symlink(&real, &cc).unwrap();
+        let env = env_in(&root, &[], "project");
+        let key = |compiler: &Path| {
+            version_key_for("cc", compiler.to_str().unwrap(), "gcc version 12\n", &env).unwrap()
+        };
+        // gcc prints `cc (Debian 12.2.0-14) 12.2.0` under one name and
+        // `x86_64-linux-gnu-gcc-12 (Debian ...` under the other.
+        let before = key(&real);
+        assert_ne!(key(&cc), before);
+
+        std::fs::write(&real, "another compiler").unwrap();
+        assert_ne!(key(&real), before, "a replaced compiler is asked again");
+    }
+
+    #[test]
+    fn a_version_line_is_read_back_only_from_its_own_record() {
+        let cache = TempDir::new().unwrap();
+        assert_eq!(load_version(cache.path(), "k"), None);
+        store_version(cache.path(), "k", "clang version 19.1.7");
+        assert_eq!(
+            load_version(cache.path(), "k").as_deref(),
+            Some("clang version 19.1.7")
+        );
+        let dir = cache.path().join(PROBE_SUBDIR);
+        assert!(dir.join("version-k.json").is_file());
+        assert_eq!(load(cache.path(), "k"), None);
+        assert_eq!(load_version(cache.path(), "other"), None);
+
+        std::fs::write(dir.join("version-bad.json"), b"{ not json").unwrap();
+        assert_eq!(load_version(cache.path(), "bad"), None);
+        std::fs::write(
+            dir.join("version-future.json"),
+            format!(
+                r#"{{"schema_version":{},"version_line":"clang"}}"#,
+                VERSION_MEMO_SCHEMA + 1
+            ),
+        )
+        .unwrap();
+        assert_eq!(load_version(cache.path(), "future"), None);
     }
 
     #[test]

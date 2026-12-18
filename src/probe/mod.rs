@@ -34,6 +34,14 @@
 //! A probe-cache fault is never a compile fault: if the cache cannot be
 //! keyed, read, or written, [`probe`] just runs the probe directly.
 //!
+//! ## One version question per compiler
+//!
+//! The resolved invocation depends on the flags and the directory, so a C
+//! or C++ record belongs to one flag set in one directory. The version line
+//! depends on neither. It is remembered apart, keyed on the compiler and on
+//! the banner its `-###` run printed (see `cache::version_key_for`), so a
+//! new record costs one compiler launch instead of two.
+//!
 //! ## Plugin seam
 //!
 //! [`Prober`] is the extension point. [`CcProber`] handles the
@@ -131,6 +139,17 @@ pub trait Prober {
     fn probe_for(&self, req: &ProbeRequest<'_>, _env: &InvocationEnv) -> Result<ResolvedConfig> {
         self.probe(req)
     }
+
+    /// Probe with a cache directory for answers that outlive one probe
+    /// record. Probers without such answers ignore it.
+    fn probe_in(
+        &self,
+        req: &ProbeRequest<'_>,
+        env: &InvocationEnv,
+        _cache_dir: Option<&Path>,
+    ) -> Result<ResolvedConfig> {
+        self.probe_for(req, env)
+    }
 }
 
 /// Prober for the C-family compilers (`cc`, `gcc`, `clang`, …).
@@ -146,21 +165,22 @@ impl Prober for CcProber {
     }
 
     fn probe_for(&self, req: &ProbeRequest<'_>, env: &InvocationEnv) -> Result<ResolvedConfig> {
-        // Compiler identity — `cc --version`.
-        let output = env
-            .command(req.compiler)?
-            .env("LC_ALL", "C")
-            .arg("--version")
-            .invocation_output()
-            .with_context(|| format!("running `{} --version`", req.compiler))?;
-        if !output.status.success() {
-            anyhow::bail!("`{} --version` exited {}", req.compiler, output.status);
-        }
-        let version_line = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .unwrap_or("unknown")
-            .to_string();
+        self.probe_in(req, env, None)
+    }
+
+    fn probe_in(
+        &self,
+        req: &ProbeRequest<'_>,
+        env: &InvocationEnv,
+        cache_dir: Option<&Path>,
+    ) -> Result<ResolvedConfig> {
+        // The dry run goes first: its banner says which compiler answers
+        // here, and that keys the remembered `--version` line.
+        let dry_run = dry_run(req.compiler, req.args, env);
+        let banner = dry_run
+            .as_ref()
+            .and_then(|dry_run| resolve::driver_banner(&dry_run.stderr));
+        let version_line = cc_version_line(self.id(), req.compiler, env, cache_dir, banner)?;
         let compiler_name = Path::new(req.compiler)
             .file_name()
             .and_then(|n| n.to_str())
@@ -172,16 +192,56 @@ impl Prober for CcProber {
             prober: self.id().to_string(),
             compiler_name,
             version_line,
-            resolved_tokens: resolve_invocation_for(
-                req.compiler,
-                req.args,
-                req.windows_aware,
-                req.per_tu_paths,
-                env,
-            ),
+            resolved_tokens: dry_run.and_then(|dry_run| {
+                dry_run.resolved_tokens(req.compiler, req.windows_aware, req.per_tu_paths)
+            }),
             host_version_line: None,
         })
     }
+}
+
+/// Compiler identity: the first line of `cc --version`.
+///
+/// A probe record belongs to one flag set in one directory, so a build with
+/// a thousand directories asked a thousand times. The line is remembered per
+/// compiler and banner instead (see [`cache::version_key_for`]), and asked
+/// again whenever there is no banner or no cache directory to go by.
+fn cc_version_line(
+    prober_id: &str,
+    compiler: &str,
+    env: &InvocationEnv,
+    cache_dir: Option<&Path>,
+    banner: Option<&str>,
+) -> Result<String> {
+    let memo = cache_dir.zip(banner).and_then(|(cache_dir, banner)| {
+        Some((
+            cache_dir,
+            cache::version_key_for(prober_id, compiler, banner, env)?,
+        ))
+    });
+    if let Some((cache_dir, key)) = &memo
+        && let Some(version_line) = cache::load_version(cache_dir, key)
+    {
+        return Ok(version_line);
+    }
+    let output = env
+        .command(compiler)?
+        .env("LC_ALL", "C")
+        .arg("--version")
+        .invocation_output()
+        .with_context(|| format!("running `{compiler} --version`"))?;
+    if !output.status.success() {
+        anyhow::bail!("`{compiler} --version` exited {}", output.status);
+    }
+    let version_line = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or("unknown")
+        .to_string();
+    if let Some((cache_dir, key)) = &memo {
+        cache::store_version(cache_dir, key, &version_line);
+    }
+    Ok(version_line)
 }
 
 /// Prober for the CUDA `nvcc` driver (kunobi-ninja/kache#1024).
@@ -591,21 +651,16 @@ fn run_family_probe_for(program: &str, env: &InvocationEnv) -> Result<Option<Pro
     }
 }
 
-/// Run `cc -### <args>` and reduce the resolved `-cc1` invocation to
-/// its codegen-semantic token list.
-///
-/// `-###` prints the fully-resolved command lines to stderr without
-/// compiling. Returns `None` on any failure — a missing compiler, a
-/// non-zero exit (bad flags), or output with no `-cc1` line. The probe
-/// degrades to "no resolved invocation"; it never turns a `-###`
-/// hiccup into a hard error.
-fn resolve_invocation_for(
-    compiler: &str,
-    args: &[String],
-    windows_aware: bool,
-    per_tu_paths: &[String],
-    env: &InvocationEnv,
-) -> Option<Vec<String>> {
+/// What `cc -### <args>` printed. `-###` writes the driver's banner and its
+/// fully-resolved command lines to stderr without compiling.
+struct DryRun {
+    stderr: String,
+    exit_code: Option<i32>,
+    stdout_lines: usize,
+}
+
+/// Run `cc -### <args>`, or `None` when the compiler cannot be launched.
+fn dry_run(compiler: &str, args: &[String], env: &InvocationEnv) -> Option<DryRun> {
     let output = env
         .command(compiler)
         .ok()?
@@ -614,27 +669,50 @@ fn resolve_invocation_for(
         .args(args)
         .invocation_output()
         .ok()?;
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let resolved = resolve::resolved_semantic_tokens(&stderr, windows_aware, per_tu_paths);
-    if resolved.is_none() {
-        // Every unresolvable probe looks identical from the outside: the
-        // caller refuses with "resolved invocation unavailable" and the one
-        // fact that would explain it — what shape `-###` actually printed —
-        // was discarded here. That cost four CI rounds on #580's Windows
-        // failure, where gcc quoted the `cc1.exe` path and neither extractor
-        // matched. `stdout_lines` is worth recording too: a driver shim that
-        // prints the resolved command to stdout leaves stderr empty, which is
-        // otherwise indistinguishable from an unrecognised shape.
-        tracing::debug!(
-            compiler,
-            exit_code = ?output.status.code(),
-            stderr_lines = stderr.lines().count(),
-            stdout_lines = output.stdout.iter().filter(|b| **b == b'\n').count(),
-            "cc -### resolved no cc1 line; probe-captured flags will refuse. head:\n{}",
-            probe_stderr_head(&stderr)
-        );
+    Some(DryRun {
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: output.status.code(),
+        stdout_lines: line_count(&output.stdout),
+    })
+}
+
+fn line_count(output: &[u8]) -> usize {
+    output.iter().filter(|b| **b == b'\n').count()
+}
+
+impl DryRun {
+    /// The resolved `-cc1` invocation as its codegen-semantic token list.
+    ///
+    /// `None` when the output has no `-cc1` line, as after a non-zero exit
+    /// for bad flags. The probe degrades to "no resolved invocation"; it
+    /// never turns a `-###` hiccup into a hard error.
+    fn resolved_tokens(
+        &self,
+        compiler: &str,
+        windows_aware: bool,
+        per_tu_paths: &[String],
+    ) -> Option<Vec<String>> {
+        let resolved = resolve::resolved_semantic_tokens(&self.stderr, windows_aware, per_tu_paths);
+        if resolved.is_none() {
+            // Every unresolvable probe looks identical from the outside: the
+            // caller refuses with "resolved invocation unavailable" and the one
+            // fact that would explain it — what shape `-###` actually printed —
+            // was discarded here. That cost four CI rounds on #580's Windows
+            // failure, where gcc quoted the `cc1.exe` path and neither extractor
+            // matched. `stdout_lines` is worth recording too: a driver shim that
+            // prints the resolved command to stdout leaves stderr empty, which is
+            // otherwise indistinguishable from an unrecognised shape.
+            tracing::debug!(
+                compiler,
+                exit_code = ?self.exit_code,
+                stderr_lines = self.stderr.lines().count(),
+                stdout_lines = self.stdout_lines,
+                "cc -### resolved no cc1 line; probe-captured flags will refuse. head:\n{}",
+                probe_stderr_head(&self.stderr)
+            );
+        }
+        resolved
     }
-    resolved
 }
 
 /// A bounded, log-safe head of `-###` stderr.
@@ -815,7 +893,7 @@ pub(crate) fn probe_for(
 
     // Miss, or the probe could not be keyed: run the real probe.
     crate::opcounts::record_probe_run();
-    let config = prober.probe_for(req, env)?;
+    let config = prober.probe_in(req, env, cache_dir.as_deref())?;
 
     if let Some(key) = &key
         && let Some(cache_dir) = &cache_dir
@@ -1016,6 +1094,163 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
             std::fs::read_dir(cache_dir.join("probes")).unwrap().count(),
             6
         );
+    }
+
+    /// A driver that logs each launch and introduces itself as clang and gcc
+    /// do. The `flavor` file in the working directory picks the compiler that
+    /// answers, as a wrapper choosing its toolchain per project would: `bare`
+    /// prints no banner, and `broken` fails `--version`.
+    #[cfg(unix)]
+    struct BanneredDriver {
+        root: std::path::PathBuf,
+        _guard: TempDir,
+    }
+
+    #[cfg(unix)]
+    impl BanneredDriver {
+        fn new() -> Self {
+            let guard = TempDir::new().unwrap();
+            let root = guard.path().canonicalize().unwrap();
+            std::fs::create_dir(root.join("tmp")).unwrap();
+            kache_fs::testutil::write_executable(
+                &root.join("mock-cc"),
+                r#"#!/bin/sh
+printf '%s\n' "$1" >> "$DRIVER_RUNS"
+IFS= read -r flavor < flavor || exit 72
+case "$1" in
+  --version)
+    [ "$flavor" != broken ] || exit 1
+    printf 'mock-cc (%s) 1.0\n' "$flavor" ;;
+  '-###')
+    [ "$flavor" = bare ] || printf 'mock-cc version 1.0 (%s)\nTarget: test\n' "$flavor" >&2
+    printf ' "mock-cc" "-cc1" "%s" "unit.c"\n' "$2" >&2 ;;
+  *) exit 76 ;;
+esac
+"#,
+            );
+            Self {
+                root,
+                _guard: guard,
+            }
+        }
+
+        fn env(&self, dir: &str, flavor: &str) -> InvocationEnv {
+            let cwd = self.root.join(dir);
+            std::fs::create_dir_all(&cwd).unwrap();
+            std::fs::write(cwd.join("flavor"), format!("{flavor}\n")).unwrap();
+            InvocationEnv::from_parts(
+                [
+                    ("PATH", std::ffi::OsString::from("/usr/bin:/bin")),
+                    ("DRIVER_RUNS", self.root.join("runs").into_os_string()),
+                    ("PWD", cwd.clone().into_os_string()),
+                ],
+                Some(cwd),
+                Some(self.root.clone()),
+                self.root.join("tmp"),
+            )
+        }
+
+        /// Probe one flag set in `dir`, through the record cache.
+        fn probe(&self, dir: &str, flavor: &str, flag: &str) -> Result<ResolvedConfig> {
+            let compiler = self.root.join("mock-cc");
+            let args = [flag.to_string()];
+            let request = ProbeRequest {
+                compiler: compiler.to_str().unwrap(),
+                args: &args,
+                key_args: &args,
+                per_tu_paths: &[],
+                windows_aware: true,
+            };
+            probe_for(
+                &self.root.join("cache"),
+                &CcProber,
+                &request,
+                &self.env(dir, flavor),
+            )
+        }
+
+        fn runs(&self) -> Vec<String> {
+            std::fs::read_to_string(self.root.join("runs"))
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_version_question_serves_every_directory_and_flag_set() {
+        let driver = BanneredDriver::new();
+        let first = driver.probe("one", "a", "-O1").unwrap();
+        assert_eq!(first.version_line, "mock-cc (a) 1.0");
+        assert_eq!(
+            first.resolved_tokens.unwrap(),
+            ["mock-cc", "-cc1", "-O1", "<path>"]
+        );
+        assert_eq!(driver.runs(), ["-###", "--version"]);
+
+        // Another directory and another flag set: a new record, the same answer.
+        let second = driver.probe("two", "a", "-O2").unwrap();
+        assert_eq!(second.version_line, "mock-cc (a) 1.0");
+        let third = driver.probe("one", "a", "-O3").unwrap();
+        assert_eq!(third.version_line, "mock-cc (a) 1.0");
+        assert_eq!(driver.runs(), ["-###", "--version", "-###", "-###"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_gets_another_compiler_is_asked_again() {
+        let driver = BanneredDriver::new();
+        assert_eq!(
+            driver.probe("one", "a", "-O1").unwrap().version_line,
+            "mock-cc (a) 1.0"
+        );
+        assert_eq!(
+            driver.probe("two", "b", "-O1").unwrap().version_line,
+            "mock-cc (b) 1.0"
+        );
+        assert_eq!(driver.runs(), ["-###", "--version", "-###", "--version"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_without_a_banner_is_asked_for_every_record() {
+        let driver = BanneredDriver::new();
+        driver.probe("one", "bare", "-O1").unwrap();
+        driver.probe("one", "bare", "-O2").unwrap();
+        assert_eq!(driver.runs(), ["-###", "--version", "-###", "--version"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_without_a_cache_directory_remembers_no_version() {
+        let driver = BanneredDriver::new();
+        let compiler = driver.root.join("mock-cc");
+        let request = req(compiler.to_str().unwrap());
+        let env = driver.env("one", "a");
+        for _ in 0..2 {
+            let config = CcProber.probe_for(&request, &env).unwrap();
+            assert_eq!(config.version_line, "mock-cc (a) 1.0");
+        }
+        assert_eq!(driver.runs(), ["-###", "--version", "-###", "--version"]);
+        assert!(!driver.root.join("cache").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_version_fails_the_probe_and_is_not_remembered() {
+        let driver = BanneredDriver::new();
+        let error = driver.probe("one", "broken", "-O1").unwrap_err();
+        assert!(error.to_string().contains("--version` exited"), "{error:#}");
+        assert_eq!(driver.runs(), ["-###", "--version"]);
+        assert!(!driver.root.join("cache").exists());
+    }
+
+    #[test]
+    fn line_count_counts_newlines() {
+        assert_eq!(line_count(b"ab\n"), 1);
+        assert_eq!(line_count(b""), 0);
     }
 
     #[test]

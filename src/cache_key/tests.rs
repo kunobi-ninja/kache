@@ -18274,6 +18274,10 @@ fn a_stamp_observed_before_it_settled_never_answers_a_lookup() {
             .get_cc_preprocess_memo(file)
             .unwrap()
             .expect("the memo is recorded either way");
+        // Only the preprocess memo should answer this lookup. The separate
+        // header hash uses the real observation time and may already be
+        // settled when the recorder drops on a slow filesystem.
+        hasher.pending_memo.borrow_mut().clear();
         (inputs.remove(0), recorded.inputs[0].fingerprint.clone())
     };
     let reads_on_lookup = |file: &str| {

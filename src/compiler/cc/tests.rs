@@ -12936,3 +12936,15 @@ fn shadow_names_match_a_full_search_of_include_roots() {
     assert_eq!(names.names, expected);
     assert_eq!(names.reached_as, reached);
 }
+
+#[test]
+fn expansion_with_a_configured_root_inside_another_path_stays_portable() {
+    let maps = [CcPrefixMap {
+        from: "/opt/shared".to_string(),
+        to: "/kache/base-dir-0".to_string(),
+    }];
+    let bytes = br#"const char *s = "/other/opt/shared/data";"#;
+    let expansion = hash_cc_expansion(bytes.to_vec(), &maps);
+    assert!(!expansion.path_bound);
+    assert_eq!(expansion.hash, blake3::hash(bytes).to_hex().to_string());
+}

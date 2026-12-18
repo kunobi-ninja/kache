@@ -8653,17 +8653,21 @@ const CC_MEMO_PATH_BOUND_PREFIX: &str = "pb:";
 /// record for the same unit may exist under another checkout's spelling, and
 /// the miss is not certain enough to compile first.
 fn cc_memo_identity_portable(parsed: &CcArgs, cwd: &Path, prefix_maps: &[CcPrefixMap]) -> bool {
+    // The build and source sentinels stand for "wherever this invocation
+    // runs", so a path only they cover is this checkout's own. A build
+    // directory inside the tree takes the build sentinel and sits under the
+    // root map too, which checkouts laid out the same way share.
+    let rooted: Vec<CcPrefixMap> = prefix_maps
+        .iter()
+        .filter(|map| {
+            !map.to.starts_with(CC_BUILD_SENTINEL) && !map.to.starts_with(CC_SOURCE_SENTINEL)
+        })
+        .cloned()
+        .collect();
     let portable = |path: &Path| {
         let absolute = absolutize_path(cwd, path);
         let raw = absolute.to_string_lossy().into_owned();
-        let mapped = cc_mapped_path(&absolute, prefix_maps);
-        // The build and source sentinels stand for "wherever this invocation
-        // runs": which one a path lands under depends on the checkout's
-        // layout, so a spelling under them is not one other checkouts share.
-        (mapped != raw
-            && !mapped.starts_with(CC_BUILD_SENTINEL)
-            && !mapped.starts_with(CC_SOURCE_SENTINEL))
-            || cc_system_path(&raw)
+        cc_mapped_path(&absolute, &rooted) != raw || cc_system_path(&raw)
     };
     portable(cwd)
         && parsed.sources.iter().all(|source| portable(source))

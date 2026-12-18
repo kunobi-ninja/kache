@@ -9188,6 +9188,7 @@ pub fn sync(
         sync_scope::Scope {
             workspace: None,
             pull: None,
+            lock: None,
         }
     } else {
         sync_scope::resolve(
@@ -9214,6 +9215,7 @@ pub fn sync(
         scope.pull.as_ref(),
         pull_workspace,
         allow_partial,
+        scope.lock.as_deref(),
     ))
 }
 
@@ -9230,6 +9232,7 @@ async fn sync_inner(
     lock_crates: Option<&std::collections::HashSet<String>>,
     pull_workspace: bool,
     allow_partial: bool,
+    lock_path: Option<&std::path::Path>,
 ) -> Result<()> {
     // Validate `--workspace` BEFORE connecting: `create_backend` resolves
     // credentials, which can launch a `credential_process` or block on an SSO
@@ -9250,11 +9253,18 @@ async fn sync_inner(
     )
     .await
     .context("connecting to the remote — check its configuration and access")?;
-    let remote_cache: Arc<dyn crate::cache_remote::CacheRemote> = Arc::new(
+    let v3 = Arc::new(
         crate::cache_remote::V3Remote::new(backend, remote.clone())
             .with_upload_memory(config.remote_upload_memory_bytes),
     );
-    sync_with_client(
+    let manifest = match lock_path {
+        Some(lock_path) if pull_only && !pull_all && !pull_workspace => {
+            first_build_manifest(v3.as_ref(), &pull_manifest_keys(lock_path).await).await
+        }
+        _ => None,
+    };
+    let remote_cache: Arc<dyn crate::cache_remote::CacheRemote> = v3;
+    sync_with_client_planned(
         remote_cache.as_ref(),
         config,
         store,
@@ -9266,8 +9276,53 @@ async fn sync_inner(
         lock_crates,
         pull_workspace,
         allow_partial,
+        manifest,
     )
     .await
+}
+
+/// Build manifests a pull can follow, best first: this lockfile's identity,
+/// then the identities of its earlier committed revisions. The host-triple
+/// key is left out: it names no lockfile or profile. Empty without a profile
+/// (`KACHE_PROFILE` or `PROFILE`).
+async fn pull_manifest_keys(lock_path: &std::path::Path) -> Vec<String> {
+    let Some(identity) = crate::identity::profile_from_env().and_then(|profile| {
+        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), &profile)
+    }) else {
+        return Vec::new();
+    };
+    let previous = crate::identity::previous_identity_keys(lock_path, &identity).await;
+    std::iter::once(identity).chain(previous).collect()
+}
+
+/// The keys a manifest-driven pull fetches: the manifest's entries for crates
+/// in `Cargo.lock`, as `cache key -> crate name`.
+fn manifest_pull_keys(
+    manifest: crate::remote::BuildManifest,
+    lock_crates: Option<&std::collections::HashSet<String>>,
+) -> std::collections::HashMap<String, String> {
+    manifest
+        .entries
+        .into_iter()
+        .filter(|entry| lock_crates.is_none_or(|crates| crates.contains(&entry.crate_name)))
+        .map(|entry| (entry.cache_key, entry.crate_name))
+        .collect()
+}
+
+/// The first of `keys` with a build manifest on the remote. A failed read
+/// counts as absent: the caller then lists the remote as before.
+async fn first_build_manifest(
+    remote_cache: &dyn crate::cache_remote::V3Prefetch,
+    keys: &[String],
+) -> Option<(String, crate::remote::BuildManifest)> {
+    for key in keys {
+        match remote_cache.get_build_manifest(key).await {
+            Ok(Some(manifest)) => return Some((key.clone(), manifest)),
+            Ok(None) => {}
+            Err(error) => tracing::debug!("sync: build manifest '{key}': {error:#}"),
+        }
+    }
+    None
 }
 
 /// In-flight sync transfers. The daemon's `s3_concurrency` permit pool is a
@@ -9318,9 +9373,8 @@ fn flush_standalone_sync(config: &Config, store: &Store) {
     }
 }
 
-/// The remote-driven body of `sync`, with the backend injected so tests can
-/// drive it against a mock. Lists remote keys, diffs against the local store,
-/// then (unless `dry_run`) pulls missing artifacts and pushes local-only ones.
+/// [`sync_with_client_planned`] without build manifests.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_client(
     remote_cache: &dyn crate::cache_remote::CacheRemote,
@@ -9334,6 +9388,44 @@ async fn sync_with_client(
     lock_crates: Option<&std::collections::HashSet<String>>,
     pull_workspace: bool,
     allow_partial: bool,
+) -> Result<()> {
+    sync_with_client_planned(
+        remote_cache,
+        config,
+        store,
+        workspace_crates,
+        pull_only,
+        push_only,
+        dry_run,
+        pull_all,
+        lock_crates,
+        pull_workspace,
+        allow_partial,
+        None,
+    )
+    .await
+}
+
+/// The remote-driven body of `sync`, with the backend injected so tests can
+/// drive it against a mock. Lists remote keys, diffs against the local store,
+/// then (unless `dry_run`) pulls missing artifacts and pushes local-only ones.
+///
+/// A pull-only sync scoped to `Cargo.lock` follows `manifest`, the build
+/// manifest found for it, instead of listing each crate.
+#[allow(clippy::too_many_arguments)]
+async fn sync_with_client_planned(
+    remote_cache: &dyn crate::cache_remote::CacheRemote,
+    config: &Config,
+    store: &Store,
+    workspace_crates: Option<&std::collections::HashSet<String>>,
+    pull_only: bool,
+    push_only: bool,
+    dry_run: bool,
+    pull_all: bool,
+    lock_crates: Option<&std::collections::HashSet<String>>,
+    pull_workspace: bool,
+    allow_partial: bool,
+    manifest: Option<(String, crate::remote::BuildManifest)>,
 ) -> Result<()> {
     // For pull: scope the remote key listing to crate prefixes when possible (one
     // LIST per crate). `--workspace` narrows that to workspace members only;
@@ -9350,7 +9442,40 @@ async fn sync_with_client(
                     .as_deref()
                     .is_some_and(|prefix| name.starts_with(prefix)))
     };
-    let s3_keys = if !push_only {
+    let manifest = manifest.filter(|_| pull_only && !pull_all && !pull_workspace);
+    let s3_keys = if let Some((manifest_key, manifest)) = manifest {
+        // A manifest lists one build's keys for this lockfile, target and
+        // profile. Listing each crate instead finds every key any build
+        // stored under it, for every target and commit.
+        let mut keys = manifest_pull_keys(manifest, lock_crates);
+        eprintln!(
+            "Following build manifest {manifest_key}: {}",
+            term::counted(keys.len() as u64, "key", "keys")
+        );
+        // Build-script runs are not in manifests. Image-scoped runs are found
+        // by listing their own names only.
+        let image_crates: std::collections::HashSet<String> = match &image_namespace {
+            Some(prefix) => lock_crates
+                .into_iter()
+                .flatten()
+                .filter(|name| name.starts_with(prefix.as_str()))
+                .cloned()
+                .collect(),
+            None => std::collections::HashSet::new(),
+        };
+        if !image_crates.is_empty() {
+            eprint!(
+                "Listing remote build-script runs for {}...",
+                term::counted(image_crates.len() as u64, "package", "packages")
+            );
+            let listed = list_remote_crates(remote_cache, &image_crates, config.s3_concurrency)
+                .await
+                .context("listing remote build-script runs")?;
+            eprintln!(" {}", term::counted(listed.len() as u64, "key", "keys"));
+            keys.extend(listed);
+        }
+        keys
+    } else if !push_only {
         if pull_workspace {
             // `--workspace` must resolve to a non-empty workspace set. If cargo
             // metadata failed or this isn't a Cargo workspace, refuse to fall

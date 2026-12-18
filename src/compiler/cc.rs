@@ -7730,6 +7730,10 @@ fn cc_first_include_dir_providing(dirs: &[PathBuf], name: &Path) -> Result<Optio
 struct CcDirectoryListings {
     listings: foldhash::HashMap<PathBuf, CcStampedListing>,
     by_position: Vec<Option<CcStampedListing>>,
+    // Sorted names tend to share a parent. Retain one search path, bounded
+    // by the number of include directories, for each search order.
+    nested_parent: PathBuf,
+    nested: Vec<Option<(PathBuf, CcHeldListing)>>,
 }
 
 struct CcDirectoryListing {
@@ -7874,6 +7878,7 @@ impl CcDirectoryListing {
                 .is_err_and(|error| error.kind() == ErrorKind::NotFound)
     }
 
+    #[cfg(test)]
     fn provides(&self, directory: &Path, file_name: &OsStr) -> Result<bool> {
         self.provides_name(directory, &CcLookupName::new(file_name))
     }
@@ -7931,20 +7936,63 @@ impl<'a> CcLookupName<'a> {
 
 impl CcDirectoryListings {
     /// Whether `directory` contains an entry named `file_name`, of any kind.
+    #[cfg(test)]
     fn contains(&mut self, directory: &Path, file_name: &OsStr) -> Result<bool> {
-        let listing = match self.listings.entry(directory.to_path_buf()) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(CcStampedListing::read(directory)?)
-            }
-        };
-        match &listing.listing {
+        match self.listing(directory)? {
             Some(listing) => listing.provides(directory, file_name),
             None => Ok(false),
         }
     }
 
-    /// [`Self::contains`] for the include directory at `position` in the
+    fn listing(&mut self, directory: &Path) -> Result<Option<&CcHeldListing>> {
+        let stamped = match self.listings.entry(directory.to_path_buf()) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(CcStampedListing::read(directory)?)
+            }
+        };
+        Ok(stamped.listing.as_ref())
+    }
+
+    fn select_parent(&mut self, parent: &Path) {
+        if self.nested_parent != parent {
+            self.nested.clear();
+            self.nested_parent = parent.to_path_buf();
+        }
+    }
+
+    /// Search in order, extending only as far as the caller needs. A later
+    /// directory may be unreadable and must not affect an earlier hit.
+    /// The path map retains all stamps, including absent directories.
+    fn nested_at(
+        &mut self,
+        position: usize,
+        dir: &Path,
+        first: Option<&CcLookupName<'_>>,
+        name: &CcLookupName<'_>,
+    ) -> Result<bool> {
+        if self.nested.get(position).is_none() {
+            // The order proof already lists the top level and can rule out
+            // a whole subtree. The digest checks the actual directory.
+            let absent = match first {
+                Some(first) => !self.contains_at(position, dir, first)?,
+                None => false,
+            };
+            let slot = if absent {
+                None
+            } else {
+                let path = dir.join(&self.nested_parent);
+                self.listing(&path)?.cloned().map(|listing| (path, listing))
+            };
+            self.nested.push(slot);
+        }
+        match &self.nested[position] {
+            Some((path, listing)) => listing.provides_name(path, name),
+            None => Ok(false),
+        }
+    }
+
+    /// Check the include directory at `position` in the
     /// search order, found without hashing its path.
     fn contains_at(
         &mut self,
@@ -7972,6 +8020,7 @@ impl CcDirectoryListings {
 
     /// These listings keyed by path, `dirs` being what `by_position` indexes.
     fn by_path(mut self, dirs: &[PathBuf]) -> Self {
+        self.nested.clear();
         for (slot, dir) in std::mem::take(&mut self.by_position).into_iter().zip(dirs) {
             if let Some(listing) = slot {
                 self.listings.insert(dir.clone(), listing);
@@ -8007,9 +8056,12 @@ fn cc_first_include_dir_providing_cached(
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
     let lookup = CcLookupName::new(file_name);
+    if let Some(parent) = parent {
+        listings.select_parent(parent);
+    }
     for (index, dir) in dirs.iter().enumerate() {
         let provided = match parent {
-            Some(parent) => listings.contains(&dir.join(parent), file_name)?,
+            Some(_) => listings.nested_at(index, dir, None, &lookup)?,
             None => listings.contains_at(index, dir, &lookup)?,
         };
         if provided {
@@ -8196,21 +8248,19 @@ fn cc_run_providers(
     let parent = name
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty());
-    let first = name
-        .components()
-        .next()
-        .map(|first| CcLookupName::new(first.as_os_str()));
+    let first = parent.and_then(|parent| {
+        listings.select_parent(parent);
+        parent
+            .components()
+            .next()
+            .map(|first| CcLookupName::new(first.as_os_str()))
+    });
     let lookup = CcLookupName::new(file_name);
     let mut providers = 0;
     for (position, dir) in run_dirs.iter().enumerate() {
-        let provided = match (parent, &first) {
-            // Most nested names do not start at a run directory's top level;
-            // its listing answers that without joining a path.
-            (Some(parent), Some(first)) => {
-                listings.contains_at(position, dir, first)?
-                    && listings.contains(&dir.join(parent), file_name)?
-            }
-            _ => listings.contains_at(position, dir, &lookup)?,
+        let provided = match &first {
+            Some(first) => listings.nested_at(position, dir, Some(first), &lookup)?,
+            None => listings.contains_at(position, dir, &lookup)?,
         };
         providers += usize::from(provided);
     }

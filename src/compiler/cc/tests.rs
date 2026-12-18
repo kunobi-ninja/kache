@@ -13439,3 +13439,66 @@ fn expansion_with_a_configured_root_inside_another_path_stays_portable() {
     assert!(!expansion.path_bound);
     assert_eq!(expansion.hash, blake3::hash(bytes).to_hex().to_string());
 }
+
+#[test]
+fn nested_search_extends_only_until_the_first_provider_and_keeps_absences() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = ["first", "second", "last"].map(|d| temp.path().join(d));
+    for dir in &dirs {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::create_dir_all(dirs[1].join("sub")).unwrap();
+    fs::create_dir_all(dirs[2].join("sub")).unwrap();
+    fs::write(dirs[1].join("sub/a.h"), "").unwrap();
+    fs::write(dirs[2].join("sub/b.h"), "").unwrap();
+    fs::create_dir_all(dirs[0].join("other")).unwrap();
+    fs::write(dirs[0].join("other/a.h"), "").unwrap();
+
+    let mut listings = CcDirectoryListings::default();
+    let find = |listings: &mut CcDirectoryListings, name: &str| {
+        cc_first_include_dir_providing_cached(&dirs, Path::new(name), listings).unwrap()
+    };
+    assert_eq!(find(&mut listings, "sub/a.h"), Some(1));
+    assert!(!listings.listings.contains_key(&dirs[2].join("sub")));
+    assert_eq!(find(&mut listings, "sub/b.h"), Some(2));
+    assert_eq!(find(&mut listings, "sub/no.h"), None);
+    assert_eq!(find(&mut listings, "other/a.h"), Some(0));
+    assert_eq!(find(&mut listings, "sub/a.h"), Some(1));
+    let missing = dirs[0].join("sub");
+    let stamp = listings.listings[&missing].stamp.as_ref().unwrap();
+    assert!(stamp.holds(&missing));
+    fs::create_dir(&missing).unwrap();
+    fs::write(missing.join("a.h"), "").unwrap();
+    assert!(!stamp.holds(&missing));
+    assert_eq!(
+        find(&mut CcDirectoryListings::default(), "sub/a.h"),
+        Some(0)
+    );
+}
+
+#[test]
+fn nested_search_drops_positions_when_switching_from_run_to_digest_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut dirs = ["first", "second"].map(|d| temp.path().join(d));
+    for dir in &dirs {
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/common.h"), "").unwrap();
+    }
+    fs::write(dirs[0].join("sub/unique.h"), "").unwrap();
+    let mut listings = CcDirectoryListings::default();
+    assert_eq!(
+        cc_run_providers(&dirs, Path::new("sub/common.h"), &mut listings).unwrap(),
+        2
+    );
+    assert_eq!(
+        cc_run_providers(&dirs, Path::new("sub/unique.h"), &mut listings).unwrap(),
+        1
+    );
+    let mut listings = listings.by_path(&dirs);
+    dirs.reverse();
+    assert_eq!(
+        cc_first_include_dir_providing_cached(&dirs, Path::new("sub/unique.h"), &mut listings)
+            .unwrap(),
+        Some(1)
+    );
+}

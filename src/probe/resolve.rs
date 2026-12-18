@@ -528,15 +528,18 @@ mod tests {
 
     #[test]
     fn a_clang_banner_ends_where_its_commands_start() {
+        // By line: a Windows checkout gives the fixture CRLF endings.
+        let banner = driver_banner(O2).unwrap();
         assert_eq!(
-            driver_banner(O2),
-            Some(
-                "Apple clang version 21.0.0 (clang-2100.1.1.101)\n\
-                 Target: arm64-apple-darwin25.5.0\n\
-                 Thread model: posix\n\
-                 InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin\n"
-            )
+            banner.lines().collect::<Vec<_>>(),
+            [
+                "Apple clang version 21.0.0 (clang-2100.1.1.101)",
+                "Target: arm64-apple-darwin25.5.0",
+                "Thread model: posix",
+                "InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+            ]
         );
+        assert!(O2[banner.len()..].starts_with(' '), "the commands follow");
         // clang-cl announces an in-process job before the command itself.
         let banner = driver_banner(CL_WIN).unwrap();
         assert!(banner.starts_with("clang version 19.1.5"));

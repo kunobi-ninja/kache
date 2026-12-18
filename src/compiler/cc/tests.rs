@@ -11711,10 +11711,11 @@ fn a_header_probe_looks_in_the_directories_the_driver_chose() {
             .flat_map(|probe| probe.candidates)
             .collect::<Vec<_>>()
     };
-    let chosen = [PathBuf::from("/vs/kit/um"), PathBuf::from("vs/relative")];
+    let kit = tempfile::tempdir().unwrap();
+    let chosen = [kit.path().join("um"), PathBuf::from("vs/relative")];
     let with = candidates(&chosen);
     assert!(
-        with.contains(&PathBuf::from("/vs/kit/um/optional.h")),
+        with.contains(&kit.path().join("um").join("optional.h")),
         "{with:?}"
     );
     assert!(
@@ -11723,7 +11724,7 @@ fn a_header_probe_looks_in_the_directories_the_driver_chose() {
     );
     let without = candidates(&[]);
     assert_eq!(with.len(), without.len() + 2);
-    assert!(!without.iter().any(|path| path.starts_with("/vs")));
+    assert!(!without.iter().any(|path| path.starts_with(kit.path())));
 }
 
 #[test]

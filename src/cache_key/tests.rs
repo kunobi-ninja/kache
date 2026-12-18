@@ -2585,7 +2585,7 @@ fn weak_windows_inputs_read_fresh_without_hash_or_stamp_memos() {
         assert!(!input.stamp_settled());
         assert!(
             hasher
-                .memo_input_is_unchanged(&input, &|_| vec![path.clone()], &|_| None,)
+                .memo_input_is_unchanged(&input, std::slice::from_ref(&path), &|_| None)
                 .is_none()
         );
         assert!(hasher.hash_static_lib(&path).is_ok());
@@ -26478,4 +26478,73 @@ fn key_target_cpu_native_follows_the_host_cpu() {
     ] {
         assert_eq!(key_on("cpu-a", &args), key_on("cpu-b", &args));
     }
+}
+
+#[test]
+fn relocated_cc_units_share_small_header_hashes_and_guard_the_new_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let first = dir.path().join("first");
+    let next = dir.path().join("next");
+    let names = ["a.h", "b.h"];
+    for tree in [&first, &next] {
+        std::fs::create_dir(tree).unwrap();
+        for name in names {
+            std::fs::write(tree.join(name), "int shared;\n").unwrap();
+        }
+    }
+    let writer = FileHasher::persistent(&db);
+    let inputs = writer
+        .cc_preprocess_fingerprints(
+            &names.map(|name| (name.to_owned(), first.join(name))),
+            "",
+            &no_mapping,
+        )
+        .unwrap();
+    let digest = "a".repeat(64);
+    writer.cc_preprocess_memo_record_if_unchanged("memo", &digest, &inputs, &no_mapping);
+    let resolve = |name: &str| vec![next.join(name)];
+    let reader = FileHasher::persistent(&db);
+    let (_, paths) = reader
+        .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+        .unwrap();
+    assert_eq!(paths, names.map(|name| next.join(name)));
+    reader.flush_memo_as_if_settled();
+    let mut warm = FileHasher::persistent(&db);
+    warm.arm_too_new_guard(i64::MAX, 0);
+    assert_eq!(
+        warm.cc_preprocess_memo_lookup("memo", resolve, &no_mapping),
+        Some((digest, paths))
+    );
+    assert_eq!(warm.stats().cache_hits, 2);
+    assert_eq!(warm.stats().bytes_hashed, 0);
+    assert!(!warm.inputs_changed_since_keyed());
+    // Identical bytes do not make two observations of one path distinct.
+    assert!(
+        warm.cc_preprocess_memo_lookup("memo", |_| vec![next.join("a.h")], &no_mapping)
+            .is_none()
+    );
+    std::fs::write(next.join("b.h"), "int edited_header;\n").unwrap();
+    assert!(warm.inputs_changed_since_keyed());
+    let later = FileHasher::persistent(&db);
+    assert!(
+        later
+            .cc_preprocess_memo_lookup("memo", resolve, &no_mapping)
+            .is_none()
+    );
+    // A second candidate can still satisfy the name, in the original order.
+    let (_, paths) = later
+        .cc_preprocess_memo_lookup(
+            "memo",
+            |name| vec![next.join(name), first.join(name)],
+            &no_mapping,
+        )
+        .unwrap();
+    assert_eq!(paths, [next.join("a.h"), first.join("b.h")]);
+    let changed_during_mapping = |_: &Path| Some(content_hashes(b"unrelated", b"int shared;\n"));
+    assert!(
+        later
+            .cc_preprocess_memo_lookup("memo", resolve, &changed_during_mapping)
+            .is_none()
+    );
 }

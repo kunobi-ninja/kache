@@ -9858,8 +9858,46 @@ impl<'db> FileHasher<'db> {
         // resolve include shadowing without a fresh dependency capture.
         let _trace_verify = crate::phase_trace::phase("cc_memo_verify");
         let mut satisfied = Vec::with_capacity(inputs.len());
+        let mut changed = Vec::new();
         for expected in &inputs {
-            satisfied.push(self.memo_input_is_unchanged(expected, &resolve, mapped_content)?);
+            let mut candidates = resolve(&expected.name);
+            if candidates.len() != 1 {
+                // Overlapping prefix maps require trying candidates in order.
+                satisfied.push(self.memo_input_is_unchanged(
+                    expected,
+                    &candidates,
+                    mapped_content,
+                )?);
+                continue;
+            }
+            let path = candidates.pop()?;
+            let resolved = self.invocation_env.resolve(&path)?;
+            let current = ObservedFingerprint::from_path(&resolved).ok()?;
+            if !self.memo_stamp_matches(expected, &resolved, &current) {
+                changed.push((expected, resolved, current));
+            }
+            satisfied.push(path);
+        }
+        // A new checkout changes nearly every inode. Use the same batched
+        // stamp lookup as dependency capture, including for small headers.
+        // The batch result is indexed by path. Never let a stamp
+        // taken for a second occurrence answer the first one.
+        let mut seen = foldhash::HashSet::default();
+        if changed
+            .iter()
+            .any(|(_, _, stamp)| !seen.insert(stamp.fingerprint.path.as_str()))
+        {
+            return None;
+        }
+        let known = self.memoised_hashes(changed.iter().map(|(_, _, stamp)| &stamp.fingerprint));
+        for (expected, path, stamp) in changed {
+            let raw = self.header_hash(&path, &stamp, &known).ok()?;
+            if raw != expected.content {
+                let read = mapped_content(&path)?;
+                if read.raw != raw || read.mapped != expected.mapped {
+                    return None;
+                }
+            }
         }
         if record.needs_touch
             && let Err(error) = cache.touch_cc_preprocess_memo(memo_key)
@@ -9924,6 +9962,39 @@ impl<'db> FileHasher<'db> {
         }
     }
 
+    fn memo_stamp_matches(
+        &self,
+        expected: &CcPreprocessMemoInput,
+        resolved: &Path,
+        current: &ObservedFingerprint,
+    ) -> bool {
+        self.note_too_new(&current.fingerprint);
+        // Cheapest first: identical metadata needs no read, identical raw
+        // bytes come from the content cache, and only a file differing in
+        // both is read through the maps.
+        if current.fingerprint == expected.fingerprint
+            && file_stamp_memo_eligible(
+                current.fingerprint.inode,
+                current.fingerprint.refs_id,
+                cfg!(windows),
+            )
+        {
+            // Unhashed, so registered here with the bytes its stamp
+            // proves: the recheck after a compile has to cover it like
+            // any input the key hashed.
+            self.guard_input(current);
+            self.recent_hashes.borrow_mut().insert(
+                resolved.to_path_buf(),
+                RecentHash {
+                    hash: expected.content.clone(),
+                    fingerprint: Some(current.fingerprint.clone()),
+                },
+            );
+            return true;
+        }
+        false
+    }
+
     /// Does this input still hold the bytes the memo was recorded against?
     ///
     /// Identical metadata answers yes without a read; a row recorded without
@@ -9933,7 +10004,7 @@ impl<'db> FileHasher<'db> {
     fn memo_input_is_unchanged(
         &self,
         expected: &CcPreprocessMemoInput,
-        resolve: &impl Fn(&str) -> Vec<PathBuf>,
+        candidates: &[PathBuf],
         mapped_content: &impl Fn(&Path) -> Option<CcContentHashes>,
     ) -> Option<PathBuf> {
         // Only where THIS invocation resolves the recorded name. The path the
@@ -9943,37 +10014,14 @@ impl<'db> FileHasher<'db> {
         // source hit, which the relocate-modified e2e phase exists to catch.
         // When the two trees are the same, the resolver returns that path
         // anyway and the metadata comparison below still avoids the read.
-        let candidates = resolve(&expected.name);
-
-        for path in &candidates {
+        for path in candidates {
             let Some(resolved) = self.invocation_env.resolve(path) else {
                 continue;
             };
             let Ok(current) = ObservedFingerprint::from_path(&resolved) else {
                 continue;
             };
-            self.note_too_new(&current.fingerprint);
-            // Cheapest first: identical metadata needs no read, identical raw
-            // bytes come from the content cache, and only a file differing in
-            // both is read through the maps.
-            if current.fingerprint == expected.fingerprint
-                && file_stamp_memo_eligible(
-                    current.fingerprint.inode,
-                    current.fingerprint.refs_id,
-                    cfg!(windows),
-                )
-            {
-                // Unhashed, so registered here with the bytes its stamp
-                // proves: the recheck after a compile has to cover it like
-                // any input the key hashed.
-                self.guard_input(&current);
-                self.recent_hashes.borrow_mut().insert(
-                    resolved.clone(),
-                    RecentHash {
-                        hash: expected.content.clone(),
-                        fingerprint: Some(current.fingerprint),
-                    },
-                );
+            if self.memo_stamp_matches(expected, &resolved, &current) {
                 return Some(path.clone());
             }
             if self
@@ -10322,11 +10370,7 @@ impl<'db> FileHasher<'db> {
             // so each name resolves to the path it was captured from.
             let recorded_path = PathBuf::from(&expected.fingerprint.path);
             if self
-                .memo_input_is_unchanged(
-                    expected,
-                    &|_: &str| vec![recorded_path.clone()],
-                    mapped_content,
-                )
+                .memo_input_is_unchanged(expected, &[recorded_path], mapped_content)
                 .is_none()
             {
                 return;

@@ -1851,6 +1851,12 @@ fn cc_assembler_hidden_input(expansion: &[u8]) -> Option<&'static str> {
     if let Some(found) = cc_assembler_text_hidden_input(expansion) {
         return Some(found);
     }
+    // A computed asm operand can hide an input even without quotes.
+    if memchr::memchr(b'"', expansion).is_none()
+        && memchr::memmem::find(expansion, b"asm").is_none()
+    {
+        return None;
+    }
     let literals = cc_string_literals(expansion);
     if literals.computed_asm {
         return Some("asm((...))");
@@ -1876,6 +1882,7 @@ fn cc_assembler_hidden_input(expansion: &[u8]) -> Option<&'static str> {
 /// body's pieces may sit in different files, which the compile-first path
 /// scans one at a time, but its closing directive is spelled in one of them.
 fn cc_assembler_text_hidden_input(text: &[u8]) -> Option<&'static str> {
+    memchr::memchr(b'.', text)?;
     let file = CC_ASSEMBLER_FILE_DIRECTIVES.into_iter().find(|directive| {
         cc_directive_operands(text, directive.as_bytes()).any(|rest| {
             rest.iter()
@@ -1958,7 +1965,6 @@ fn cc_read_token(
     let word_end = cc_word_end(src, i);
     let word = &src[i..word_end];
     let quote = src.get(word_end).copied();
-    // Most tokens in a preprocessed unit have no following quote.
     let plain = || word.is_empty() || CC_LITERAL_PREFIXES.contains(&word);
     let raw_paren = (quote == Some(b'"') && CC_RAW_STRING_PREFIXES.contains(&word))
         .then(|| cc_raw_delimiter(src, word_end))
@@ -1991,11 +1997,11 @@ fn cc_read_token(
 /// otherwise read as a character literal.
 fn cc_word_end(src: &[u8], start: usize) -> usize {
     let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
-    let Some(first) = src.get(start).filter(|byte| is_word(byte)) else {
+    if !src.get(start).is_some_and(is_word) {
         return start;
-    };
-    let number = first.is_ascii_digit();
-    let mut i = start + 1;
+    }
+    let number = src[start].is_ascii_digit();
+    let mut i = start;
     while let Some(byte) = src.get(i) {
         let separator = number && *byte == b'\'' && src.get(i + 1).is_some_and(is_word);
         if !is_word(byte) && !separator {
@@ -8900,6 +8906,9 @@ fn cc_raw_assembler_hidden_input(text: &[u8]) -> Option<&'static str> {
     // The preprocessor joins a line ending in a backslash to the next one
     // before anything else, so `.inc\` and `bin` on two lines are `.incbin`.
     // A plain `.s` file is not preprocessed, so both readings are checked.
+    // Splicing can join a directive or literal, but cannot introduce
+    // its leading dot or opening quote. Raw inputs ignore computed asm.
+    memchr::memchr2(b'.', b'"', text)?;
     let joined = cc_join_continued_lines(text);
     std::iter::once(text)
         .chain(joined.as_deref())
@@ -8919,7 +8928,7 @@ fn cc_raw_assembler_hidden_input(text: &[u8]) -> Option<&'static str> {
 fn cc_join_continued_lines(text: &[u8]) -> Option<Vec<u8>> {
     let mut joined = Vec::new();
     let mut rest = text;
-    while let Some(at) = rest.iter().position(|byte| *byte == b'\\') {
+    while let Some(at) = memchr::memchr(b'\\', rest) {
         let (before, from) = rest.split_at(at);
         joined.extend_from_slice(before);
         let Some((_, after)) = from.split_first() else {

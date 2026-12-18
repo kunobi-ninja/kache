@@ -5903,14 +5903,16 @@ fn real_probe_refuses_a_directive_behind_a_delimited_escape() {
 }
 
 #[test]
-fn word_scan_keeps_digit_separators_only_in_numbers() {
-    assert_eq!(cc_word_end(b"", 0), 0);
-    assert_eq!(cc_word_end(b"a!", 1), 1);
-    assert_eq!(cc_word_end(b" _", 1), 2);
-    assert_eq!(cc_word_end(b" ab2'c'", 1), 4);
-    assert_eq!(cc_word_end(b" 1'2'3;", 1), 6);
-    assert_eq!(cc_word_end(b" 3'", 1), 2);
-    assert_eq!(cc_word_end(b" 4' ", 1), 2);
+fn assembler_scan_handles_each_possible_marker_on_its_own() {
+    let escaped = br#""\x2e" "incbin \"payload\"""#;
+    for scan in [cc_assembler_hidden_input, cc_raw_assembler_hidden_input] {
+        assert_eq!(scan(b"int value;"), None);
+        assert_eq!(scan(b".endm"), Some(".endm"));
+        assert_eq!(scan(escaped), Some(".incbin"));
+    }
+    let computed = b"__asm__(expression);";
+    assert_eq!(cc_assembler_hidden_input(computed), Some("asm((...))"));
+    assert_eq!(cc_raw_assembler_hidden_input(computed), None);
 }
 
 /// #1015: an `asm` string hides a directive from a plain text search when

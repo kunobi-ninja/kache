@@ -107,6 +107,7 @@ fn clients_cannot_inject_daemon_prefetch_attribution() {
 fn legacy_health_and_configuration_remain_distinguishable() {
     let health: DaemonHealth = from_value(json!({})).unwrap();
     assert_eq!(health.remote_readonly, None);
+    assert_eq!(health.remote_anonymous, None);
     assert_eq!(health.version, "");
     let config: EffectiveConfig = from_value(json!({
         "max_size": 1024, "cache_dir": "/cache", "runtime_dir": "/run",

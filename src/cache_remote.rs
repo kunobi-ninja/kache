@@ -61,6 +61,12 @@ pub trait CacheRemote: Send + Sync {
         &self,
         crate_names: &HashSet<String>,
     ) -> Result<HashMap<String, String>>;
+
+    /// Whether the backend skips every write for lack of credentials
+    /// (anonymous mode). `false` for transports that always attempt writes.
+    fn backend_is_anonymous(&self) -> bool {
+        false
+    }
 }
 
 /// v3 client-planner objects: build manifests, planner shards and
@@ -136,6 +142,12 @@ impl V3Remote {
 
 #[async_trait]
 impl CacheRemote for V3Remote {
+    /// Whether the wrapped backend skips every write for lack of
+    /// credentials (anonymous mode).
+    fn backend_is_anonymous(&self) -> bool {
+        self.backend.is_anonymous()
+    }
+
     async fn exists_entry(&self, cache_key: &str, crate_name: &str) -> Result<bool> {
         self.layout().exists_entry(cache_key, crate_name).await
     }

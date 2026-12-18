@@ -225,6 +225,12 @@ pub struct DaemonHealth {
     /// from the lifecycle control endpoint, which does not carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_readonly: Option<bool>,
+    /// Whether the daemon's remote backend skips writes for lack of
+    /// credentials (anonymous mode). `None` from older daemons, from the
+    /// lifecycle control endpoint (which does not carry it), and until the
+    /// daemon has built its backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_anonymous: Option<bool>,
 }
 
 /// The configuration the daemon loaded at startup, carried in every

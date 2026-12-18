@@ -5902,6 +5902,17 @@ fn real_probe_refuses_a_directive_behind_a_delimited_escape() {
     assert!(refused.contains(".incbin"), "{refused}");
 }
 
+#[test]
+fn word_scan_keeps_digit_separators_only_in_numbers() {
+    assert_eq!(cc_word_end(b"", 0), 0);
+    assert_eq!(cc_word_end(b"a!", 1), 1);
+    assert_eq!(cc_word_end(b" _", 1), 2);
+    assert_eq!(cc_word_end(b" ab2'c'", 1), 4);
+    assert_eq!(cc_word_end(b" 1'2'3;", 1), 6);
+    assert_eq!(cc_word_end(b" 3'", 1), 2);
+    assert_eq!(cc_word_end(b" 4' ", 1), 2);
+}
+
 /// #1015: an `asm` string hides a directive from a plain text search when
 /// it is split across literals or spelled with escapes. Read it the way
 /// the compiler does, without letting quotes in other tokens desync it.

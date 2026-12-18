@@ -55,7 +55,7 @@ use std::process::Command;
 /// struct's shape or the probe logic changes in a way that would make
 /// an old on-disk record wrong: a mismatch turns the record into a
 /// cache miss (re-probe), never a wrong hit.
-pub const PROBE_SCHEMA_VERSION: u32 = 5;
+pub const PROBE_SCHEMA_VERSION: u32 = 6;
 
 /// The memoized result of probing a compiler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +75,14 @@ pub struct ResolvedConfig {
     /// sentinelled (see [`resolve`]). `None` when `-###` produced no
     /// resolvable compile line.
     pub resolved_tokens: Option<Vec<String>>,
+    /// Resolved `-isysroot <path>` extracted from `cc -###` `-cc1` / `cc1`
+    /// tokens before path sentinelling.
+    #[serde(default)]
+    pub resolved_isysroot: Option<String>,
+    /// Resolved `-resource-dir <path>` extracted from `cc -###` `-cc1`
+    /// tokens before path sentinelling.
+    #[serde(default)]
+    pub resolved_resource_dir: Option<String>,
     /// First line of the **host** compiler's `--version` output — the
     /// C++ compiler a driver compiler (today: `nvcc`) delegates code
     /// generation to. A host upgrade changes emitted objects with the
@@ -167,18 +175,26 @@ impl Prober for CcProber {
             .unwrap_or(req.compiler)
             .to_string();
 
+        let resolved = resolve_invocation_for(
+            req.compiler,
+            req.args,
+            req.windows_aware,
+            req.per_tu_paths,
+            env,
+        );
+        let (resolved_tokens, resolved_isysroot, resolved_resource_dir) = match resolved {
+            Some(inv) => (Some(inv.tokens), inv.isysroot, inv.resource_dir),
+            None => (None, None, None),
+        };
+
         Ok(ResolvedConfig {
             schema_version: PROBE_SCHEMA_VERSION,
             prober: self.id().to_string(),
             compiler_name,
             version_line,
-            resolved_tokens: resolve_invocation_for(
-                req.compiler,
-                req.args,
-                req.windows_aware,
-                req.per_tu_paths,
-                env,
-            ),
+            resolved_tokens,
+            resolved_isysroot,
+            resolved_resource_dir,
             host_version_line: None,
         })
     }
@@ -273,6 +289,8 @@ impl Prober for NvccProber {
             compiler_name,
             version_line,
             resolved_tokens: None,
+            resolved_isysroot: None,
+            resolved_resource_dir: None,
             host_version_line: Some(host_version_line),
         })
     }
@@ -478,6 +496,8 @@ pub(crate) fn probe_compiler_family_for(
                     .to_string(),
                 version_line: family_str.to_string(),
                 resolved_tokens: None,
+                resolved_isysroot: None,
+                resolved_resource_dir: None,
             },
         );
     }
@@ -605,7 +625,7 @@ fn resolve_invocation_for(
     windows_aware: bool,
     per_tu_paths: &[String],
     env: &InvocationEnv,
-) -> Option<Vec<String>> {
+) -> Option<resolve::ResolvedInvocation> {
     let output = env
         .command(compiler)
         .ok()?
@@ -615,7 +635,7 @@ fn resolve_invocation_for(
         .invocation_output()
         .ok()?;
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let resolved = resolve::resolved_semantic_tokens(&stderr, windows_aware, per_tu_paths);
+    let resolved = resolve::resolved_invocation(&stderr, windows_aware, per_tu_paths);
     if resolved.is_none() {
         // Every unresolvable probe looks identical from the outside: the
         // caller refuses with "resolved invocation unavailable" and the one
@@ -859,6 +879,8 @@ mod tests {
                 compiler_name: "fake".to_string(),
                 version_line: "fake 1.0".to_string(),
                 resolved_tokens: None,
+                resolved_isysroot: None,
+                resolved_resource_dir: None,
                 host_version_line: None,
             })
         }
@@ -1525,6 +1547,8 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
                 compiler_name: "dummy".to_string(),
                 version_line: "gnu".to_string(),
                 resolved_tokens: None,
+                resolved_isysroot: None,
+                resolved_resource_dir: None,
                 host_version_line: None,
             },
         );
@@ -1540,6 +1564,8 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
                 compiler_name: "dummy".to_string(),
                 version_line: "clang".to_string(),
                 resolved_tokens: None,
+                resolved_isysroot: None,
+                resolved_resource_dir: None,
                 host_version_line: None,
             },
         );
@@ -1555,6 +1581,8 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
                 compiler_name: "dummy".to_string(),
                 version_line: "none".to_string(),
                 resolved_tokens: None,
+                resolved_isysroot: None,
+                resolved_resource_dir: None,
                 host_version_line: None,
             },
         );
@@ -1975,6 +2003,60 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
         assert!(
             !format!("{err:#}").contains("[truncated]"),
             "short output must not be marked: {err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_for_caches_resolved_isysroot_and_resource_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let counter = dir.path().join("runs");
+        let cc = dir.path().join("mock-apple-cc");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf x >> '{}'\n\
+             case \"$1\" in\n\
+               --version) echo 'Apple clang version 21.0.0' ;;\n\
+               -###) printf '\"/usr/bin/clang\" \"-cc1\" \"-resource-dir\" \"/opt/clang/21\" \"-isysroot\" \"/opt/SDKs/MacOSX.sdk\" \"-O2\" \"a.c\"\\n' >&2 ;;\n\
+             esac\n",
+            counter.display()
+        );
+        std::fs::write(&cc, script).unwrap();
+        let mut perms = std::fs::metadata(&cc).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cc, perms).unwrap();
+
+        let env = InvocationEnv::from_parts(
+            Vec::<(String, String)>::new(),
+            Some(dir.path().to_path_buf()),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let args = vec!["-O2".to_string(), "-c".to_string(), "a.c".to_string()];
+        let request = ProbeRequest {
+            compiler: cc.to_str().unwrap(),
+            args: &args,
+            key_args: &args,
+            per_tu_paths: &[],
+            windows_aware: true,
+        };
+        let cold = probe_for(&cache_dir, &CcProber, &request, &env).unwrap();
+        assert_eq!(
+            cold.resolved_isysroot.as_deref(),
+            Some("/opt/SDKs/MacOSX.sdk")
+        );
+        assert_eq!(cold.resolved_resource_dir.as_deref(), Some("/opt/clang/21"));
+        let runs_after_cold = std::fs::read_to_string(&counter).unwrap().len();
+
+        let warm = probe_for(&cache_dir, &CcProber, &request, &env).unwrap();
+        assert_eq!(warm, cold);
+        assert_eq!(
+            std::fs::read_to_string(&counter).unwrap().len(),
+            runs_after_cold,
+            "warm probe must serve resolved_isysroot and resolved_resource_dir from cache"
         );
     }
 }

@@ -9859,15 +9859,22 @@ impl<'db> FileHasher<'db> {
         let _trace_verify = crate::phase_trace::phase("cc_memo_verify");
         let mut satisfied = Vec::with_capacity(inputs.len());
         let mut changed = Vec::new();
+        let mut ambiguous = Vec::new();
         for expected in &inputs {
             let mut candidates = resolve(&expected.name);
             if candidates.len() != 1 {
                 // Overlapping prefix maps require trying candidates in order.
-                satisfied.push(self.memo_input_is_unchanged(
-                    expected,
-                    &candidates,
-                    mapped_content,
-                )?);
+                // Stat the ones that exist now and compare them below.
+                let existing: Vec<_> = candidates
+                    .into_iter()
+                    .filter_map(|path| {
+                        let resolved = self.invocation_env.resolve(&path)?;
+                        let current = ObservedFingerprint::from_path(&resolved).ok()?;
+                        Some((path, resolved, current))
+                    })
+                    .collect();
+                ambiguous.push((satisfied.len(), expected, existing));
+                satisfied.push(PathBuf::new());
                 continue;
             }
             let path = candidates.pop()?;
@@ -9889,15 +9896,61 @@ impl<'db> FileHasher<'db> {
         {
             return None;
         }
-        let known = self.memoised_hashes(changed.iter().map(|(_, _, stamp)| &stamp.fingerprint));
-        for (expected, path, stamp) in changed {
-            let raw = self.header_hash(&path, &stamp, &known).ok()?;
+        // Candidates join the lookup under the same rule. A unit generated
+        // in the build directory reaches most headers through a root that
+        // shares its sentinel with that directory, and reading every
+        // candidate cost one read per header per unit. A path named twice
+        // keeps that read.
+        let batched = ambiguous
+            .iter()
+            .flat_map(|(_, _, existing)| existing)
+            .all(|(_, _, stamp)| seen.insert(stamp.fingerprint.path.as_str()));
+        let restamped = ambiguous
+            .iter()
+            .filter(|_| batched)
+            .flat_map(|(_, expected, existing)| {
+                existing
+                    .iter()
+                    .filter(move |(_, _, stamp)| stamp.fingerprint != expected.fingerprint)
+            });
+        let known = self.memoised_hashes(
+            changed
+                .iter()
+                .map(|(_, _, stamp)| &stamp.fingerprint)
+                .chain(restamped.map(|(_, _, stamp)| &stamp.fingerprint)),
+        );
+        for (expected, path, stamp) in &changed {
+            let raw = self.header_hash(path, stamp, &known).ok()?;
             if raw != expected.content {
-                let read = mapped_content(&path)?;
+                let read = mapped_content(path)?;
                 if read.raw != raw || read.mapped != expected.mapped {
                     return None;
                 }
             }
+        }
+        for (slot, expected, existing) in &ambiguous {
+            let unchanged = existing.iter().find(|(path, resolved, current)| {
+                let content = || match batched {
+                    true => self.header_hash(resolved, current, &known),
+                    false => self.hash(path),
+                };
+                self.memo_candidate_is_unchanged(
+                    expected,
+                    resolved,
+                    current,
+                    content,
+                    mapped_content,
+                )
+            });
+            let Some((path, _, _)) = unchanged else {
+                tracing::debug!(
+                    "cc preprocess memo input {} matched none of {} candidate paths",
+                    expected.name,
+                    existing.len()
+                );
+                return None;
+            };
+            satisfied[*slot] = path.clone();
         }
         if record.needs_touch
             && let Err(error) = cache.touch_cc_preprocess_memo(memo_key)
@@ -10021,18 +10074,13 @@ impl<'db> FileHasher<'db> {
             let Ok(current) = ObservedFingerprint::from_path(&resolved) else {
                 continue;
             };
-            if self.memo_stamp_matches(expected, &resolved, &current) {
-                return Some(path.clone());
-            }
-            if self
-                .hash(path)
-                .is_ok_and(|content| content == expected.content)
-            {
-                return Some(path.clone());
-            }
-            if !expected.mapped.is_empty()
-                && mapped_content(&resolved).is_some_and(|read| read.mapped == expected.mapped)
-            {
+            if self.memo_candidate_is_unchanged(
+                expected,
+                &resolved,
+                &current,
+                || self.hash(path),
+                mapped_content,
+            ) {
                 return Some(path.clone());
             }
         }
@@ -10042,6 +10090,27 @@ impl<'db> FileHasher<'db> {
             candidates.len()
         );
         None
+    }
+
+    /// One candidate path of [`Self::memo_input_is_unchanged`]. `content`
+    /// gives the file's raw hash and runs only when its stamp is not the
+    /// recorded one. A file with other raw bytes still matches when one read
+    /// of it has that hash and maps to the recorded mapped content.
+    fn memo_candidate_is_unchanged(
+        &self,
+        expected: &CcPreprocessMemoInput,
+        resolved: &Path,
+        current: &ObservedFingerprint,
+        content: impl FnOnce() -> Result<String>,
+        mapped_content: &impl Fn(&Path) -> Option<CcContentHashes>,
+    ) -> bool {
+        self.memo_stamp_matches(expected, resolved, current)
+            || content().is_ok_and(|raw| {
+                raw == expected.content
+                    || (!expected.mapped.is_empty()
+                        && mapped_content(resolved)
+                            .is_some_and(|read| read.raw == raw && read.mapped == expected.mapped))
+            })
     }
 
     /// Fingerprint every file a preprocessor run or a compile read, under its

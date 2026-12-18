@@ -34,13 +34,15 @@
 //! A probe-cache fault is never a compile fault: if the cache cannot be
 //! keyed, read, or written, [`probe`] just runs the probe directly.
 //!
-//! ## One version question per compiler
+//! ## One version question per clang driver
 //!
 //! The resolved invocation depends on the flags and the directory, so a C
-//! or C++ record belongs to one flag set in one directory. The version line
-//! depends on neither. It is remembered apart, keyed on the compiler and on
-//! the banner its `-###` run printed (see `cache::version_key_for`), so a
-//! new record costs one compiler launch instead of two.
+//! or C++ record belongs to one flag set in one directory. A clang driver's
+//! version line depends on neither, so it is remembered apart and a new
+//! record costs one compiler launch instead of two. That holds only when the
+//! launched file is the driver: its `-###` output names it as the program
+//! that runs `-cc1` (see `cache::version_key_for`). A wrapper, a launcher or
+//! gcc is asked for every record, as before.
 //!
 //! ## Plugin seam
 //!
@@ -174,13 +176,14 @@ impl Prober for CcProber {
         env: &InvocationEnv,
         cache_dir: Option<&Path>,
     ) -> Result<ResolvedConfig> {
-        // The dry run goes first: its banner says which compiler answers
-        // here, and that keys the remembered `--version` line.
+        // The dry run goes first: it says whether the launched file is the
+        // driver, and that decides whether `--version` has to be asked.
         let dry_run = dry_run(req.compiler, req.args, env);
-        let banner = dry_run
+        let driver = dry_run
             .as_ref()
-            .and_then(|dry_run| resolve::driver_banner(&dry_run.stderr));
-        let version_line = cc_version_line(self.id(), req.compiler, env, cache_dir, banner)?;
+            .and_then(|dry_run| resolve::driver_identity(&dry_run.stderr));
+        let version_line =
+            cc_version_line(self.id(), req.compiler, env, cache_dir, driver.as_ref())?;
         let compiler_name = Path::new(req.compiler)
             .file_name()
             .and_then(|n| n.to_str())
@@ -203,20 +206,21 @@ impl Prober for CcProber {
 /// Compiler identity: the first line of `cc --version`.
 ///
 /// A probe record belongs to one flag set in one directory, so a build with
-/// a thousand directories asked a thousand times. The line is remembered per
-/// compiler and banner instead (see [`cache::version_key_for`]), and asked
-/// again whenever there is no banner or no cache directory to go by.
+/// a thousand directories asked a thousand times. For a compiler whose dry
+/// run shows it is the `driver` itself, the line is remembered instead (see
+/// [`cache::version_key_for`]). Anything else is asked, as is a probe with no
+/// cache directory.
 fn cc_version_line(
     prober_id: &str,
     compiler: &str,
     env: &InvocationEnv,
     cache_dir: Option<&Path>,
-    banner: Option<&str>,
+    driver: Option<&resolve::DriverIdentity<'_>>,
 ) -> Result<String> {
-    let memo = cache_dir.zip(banner).and_then(|(cache_dir, banner)| {
+    let memo = cache_dir.zip(driver).and_then(|(cache_dir, driver)| {
         Some((
             cache_dir,
-            cache::version_key_for(prober_id, compiler, banner, env)?,
+            cache::version_key_for(prober_id, compiler, driver, env)?,
         ))
     });
     if let Some((cache_dir, key)) = &memo
@@ -1096,10 +1100,13 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
         );
     }
 
-    /// A driver that logs each launch and introduces itself as clang and gcc
-    /// do. The `flavor` file in the working directory picks the compiler that
-    /// answers, as a wrapper choosing its toolchain per project would: `bare`
-    /// prints no banner, and `broken` fails `--version`.
+    /// A driver that logs each launch and, like clang, names itself as the
+    /// program of its `-cc1` command. The `flavor` file in the working
+    /// directory picks its version: `bare` prints no banner, and `broken`
+    /// fails `--version`. `cc` is a link to it.
+    ///
+    /// `wrapper-cc` forwards everything to the driver except `--version`,
+    /// which it answers from the `selected` file of the working directory.
     #[cfg(unix)]
     struct BanneredDriver {
         root: std::path::PathBuf,
@@ -1123,9 +1130,19 @@ case "$1" in
     printf 'mock-cc (%s) 1.0\n' "$flavor" ;;
   '-###')
     [ "$flavor" = bare ] || printf 'mock-cc version 1.0 (%s)\nTarget: test\n' "$flavor" >&2
-    printf ' "mock-cc" "-cc1" "%s" "unit.c"\n' "$2" >&2 ;;
+    printf ' "%s" "-cc1" "%s" "unit.c"\n' "$0" "$2" >&2 ;;
   *) exit 76 ;;
 esac
+"#,
+            );
+            std::os::unix::fs::symlink(root.join("mock-cc"), root.join("cc")).unwrap();
+            kache_fs::testutil::write_executable(
+                &root.join("wrapper-cc"),
+                r#"#!/bin/sh
+[ "$1" = --version ] || exec "${0%/*}/mock-cc" "$@"
+printf '%s\n' "$1" >> "$DRIVER_RUNS"
+IFS= read -r selected < selected || exit 1
+printf 'wrapper-cc %s\n' "$selected"
 "#,
             );
             Self {
@@ -1150,9 +1167,19 @@ esac
             )
         }
 
-        /// Probe one flag set in `dir`, through the record cache.
+        /// Probe one flag set in `dir` with `cc`, through the record cache.
         fn probe(&self, dir: &str, flavor: &str, flag: &str) -> Result<ResolvedConfig> {
-            let compiler = self.root.join("mock-cc");
+            self.probe_with("cc", dir, flavor, flag)
+        }
+
+        fn probe_with(
+            &self,
+            compiler: &str,
+            dir: &str,
+            flavor: &str,
+            flag: &str,
+        ) -> Result<ResolvedConfig> {
+            let compiler = self.root.join(compiler);
             let args = [flag.to_string()];
             let request = ProbeRequest {
                 compiler: compiler.to_str().unwrap(),
@@ -1176,6 +1203,16 @@ esac
                 .map(str::to_string)
                 .collect()
         }
+
+        fn remembered_versions(&self) -> usize {
+            std::fs::read_dir(self.root.join("cache/probes"))
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_str().unwrap().starts_with("version-")
+                })
+                .count()
+        }
     }
 
     #[cfg(unix)]
@@ -1186,7 +1223,7 @@ esac
         assert_eq!(first.version_line, "mock-cc (a) 1.0");
         assert_eq!(
             first.resolved_tokens.unwrap(),
-            ["mock-cc", "-cc1", "-O1", "<path>"]
+            ["<path>", "-cc1", "-O1", "<path>"]
         );
         assert_eq!(driver.runs(), ["-###", "--version"]);
 
@@ -1196,6 +1233,7 @@ esac
         let third = driver.probe("one", "a", "-O3").unwrap();
         assert_eq!(third.version_line, "mock-cc (a) 1.0");
         assert_eq!(driver.runs(), ["-###", "--version", "-###", "-###"]);
+        assert_eq!(driver.remembered_versions(), 1);
     }
 
     #[cfg(unix)]
@@ -1213,6 +1251,33 @@ esac
         assert_eq!(driver.runs(), ["-###", "--version", "-###", "--version"]);
     }
 
+    /// The wrapper prints one banner everywhere and answers `--version` by
+    /// directory, so no answer of its may serve another directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapper_is_asked_in_every_directory() {
+        let driver = BanneredDriver::new();
+        for (dir, selected) in [("one", "x"), ("two", "y")] {
+            std::fs::create_dir(driver.root.join(dir)).unwrap();
+            std::fs::write(
+                driver.root.join(dir).join("selected"),
+                format!("{selected}\n"),
+            )
+            .unwrap();
+            let config = driver.probe_with("wrapper-cc", dir, "a", "-O1").unwrap();
+            assert_eq!(config.version_line, format!("wrapper-cc {selected}"));
+        }
+        assert_eq!(driver.runs(), ["-###", "--version", "-###", "--version"]);
+        assert_eq!(driver.remembered_versions(), 0);
+
+        // Its `--version` fails where nothing is selected, whatever it
+        // answered elsewhere.
+        let error = driver
+            .probe_with("wrapper-cc", "three", "a", "-O1")
+            .unwrap_err();
+        assert!(error.to_string().contains("--version` exited"), "{error:#}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_driver_without_a_banner_is_asked_for_every_record() {
@@ -1226,7 +1291,7 @@ esac
     #[test]
     fn a_probe_without_a_cache_directory_remembers_no_version() {
         let driver = BanneredDriver::new();
-        let compiler = driver.root.join("mock-cc");
+        let compiler = driver.root.join("cc");
         let request = req(compiler.to_str().unwrap());
         let env = driver.env("one", "a");
         for _ in 0..2 {

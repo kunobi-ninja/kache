@@ -7897,6 +7897,7 @@ async fn server_main(
     // Readiness is published only after application setup can enter the accept loop.
     control.service.mark_ready();
     coord.write_phase(DaemonPhase::Ready)?;
+    daemon_became_ready(&socket_path);
     if let Some(notifier) = readiness {
         let _ = notifier.ready();
     }
@@ -9353,7 +9354,10 @@ pub fn send_upload_job(
             );
             // Daemon unreachable — try auto-starting it.
             // Swallow errors: never fail the build over daemon startup issues.
-            match start_daemon_background() {
+            match Config::load()
+                .and_then(|config| start_for_wrapper(&config))
+                .map(|outcome| outcome.is_ready())
+            {
                 Ok(true) => {}
                 Ok(false) | Err(_) => {
                     tracing::warn!(
@@ -9720,7 +9724,11 @@ fn hash_files_results_from_response_line(resp_str: &str) -> Result<Vec<HashFileR
 /// The declared client release lets a daemon finish accepted work and drain
 /// for a newer release. A running daemon needs no readiness round trip.
 pub fn send_build_started(config: &Config, req: BuildStartedRequest) {
-    send_build_started_with(config, req, start_daemon_background);
+    send_build_started_with(config, req, || {
+        Config::load()
+            .and_then(|config| start_for_wrapper(&config))
+            .map(|outcome| outcome.is_ready())
+    });
 }
 
 fn send_build_started_with(
@@ -10102,6 +10110,18 @@ pub fn start(config: &Config) -> Result<Ensured> {
 /// The thin compiler client can run locally while a different process starts the daemon.
 pub fn start_for_compiler(config: &Config) -> Result<Ensured> {
     lifecycle_client::start_for_compiler(config)
+}
+
+/// A ready daemon ends the pause compiler invocations keep after a failed
+/// start, whoever started it: a service, or a start that gave up too early.
+fn daemon_became_ready(socket_path: &Path) {
+    let _ = std::fs::remove_file(lifecycle_client::start_failures_path(socket_path));
+}
+
+/// As [`start`], for a compiler invocation: it waits for another starter, and
+/// leaves startup alone for a while after a start ran out its budget.
+pub fn start_for_wrapper(config: &Config) -> Result<Ensured> {
+    lifecycle_client::start_for_invocation(config, true)
 }
 
 /// Drain and replace this cache's daemon through the shared exclusive coordinator.

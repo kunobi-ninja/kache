@@ -151,6 +151,8 @@ A later disconnect fails the invocation rather than starting a second compiler.
 See [Architecture](/docs/how-it-works/architecture) for admission and process
 restriction checks.
 
+A compiler invocation that starts a daemon waits up to 8 seconds for it, after up to 35 seconds for an earlier daemon process to exit. When that wait ends with no daemon, the following invocations do not start one: they compile on the fallback path at once. The next start is tried 30 seconds later, and the pause doubles after each further failure, up to 10 minutes. One invocation makes each later try, and the rest of a parallel build does not wait for it. A daemon that becomes ready ends the pause, and so does a newer kache. `kache daemon start` always tries, whatever the pause.
+
 The monitor falls back to direct store and event-log reads. When the daemon stays offline, run `kache daemon status`: it shows where the daemon logs and where a failed start left its error.
 
 If `kache daemon start` launches a daemon itself and that daemon exits before it is ready, the command prints what the daemon wrote to the log beside its socket, up to 2 KiB, and exits with status 1. If no daemon is ready within 8 seconds, it prints `daemon did not start within timeout` and exits with status 1. Later, `kache daemon status` says where the reason is: the log beside the socket for `daemon start` and automatic starts, the file `~/Library/Logs/kache/err.log` under launchd, or the command `journalctl --user -u kache.service` under systemd. The Windows task keeps no startup output, so run `kache daemon run` to see the error.

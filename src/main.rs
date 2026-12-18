@@ -1663,7 +1663,7 @@ fn run_wrapper_mode(args: &[String], daemon_attempted: bool) -> Result<()> {
                 if cfg!(test) || config.disabled {
                     Ok(false)
                 } else {
-                    daemon::start(&config).map(|outcome| outcome.is_ready())
+                    daemon::start_for_wrapper(&config).map(|outcome| outcome.is_ready())
                 }
             },
         )? {
@@ -2051,6 +2051,9 @@ fn daemon_start_message(outcome: &daemon::Ensured) -> String {
         daemon::Ensured::Started => "daemon started".to_string(),
         daemon::Ensured::StartingElsewhere => "another process is starting the daemon".to_string(),
         daemon::Ensured::TimedOut => "daemon did not start within timeout".to_string(),
+        daemon::Ensured::Paused => {
+            "daemon did not start a moment ago; not trying again yet".to_string()
+        }
     }
 }
 
@@ -3171,6 +3174,12 @@ mod tests {
         assert!(daemon::Ensured::Started.is_ready());
         assert!(daemon::Ensured::AlreadyRunning(None).is_ready());
         assert!(!daemon::Ensured::TimedOut.is_ready());
+        assert_eq!(
+            daemon_start_message(&daemon::Ensured::Paused),
+            "daemon did not start a moment ago; not trying again yet"
+        );
+        assert!(!daemon::Ensured::Paused.is_ready());
+        assert!(!daemon::Ensured::StartingElsewhere.is_ready());
 
         assert_eq!(daemon_restart_message(true, true), "daemon restarted");
         assert_eq!(

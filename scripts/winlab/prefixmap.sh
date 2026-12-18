@@ -3,7 +3,7 @@
 # does the object still say about the checkout afterwards?
 set -u
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cygpath -m "$(cd "$(dirname "$0")" && pwd)")
 work="$(cygpath -m "$RUNNER_TEMP")/pm"
 workw="$(cygpath -w "$RUNNER_TEMP")\\pm"
 rm -rf "$work"

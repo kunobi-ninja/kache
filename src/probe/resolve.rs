@@ -203,6 +203,51 @@ pub fn semantic_tokens(
     out
 }
 
+/// The arguments of a command line as clang prints it for `-###`: each one
+/// quoted, with `"`, `\` and `$` escaped by a backslash.
+///
+/// `None` for a line that ends inside an argument or escapes anything else.
+/// Unlike [`tokenize`] the arguments come back as the driver was given them,
+/// so one that is a path names the file the driver means.
+fn clang_printed_args(line: &str) -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut arg = String::new();
+        loop {
+            match chars.next()? {
+                '"' => break,
+                '\\' => arg.push(chars.next().filter(|c| matches!(c, '"' | '\\' | '$'))?),
+                c => arg.push(c),
+            }
+        }
+        args.push(arg);
+    }
+    Some(args)
+}
+
+/// The include directories a `-cc1` line passes as `-internal-isystem` or
+/// `-internal-externc-isystem`, in its order: the ones the driver chose
+/// itself, and those it was given as `/imsvc`.
+///
+/// `None` when the line cannot be read for certain. A user flag whose value
+/// is one of the two spellings reaches the line as written, and the directory
+/// after it would be taken for a flag's value and lost.
+pub fn driver_include_dirs(cc1_line: &str) -> Option<Vec<String>> {
+    let is_flag = |token: &str| matches!(token, "-internal-isystem" | "-internal-externc-isystem");
+    let mut dirs = Vec::new();
+    let mut tokens = clang_printed_args(cc1_line)?.into_iter();
+    while let Some(token) = tokens.next() {
+        if is_flag(&token) {
+            dirs.push(tokens.next().filter(|dir| !is_flag(dir))?);
+        }
+    }
+    Some(dirs)
+}
+
 /// If `tok` is one of the running TU's per-TU paths — either the whole token
 /// or the value of a `flag=value` token — return the head to keep before the
 /// sentinel (`""` for a whole-token match, `"flag="` for the attached form).
@@ -1125,6 +1170,64 @@ mod tests {
         let plain = resolved_semantic_tokens(GCC_O2, true, &[]).unwrap();
         let native = resolved_semantic_tokens(GCC_O2_NATIVE, true, &[]).unwrap();
         assert_ne!(plain, native, "-march=native must change gnu tokens");
+    }
+
+    #[test]
+    fn driver_include_dirs_are_the_values_of_the_internal_flags() {
+        let line = r#" "clang" "-cc1" "-isystem" "user" "-internal-isystem" "C:\\vs\\DIA SDK\\include" "-internal-externc-isystem" "/vs/um""#;
+        assert_eq!(
+            driver_include_dirs(line).unwrap(),
+            ["C:\\vs\\DIA SDK\\include", "/vs/um"]
+        );
+        // The Visual Studio and Windows SDK directories of a real clang-cl.
+        let dirs = driver_include_dirs(extract_cc1_line(CL_WIN).unwrap()).unwrap();
+        assert_eq!(dirs.len(), 8, "{dirs:?}");
+        assert!(dirs[0].ends_with("\\lib\\clang\\19\\include"), "{dirs:?}");
+        assert!(dirs.iter().any(|dir| dir.ends_with("\\ucrt")), "{dirs:?}");
+        assert_eq!(
+            driver_include_dirs(r#" "clang" "-cc1" "-O2""#)
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    /// The driver escapes `"`, `\` and `$`. A directory read without undoing
+    /// that is not the one the driver searches.
+    #[test]
+    fn driver_include_dirs_are_spelled_as_the_driver_was_given_them() {
+        // Printed by clang 21 for `-winsysroot 'a$b "q" c\d'`.
+        let line =
+            r#" "clang" "-cc1" "-internal-isystem" "a\$b \"q\" c\\d/DIA SDK/include" "unit.c""#;
+        assert_eq!(
+            driver_include_dirs(line).unwrap(),
+            [r#"a$b "q" c\d/DIA SDK/include"#]
+        );
+        for unreadable in [
+            // The line ends inside an argument: a path held a newline.
+            r#" "clang" "-cc1" "-internal-isystem" "vs/DIA"#,
+            r#" "clang" "-cc1" "-internal-isystem" "vs/DIA\"#,
+            // Not an escape clang prints.
+            r#" "clang" "-cc1" "-internal-isystem" "vs\nDIA" "unit.c""#,
+        ] {
+            assert_eq!(driver_include_dirs(unreadable), None, "{unreadable}");
+        }
+    }
+
+    /// `-I -internal-isystem` reaches the line as written. Read in pairs, the
+    /// driver's own flag after it would pass for the value and its directory
+    /// would be skipped.
+    #[test]
+    fn a_line_that_cannot_be_paired_names_no_driver_include_dirs() {
+        for line in [
+            r#" "clang" "-cc1" "-I" "-internal-isystem" "-internal-isystem" "real""#,
+            r#" "clang" "-cc1" "-I" "-internal-isystem" "-internal-externc-isystem" "real""#,
+            r#" "clang" "-cc1" "-internal-externc-isystem" "-internal-isystem" "real""#,
+            r#" "clang" "-cc1" "-internal-isystem" "real" "-internal-isystem""#,
+            r#" "clang" "-cc1" "-internal-externc-isystem""#,
+        ] {
+            assert_eq!(driver_include_dirs(line), None, "{line}");
+        }
     }
 
     #[test]

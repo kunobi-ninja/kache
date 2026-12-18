@@ -937,6 +937,13 @@ fn cc_memo_publishable(
     clean && !inputs_changed && include_dirs_hold()
 }
 
+/// Whether the key still describes the compile that ran after it: not when
+/// an input moved, and not when the driver resolves a toolchain root
+/// differently. The driver is asked only when the inputs held.
+fn cc_key_outlived_compile(inputs_changed: bool, toolchain_moved: impl FnOnce() -> bool) -> bool {
+    inputs_changed || toolchain_moved()
+}
+
 /// Whether a clean compile may be stored: not when an input moved under it,
 /// and not when a peer already published the key.
 fn cc_store_candidate(clean: bool, inputs_changed: bool, peer_committed: bool) -> bool {
@@ -2693,6 +2700,8 @@ fn run_cc_with_store(
             crate_name
         );
     }
+    let inputs_changed =
+        cc_key_outlived_compile(inputs_changed, || compiler.toolchain_root_moved());
 
     // Only store on a clean compile that actually produced its
     // object file. A failed compile (exit != 0) or one whose output

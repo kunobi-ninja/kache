@@ -660,6 +660,45 @@ fn probe_stderr_head(stderr: &str) -> String {
         .join("\n")
 }
 
+/// What a driver resolves for one compile at the moment it is asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DriverAnswer {
+    /// As [`ResolvedConfig::resolved_tokens`].
+    pub tokens: Vec<String>,
+    /// See [`resolve::driver_include_dirs`].
+    pub include_dirs: Vec<String>,
+}
+
+/// Ask the driver, past the probe cache.
+///
+/// For a compile whose resolved invocation follows files the request does
+/// not name: a record keyed on the request would outlive them. `None` unless
+/// `-###` succeeds with a `-cc1` line that can be read for certain. A driver
+/// that reports an error can still print one.
+pub(crate) fn driver_answer_for(
+    req: &ProbeRequest<'_>,
+    env: &InvocationEnv,
+) -> Option<DriverAnswer> {
+    crate::opcounts::record_probe_run();
+    let output = env
+        .command(req.compiler)
+        .ok()?
+        .env("LC_ALL", "C")
+        .arg("-###")
+        .args(req.args)
+        .invocation_output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = resolve::extract_cc1_line(&stderr)?;
+    Some(DriverAnswer {
+        tokens: resolve::semantic_tokens(line, req.windows_aware, req.per_tu_paths),
+        include_dirs: resolve::driver_include_dirs(line)?,
+    })
+}
+
 /// What running the compiler probe against the live toolchain found.
 ///
 /// Distinguishes "no compiler" (nothing to diagnose) from "compiler present
@@ -1559,6 +1598,77 @@ printf 'host %s %s %s\n' "$CLIENT_VALUE" "$flavor" "$PWD"
             },
         );
         assert_eq!(probe_compiler_family(prog), None);
+    }
+
+    /// A driver whose answer follows a file is asked each time, and nothing
+    /// is kept of what it said.
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_answer_is_never_remembered() {
+        let root = TempDir::new().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let driver = cwd.join("clang-cl");
+        kache_fs::testutil::write_executable(
+            &driver,
+            r#"#!/bin/sh
+[ "$LC_ALL" = C ] && [ "$1" = '-###' ] || exit 71
+IFS= read -r selected < selected || exit 0
+printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name" "unit.c" "/src/unit.c"\n' "$0" "$selected" >&2
+[ ! -e failing ]
+"#,
+        );
+        let env = InvocationEnv::from_parts(
+            [("PATH", "/usr/bin:/bin")],
+            Some(cwd.clone()),
+            None,
+            cwd.clone(),
+        );
+        let compiler = driver.to_string_lossy();
+        let args = ["-c".to_string(), "unit.c".to_string()];
+        let per_tu_paths = ["unit.c".to_string()];
+        let request = ProbeRequest {
+            compiler: &compiler,
+            args: &args,
+            key_args: &args,
+            per_tu_paths: &per_tu_paths,
+            windows_aware: false,
+        };
+        // No `-cc1` line, no answer.
+        assert_eq!(driver_answer_for(&request, &env), None);
+
+        let ask = |selected: &str| {
+            std::fs::write(cwd.join("selected"), format!("{selected}\n")).unwrap();
+            driver_answer_for(&request, &env).unwrap()
+        };
+        let first = ask("14.40");
+        assert_eq!(first.include_dirs, ["/vs/14.40/include"]);
+        assert_eq!(
+            first.tokens,
+            [
+                "<path>",
+                "-cc1",
+                "-O2",
+                "-internal-isystem",
+                "<path>",
+                "-main-file-name",
+                "<path>",
+                "<path>"
+            ]
+        );
+        let second = ask("14.51");
+        assert_eq!(second.include_dirs, ["/vs/14.51/include"]);
+        assert_eq!(second.tokens, first.tokens);
+
+        // A driver that reports an error can print a line all the same.
+        std::fs::write(cwd.join("failing"), "").unwrap();
+        assert_eq!(driver_answer_for(&request, &env), None);
+        std::fs::remove_file(cwd.join("failing")).unwrap();
+        assert_eq!(driver_answer_for(&request, &env), Some(second));
+        assert_eq!(
+            std::fs::read_dir(&cwd).unwrap().count(),
+            2,
+            "nothing is stored"
+        );
     }
 
     fn create_mock_probe_script(

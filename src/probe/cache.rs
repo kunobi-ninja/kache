@@ -6,6 +6,7 @@
 //! rename) so concurrent `make -j` processes never observe a partial
 //! file — a late writer simply wins.
 
+use super::resolve::DriverIdentity;
 use super::{PROBE_SCHEMA_VERSION, ProbeRequest, ResolvedConfig};
 use crate::invocation::InvocationEnv;
 use std::fs::Metadata;
@@ -60,25 +61,39 @@ struct VersionRecord {
     version_line: String,
 }
 
-/// Key for the first line of `<compiler> --version`, given the `banner` the
-/// same compiler printed for `-###` in this environment and directory.
+/// Key for the first line of `<compiler> --version`, or `None` when the line
+/// has to be asked for.
 ///
 /// A probe is per directory and flag set, and `--version` cost every one of
-/// them a second compiler launch. The banner replaces the working directory
-/// in this key: a wrapper that picks its compiler by directory prints another
-/// compiler's banner and gets another key. `PWD` and `OLDPWD` are left out for
-/// the same reason. The name the compiler was run under stays in, because gcc
-/// repeats it in the line.
+/// them a second compiler launch. The line is remembered only for a compiler
+/// that is the driver itself: clang runs `-cc1` in its own executable, so its
+/// `-###` output names the file that was launched, and that file prints the
+/// banner and the `--version` line from the same code in any directory. A
+/// wrapper script, a launcher such as Apple's `/usr/bin/clang` and gcc name
+/// another program there. They get no key, because a wrapper can answer
+/// `--version` by directory while it forwards `-###`.
+///
+/// The banner is in the key, so a driver whose libraries change under the
+/// same executable is asked again once it reports another version. `PWD` and
+/// `OLDPWD` are left out because the directory is. The name the compiler was
+/// run under stays in.
 pub(crate) fn version_key_for(
     prober_id: &str,
     compiler: &str,
-    banner: &str,
+    driver: &DriverIdentity<'_>,
     env: &InvocationEnv,
 ) -> Option<String> {
     let resolved = env
         .resolve_program(Path::new(compiler))?
         .canonicalize()
         .ok()?;
+    let named = env
+        .resolve(Path::new(&driver.program))?
+        .canonicalize()
+        .ok()?;
+    if named != resolved {
+        return None;
+    }
     let meta = std::fs::metadata(&resolved).ok()?;
     let env_fp = fingerprint_env(
         env.vars_os()
@@ -100,7 +115,7 @@ pub(crate) fn version_key_for(
     h.update(b"\nenv:");
     h.update(env_fp.as_bytes());
     h.update(b"\nbanner:\n");
-    h.update(banner.as_bytes());
+    h.update(driver.banner.as_bytes());
     Some(h.finalize().to_hex().to_string())
 }
 
@@ -475,14 +490,21 @@ mod tests {
         )
     }
 
+    fn driver<'a>(program: &Path, banner: &'a str) -> DriverIdentity<'a> {
+        DriverIdentity {
+            banner,
+            program: program.to_str().unwrap().to_string(),
+        }
+    }
+
     #[test]
     fn a_version_key_follows_the_banner_and_not_the_directory() {
         let root = TempDir::new().unwrap();
-        let compiler = NamedTempFile::new().unwrap();
-        let compiler = compiler.path().to_str().unwrap();
-        let banner = "clang version 19.1.7\n";
+        let file = NamedTempFile::new().unwrap();
+        let compiler = file.path().to_str().unwrap();
+        let clang_19 = driver(file.path(), "clang version 19.1.7\n");
         let first = env_in(&root, &[("SDKROOT", "/sdk"), ("PWD", "/one")], "one");
-        let key = version_key_for("cc", compiler, banner, &first).unwrap();
+        let key = version_key_for("cc", compiler, &clang_19, &first).unwrap();
 
         let elsewhere = env_in(
             &root,
@@ -490,39 +512,69 @@ mod tests {
             "two",
         );
         assert_eq!(
-            version_key_for("cc", compiler, banner, &elsewhere),
+            version_key_for("cc", compiler, &clang_19, &elsewhere),
             Some(key.clone())
         );
 
         let other_sdk = env_in(&root, &[("SDKROOT", "/other"), ("PWD", "/one")], "one");
+        let clang_20 = driver(file.path(), "clang version 20.1.0\n");
         for other in [
-            version_key_for("cc", compiler, "clang version 20.1.0\n", &first),
-            version_key_for("cc", compiler, banner, &other_sdk),
-            version_key_for("nvcc", compiler, banner, &first),
+            version_key_for("cc", compiler, &clang_20, &first),
+            version_key_for("cc", compiler, &clang_19, &other_sdk),
+            version_key_for("nvcc", compiler, &clang_19, &first),
         ] {
             assert_ne!(other, Some(key.clone()));
             assert_eq!(other.map(|key| key.len()), Some(64));
         }
         assert_eq!(
-            version_key_for("cc", "/nonexistent/kache-cc", banner, &first),
+            version_key_for("cc", "/nonexistent/kache-cc", &clang_19, &first),
             None
         );
     }
 
     #[cfg(unix)]
     #[test]
+    fn a_version_key_needs_the_compiler_to_be_the_driver() {
+        let root = TempDir::new().unwrap();
+        let project = root.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let clang = root.path().join("clang-19");
+        std::fs::write(&clang, "driver").unwrap();
+        let wrapper = root.path().join("wrapper");
+        std::fs::write(&wrapper, "#!/bin/sh").unwrap();
+        let link = project.join("clang");
+        std::os::unix::fs::symlink(&clang, &link).unwrap();
+        let env = env_in(&root, &[], "project");
+        let key = |compiler: &Path, program: &Path| {
+            let driver = driver(program, "clang version 19.1.7\n");
+            version_key_for("cc", compiler.to_str().unwrap(), &driver, &env)
+        };
+
+        assert!(key(&clang, &clang).is_some());
+        // The driver may name itself through a link, or relative to the
+        // working directory.
+        assert_eq!(key(&clang, &link), key(&clang, &clang));
+        assert_eq!(key(&clang, Path::new("clang")), key(&clang, &clang));
+        assert!(key(&link, &clang).is_some());
+
+        // A wrapper whose dry run names the compiler it forwards to.
+        assert_eq!(key(&wrapper, &clang), None);
+        assert_eq!(key(&wrapper, Path::new("/nonexistent/clang")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_version_key_keeps_the_name_the_compiler_ran_under() {
         let root = TempDir::new().unwrap();
-        let real = root.path().join("x86_64-linux-gnu-gcc-12");
+        let real = root.path().join("clang-19");
         std::fs::write(&real, "compiler").unwrap();
         let cc = root.path().join("cc");
         std::os::unix::fs::symlink(&real, &cc).unwrap();
         let env = env_in(&root, &[], "project");
         let key = |compiler: &Path| {
-            version_key_for("cc", compiler.to_str().unwrap(), "gcc version 12\n", &env).unwrap()
+            let driver = driver(&real, "clang version 19.1.7\n");
+            version_key_for("cc", compiler.to_str().unwrap(), &driver, &env).unwrap()
         };
-        // gcc prints `cc (Debian 12.2.0-14) 12.2.0` under one name and
-        // `x86_64-linux-gnu-gcc-12 (Debian ...` under the other.
         let before = key(&real);
         assert_ne!(key(&cc), before);
 

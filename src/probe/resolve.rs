@@ -62,24 +62,46 @@ pub fn extract_cc1_line(stderr: &str) -> Option<&str> {
         .find(|line| line.contains("\"-cc1\""))
 }
 
-/// What a driver prints about itself at the head of `-###` output: every line
-/// before its first command, or `None` when none of them carries a version.
-///
-/// clang prints the same lines `--version` does, then its commands indented by
-/// a space. gcc prints its target, configuration and `gcc version` line, then
-/// `COLLECT_GCC_OPTIONS=`, which repeats this compile's arguments. A warning
-/// printed before the commands stays in: it can only tell two banners apart.
-pub fn driver_banner(stderr: &str) -> Option<&str> {
+/// What a clang driver's `-###` output says about the driver itself.
+pub struct DriverIdentity<'a> {
+    /// Every line before the first command.
+    pub banner: &'a str,
+    /// The program of the `-cc1` command. clang runs `-cc1` in its own
+    /// executable, so for clang this is the driver.
+    pub program: String,
+}
+
+/// The banner and `-cc1` program of `-###` output, or `None` when either is
+/// missing. gcc has no `-cc1` command: it names a separate `cc1`.
+pub fn driver_identity(stderr: &str) -> Option<DriverIdentity<'_>> {
+    Some(DriverIdentity {
+        banner: driver_banner(stderr)?,
+        program: cc1_program(stderr)?,
+    })
+}
+
+/// Every line before the first command, or `None` when none of them carries a
+/// version. clang prints the lines `--version` does, then its commands
+/// indented by a space. A warning printed before the commands stays in.
+fn driver_banner(stderr: &str) -> Option<&str> {
     let mut end = 0;
     let mut versioned = false;
     for line in stderr.split_inclusive('\n') {
-        if line.starts_with(char::is_whitespace) || line.starts_with("COLLECT_GCC_OPTIONS=") {
+        if line.starts_with(char::is_whitespace) {
             break;
         }
         versioned |= line.contains(" version ");
         end += line.len();
     }
     versioned.then(|| &stderr[..end])
+}
+
+/// The program that runs the `-cc1` command: the token right before `-cc1`
+/// at the head of its line.
+fn cc1_program(stderr: &str) -> Option<String> {
+    let mut tokens = tokenize(extract_cc1_line(stderr)?).into_iter();
+    let program = tokens.next()?;
+    (tokens.next()? == "-cc1").then_some(program)
 }
 
 /// Split one `-###` command line into its tokens.
@@ -522,11 +544,33 @@ mod tests {
     }
 
     #[test]
-    fn a_gcc_banner_leaves_out_the_arguments_of_the_compile() {
-        let banner = driver_banner(GCC_O2).unwrap();
-        assert!(banner.starts_with("Using built-in specs.\nCOLLECT_GCC=g++\n"));
-        assert!(banner.ends_with("gcc version 12.2.0 (Debian 12.2.0-14+deb12u1) \n"));
-        assert!(!banner.contains("COLLECT_GCC_OPTIONS"));
+    fn the_cc1_program_is_the_token_before_cc1() {
+        assert_eq!(
+            cc1_program(O2).as_deref(),
+            Some(
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang"
+            )
+        );
+        assert_eq!(
+            cc1_program(CL_WIN).as_deref(),
+            Some(
+                "C:\\Program Files\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\Llvm\\x64\\bin\\clang-cl.exe"
+            )
+        );
+        // gcc runs a separate `cc1`, and a launcher is not the driver.
+        assert_eq!(cc1_program(GCC_O2), None);
+        assert_eq!(cc1_program(" \"launcher\" \"clang\" \"-cc1\"\n"), None);
+        assert_eq!(cc1_program(" \"-cc1\"\n"), None);
+    }
+
+    #[test]
+    fn a_driver_identity_needs_a_banner_and_a_cc1_program() {
+        let identity = driver_identity(O2).unwrap();
+        assert!(identity.banner.starts_with("Apple clang version 21.0.0"));
+        assert!(identity.program.ends_with("/usr/bin/clang"));
+        assert!(driver_identity(GCC_O2).is_none());
+        assert!(driver_identity(" \"cc\" \"-cc1\"\n").is_none());
+        assert!(driver_identity("clang version 19.1.7\nclang: error: no input files\n").is_none());
     }
 
     #[test]

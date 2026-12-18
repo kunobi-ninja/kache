@@ -4857,6 +4857,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &parsed,
         &[],
         "test compiler version",
+        None,
         &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
@@ -4866,6 +4867,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &parsed,
         &[],
         "test compiler version",
+        None,
         &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
@@ -4878,6 +4880,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &parsed,
         &[],
         "test compiler version",
+        None,
         &crate::cache_key::FileHasher::new(),
     )
     .unwrap();
@@ -4902,7 +4905,13 @@ fn cc_preprocess_memo_key_is_blake3_digest() {
 
 /// [`cc_preprocess_memo_key`] through a hasher without a hash memo.
 fn test_memo_key(parsed: &CcArgs, maps: &[CcPrefixMap], version: &str) -> Option<String> {
-    cc_preprocess_memo_key(parsed, maps, version, &crate::cache_key::FileHasher::new())
+    cc_preprocess_memo_key(
+        parsed,
+        maps,
+        version,
+        None,
+        &crate::cache_key::FileHasher::new(),
+    )
 }
 
 /// A small file that exists, to stand for the compiler: the memo key hashes
@@ -11258,6 +11267,486 @@ fn clang_cl_dash_system_include_consumes_only_its_value() {
     assert_eq!(args[at + 1], "/sdk/include");
 }
 
+/// A check from Firefox's configure on Windows, where the compiler runs
+/// against the Visual Studio toolchain `mach bootstrap` downloads (#1825).
+fn firefox_winsysroot_argv(root: &str) -> Vec<String> {
+    s(&[
+        "clang-cl",
+        "-fms-compatibility-version=19.51",
+        "-winsysroot",
+        root,
+        "conftest.c",
+        "-c",
+        "-IC:/Users/u/.mozbuild/vs/VC/Tools/MSVC/14.51.36231/include",
+    ])
+}
+
+#[test]
+fn clang_cl_toolchain_root_is_cacheable_and_keyed_by_the_probe() {
+    use crate::compiler::flags::{Dialect, FlagClass};
+    for flag in [
+        "/winsysroot",
+        "-winsysroot",
+        "/winsysrootC:\\vs",
+        "-winsysroot/opt/vs",
+    ] {
+        assert_eq!(
+            classify_cc_flag(flag, Dialect::Cl),
+            Some(FlagClass::CapturedByProbe),
+            "{flag}"
+        );
+    }
+    // gcc and clang have no such flag, and clang's own spelling of it is
+    // not one kache knows.
+    assert_eq!(classify_cc_flag("-winsysroot", Dialect::Gnu), None);
+    for dialect in [Dialect::Gnu, Dialect::Cl] {
+        assert_eq!(
+            classify_cc_flag("-Xmicrosoft-windows-sys-root", dialect),
+            None,
+            "{dialect:?}"
+        );
+    }
+
+    // The root is the flag's value under either spelling of a path, and the
+    // token after it is still classified.
+    for root in ["C:/Users/u/.mozbuild/vs", "/home/u/.mozbuild/vs"] {
+        let parsed = CcArgs::parse(&firefox_winsysroot_argv(root)).unwrap();
+        let reasons = parsed.refuse_reasons(&[]);
+        assert!(reasons.is_empty(), "{root}: {reasons:?}");
+        assert_eq!(parsed.sources, [PathBuf::from("conftest.c")]);
+        assert!(cc_flags_need_resolved_invocation(&parsed), "{root}");
+        let args = build_preprocess_args(&parsed);
+        let at = args.iter().position(|arg| arg == "-winsysroot").unwrap();
+        assert_eq!(args[at + 1], root, "the preprocessor needs the root too");
+    }
+    let reasons = refuse_descriptions(&["clang-cl", "-c", "/winsysroot", "/vs", "/unknown", "a.c"]);
+    assert!(reasons.iter().any(|reason| reason.contains("/unknown")));
+    assert!(!reasons.iter().any(|reason| reason.contains("/vs")));
+}
+
+#[test]
+fn a_toolchain_root_is_named_only_by_its_own_flag() {
+    let names = |argv: &[&str]| cc_names_toolchain_root(&CcArgs::parse(&s(argv)).unwrap());
+    for argv in [
+        ["clang-cl", "-c", "/winsysroot", "vs", "a.c"].as_slice(),
+        &["clang-cl", "-c", "-winsysroot", "vs", "a.c"],
+        &["clang-cl", "-c", "/winsysrootvs", "a.c"],
+        &["clang-cl", "-c", "a.c", "-Iinclude", "-winsysroot=vs"],
+        &[
+            "clang",
+            "--driver-mode=cl",
+            "-c",
+            "a.c",
+            "-winsysroot",
+            "vs",
+        ],
+        // The clang driver's spellings, forwarded past clang-cl.
+        &[
+            "clang-cl",
+            "-c",
+            "a.c",
+            "/clang:-Xmicrosoft-windows-sys-root",
+            "/clang:vs",
+        ],
+        &[
+            "clang-cl",
+            "-c",
+            "-clang:-Xmicrosoft-windows-sdk-root",
+            "-clang:kits",
+            "a.c",
+        ],
+    ] {
+        assert!(names(argv), "{argv:?}");
+    }
+    for argv in [
+        ["clang-cl", "-c", "a.c"].as_slice(),
+        // The value of another flag.
+        &["clang-cl", "-c", "/imsvc", "-winsysroot", "a.c"],
+        &[
+            "clang-cl",
+            "-c",
+            "-Iinclude",
+            "/imsvc",
+            "/winsysroot",
+            "a.c",
+        ],
+        // gcc and clang have no such flag.
+        &["clang", "-c", "-winsysroot", "vs", "a.c"],
+        // Another forwarded flag, and a forwarded value that reads like one.
+        &["clang-cl", "-c", "/clang:-fno-finite-math-only", "a.c"],
+        &[
+            "clang-cl",
+            "-c",
+            "/clang:Xmicrosoft-windows-sys-root",
+            "a.c",
+        ],
+        &["clang-cl", "-c", "-Xmicrosoft-windows-sys-root", "a.c"],
+    ] {
+        assert!(!names(argv), "{argv:?}");
+    }
+
+    // clang-cl takes arguments from `CL` and `_CL_` as well.
+    let names_under = |program: &str, variable: &str, value: &str| {
+        let env = InvocationEnv::from_parts([(variable, value)], None, None, PathBuf::from("/"));
+        cc_names_toolchain_root(&CcArgs::parse_for(&s(&[program, "-c", "a.c"]), &env).unwrap())
+    };
+    for (variable, value) in [
+        ("CL", "/winsysroot C:\\vs"),
+        ("_CL_", "/O2 -winsysroot vs"),
+        ("CL", "/clang:-Xmicrosoft-windows-sdk-root /clang:kits"),
+    ] {
+        assert!(
+            names_under("clang-cl", variable, value),
+            "{variable}={value}"
+        );
+        assert!(!names_under("clang", variable, value), "{variable}={value}");
+    }
+    assert!(!names_under("clang-cl", "CL", "/O2"));
+    assert!(!names_under("clang-cl", "CFLAGS", "/winsysroot vs"));
+}
+
+/// A clang-cl whose `-###` follows the `selected` file. Any other call is the
+/// preprocessor: it prints the expansion and, where asked, the read set.
+#[cfg(unix)]
+fn toolchain_root_driver(root: &Path) -> PathBuf {
+    let program = root.join("clang-cl");
+    kache_fs::testutil::write_executable(
+        &program,
+        r#"#!/bin/sh
+case "$1" in
+    --version) printf 'clang version 19.0.0\n'; exit 0 ;;
+    -###)
+        IFS= read -r selected < selected || exit 1
+        printf ' "clang" "-cc1" "-internal-isystem" "vs/VC/Tools/MSVC/%s/include" "unit.c"\n' "$selected" >&2
+        exit 0 ;;
+esac
+depfile=
+for arg do
+    if [ "$depfile" = next ] && [ "$arg" != -Xclang ]; then depfile=$arg; fi
+    if [ "$arg" = -dependency-file ]; then depfile=next; fi
+done
+if [ -n "$depfile" ]; then printf '__kache_preprocess_memo: unit.c\n' > "$depfile"; fi
+printf 'int unit;\n'
+"#,
+    );
+    fs::write(root.join("unit.c"), "int unit;\n").unwrap();
+    program
+}
+
+/// The compile runs between the key and the store. A root that resolves
+/// differently afterwards may have changed under the compile.
+#[cfg(unix)]
+#[test]
+fn a_keyed_toolchain_root_has_moved_once_the_driver_answers_differently() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let program = toolchain_root_driver(&root);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    let select = |version: &str| fs::write(root.join("selected"), format!("{version}\n")).unwrap();
+    let parse = |flags: &[&str]| {
+        let mut argv = vec![program.to_string_lossy().into_owned(), "/c".into()];
+        argv.extend(flags.iter().map(|flag| flag.to_string()));
+        argv.extend(["unit.c".into(), "/Founit.obj".into()]);
+        CcArgs::parse_for(&argv, &env).unwrap()
+    };
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let key = |parsed: &CcArgs, discovery: CcKeyDiscovery| {
+        let ctx = KeyCtx {
+            invocation_env: &env,
+            file_hasher: &hasher,
+            path_normalizer: &normalizer,
+            cache_dir: cache.path(),
+            key_salt: None,
+            key_env_vars: &[],
+            extra_inputs_digest: None,
+            build_script_inputs_digest: None,
+        };
+        match compiler.cache_key_with(parsed, &ctx, discovery) {
+            Ok(CcKeyOutcome::Key(key)) => Ok(key),
+            Ok(CcKeyOutcome::Deferred(_)) => panic!("nothing here defers"),
+            Err(error) => Err(error.to_string()),
+        }
+    };
+    let rooted = parse(&["-winsysroot", "vs"]);
+
+    select("14.40");
+    assert!(!compiler.toolchain_root_moved(), "nothing is keyed");
+    let first = key(&rooted, CcKeyDiscovery::Expansion).unwrap();
+    assert!(!compiler.toolchain_root_moved());
+    // Asked once. What the driver says later belongs to another compile.
+    select("14.51");
+    assert!(!compiler.toolchain_root_moved());
+
+    // The key follows the driver, not the record of an earlier answer.
+    let newer = key(&rooted, CcKeyDiscovery::Expansion).unwrap();
+    assert_ne!(newer, first);
+    select("14.40");
+    assert!(compiler.toolchain_root_moved());
+    select("14.51");
+    assert!(compiler.toolchain_root_moved(), "asked once");
+    select("14.40");
+    assert_eq!(key(&rooted, CcKeyDiscovery::Expansion).unwrap(), first);
+
+    // A driver that stops answering has moved, and keys nothing.
+    fs::remove_file(root.join("selected")).unwrap();
+    assert!(compiler.toolchain_root_moved());
+    let refused = key(&rooted, CcKeyDiscovery::Expansion).unwrap_err();
+    assert!(
+        refused.contains("did not resolve the toolchain root"),
+        "{refused}"
+    );
+    assert!(!compiler.toolchain_root_moved(), "nothing is keyed");
+
+    // A compile that ran before its key has no answer to be compared with.
+    select("14.40");
+    let captured = || {
+        let maps = cc_prefix_maps(&rooted, &[]);
+        let source = root.join("unit.c");
+        CcKeyDiscovery::Captured(CcCapturedInputs {
+            fingerprints: hasher
+                .cc_preprocess_fingerprints(
+                    &[(cc_mapped_path(&source, &maps), source.clone())],
+                    &cc_prefix_maps_key(&maps),
+                    &|path| cc_mapped_content_hash(path, &maps),
+                )
+                .unwrap(),
+            path_bound: false,
+            inputs_changed: false,
+        })
+    };
+    let refused = key(&rooted, captured()).unwrap_err();
+    assert!(
+        refused.contains("cannot be keyed after its compile"),
+        "{refused}"
+    );
+    assert!(!compiler.toolchain_root_moved(), "nothing is keyed");
+
+    // Without a root the record answers and nothing is compared.
+    let plain = parse(&[]);
+    let recorded = key(&plain, CcKeyDiscovery::Expansion).unwrap();
+    select("14.51");
+    assert!(!compiler.toolchain_root_moved());
+    assert_eq!(key(&plain, CcKeyDiscovery::Expansion).unwrap(), recorded);
+    key(&plain, captured()).unwrap();
+}
+
+/// The preprocessor runs after the driver answered. On a hit nothing compiles,
+/// so the read set is the only thing that could be recorded under an answer
+/// the tools no longer give.
+#[cfg(unix)]
+#[test]
+fn a_read_set_is_recorded_only_while_the_driver_repeats_its_answer() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let program = toolchain_root_driver(&root);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    use crate::cache_key::FileHashCache;
+    let index = tempfile::tempdir().unwrap();
+    let cache = FileHashCache::open(&index.path().join("index.db")).unwrap();
+    let hasher =
+        || crate::cache_key::FileHasher::from_cache_for(FileHashCache::Borrowed(cache.db()), &env);
+    let recorded = || {
+        cache
+            .db()
+            .query_row("SELECT COUNT(*) FROM cc_preprocess_memos", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let select = |version: &str| fs::write(root.join("selected"), format!("{version}\n")).unwrap();
+    let argv = s(&[
+        &program.to_string_lossy(),
+        "/c",
+        "-winsysroot",
+        "vs",
+        "unit.c",
+        "/Founit.obj",
+    ]);
+    let parsed = CcArgs::parse_for(&argv, &env).unwrap();
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let key = || {
+        compiler
+            .cache_key_with(
+                &parsed,
+                &KeyCtx {
+                    invocation_env: &env,
+                    file_hasher: &hasher(),
+                    path_normalizer: &normalizer,
+                    cache_dir: index.path(),
+                    key_salt: None,
+                    key_env_vars: &[],
+                    extra_inputs_digest: None,
+                    build_script_inputs_digest: None,
+                },
+                CcKeyDiscovery::Expansion,
+            )
+            .unwrap();
+    };
+    crate::test_support::settle_writes(&[&root]);
+
+    select("14.40");
+    key();
+    select("14.51");
+    compiler.commit_preprocess_memo(&hasher());
+    assert_eq!(recorded(), 0, "the tools changed under the preprocessor");
+
+    key();
+    compiler.commit_preprocess_memo(&hasher());
+    assert_eq!(recorded(), 1);
+}
+
+/// The driver picks tools and SDK from what is installed under the root. The
+/// recorded read set says nothing about that choice, so it stands only for
+/// the answer the driver gave when it was recorded.
+#[test]
+fn a_read_set_memo_stands_only_for_the_driver_answer_it_was_recorded_under() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let parsed = CcArgs::parse(&[
+        memo_test_compiler(),
+        "--driver-mode=cl".to_string(),
+        "-c".to_string(),
+        "-winsysroot".to_string(),
+        "/vs".to_string(),
+        "a.c".to_string(),
+    ])
+    .unwrap();
+    let key = |driver: Option<&crate::probe::DriverAnswer>| {
+        cc_preprocess_memo_key(
+            &parsed,
+            &[],
+            "test compiler version",
+            driver,
+            &crate::cache_key::FileHasher::new(),
+        )
+        .unwrap()
+    };
+    let answer = |tokens: &[&str], include_dirs: &[&str]| crate::probe::DriverAnswer {
+        tokens: s(tokens),
+        include_dirs: s(include_dirs),
+    };
+    let tokens = ["-cc1", "-fms-compatibility-version=19.40"];
+    let recorded = answer(
+        &tokens,
+        &["/vs/VC/Tools/MSVC/14.40/include", "/vs/kit/ucrt"],
+    );
+    let under = key(Some(&recorded));
+    assert_eq!(under, key(Some(&recorded.clone())));
+    assert_ne!(under, key(None));
+    for other in [
+        // A newer version installed beside the old one.
+        answer(
+            &tokens,
+            &["/vs/VC/Tools/MSVC/14.51/include", "/vs/kit/ucrt"],
+        ),
+        // A directory the driver no longer searches.
+        answer(&tokens, &["/vs/VC/Tools/MSVC/14.40/include"]),
+        // The same directories in another order.
+        answer(
+            &tokens,
+            &["/vs/kit/ucrt", "/vs/VC/Tools/MSVC/14.40/include"],
+        ),
+        // Another compatibility version read from the tools.
+        answer(
+            &["-cc1", "-fms-compatibility-version=19.51"],
+            &["/vs/VC/Tools/MSVC/14.40/include", "/vs/kit/ucrt"],
+        ),
+    ] {
+        assert_ne!(under, key(Some(&other)), "{other:?}");
+    }
+    // A token is not a directory.
+    assert_ne!(
+        key(Some(&answer(&["/vs/kit/ucrt"], &[]))),
+        key(Some(&answer(&[], &["/vs/kit/ucrt"])))
+    );
+}
+
+/// `__has_include(<optional.h>)` can start to hold when the header appears in
+/// a directory only the driver names.
+#[test]
+fn a_header_probe_looks_in_the_directories_the_driver_chose() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().to_path_buf();
+    fs::write(
+        cwd.join("unit.c"),
+        "#if __has_include(<optional.h>)\n#endif\n",
+    )
+    .unwrap();
+    let env = InvocationEnv::from_parts(
+        Vec::<(&str, &str)>::new(),
+        Some(cwd.clone()),
+        None,
+        cwd.clone(),
+    );
+    let parsed =
+        CcArgs::parse_for(&s(&["clang-cl", "-c", "-winsysroot", "vs", "unit.c"]), &env).unwrap();
+    let candidates = |driver_dirs: &[PathBuf]| {
+        let (names, _) = cc_shadowing_names_reusing(
+            &parsed,
+            driver_dirs,
+            &[PathBuf::from("unit.c")],
+            &crate::cache_key::FileHasher::new(),
+            None,
+        )
+        .unwrap();
+        names
+            .probes
+            .into_iter()
+            .filter(|probe| probe.name == Path::new("optional.h"))
+            .flat_map(|probe| probe.candidates)
+            .collect::<Vec<_>>()
+    };
+    let chosen = [PathBuf::from("/vs/kit/um"), PathBuf::from("vs/relative")];
+    let with = candidates(&chosen);
+    assert!(
+        with.contains(&PathBuf::from("/vs/kit/um/optional.h")),
+        "{with:?}"
+    );
+    assert!(
+        with.contains(&cwd.join("vs/relative/optional.h")),
+        "{with:?}"
+    );
+    let without = candidates(&[]);
+    assert_eq!(with.len(), without.len() + 2);
+    assert!(!without.iter().any(|path| path.starts_with("/vs")));
+}
+
+#[test]
+fn opt_in_links_under_a_toolchain_root_are_refused() {
+    let compiler = CcCompiler::new().with_cache_cc_links(true);
+    let refused = |argv: &[&str]| {
+        let parsed = compiler.parse(&s(argv)).unwrap();
+        compiler
+            .refuse_reasons(&parsed)
+            .iter()
+            .any(|reason| matches!(reason, RefuseReason::Unsupported(detail) if detail.contains("/winsysroot")))
+    };
+    assert!(refused(&[
+        "clang-cl",
+        "main.obj",
+        "-winsysroot",
+        "vs",
+        "-o",
+        "app.exe"
+    ]));
+    assert!(!refused(&["clang-cl", "main.obj", "-o", "app.exe"]));
+}
+
 #[test]
 fn clang_cl_double_dash_as_a_flag_value_does_not_end_classification() {
     let reasons = refuse_descriptions(&["clang-cl", "-c", "-I", "--", "/kache-unknown", "foo.c"]);
@@ -11452,7 +11941,8 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
         cwd.join("include/probe.h"),
         cwd.join("include/plain.h"),
     ];
-    let (fresh, derived) = cc_shadowing_names_reusing(&parsed, &inputs, &hasher, None).unwrap();
+    let (fresh, derived) =
+        cc_shadowing_names_reusing(&parsed, &[], &inputs, &hasher, None).unwrap();
     let derived = derived.expect("computed without a stored value");
     assert!(
         fresh
@@ -11464,7 +11954,7 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
     // Listed in another order, the same bytes reuse it and agree.
     let reordered = [inputs[2].clone(), inputs[0].clone(), inputs[1].clone()];
     let (reused, again) =
-        cc_shadowing_names_reusing(&parsed, &reordered, &hasher, Some(&derived)).unwrap();
+        cc_shadowing_names_reusing(&parsed, &[], &reordered, &hasher, Some(&derived)).unwrap();
     assert!(again.is_none(), "a matching derivation is reused");
     assert_eq!(digest(&reused), digest(&fresh));
     assert_eq!(reused.probes.len(), fresh.probes.len());
@@ -11476,7 +11966,7 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
     .unwrap();
     let hasher = crate::cache_key::FileHasher::new();
     let (changed, recomputed) =
-        cc_shadowing_names_reusing(&parsed, &inputs, &hasher, Some(&derived)).unwrap();
+        cc_shadowing_names_reusing(&parsed, &[], &inputs, &hasher, Some(&derived)).unwrap();
     assert!(
         recomputed.is_some(),
         "a derivation for other bytes is ignored"
@@ -11494,7 +11984,7 @@ fn a_stored_shadowing_derivation_is_reused_only_for_its_inputs() {
     )
     .unwrap();
     let (_, redone) =
-        cc_shadowing_names_reusing(&defined, &inputs, &hasher, recomputed.as_deref()).unwrap();
+        cc_shadowing_names_reusing(&defined, &[], &inputs, &hasher, recomputed.as_deref()).unwrap();
     assert!(redone.is_some());
 }
 
@@ -11633,7 +12123,7 @@ fn stored_scans_load_only_the_macros_a_conditional_reaches() {
     // Scan once so the store holds them, then forget the parsed scans.
     for header in ["benign.h", "probe.h"] {
         let hasher = crate::cache_key::FileHasher::persistent(&db);
-        let _ = cc_shadowing_names_reusing(&parsed, &inputs(header), &hasher, None);
+        let _ = cc_shadowing_names_reusing(&parsed, &[], &inputs(header), &hasher, None);
     }
     for path in inputs("benign.h").iter().chain(&inputs("probe.h")[2..]) {
         let content = blake3::hash(&fs::read(cwd.join(path)).unwrap())
@@ -11672,11 +12162,11 @@ fn stored_scans_load_only_the_macros_a_conditional_reaches() {
     let mut names: Vec<_> = reached.keys().map(|(_, name)| name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["CAT", "CAT_"], "the symbol table is never loaded");
-    cc_shadowing_names_reusing(&parsed, &inputs("benign.h"), &hasher, None).unwrap();
+    cc_shadowing_names_reusing(&parsed, &[], &inputs("benign.h"), &hasher, None).unwrap();
 
     // The constructor lives in another header than the conditional.
     let refused = |hasher: &crate::cache_key::FileHasher<'_>| {
-        let error = cc_shadowing_names_reusing(&parsed, &inputs("probe.h"), hasher, None)
+        let error = cc_shadowing_names_reusing(&parsed, &[], &inputs("probe.h"), hasher, None)
             .err()
             .expect("a pasted probe must be refused from stored scans");
         assert!(

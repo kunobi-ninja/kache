@@ -12433,6 +12433,18 @@ fn a_pending_entry_waits_for_the_daemon_or_is_flushed_here() {
 }
 
 #[test]
+fn a_key_outlives_its_compile_only_when_inputs_and_toolchain_held() {
+    assert!(!cc_key_outlived_compile(false, || false));
+    assert!(
+        cc_key_outlived_compile(false, || true),
+        "a toolchain root that resolves differently"
+    );
+    assert!(cc_key_outlived_compile(true, || false));
+    // The driver is not asked once an input has moved.
+    assert!(cc_key_outlived_compile(true, || unreachable!()));
+}
+
+#[test]
 fn a_deferred_cc_compile_is_stored_unless_a_peer_beat_it_or_an_input_moved() {
     assert!(
         !cc_peer_committed_precompile(false, true),

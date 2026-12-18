@@ -278,3 +278,222 @@ fn clang_cl_alias_compiles_through_the_clang_shim_and_daemon() {
     );
     drop(daemon);
 }
+
+/// A project whose `unit.c` builds under `-winsysroot vs`, with one version
+/// of the tools and one SDK installed there.
+#[cfg(unix)]
+fn toolchain_root_project(scratch: &Path) -> PathBuf {
+    let root = scratch.join("project");
+    install_header(
+        &root,
+        "VC/Tools/MSVC/14.40/include/tools.h",
+        "#define TOOLS 1440\n",
+    );
+    install_header(
+        &root,
+        "Windows Kits/10/Include/10.0.1.0/ucrt/sdk.h",
+        "#define SDK 1\n",
+    );
+    std::fs::write(
+        root.join("config.toml"),
+        "[cache]\ntrust_daemon_execution=true\nlocal_only=true\nmin_store_compile_ms=0\ndaemon_publish=false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("unit.c"),
+        "#include <tools.h>\n#include <sdk.h>\nint tools = TOOLS;\nint sdk = SDK;\n",
+    )
+    .unwrap();
+    common::settle_writes(&[&root]);
+    root
+}
+
+#[cfg(unix)]
+fn install_header(root: &Path, relative: &str, text: &str) {
+    let path = root.join("vs").join(relative);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    common::settle_writes(&[root]);
+}
+
+/// Compile `unit.c` under the root through kache. `/Brepro` leaves no
+/// timestamp in the object, so equal objects mean equal inputs.
+#[cfg(unix)]
+fn compile_under_toolchain_root(compiler: &Path, root: &Path, path: &OsStr) -> Output {
+    let _ = std::fs::remove_file(root.join("unit.obj"));
+    command(env!("CARGO_BIN_EXE_kache"), root, path)
+        .arg(compiler)
+        .args([
+            "--driver-mode=cl",
+            "--target=x86_64-pc-windows-msvc",
+            "-fms-compatibility-version=19.40",
+            "/Brepro",
+            "-winsysroot",
+            "vs",
+            "/c",
+            "unit.c",
+            "/Founit.obj",
+        ])
+        .output()
+        .unwrap()
+}
+
+/// How each compile ended, in order, once the daemon has written its log.
+#[cfg(unix)]
+fn compile_results(runtime: &Path) -> Vec<String> {
+    common::wait_for_daemon_exit(runtime, std::time::Duration::from_secs(5)).unwrap();
+    std::fs::read_to_string(runtime.join("events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter_map(|event| Some(event.get("result")?.as_str()?.to_owned()))
+        .collect()
+}
+
+/// Under a `/winsysroot` the driver takes the newest tools and SDK it finds.
+/// What is installed there can change with the command line, the compiler and
+/// every file an earlier compile read left as they were.
+#[cfg(unix)]
+#[test]
+fn a_toolchain_root_is_resolved_again_for_every_compile() {
+    let Some(compiler) = real_clang() else {
+        assert!(std::env::var_os("CI").is_none(), "CI must provide Clang");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = toolchain_root_project(scratch.path());
+    let admin = Path::new(env!("CARGO_BIN_EXE_kache"));
+    let runtime = scratch.path().join("run");
+    let path = std::env::join_paths([compiler.parent().unwrap()]).unwrap();
+    let daemon = FixtureDaemon {
+        admin,
+        root: &root,
+        path: &path,
+        runtime: &runtime,
+    };
+    success(command(admin, &root, &path).args(["daemon", "start"]));
+    let object = root.join("unit.obj");
+    let built = || {
+        let output = compile_under_toolchain_root(&compiler, &root, &path);
+        assert!(output.status.success(), "{output:?}");
+        std::fs::read(&object).unwrap()
+    };
+    let first = built();
+    assert_eq!(built(), first);
+
+    // A newer version beside the old one, whose files stay as they were.
+    install_header(
+        &root,
+        "VC/Tools/MSVC/14.51/include/tools.h",
+        "#define TOOLS 1451\n",
+    );
+    let newer = built();
+    assert!(newer != first, "the object must come from the newer tools");
+    assert_eq!(built(), newer);
+
+    // An empty newer kit hides the SDK. The compiler fails, so must the cache.
+    std::fs::create_dir(root.join("vs/Windows Kits/11")).unwrap();
+    let hidden = compile_under_toolchain_root(&compiler, &root, &path);
+    assert!(!hidden.status.success(), "{hidden:?}");
+    assert!(!object.exists());
+
+    // With the kit gone the entry answers again, and so does the first one
+    // once the newer tools are gone too.
+    std::fs::remove_dir(root.join("vs/Windows Kits/11")).unwrap();
+    assert_eq!(built(), newer);
+    std::fs::remove_dir_all(root.join("vs/VC/Tools/MSVC/14.51")).unwrap();
+    assert_eq!(built(), first);
+    assert_eq!(entries(&root).len(), 2);
+    drop(daemon);
+    assert_eq!(
+        compile_results(&runtime),
+        [
+            "miss",
+            "local_hit",
+            "miss",
+            "local_hit",
+            "passthrough",
+            "local_hit",
+            "local_hit"
+        ]
+    );
+}
+
+/// The key asks the driver, then the compiler runs. Tools installed in
+/// between give an object the key does not describe.
+#[cfg(unix)]
+#[test]
+fn an_object_built_while_its_toolchain_root_changed_is_not_stored() {
+    let Some(clang) = real_clang() else {
+        assert!(std::env::var_os("CI").is_none(), "CI must provide Clang");
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let root = toolchain_root_project(scratch.path());
+    // The real compiler, except that once armed a compile installs newer
+    // tools before it starts. Only a compile names its object and is not a
+    // dry run.
+    let bin = scratch.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let compiler = bin.join("clang");
+    std::fs::write(
+        &compiler,
+        format!(
+            r#"#!/bin/sh
+compiles=
+for arg do
+    case "$arg" in
+        '-###') compiles=; break ;;
+        /Fo*) compiles=1 ;;
+    esac
+done
+if [ -n "$compiles" ] && [ -e armed ]; then
+    rm armed
+    mkdir -p vs/VC/Tools/MSVC/14.51/include
+    printf '#define TOOLS 1451\n' > vs/VC/Tools/MSVC/14.51/include/tools.h
+fi
+exec '{}' "$@"
+"#,
+            clang.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &compiler,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let admin = Path::new(env!("CARGO_BIN_EXE_kache"));
+    let runtime = scratch.path().join("run");
+    // The script needs `rm` and `mkdir`.
+    let path = std::env::join_paths([
+        clang.parent().unwrap(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let daemon = FixtureDaemon {
+        admin,
+        root: &root,
+        path: &path,
+        runtime: &runtime,
+    };
+    success(command(admin, &root, &path).args(["daemon", "start"]));
+    let built = || {
+        let output = compile_under_toolchain_root(&compiler, &root, &path);
+        assert!(output.status.success(), "{output:?}");
+        std::fs::read(root.join("unit.obj")).unwrap()
+    };
+    std::fs::write(root.join("armed"), "").unwrap();
+    let raced = built();
+    assert!(!root.join("armed").exists(), "the compiler must have run");
+    assert!(entries(&root).is_empty(), "{:?}", entries(&root));
+
+    // The tools the key was taken under are the only ones again.
+    std::fs::remove_dir_all(root.join("vs/VC/Tools/MSVC/14.51")).unwrap();
+    let older = built();
+    assert!(older != raced, "the raced object came from the newer tools");
+    assert_eq!(built(), older);
+    drop(daemon);
+    assert_eq!(compile_results(&runtime), ["miss", "miss", "local_hit"]);
+}

@@ -315,6 +315,10 @@ enum CcArgAction {
     /// key through the preprocessor expansion like `-isystem`'s; the
     /// parser only has to consume the value.
     SystemInclude,
+    /// clang-cl `/winsysroot`: the root of a packaged Visual C++ toolchain
+    /// and Windows SDK (see [`cc_names_toolchain_root`]). The parser only
+    /// has to consume the value.
+    ToolchainRoot,
     Define,
 }
 
@@ -632,6 +636,28 @@ static CC_ARG_SPECS: &[CcArgSpec] = &[
         action: CcArgAction::SystemInclude,
         bucket: CcArgBucket::Preprocessor,
         source: "system include search path",
+        dialect: Some(Dialect::Cl),
+    },
+    // clang-cl's packaged toolchain root, separate or joined. Firefox passes
+    // the Visual Studio toolchain that `mach bootstrap` downloads this way.
+    CcArgSpec {
+        matcher: Matcher::Prefix("/winsysroot"),
+        value_form: CcArgValueForm::CanBeSeparated {
+            prefix: "/winsysroot",
+        },
+        action: CcArgAction::ToolchainRoot,
+        bucket: CcArgBucket::ProbeKeyed,
+        source: "Visual C++ toolchain and Windows SDK root",
+        dialect: Some(Dialect::Cl),
+    },
+    CcArgSpec {
+        matcher: Matcher::Prefix("-winsysroot"),
+        value_form: CcArgValueForm::CanBeSeparated {
+            prefix: "-winsysroot",
+        },
+        action: CcArgAction::ToolchainRoot,
+        bucket: CcArgBucket::ProbeKeyed,
+        source: "Visual C++ toolchain and Windows SDK root",
         dialect: Some(Dialect::Cl),
     },
     CcArgSpec {
@@ -1420,7 +1446,7 @@ fn apply_cc_arg(parsed: &mut CcArgs, depinfo: &mut Option<DepInfoSpec>, arg: &Pa
                 parsed.defines.push(parse_define(value));
             }
         }
-        CcArgAction::SystemInclude => {}
+        CcArgAction::SystemInclude | CcArgAction::ToolchainRoot => {}
     }
 }
 
@@ -3298,6 +3324,21 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         dialect: Some(Dialect::Cl),
     },
     FlagSpec {
+        // `/winsysroot <dir>` or joined. The driver hands cc1 the include
+        // directories of the tools and SDK it selects under the root, which
+        // `-###` shows; see `cc_names_toolchain_root` for when it is asked.
+        matcher: Matcher::Prefix("/winsysroot"),
+        class: FlagClass::CapturedByProbe,
+        source: "Issue #1825 — clang-cl toolchain root (Firefox's bootstrapped Visual Studio). -### resolves the include directories it selects.",
+        dialect: Some(Dialect::Cl),
+    },
+    FlagSpec {
+        matcher: Matcher::Prefix("-winsysroot"),
+        class: FlagClass::CapturedByProbe,
+        source: "Issue #1825 — clang-cl toolchain root, dash spelling.",
+        dialect: Some(Dialect::Cl),
+    },
+    FlagSpec {
         // No linker runs for `-c` or `-E`, but an unused-argument warning
         // can fail under `-Werror`. Key the spelling so a successful entry
         // without it cannot hide that failure. cargo-xwin puts
@@ -4443,6 +4484,55 @@ fn classify_xclang_forwarded(inner: &str, dialect: Dialect) -> Option<FlagClass>
     None
 }
 
+/// True when a clang-cl command line names a `/winsysroot`, or forwards one
+/// of the clang driver's own flags for the same directories, or `CL` or
+/// `_CL_` does either.
+///
+/// The driver then chooses the Visual C++ tools and the Windows SDK from what
+/// is installed under the root, and which headers it finds there decides the
+/// rest. Its answer can change while the command line, the compiler and every
+/// file an earlier compile read stay the same, so the key asks the driver for
+/// every such compile ([`crate::probe::driver_answer_for`]) and nothing kept
+/// from an earlier answer is used unless the driver repeats it.
+fn cc_names_toolchain_root(parsed: &CcArgs) -> bool {
+    let dialect = parsed.family.dialect();
+    // clang-cl reads more arguments from these two. Any mention will do.
+    if dialect == Dialect::Cl
+        && ["CL", "_CL_"].iter().any(|name| {
+            parsed
+                .invocation_env
+                .var(name)
+                .is_ok_and(|value| value.contains("winsysroot") || value.contains("-Xmicrosoft-"))
+        })
+    {
+        return true;
+    }
+    let mut rest = parsed.rest.as_slice();
+    while let Some(first) = rest.first() {
+        if dialect == Dialect::Cl && cc_forwards_toolchain_root(first) {
+            return true;
+        }
+        let Some(arg) = parse_cc_arg_at(rest, 0, dialect) else {
+            rest = &rest[1..];
+            continue;
+        };
+        if matches!(arg.spec.action, CcArgAction::ToolchainRoot) {
+            return true;
+        }
+        rest = &rest[arg.consumed..];
+    }
+    false
+}
+
+/// `/clang:-Xmicrosoft-windows-sys-root` and its siblings: the clang driver's
+/// own spellings of the root and of the tools and SDK directories and
+/// versions under one, forwarded past clang-cl.
+fn cc_forwards_toolchain_root(arg: &str) -> bool {
+    arg.strip_prefix("/clang:")
+        .or_else(|| arg.strip_prefix("-clang:"))
+        .is_some_and(|forwarded| forwarded.starts_with("-Xmicrosoft-"))
+}
+
 fn cc_flags_need_resolved_invocation(parsed: &CcArgs) -> bool {
     let dialect = parsed.family.dialect();
     // Any driver-level probe-keyed flag forces the resolved `cc -###`
@@ -5145,6 +5235,7 @@ fn cc_preprocess_memo_key(
     parsed: &CcArgs,
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
+    driver: Option<&crate::probe::DriverAnswer>,
     file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Option<String> {
     cc_preprocess_memo_key_as(
@@ -5152,6 +5243,7 @@ fn cc_preprocess_memo_key(
         parsed,
         prefix_maps,
         compiler_version,
+        driver,
         file_hasher,
     )
 }
@@ -5162,6 +5254,7 @@ fn cc_preprocess_memo_key_as(
     parsed: &CcArgs,
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
+    driver: Option<&crate::probe::DriverAnswer>,
     file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Option<String> {
     let epoch = cc_key_epoch(parsed).ok()?;
@@ -5223,6 +5316,19 @@ fn cc_preprocess_memo_key_as(
     for arg in build_preprocess_args(&memo_parsed) {
         let mapped = apply_cc_prefix_maps_to_bytes(arg.into_bytes(), prefix_maps);
         fold_cc_memo_field(&mut hasher, b"arg", &mapped);
+    }
+    // A driver asked for this compile alone. The read set stands only while
+    // the driver repeats the answer it was recorded under: the directories it
+    // chose and every other token it resolved.
+    if let Some(answer) = driver {
+        for token in &answer.tokens {
+            let mapped = apply_cc_prefix_maps_to_bytes(token.clone().into_bytes(), prefix_maps);
+            fold_cc_memo_field(&mut hasher, b"driver-token", &mapped);
+        }
+        for dir in &answer.include_dirs {
+            let mapped = cc_mapped_path(&absolutize_path(cwd, Path::new(dir)), prefix_maps);
+            fold_cc_memo_field(&mut hasher, b"driver-include", mapped.as_bytes());
+        }
     }
     // The source's own bytes, so two units that spell their source the same
     // way share nothing. Every tree-sitter grammar compiles `src/parser.c`
@@ -5838,7 +5944,7 @@ fn cc_shadowing_names(
     read_inputs: &[PathBuf],
     file_hasher: &crate::cache_key::FileHasher<'_>,
 ) -> Result<CcShadowingNames> {
-    cc_shadowing_names_reusing(parsed, read_inputs, file_hasher, None).map(|(names, _)| names)
+    cc_shadowing_names_reusing(parsed, &[], read_inputs, file_hasher, None).map(|(names, _)| names)
 }
 
 /// What [`CcShadowingNames`] takes from the read headers' scans and the
@@ -5888,8 +5994,11 @@ fn cc_shadowing_derivation_digest(contents: &[String], definitions: &str) -> Str
 
 /// [`cc_shadowing_names`], reusing `stored` when it was derived from exactly
 /// these inputs. Returns a new derivation to store when it computed one.
+/// `driver_dirs` are include directories only the driver names; a header
+/// probe can be answered from them too.
 fn cc_shadowing_names_reusing(
     parsed: &CcArgs,
+    driver_dirs: &[PathBuf],
     read_inputs: &[PathBuf],
     file_hasher: &crate::cache_key::FileHasher<'_>,
     stored: Option<&str>,
@@ -5908,6 +6017,7 @@ fn cc_shadowing_names_reusing(
                 .map(|value| absolutize_path(cwd, Path::new(value))),
         );
     }
+    probe_dirs.extend(driver_dirs.iter().map(|dir| absolutize_path(cwd, dir)));
     for variable in [
         "CPATH",
         "C_INCLUDE_PATH",
@@ -8799,6 +8909,34 @@ pub struct CcCompiler {
     /// The last key bound itself to this checkout's roots. `execute` stores an
     /// object that embeds a raw root only under such a key.
     key_path_bound: Cell<bool>,
+    /// What the driver answered for a toolchain root, and the question.
+    keyed_toolchain: RefCell<Option<KeyedToolchain>>,
+}
+
+/// See [`CcCompiler::toolchain_root_moved`].
+struct KeyedToolchain {
+    program: String,
+    env: InvocationEnv,
+    args: Vec<String>,
+    per_tu_paths: Vec<String>,
+    windows_aware: bool,
+    answer: crate::probe::DriverAnswer,
+    /// Whether the driver answered differently when asked again.
+    moved: Cell<Option<bool>>,
+}
+
+impl KeyedToolchain {
+    /// The driver's answer to the same question now.
+    fn asked_again(&self) -> Option<crate::probe::DriverAnswer> {
+        let request = crate::probe::ProbeRequest {
+            compiler: &self.program,
+            args: &self.args,
+            key_args: &[],
+            per_tu_paths: &self.per_tu_paths,
+            windows_aware: self.windows_aware,
+        };
+        crate::probe::driver_answer_for(&request, &self.env)
+    }
 }
 
 /// See [`CcCompiler::include_dir_names_still_match`].
@@ -8859,6 +8997,7 @@ impl CcCompiler {
             pending_preprocess_memo: RefCell::new(None),
             pending_include_dir_digest: RefCell::new(None),
             key_path_bound: Cell::new(false),
+            keyed_toolchain: RefCell::new(None),
         }
     }
 
@@ -8965,6 +9104,11 @@ impl CcCompiler {
         let Some(pending) = self.pending_preprocess_memo.borrow_mut().take() else {
             return;
         };
+        // The memo is found under the driver's answer, and the preprocessor
+        // ran after it was given. On a hit nothing else asks again.
+        if self.toolchain_root_moved() {
+            return;
+        }
         let _trace = crate::phase_trace::phase("memo_commit");
         file_hasher.cc_preprocess_memo_record_if_unchanged(
             &pending.memo_key,
@@ -9019,6 +9163,28 @@ impl CcCompiler {
     /// Forget the pending memo: a daemon took it.
     pub(crate) fn discard_preprocess_memo(&self) {
         self.pending_preprocess_memo.borrow_mut().take();
+    }
+
+    /// True when the driver no longer resolves a toolchain root the way it
+    /// did for the key. The preprocessor and the compiler ran in between and
+    /// may have used either answer, so neither the object nor the read set
+    /// may be published under that key. The driver is asked once, the first
+    /// time this is called after a key. A root that changed and changed back
+    /// in the meantime goes unnoticed.
+    pub(crate) fn toolchain_root_moved(&self) -> bool {
+        let keyed = self.keyed_toolchain.borrow();
+        let Some(keyed) = keyed.as_ref() else {
+            return false;
+        };
+        if let Some(moved) = keyed.moved.get() {
+            return moved;
+        }
+        let moved = keyed.asked_again().as_ref() != Some(&keyed.answer);
+        if moved {
+            tracing::debug!("cc: the driver resolves the toolchain root differently since the key");
+        }
+        keyed.moved.set(Some(moved));
+        moved
     }
 
     /// True when user include-dir names still match the digest folded into
@@ -9303,6 +9469,11 @@ impl Compiler for CcCompiler {
                     "cc link mode without -o — not cacheable",
                 ));
             }
+            if cc_names_toolchain_root(parsed) {
+                reasons.push(RefuseReason::Unsupported(
+                    "cc link under a /winsysroot takes libraries the key does not track",
+                ));
+            }
             // The link key hashes explicit file inputs; named selections
             // depend on linker search state it cannot validate. Response
             // quoting also exceeds the key's whitespace-only parser.
@@ -9382,6 +9553,7 @@ impl CcCompiler {
         // refuse_reasons first): `-c` mode, exactly one source.
         self.pending_preprocess_memo.borrow_mut().take();
         self.key_path_bound.set(false);
+        self.keyed_toolchain.take();
         let _trace = crate::phase_trace::phase("key");
         let mut hasher = blake3::Hasher::new();
         let trace_name = cc_trace_name(parsed);
@@ -9482,26 +9654,61 @@ impl CcCompiler {
         let per_tu_paths = cc_resolved_per_tu_paths(key_parsed);
         let trace_probe = crate::phase_trace::phase("cc_probe");
         let native_msvc = parsed.family == ToolFamily::Msvc;
+        // Set for a compile that names a toolchain root.
+        let mut driver_answer = None;
         let (version_line, resolved_tokens) = if native_msvc {
             let identity = msvc::identity(parsed, ctx.file_hasher)?;
             (identity, None)
         } else {
+            let request = crate::probe::ProbeRequest {
+                compiler: &parsed.program,
+                args: &probe_args,
+                key_args: &config_args,
+                per_tu_paths: &per_tu_paths,
+                // clang-cl keeps native paths (#299/#312).
+                windows_aware: parsed.family.dialect() != Dialect::Cl,
+            };
             let resolved = crate::probe::probe_for(
                 ctx.cache_dir,
                 &crate::probe::CcProber,
-                &crate::probe::ProbeRequest {
-                    compiler: &parsed.program,
-                    args: &probe_args,
-                    key_args: &config_args,
-                    per_tu_paths: &per_tu_paths,
-                    // clang-cl keeps native paths (#299/#312).
-                    windows_aware: parsed.family.dialect() != Dialect::Cl,
-                },
+                &request,
                 &parsed.invocation_env,
             )?;
-            (resolved.version_line, resolved.resolved_tokens)
+            if cc_names_toolchain_root(parsed) {
+                // The record keeps the compiler's version. Its resolved
+                // invocation can predate what is installed under the root.
+                // A compile that ran before its key started under an answer
+                // nobody kept; `toolchain_root_moved` would have nothing to
+                // compare. No clang-cl compile is keyed that way.
+                if matches!(discovery, CcKeyDiscovery::Captured(_)) {
+                    anyhow::bail!("cc: a toolchain root cannot be keyed after its compile");
+                }
+                let Some(answer) =
+                    crate::probe::driver_answer_for(&request, &parsed.invocation_env)
+                else {
+                    anyhow::bail!("cc: the driver did not resolve the toolchain root");
+                };
+                self.keyed_toolchain.replace(Some(KeyedToolchain {
+                    program: parsed.program.clone(),
+                    env: parsed.invocation_env.clone(),
+                    args: probe_args.clone(),
+                    per_tu_paths: per_tu_paths.clone(),
+                    windows_aware: request.windows_aware,
+                    answer: answer.clone(),
+                    moved: Cell::new(None),
+                }));
+                let tokens = answer.tokens.clone();
+                driver_answer = Some(answer);
+                (resolved.version_line, Some(tokens))
+            } else {
+                (resolved.version_line, resolved.resolved_tokens)
+            }
         };
         drop(trace_probe);
+        let driver_dirs: Vec<PathBuf> = driver_answer
+            .iter()
+            .flat_map(|answer| answer.include_dirs.iter().map(PathBuf::from))
+            .collect();
         if !native_msvc && resolved_tokens.is_none() && cc_flags_need_resolved_invocation(parsed) {
             anyhow::bail!("cc: resolved invocation unavailable for probe-captured flags");
         }
@@ -9803,7 +10010,13 @@ impl CcCompiler {
             .file_hasher
             .supports_cc_preprocess_memo()
             .then(|| {
-                cc_preprocess_memo_key(key_parsed, &prefix_maps, &version_line, ctx.file_hasher)
+                cc_preprocess_memo_key(
+                    key_parsed,
+                    &prefix_maps,
+                    &version_line,
+                    driver_answer.as_ref(),
+                    ctx.file_hasher,
+                )
             })
             .flatten();
         drop(trace_memo_key);
@@ -9832,6 +10045,7 @@ impl CcCompiler {
                 let trace_names = crate::phase_trace::phase("cc_shadow_names");
                 let (names, derived) = cc_shadowing_names_reusing(
                     key_parsed,
+                    &driver_dirs,
                     &inputs,
                     ctx.file_hasher,
                     stored.as_deref(),
@@ -10006,7 +10220,13 @@ impl CcCompiler {
                 let derived = read_inputs
                     .as_deref()
                     .map(|inputs| {
-                        cc_shadowing_names_reusing(key_parsed, inputs, ctx.file_hasher, None)
+                        cc_shadowing_names_reusing(
+                            key_parsed,
+                            &driver_dirs,
+                            inputs,
+                            ctx.file_hasher,
+                            None,
+                        )
                     })
                     .transpose()?;
                 let names = derived.map(|(names, derivation)| {

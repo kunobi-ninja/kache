@@ -80,7 +80,16 @@ jobs:
           install_args: --force rust
           cache: false
           reshim: false
+      - name: Restore the two kache builds
+        id: bins
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/bin-pr
+            ${{ runner.temp }}/bin-base
+          key: winlab-bins-${{ hashFiles('src/**', 'crates/**', 'Cargo.lock') }}
       - name: Build kache (this branch's base, with the probe-key change)
+        if: steps.bins.outputs.cache-hit != 'true'
         run: |
           rustc --version && cargo --version
           cargo build --release -p kache
@@ -89,6 +98,7 @@ jobs:
         env:
           RUSTC_WRAPPER: ""
       - name: Build kache without the probe-key change
+        if: steps.bins.outputs.cache-hit != 'true'
         run: |
           git checkout HEAD~2 -- src/probe/cache.rs
           git log --oneline -3
@@ -97,6 +107,14 @@ jobs:
           cp target/release/kache.exe target/release/kache-engine.exe "$RUNNER_TEMP/bin-base/"
         env:
           RUSTC_WRAPPER: ""
+      - name: Save the two kache builds
+        if: steps.bins.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ runner.temp }}/bin-pr
+            ${{ runner.temp }}/bin-base
+          key: ${{ steps.bins.outputs.cache-primary-key }}
       - name: Run the lab
         timeout-minutes: 50
         run: bash scripts/winlab/run.sh

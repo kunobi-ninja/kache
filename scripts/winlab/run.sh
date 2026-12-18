@@ -2,14 +2,17 @@
 # Measurement only, never merge: a Firefox-shaped clang-cl build through two
 # kache builds, with a phase trace for every compiler call.
 set -euo pipefail
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cygpath -m "$(cd "$(dirname "$0")" && pwd)")
 temp=$(cygpath -m "$RUNNER_TEMP")
+# Git's sh rewrites `-FID:/a/...` into a path list on the way to a native
+# program. Every path below is already in drive-letter form.
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' 
 lab="$temp/lab"
 out="$temp/lab-out"
 units=${LAB_UNITS:-400}
 jobs=$(nproc 2> /dev/null || echo "${NUMBER_OF_PROCESSORS:-4}")
 mkdir -p "$lab" "$out"
-trap 'tar -C "$temp" -czf "$temp/lab-out.tar.gz" lab-out 2> /dev/null || true' EXIT
+trap 'cd "$temp" && tar -czf lab-out.tar.gz lab-out || true' EXIT
 : > "$temp/kache-empty.toml"
 export KACHE_CONFIG="$temp/kache-empty.toml"
 
@@ -24,6 +27,12 @@ python3 "$here/gen.py" "$lab/pre" 2 12 5
 python3 "$here/gen.py" "$lab/a" "$units" 220 170
 python3 "$here/gen.py" "$lab/b" "$units" 220 170
 (cd "$lab/a/obj" && make -j"$jobs" show-env && make -j"$jobs" show-env) || true
+
+# The same tree with no cache in front of the compiler, for scale.
+start=$(date +%s%3N)
+(cd "$lab/a/obj" && make -j"$jobs" CC=clang-cl ROOT="$lab/a" FLAGS="-O1 -MD") > "$out/no-kache.log" 2>&1 ||
+  { tail -20 "$out/no-kache.log"; exit 1; }
+echo "no kache, $units units at -j$jobs: $(($(date +%s%3N) - start)) ms"
 
 clean() { find "$1/obj" \( -name '*.obj' -o -name '*.pp' \) -delete; }
 build() { # tree, jobs, log
@@ -76,6 +85,7 @@ for variant in base pr; do
   mkdir -p "$out/$variant"
   "$kache" --version
   "$kache" daemon start
+  "$kache" doctor > "$out/$variant/doctor.txt" 2>&1 || true
   clean "$lab/a"
   clean "$lab/b"
   phase "$variant" 1-cold-a "$lab/a"

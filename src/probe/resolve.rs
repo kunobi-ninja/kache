@@ -62,6 +62,26 @@ pub fn extract_cc1_line(stderr: &str) -> Option<&str> {
         .find(|line| line.contains("\"-cc1\""))
 }
 
+/// What a driver prints about itself at the head of `-###` output: every line
+/// before its first command, or `None` when none of them carries a version.
+///
+/// clang prints the same lines `--version` does, then its commands indented by
+/// a space. gcc prints its target, configuration and `gcc version` line, then
+/// `COLLECT_GCC_OPTIONS=`, which repeats this compile's arguments. A warning
+/// printed before the commands stays in: it can only tell two banners apart.
+pub fn driver_banner(stderr: &str) -> Option<&str> {
+    let mut end = 0;
+    let mut versioned = false;
+    for line in stderr.split_inclusive('\n') {
+        if line.starts_with(char::is_whitespace) || line.starts_with("COLLECT_GCC_OPTIONS=") {
+            break;
+        }
+        versioned |= line.contains(" version ");
+        end += line.len();
+    }
+    versioned.then(|| &stderr[..end])
+}
+
 /// Split one `-###` command line into its tokens.
 ///
 /// `-###` quotes every argument with `"`, escaping an embedded `"` or
@@ -482,6 +502,54 @@ mod tests {
         let line = extract_cc1_line(O2).expect("fixture has a -cc1 line");
         assert!(line.contains("\"-cc1\""));
         assert!(line.contains("\"-O2\""));
+    }
+
+    #[test]
+    fn a_clang_banner_ends_where_its_commands_start() {
+        assert_eq!(
+            driver_banner(O2),
+            Some(
+                "Apple clang version 21.0.0 (clang-2100.1.1.101)\n\
+                 Target: arm64-apple-darwin25.5.0\n\
+                 Thread model: posix\n\
+                 InstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin\n"
+            )
+        );
+        // clang-cl announces an in-process job before the command itself.
+        let banner = driver_banner(CL_WIN).unwrap();
+        assert!(banner.starts_with("clang version 19.1.5"));
+        assert!(banner.trim_end().ends_with("\\Llvm\\x64\\bin"));
+    }
+
+    #[test]
+    fn a_gcc_banner_leaves_out_the_arguments_of_the_compile() {
+        let banner = driver_banner(GCC_O2).unwrap();
+        assert!(banner.starts_with("Using built-in specs.\nCOLLECT_GCC=g++\n"));
+        assert!(banner.ends_with("gcc version 12.2.0 (Debian 12.2.0-14+deb12u1) \n"));
+        assert!(!banner.contains("COLLECT_GCC_OPTIONS"));
+    }
+
+    #[test]
+    fn a_banner_needs_a_version_before_the_first_command() {
+        assert_eq!(driver_banner(""), None);
+        assert_eq!(
+            driver_banner("Using built-in specs.\n /usr/lib/cc1 -quiet\n"),
+            None
+        );
+        assert_eq!(
+            driver_banner(" \"cc\" \"-cc1\"\nclang version 19.1.7\n"),
+            None
+        );
+        // A failed dry run prints no command; what it did print still counts.
+        let failed = "clang version 19.1.7\nclang: error: no input files\n";
+        assert_eq!(driver_banner(failed), Some(failed));
+        // A second line that says "version" does not undo the first.
+        assert_eq!(
+            driver_banner(
+                "clang version 19.1.7\nclang: warning: DWARF version 6 is new\n \"cc\" \"-cc1\"\n"
+            ),
+            Some("clang version 19.1.7\nclang: warning: DWARF version 6 is new\n")
+        );
     }
 
     #[test]

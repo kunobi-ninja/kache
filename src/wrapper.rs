@@ -3061,9 +3061,9 @@ fn cc_preprocess_restore_target(
         return None;
     }
     let target = parsed.object_output_path()?;
-    let names_match = target
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy() == cached_name);
+    let names_match = target.file_name().is_some_and(|name| {
+        crate::compiler::cc::preprocess_store_name(&name.to_string_lossy()) == cached_name
+    });
     names_match.then_some(target)
 }
 

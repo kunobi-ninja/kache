@@ -4592,6 +4592,36 @@ fn restore_cc_from_cache_writes_the_preprocessed_output() {
         "the cached expansion must reach the path -o named"
     );
 
+    let pp = dir.path().join("self-hosting-preprocessed.pp");
+    let parsed = CcCompiler::new()
+        .parse(&s(&["cc", "-E", "unit.c", "-o", pp.to_str().unwrap()]))
+        .unwrap();
+    let name = crate::compiler::cc::preprocess_store_name("self-hosting-preprocessed.pp");
+    let pp_meta = entry_meta("cc-pp", vec![cached_file(&name, hash)], &[]);
+    assert_eq!(cc_cache_entry_rejection_reason(&parsed, &pp_meta), None);
+    assert_eq!(
+        cc_preprocess_restore_target(&parsed, "self-hosting-preprocessed.pp"),
+        None
+    );
+    assert_eq!(
+        cc_preprocess_restore_target(
+            &parsed,
+            &crate::compiler::cc::preprocess_store_name("other.pp")
+        ),
+        None
+    );
+    restore_cc_from_cache(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &parsed,
+        &pp_meta,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(pp).unwrap(),
+        b"# 1 \"unit.c\"\nint expanded;\n"
+    );
+
     let stdout_parsed = CcCompiler::new()
         .parse(&s(&["cc", "-E", "unit.c"]))
         .unwrap();

@@ -119,13 +119,8 @@ jobs:
       # Disk-full mid-build is the worst failure mode. One ref clone + two
       # worktrees + two objdirs + the cache is large.
       - name: Free-disk precheck
-        run: |
-          avail_gb=$(df -BG . 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}')
-          echo "Free disk: ${avail_gb:-?} GB (need >= 120 GB)"
-          if [ "${avail_gb:-0}" -lt 120 ]; then
-            echo "::error::Insufficient free disk (${avail_gb} GB < 120 GB) for the Firefox/Windows bench"
-            exit 1
-          fi
+        timeout-minutes: 5
+        run: bash scripts/bench/firefox-windows-space.sh
 
       # Isolate tool state on the persistent runner: shared rustup/mise go stale
       # and wedge with `Access is denied (os error 5)`. Mirrors ci.yml's
@@ -370,13 +365,8 @@ jobs:
       # pull phase and keeps the cold cache — still Firefox-class, so hold the
       # 120 GB floor.
       - name: Free-disk precheck
-        run: |
-          avail_gb=$(df -BG . 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}')
-          echo "Free disk: ${avail_gb:-?} GB (need >= 120 GB)"
-          if [ "${avail_gb:-0}" -lt 120 ]; then
-            echo "::error::Insufficient free disk (${avail_gb} GB < 120 GB) for the Firefox/Windows daily-pull bench"
-            exit 1
-          fi
+        timeout-minutes: 5
+        run: bash scripts/bench/firefox-windows-space.sh
 
       # Isolate tool state on the persistent runner: shared rustup/mise go stale
       # and wedge with `Access is denied (os error 5)`. Mirrors ci.yml's

@@ -3460,6 +3460,37 @@ fn compile_output_role_survives_arbitrary_filename_extensions() {
 }
 
 #[test]
+fn preprocess_output_is_not_a_dependency_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let dep = dir.path().join("actual.pp");
+    fs::write(&dep, "out: unit.c").unwrap();
+    for name in ["self-hosting-preprocessed.pp", "unit.d"] {
+        let output = dir.path().join(name);
+        fs::write(&output, "int expanded;").unwrap();
+        let parsed = CcArgs::parse(&s(&[
+            "clang",
+            "-E",
+            "unit.c",
+            "-o",
+            output.to_str().unwrap(),
+            "-MD",
+            "-MF",
+            dep.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let artifacts = discover_cc_output_artifacts(&parsed);
+        let [expansion, sidecar] = artifacts.outputs() else {
+            panic!("expected two outputs")
+        };
+        assert_eq!(expansion.path, output);
+        assert_eq!(expansion.kind, ArtifactKind::Other("unknown-ext"));
+        assert_eq!(classify_by_filename(&expansion.store_name), expansion.kind);
+        assert_eq!(sidecar.path, dep);
+        assert_eq!(sidecar.kind, ArtifactKind::DepInfo);
+    }
+}
+
+#[test]
 fn compiler_parse_captures_configured_depinfo_roots() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_string_lossy().into_owned();

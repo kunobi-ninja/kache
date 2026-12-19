@@ -10815,6 +10815,19 @@ fn discover_cc_link_sidecars(output: &Path) -> Vec<Artifact> {
     sidecars
 }
 
+/// A named expansion such as Firefox's self-hosting-preprocessed.pp is
+/// source text, even when its suffix normally identifies a dependency file.
+/// Keep the basename check on restore without exposing that suffix to the
+/// store or to older readers that choose a rewrite policy by extension.
+pub(crate) fn preprocess_store_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if classify_by_filename(name) == ArtifactKind::DepInfo {
+        let digest = blake3::hash(name.as_bytes());
+        format!("__kache_cc_{digest}.i").into()
+    } else {
+        name.into()
+    }
+}
+
 /// Discover a successful C/C++ compile's cacheable outputs while preserving
 /// the parsed role of `-MF` instead of trying to recover it from a filename.
 fn discover_cc_output_artifacts(parsed: &CcArgs) -> ArtifactSet {
@@ -10840,6 +10853,10 @@ fn discover_cc_output_artifacts(parsed: &CcArgs) -> ArtifactSet {
         .unwrap_or_default();
     let (kind, store_name) = match parsed.mode {
         CompileMode::Compile => (ArtifactKind::Object, CC_OBJECT_STORE_NAME.to_string()),
+        CompileMode::Preprocess => {
+            let name = preprocess_store_name(&object_name).into_owned();
+            (classify_by_filename(&name), name)
+        }
         _ => (classify_by_filename(&object_name), object_name),
     };
     let mut outputs = vec![Artifact {

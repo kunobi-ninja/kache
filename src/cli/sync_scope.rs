@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub(super) struct Scope {
     pub workspace: Option<HashSet<String>>,
     pub pull: Option<HashSet<String>>,
+    /// The `Cargo.lock` whose build manifest a pull can follow.
+    pub lock: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -111,9 +113,11 @@ fn resolve_at(
                  using normalized package names. Use `kache sync --pull --all` for every remote crate."
             );
         }
+        let lock = Some(cwd.join("Cargo.lock")).filter(|path| path.is_file());
         return Ok(Scope {
             workspace: None,
             pull,
+            lock,
         });
     };
 
@@ -154,6 +158,7 @@ fn resolve_at(
     Ok(Scope {
         workspace: Some(workspace_names),
         pull,
+        lock: Some(workspace.workspace_root.join("Cargo.lock")),
     })
 }
 

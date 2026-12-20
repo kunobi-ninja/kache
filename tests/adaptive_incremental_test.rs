@@ -162,7 +162,11 @@ fn build_variant_impl(
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
+    assert_consumer(project, target_dir, answer);
+    only_new_event(cache_dir, event_count)
+}
 
+fn assert_consumer(project: &Path, target_dir: &Path, answer: u64) {
     // Execute a tiny direct consumer of the produced rlib. Event transitions
     // alone would not catch stale incremental output.
     let rlib = target_dir.join("debug/libadaptive_fixture.rlib");
@@ -200,7 +204,37 @@ fn build_variant_impl(
         String::from_utf8_lossy(&consumer.stdout),
         answer.to_string()
     );
-    only_new_event(cache_dir, event_count)
+}
+
+#[test]
+fn reverting_an_inlined_source_checks_the_original_inputs() {
+    let project = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let project = project.path();
+    let target = project.join("target");
+    let fallback = create_fixture(project);
+    let answer = project.join("src/answer.rs");
+    let mut tick = future_mtime();
+    let mut build = |body, expected| {
+        tick += 1;
+        write_source(project, tick, body);
+        let before = fixture_events(cache.path()).len();
+        let output = run_cargo(project, cache.path(), &target, Some(&fallback));
+        assert!(output.status.success(), "{output:?}");
+        assert_consumer(project, &target, expected);
+        only_new_event(cache.path(), before)
+    };
+    let included = r#"include!("answer.rs")"#;
+    fs::write(&answer, "41").unwrap();
+    assert_eq!(build(included, 41)["result"], "miss");
+    assert_passthrough(&build("42", 42), "adaptive seed");
+    let restored = build(included, 41);
+    assert_eq!(restored["result"], "local_hit", "{restored:#}");
+    assert_eq!(restored["compiler_runs"], 0);
+    assert_passthrough(&build("43", 43), "adaptive seed");
+    fs::write(&answer, "44").unwrap();
+    assert_ne!(build(included, 44)["result"], "local_hit");
 }
 
 /// Build a variant that fails to type-check and return its one event.

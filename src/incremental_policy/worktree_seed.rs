@@ -542,14 +542,11 @@ fn import_with_budget(
         let _lock = UnitLock(file);
         // Again under the lock: the owner may have replaced it since.
         if !holds_seed_key(&donor.unit_dir, key)
-            || !matches!(
-                donor.load_state(),
-                LoadedState::Missing
-                    | LoadedState::Valid(DiskState {
-                        in_flight: false,
-                        ..
-                    })
-            )
+            || match donor.load_state() {
+                LoadedState::Missing => false,
+                LoadedState::Valid(state) => state.in_flight,
+                LoadedState::Corrupt | LoadedState::Unavailable => true,
+            }
             || !real_directory(&donor.rustc_dir)
         {
             continue;

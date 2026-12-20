@@ -7463,7 +7463,7 @@ async fn reload_when_config_changes(
     lifecycle: Arc<Lifecycle>,
     interval: Duration,
     mut changed: impl FnMut() -> bool,
-) {
+) -> bool {
     let mut ticks = tokio::time::interval(interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticks.tick().await;
@@ -7471,7 +7471,7 @@ async fn reload_when_config_changes(
     loop {
         tokio::select! {
             biased;
-            _ = lifecycle.draining() => return,
+            _ = lifecycle.draining() => return false,
             _ = ticks.tick() => {}
         }
         if !change_seen {
@@ -7494,10 +7494,11 @@ async fn reload_when_config_changes(
         // before `Prepared`; on Windows the daemon sends `Prepared` before it
         // looks at the drain, so that compile can fail.
         if lifecycle.snapshot().active == 0 {
-            if lifecycle.start_drain() {
+            let started = lifecycle.start_drain();
+            if started {
                 tracing::info!("no request running, restarting to reload the changed config");
             }
-            return;
+            return started;
         }
     }
 }
@@ -7968,7 +7969,7 @@ async fn server_main(
     {
         tracing::warn!("the heartbeat's state write did not finish in time; shutting down anyway");
     }
-    config_watch_handle.abort();
+    let config_reloaded = config_watch_handle.await.unwrap_or(false);
     let endpoint_lost = endpoint_watch_handle.await.unwrap_or(false);
 
     drain_publications_then_close_uploads(&daemon, publish_done).await;
@@ -7996,6 +7997,14 @@ async fn server_main(
         !endpoint_lost,
         "daemon stopped: its socket, control socket or run lock was deleted or replaced"
     );
+    // launchd's SuccessfulExit=false restarts this job on a nonzero exit.
+    // Only the watcher that won the drain can request that restart.
+    if cfg!(target_os = "macos") {
+        crate::service::finish_launchd_reload(
+            config_reloaded,
+            std::env::var("XPC_SERVICE_NAME").ok().as_deref(),
+        )?;
+    }
     tracing::info!("daemon stopped");
     Ok(())
 }

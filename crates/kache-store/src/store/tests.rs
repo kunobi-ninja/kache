@@ -16227,15 +16227,18 @@ mod size_sweep_properties {
                     std::fs::hard_link(&blob, dir.path().join(format!("target-{key}"))).unwrap();
                 }
             }
-            // One reference instant, so every entry's idle time moves together.
+            // The model and sweep read the clock separately. SQLite can round
+            // exactly two hours down in the first read and up a millisecond
+            // later. Keep idle entries away from the freshness boundary and
+            // exact score ties. is_fresh_ends_at_fresh_entry_hours tests the boundary.
             let now: String = store.db.query_row("SELECT datetime('now')", [], |row| row.get(0)).unwrap();
             for (key, spec) in keys.iter().zip(&specs) {
-                let hours = if spec.recent { 0 } else { spec.idle_hours };
+                let minutes = if spec.recent { 0 } else { spec.idle_hours * 60 + 15 };
                 store
                     .db
                     .execute(
                         "UPDATE entries SET last_accessed = datetime(?1, ?2), hit_count = ?3 WHERE cache_key = ?4",
-                        params![now, format!("-{hours} hours"), spec.hits, key],
+                        params![now, format!("-{minutes} minutes"), spec.hits, key],
                     )
                     .unwrap();
             }

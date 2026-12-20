@@ -87,7 +87,7 @@ pub struct EntryFeatures {
     /// Eviction keeps it (kunobi-ninja/kache#1008).
     pub recently_imported: bool,
     /// Built from a registry package version that no tracked checkout's
-    /// `Cargo.lock` lists any more. Size-pressure eviction takes these first.
+    /// `Cargo.lock` lists any more. A deleted worktree can cause this too.
     pub outdated: bool,
 }
 
@@ -103,9 +103,9 @@ pub trait EvictionPolicy {
 
 /// Priority score for size-pressure eviction; **lower is evicted first**.
 ///
-/// `(hit_count + 1) / (idle_hours * reclaimable_mb)` — prefers evicting stale,
-/// rarely-hit entries whose removal actually frees bytes, degrading to LRU
-/// with a size tiebreaker when ages are similar. The size term is the entry's
+/// `(hit_count + 1) * sqrt(1 + compile_seconds) / (idle_hours * reclaimable_mb)`
+/// prefers evicting stale, rarely-hit entries whose removal frees bytes.
+/// The size term is the entry's
 /// *marginal reclaimable* bytes (blobs it holds the last references to), not
 /// its logical size: a 500 MB entry whose blobs are all shared frees nothing,
 /// while a 200 MB entry with unique blobs frees 200 MB, and a size-pressure
@@ -116,7 +116,8 @@ pub trait EvictionPolicy {
 /// from dividing by zero — a fully-shared entry thus ranks as if it were
 /// tiny, i.e. last among equally stale candidates.
 ///
-/// Note this score has no notion of what an entry costs to *rebuild*; see #594.
+/// Unknown rebuild times retain the original score. Sublinear weighting
+/// limits the influence of a single compile measured under contention.
 ///
 /// The score falls in proportion to size, so on its own it ranks a large
 /// entry stored minutes ago below a small one idle for a week.
@@ -126,7 +127,8 @@ pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     let idle = e.idle_hours.max(0.01);
     let bytes = e.reclaimable_bytes.unwrap_or(e.size);
     let size_mb = (bytes as f64 / 1_048_576.0).max(0.001);
-    (e.hit_count as f64 + 1.0) / (idle * size_mb)
+    let rebuild = (1.0 + e.compile_time_ms.max(0) as f64 / 1000.0).sqrt();
+    (e.hit_count as f64 + 1.0) * rebuild / (idle * size_mb)
 }
 
 /// How long after its last store or hit an entry counts as fresh.
@@ -143,15 +145,18 @@ pub(crate) fn is_fresh(e: &EntryFeatures) -> bool {
     e.idle_hours < FRESH_ENTRY_HOURS
 }
 
-/// The size-pressure order of `e`; **lower is evicted first**: outdated
+/// The size-pressure order of `e`; **lower is evicted first**: obsolete
 /// entries, then stale ones before [fresh](is_fresh) ones, ordered within
 /// each tier by [`size_pressure_score`]. Fresh entries can still be evicted,
 /// so a store full of them still frees bytes.
 fn size_pressure_rank(e: &EntryFeatures) -> (bool, bool, f64) {
-    (!e.outdated, is_fresh(e), size_pressure_score(e))
+    // A short-lived worktree can disappear between daily builds. Keep
+    // measured dependencies in the normal ranking for that interval.
+    let obsolete = e.outdated && (e.compile_time_ms <= 0 || e.idle_hours >= 24.0);
+    (!obsolete, is_fresh(e), size_pressure_score(e))
 }
 
-/// Size-pressure eviction: outdated entries first, then entries idle for two
+/// Size-pressure eviction: obsolete entries first, then entries idle for two
 /// hours or more, then entries stored or hit in the last two hours.
 /// [`size_pressure_score`] orders the entries within each group.
 pub struct SizePressurePolicy;
@@ -162,17 +167,12 @@ impl EvictionPolicy for SizePressurePolicy {
     }
 
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
-        let mut ranked: Vec<&EntryFeatures> = candidates.iter().collect();
-        // Outdated entries first: no checkout can ask for them until an old
-        // lockfile comes back. Then stale before fresh, then by score. NaN
-        // cannot arise from the clamped score, but sort_by demands a total
-        // comparator, so fall back to Equal rather than panic.
-        ranked.sort_by(|a, b| {
-            size_pressure_rank(a)
-                .partial_cmp(&size_pressure_rank(b))
-                .unwrap_or(Ordering::Equal)
-        });
-        ranked.into_iter().map(|e| e.key.clone()).collect()
+        let mut ranked: Vec<_> = candidates
+            .iter()
+            .map(|e| (size_pressure_rank(e), &e.key))
+            .collect();
+        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+        ranked.into_iter().map(|(_, key)| key.clone()).collect()
     }
 }
 
@@ -402,8 +402,39 @@ mod tests {
         assert_eq!(order, vec!["big", "small"]);
     }
 
-    /// A just-accessed entry (idle ~0) and a zero-size entry must not produce a
-    /// division blow-up — the reason the SQL carried MAX() clamps.
+    #[test]
+    fn missing_lockfile_does_not_demote_a_recent_measured_dependency() {
+        let mut dependency = feat("dependency", 1 << 20, 0, 6.5);
+        dependency.outdated = true;
+        dependency.compile_time_ms = 8000;
+        let local = feat("local", 64 << 20, 0, 4.0);
+        for (age, first) in [(6.5, "local"), (23.99, "local"), (24.0, "dependency")] {
+            dependency.idle_hours = age;
+            let order = SizePressurePolicy.select(&[dependency.clone(), local.clone()]);
+            assert_eq!(order[0], first);
+        }
+    }
+
+    #[test]
+    fn rebuild_cost_offsets_size_without_overriding_age_hits_or_freshness() {
+        let mut expensive = feat("expensive", 8 << 20, 0, 6.0);
+        expensive.compile_time_ms = 15_000;
+        let mut cheap = feat("cheap", 4 << 20, 0, 6.0);
+        cheap.compile_time_ms = 100;
+        assert!(size_pressure_score(&expensive) > size_pressure_score(&cheap));
+        cheap.hit_count = 3;
+        assert!(size_pressure_score(&expensive) < size_pressure_score(&cheap));
+        cheap.hit_count = 0;
+        expensive.idle_hours = 48.0;
+        assert!(size_pressure_score(&expensive) < size_pressure_score(&cheap));
+        cheap.idle_hours = 1.0;
+        expensive.compile_time_ms = i64::MAX;
+        assert_eq!(
+            SizePressurePolicy.select(&[cheap, expensive])[0],
+            "expensive"
+        );
+    }
+
     #[test]
     fn size_pressure_takes_outdated_entries_first_then_by_score() {
         let hot_outdated = EntryFeatures {

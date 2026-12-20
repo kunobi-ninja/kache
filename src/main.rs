@@ -1029,6 +1029,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             all,
             workspace,
             allow_partial,
+            prefer_manifest,
         }) => cli::sync(
             &config,
             manifest_path.as_deref(),
@@ -1038,6 +1039,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
             all,
             workspace,
             allow_partial,
+            prefer_manifest,
         ),
         Some(Commands::SaveManifest {
             manifest_key,
@@ -3120,6 +3122,7 @@ mod tests {
                 all: false,
                 workspace: false,
                 allow_partial: false,
+                prefer_manifest: false,
             })),
             Some(general)
         );
@@ -3444,6 +3447,29 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn sync_manifest_is_opt_in_for_scoped_pulls() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["kache", "sync"].into_iter().chain(extra.iter().copied()))
+        };
+        for (args, expected) in [
+            (&["--pull"][..], false),
+            (&["--pull", "--prefer-manifest"][..], true),
+        ] {
+            let Some(Commands::Sync {
+                prefer_manifest, ..
+            }) = parse(args).unwrap().command
+            else {
+                panic!("expected sync");
+            };
+            assert_eq!(prefer_manifest, expected);
+        }
+        assert!(parse(&["--prefer-manifest"]).is_err());
+        for flag in ["--all", "--workspace", "--push"] {
+            assert!(parse(&["--prefer-manifest", "--pull", flag]).is_err());
+        }
     }
 
     #[test]

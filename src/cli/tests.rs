@@ -5974,8 +5974,10 @@ fn sync_without_remote_errors() {
     // remote is configured. Covers sync()'s no-remote guard.
     let dir = tempfile::tempdir().unwrap();
     let config = save_manifest_config(dir.path().join("cache"), None);
-    let err = sync(&config, None, false, false, false, false, false, false)
-        .expect_err("sync without a remote must error");
+    let err = sync(
+        &config, None, false, false, false, false, false, false, false,
+    )
+    .expect_err("sync without a remote must error");
     assert!(
         err.to_string().contains("no remote configured"),
         "got: {err}"
@@ -6737,7 +6739,7 @@ fn pull_manifest_json(entries: &[(&str, &str)]) -> Vec<u8> {
         })
         .collect::<Vec<_>>();
     serde_json::to_vec(&serde_json::json!({
-        "version": 3, "created": "2026-12-18T00:00:00Z", "manifest_key": "id/m", "entries": entries
+        "version": 3, "created": "2026-12-18T00:00:00Z", "manifest_key": "id/lock/target/release", "entries": entries
     }))
     .unwrap()
 }
@@ -6757,26 +6759,34 @@ fn manifest_pull_keys_keep_the_lockfile_crates() {
 /// A dry-run sync for `Cargo.lock` that the caller found `manifest` for:
 /// returns the LIST calls it made.
 async fn planned_pull_lists(
-    pull_only: bool,
+    mode: &str,
     manifest: Option<(String, crate::remote::BuildManifest)>,
 ) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
+    let mut config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
     let store = Store::open(&config).unwrap();
     let remote = test_remote_cfg();
-    let lock = std::collections::HashSet::from(["dep_a".to_string(), "dep_b".to_string()]);
+    let mut lock = std::collections::HashSet::from(["dep_a".to_string(), "dep_b".to_string()]);
+    if mode == "image" {
+        let image = format!("sha256:{}", "a".repeat(64));
+        lock.insert(crate::build_script::image::package_namespace(
+            &image, "dep_a",
+        ));
+        config.build_script_image = Some(image);
+    }
+    let workspace = std::collections::HashSet::from(["member".to_string()]);
     let backend = TestBackend::memory();
     sync_with_client_planned(
         &as_cache_remote(as_remote_backend(&backend), &remote),
         &config,
         &store,
-        None,
-        pull_only,
+        Some(&workspace),
+        mode != "both",
         false,
         true,
-        false,
+        mode == "all",
         Some(&lock),
-        false,
+        mode == "workspace",
         false,
         manifest,
     )
@@ -6793,6 +6803,35 @@ fn found_manifest() -> Option<(String, crate::remote::BuildManifest)> {
     Some(("id/lock/target/release".into(), manifest))
 }
 
+#[test]
+fn unusable_remote_manifests_do_not_replace_a_listing() {
+    let (key, mut manifest) = found_manifest().unwrap();
+    assert!(usable_pull_manifest(&key, &manifest));
+    assert!(!usable_pull_manifest("different", &manifest));
+    manifest.version = 2;
+    assert!(!usable_pull_manifest(&key, &manifest));
+    manifest.version = 3;
+    manifest.entries[0].crate_name = "../bad".into();
+    assert!(!usable_pull_manifest(&key, &manifest));
+    manifest.entries[0].crate_name = "dep_a".into();
+    manifest.entries[0].cache_key = "bad".into();
+    assert!(!usable_pull_manifest(&key, &manifest));
+    manifest.entries.clear();
+    assert!(!usable_pull_manifest(&key, &manifest));
+}
+
+#[tokio::test]
+async fn unrelated_manifest_keeps_the_lockfile_listing() {
+    let (key, mut manifest) = found_manifest().unwrap();
+    manifest.entries[0].crate_name = "gone".into();
+    assert_eq!(
+        planned_pull_lists("pull", Some((key, manifest)))
+            .await
+            .len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn first_build_manifest_tries_keys_in_order() {
     let remote = test_remote_cfg();
@@ -6800,7 +6839,7 @@ async fn first_build_manifest_tries_keys_in_order() {
     backend
         .seed(
             "prefix/_manifests/id/lock/target/release.json",
-            pull_manifest_json(&[("k1", "dep_a")]),
+            pull_manifest_json(&[(&sync_test_cache_key("a"), "dep_a")]),
         )
         .await;
     let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
@@ -6823,7 +6862,7 @@ async fn first_build_manifest_tries_keys_in_order() {
 
 #[tokio::test]
 async fn a_pull_follows_a_build_manifest_without_listing() {
-    let lists = planned_pull_lists(true, found_manifest()).await;
+    let lists = planned_pull_lists("pull", found_manifest()).await;
     assert!(
         lists.is_empty(),
         "a manifest-driven pull must not list: {lists:?}"
@@ -6831,16 +6870,31 @@ async fn a_pull_follows_a_build_manifest_without_listing() {
 }
 
 #[tokio::test]
+async fn manifest_pull_respects_explicit_scopes_and_image_runs() {
+    assert!(!planned_pull_lists("all", found_manifest()).await.is_empty());
+    assert_eq!(
+        planned_pull_lists("workspace", found_manifest()).await,
+        vec!["prefix/v3/manifests/member/"]
+    );
+    let image = format!("sha256:{}", "a".repeat(64));
+    let name = crate::build_script::image::package_namespace(&image, "dep_a");
+    assert_eq!(
+        planned_pull_lists("image", found_manifest()).await,
+        vec![format!("prefix/v3/manifests/{name}/")]
+    );
+}
+
+#[tokio::test]
 async fn a_pull_without_a_build_manifest_lists_each_lockfile_crate() {
     assert_eq!(
-        planned_pull_lists(true, None).await,
+        planned_pull_lists("pull", None).await,
         vec!["prefix/v3/manifests/dep_a/", "prefix/v3/manifests/dep_b/"]
     );
 }
 
 #[tokio::test]
 async fn a_two_way_sync_lists_the_remote_even_with_a_build_manifest() {
-    assert_eq!(planned_pull_lists(false, found_manifest()).await.len(), 2);
+    assert_eq!(planned_pull_lists("both", found_manifest()).await.len(), 2);
 }
 
 #[tokio::test]

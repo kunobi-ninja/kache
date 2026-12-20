@@ -205,6 +205,9 @@ enum Commands {
         /// Only download from the remote (skip uploads)
         #[arg(long, conflicts_with = "push")]
         pull: bool,
+        /// Prefer a matching build manifest to listing every dependency variant
+        #[arg(long, requires = "pull", conflicts_with_all = ["all", "workspace"])]
+        prefer_manifest: bool,
         /// Only upload to the remote (skip downloads)
         #[arg(long)]
         push: bool,

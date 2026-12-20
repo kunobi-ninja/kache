@@ -201,11 +201,13 @@ fn listed_entries(text: &str) -> Option<Vec<String>> {
             }
         };
         entries.push(entry);
-        rest = match after.strip_prefix(' ') {
+        let next = match after.strip_prefix(' ') {
             Some(next) => next,
             None if after.is_empty() => after,
             None => return None,
         };
+        debug_assert!(next.len() < rest.len(), "an entry must consume input");
+        rest = next;
     }
     Some(entries)
 }

@@ -1171,8 +1171,11 @@ impl CcArgs {
     /// and a source suffix reuses one probe record instead of
     /// re-resolving per file.
     pub fn config_args(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        let probe_args = self.probe_args();
+        self.config_args_from_probe(&self.probe_args())
+    }
+
+    fn config_args_from_probe(&self, probe_args: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(probe_args.len());
         let mut iter = probe_args.iter();
         // Per-TU noise to drop from the probe-memo key. GnuDialect drops
         // the dep-target flags (`-MT`/`-MF`/`-MQ`) and their values; the
@@ -1573,10 +1576,14 @@ fn cc_target_arch(parsed: &CcArgs) -> String {
 /// stripped; the `-M*` spellings are CRT-selection codegen in this dialect
 /// (they affect `_MT`/`_DLL` defines), so they are KEPT in the expansion.
 fn build_preprocess_args(parsed: &CcArgs) -> Vec<String> {
-    match parsed.family.dialect() {
+    preprocess_args_for(parsed.family.dialect(), &parsed.rest)
+}
+
+fn preprocess_args_for(dialect: Dialect, args: &[String]) -> Vec<String> {
+    match dialect {
         Dialect::Gnu => {
             let mut out = vec!["-E".to_string(), "-P".to_string()];
-            let mut iter = parsed.rest.iter();
+            let mut iter = args.iter();
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-c" | "-S" => {}
@@ -1598,7 +1605,7 @@ fn build_preprocess_args(parsed: &CcArgs) -> Vec<String> {
             // flags; keep preprocessor-affecting flags so the hash
             // reflects them.
             let mut out = vec!["/EP".to_string()];
-            let mut iter = parsed.rest.iter();
+            let mut iter = args.iter();
             while let Some(arg) = iter.next() {
                 match arg.as_str() {
                     "-c" | "-S" => {}
@@ -5240,6 +5247,7 @@ const CC_PREPROCESS_MEMO_SCHEMA: &[u8] = b"cc-preprocess-memo-v8";
 /// selected by [`cc_memo_env_is_keyed`].
 fn cc_preprocess_memo_key(
     parsed: &CcArgs,
+    probe_args: &[String],
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
     driver: Option<&crate::probe::DriverAnswer>,
@@ -5248,6 +5256,7 @@ fn cc_preprocess_memo_key(
     cc_preprocess_memo_key_as(
         CC_PREPROCESS_MEMO_SCHEMA,
         parsed,
+        probe_args,
         prefix_maps,
         compiler_version,
         driver,
@@ -5259,6 +5268,7 @@ fn cc_preprocess_memo_key(
 fn cc_preprocess_memo_key_as(
     schema: &[u8],
     parsed: &CcArgs,
+    probe_args: &[String],
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
     driver: Option<&crate::probe::DriverAnswer>,
@@ -5318,9 +5328,7 @@ fn cc_preprocess_memo_key_as(
     // about what the mapping means.
     // Compile-first lookup also needs the same read-set memo when only
     // terminal formatting changes; otherwise it compiles before finding a hit.
-    let mut memo_parsed = parsed.clone();
-    memo_parsed.rest = parsed.probe_args();
-    for arg in build_preprocess_args(&memo_parsed) {
+    for arg in preprocess_args_for(parsed.family.dialect(), probe_args) {
         let mapped = apply_cc_prefix_maps_to_bytes(arg.into_bytes(), prefix_maps);
         fold_cc_memo_field(&mut hasher, b"arg", &mapped);
     }
@@ -9769,8 +9777,8 @@ impl CcCompiler {
         // the driver's fully-expanded `-cc1` line). One probe per build
         // per flag set and source suffix. The rest of the build reads the
         // record.
-        let config_args = key_parsed.config_args();
         let probe_args = key_parsed.probe_args();
+        let config_args = key_parsed.config_args_from_probe(&probe_args);
         // Per-TU paths to blank from the shared probe record's resolved
         // tokens, so the record is invariant across the build's TUs and
         // parallel builds don't race on whose paths it holds (#keyrace).
@@ -10135,6 +10143,7 @@ impl CcCompiler {
             .then(|| {
                 cc_preprocess_memo_key(
                     key_parsed,
+                    &probe_args,
                     &prefix_maps,
                     &version_line,
                     driver_answer.as_ref(),

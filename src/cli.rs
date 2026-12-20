@@ -9168,6 +9168,7 @@ fn migration_summary(
 ///
 /// Works directly against the remote (no daemon required). Safe to run alongside the daemon —
 /// downloads use atomic extraction, imports use INSERT OR REPLACE, and uploads are idempotent.
+#[allow(clippy::too_many_arguments)]
 pub fn sync(
     config: &Config,
     manifest_path: Option<&str>,
@@ -9177,6 +9178,7 @@ pub fn sync(
     pull_all: bool,
     pull_workspace: bool,
     allow_partial: bool,
+    prefer_manifest: bool,
 ) -> Result<()> {
     let remote = config.require_remote()?;
 
@@ -9215,7 +9217,7 @@ pub fn sync(
         scope.pull.as_ref(),
         pull_workspace,
         allow_partial,
-        scope.lock.as_deref(),
+        scope.lock.as_deref().filter(|_| prefer_manifest),
     ))
 }
 
@@ -9258,8 +9260,8 @@ async fn sync_inner(
             .with_upload_memory(config.remote_upload_memory_bytes),
     );
     let manifest = match lock_path {
-        Some(lock_path) if pull_only && !pull_all && !pull_workspace => {
-            first_build_manifest(v3.as_ref(), &pull_manifest_keys(lock_path).await).await
+        Some(lock_path) if lock_crates.is_some() => {
+            pull_build_manifest(v3.as_ref(), lock_path).await
         }
         _ => None,
     };
@@ -9281,18 +9283,19 @@ async fn sync_inner(
     .await
 }
 
-/// Build manifests a pull can follow, best first: this lockfile's identity,
-/// then the identities of its earlier committed revisions. The host-triple
-/// key is left out: it names no lockfile or profile. Empty without a profile
-/// (`KACHE_PROFILE` or `PROFILE`).
-async fn pull_manifest_keys(lock_path: &std::path::Path) -> Vec<String> {
-    let Some(identity) = crate::identity::profile_from_env().and_then(|profile| {
-        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), &profile)
-    }) else {
-        return Vec::new();
-    };
+/// Consult git history only after a miss for the current lockfile.
+async fn pull_build_manifest(
+    remote: &dyn crate::cache_remote::V3Prefetch,
+    lock_path: &std::path::Path,
+) -> Option<(String, crate::remote::BuildManifest)> {
+    let profile = crate::identity::profile_from_env()?;
+    let identity =
+        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), &profile)?;
+    if let Some(found) = first_build_manifest(remote, std::slice::from_ref(&identity)).await {
+        return Some(found);
+    }
     let previous = crate::identity::previous_identity_keys(lock_path, &identity).await;
-    std::iter::once(identity).chain(previous).collect()
+    first_build_manifest(remote, &previous).await
 }
 
 /// The keys a manifest-driven pull fetches: the manifest's entries for crates
@@ -9309,6 +9312,16 @@ fn manifest_pull_keys(
         .collect()
 }
 
+fn usable_pull_manifest(key: &str, manifest: &crate::remote::BuildManifest) -> bool {
+    manifest.version == 3
+        && manifest.manifest_key == key
+        && !manifest.entries.is_empty()
+        && manifest.entries.iter().all(|entry| {
+            crate::cache_key::is_valid_cache_key(&entry.cache_key)
+                && crate::cache_key::is_valid_crate_name(&entry.crate_name)
+        })
+}
+
 /// The first of `keys` with a build manifest on the remote. A failed read
 /// counts as absent: the caller then lists the remote as before.
 async fn first_build_manifest(
@@ -9317,8 +9330,10 @@ async fn first_build_manifest(
 ) -> Option<(String, crate::remote::BuildManifest)> {
     for key in keys {
         match remote_cache.get_build_manifest(key).await {
-            Ok(Some(manifest)) => return Some((key.clone(), manifest)),
-            Ok(None) => {}
+            Ok(Some(manifest)) if usable_pull_manifest(key, &manifest) => {
+                return Some((key.clone(), manifest));
+            }
+            Ok(_) => {}
             Err(error) => tracing::debug!("sync: build manifest '{key}': {error:#}"),
         }
     }
@@ -9442,7 +9457,15 @@ async fn sync_with_client_planned(
                     .as_deref()
                     .is_some_and(|prefix| name.starts_with(prefix)))
     };
-    let manifest = manifest.filter(|_| pull_only && !pull_all && !pull_workspace);
+    let manifest = manifest.filter(|(_, manifest)| {
+        pull_only
+            && !pull_all
+            && !pull_workspace
+            && manifest
+                .entries
+                .iter()
+                .any(|entry| lock_crates.is_some_and(|names| names.contains(&entry.crate_name)))
+    });
     let s3_keys = if let Some((manifest_key, manifest)) = manifest {
         // A manifest lists one build's keys for this lockfile, target and
         // profile. Listing each crate instead finds every key any build

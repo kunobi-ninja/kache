@@ -2324,8 +2324,8 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     // stands for every unit of its crate name.
     let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN unit_id TEXT NOT NULL DEFAULT ''");
     // `<name>@<version>` of the registry package a Rust entry was compiled
-    // from, recorded with `unit_id`; NULL for anything else. Size-pressure
-    // eviction takes entries no tracked checkout's lockfile lists first.
+    // from, recorded with `unit_id`; NULL for anything else. A missing
+    // lockfile reference informs the size-pressure ranking.
     let _ = db.execute_batch("ALTER TABLE entries ADD COLUMN registry_package TEXT");
     // When the remote delivered this entry, in unix seconds; NULL for an
     // entry this machine built. Automatic eviction keeps recent imports
@@ -6363,10 +6363,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if order.is_empty() {
             return Ok(GcStats::default());
         }
-        // Rebuild cost about to be destroyed. The current policy does not
-        // consider this when ranking (#594) — surfacing it is how we find out
-        // whether that matters in practice, on real stores, before changing
-        // any behavior. `0` for entries not yet backfilled.
+        // Rebuild cost across the selected candidates before the sweep
+        // applies its byte budget. Unmeasured entries contribute zero.
         let selected: std::collections::HashSet<&str> = order.iter().map(|k| k.as_str()).collect();
         let cost_ms: i64 = candidates
             .iter()

@@ -1,0 +1,56 @@
+name: Rust cache adoption preflight
+on:
+  push:
+    branches: [review-contribution/preflight-2298-rust]
+    paths: [.github/workflows/preflight-2298.yml]
+permissions: {}
+jobs:
+  validate:
+    if: github.repository == 'kunobi-ninja/kache' && !github.event.repository.private && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      RUSTC_WRAPPER: ""
+      RUSTC_WORKSPACE_WRAPPER: ""
+      KACHE_TEST_USE_CARGO_BIN_EXE: "1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BASE: 0c97646d58434a9343e841cd96c129b405c16c18
+      TREE: 2d705b62ed471e5cdf758cd2ac83dc7e1b54f243
+    steps:
+      - name: Verify public source pins and combined tree
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          git init -q
+          git remote add origin https://github.com/kunobi-ninja/kache.git
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git checkout --detach "$BASE"
+          apply_reviewed() {
+            git fetch --no-tags --depth=2 origin "refs/pull/$1/head"
+            test "$(git rev-parse FETCH_HEAD)" = "$2"
+            git -c core.hooksPath=/dev/null cherry-pick -n "$2"
+          }
+          apply_reviewed 2298 199fe3f63c3339ef22a020391c43c9eabec7beac
+          apply_reviewed 2299 eb55664195ae78284f52f2050ac1439661dd735f
+          apply_reviewed 2300 b5e431e59073691f9e3019f3508c53e33c4e3666
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          git diff --cached --stat
+          echo "Verified $TREE on $KIND"
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: Check dep-info, driver lookup and restored sources
+        run: |
+          set -euo pipefail
+          cargo test --locked -p kache-store depinfo
+          cargo test --locked -p kache --lib -- wsl_probes_the_driver_directly_only_with_drive_mounts_on_path incomplete_dep_info_needs_a_transition_back_to_the_cached_root
+          cargo test --locked -p kache --test adaptive_incremental_test reverting_an_inlined_source_checks_the_original_inputs
+      - name: Workspace checks
+        run: just check

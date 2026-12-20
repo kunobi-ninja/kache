@@ -1,4 +1,8 @@
 //! Resolve only a verified, ordinary Kache user unit. No manager writes occur.
+//!
+//! A unit may set its own environment, restart policy and resource limits.
+//! The socket is the one its daemon binds with the manager's environment and
+//! the unit's assignments together.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
@@ -25,10 +29,8 @@ pub(super) fn socket(unit: &Path, deadline: Instant) -> Option<PathBuf> {
     )?;
     let environment = query(&["--user", "--no-pager", "show-environment"], deadline)?;
     let (variables, home) = manager_environment(&environment)?;
-    if !ordinary_loaded_unit(unit, &executable, &properties, &home) {
-        return None;
-    }
-    socket_for(variables, home)
+    let own = loaded_unit_environment(unit, &executable, &properties, &home)?;
+    socket_for(variables, own, home)
 }
 
 // Anonymous files avoid pipe backpressure and never persist an environment dump.
@@ -73,6 +75,32 @@ fn output_exceeds_limit(byte_count: u64) -> bool {
     byte_count > 65_536
 }
 
+/// Service settings that cannot change which instance the unit runs: when it
+/// restarts and stops, and the resources it may use.
+const INSTANCE_NEUTRAL: [&str; 21] = [
+    "Restart",
+    "RestartSec",
+    "RestartSteps",
+    "RestartMaxDelaySec",
+    "TimeoutStartSec",
+    "TimeoutStopSec",
+    "TimeoutSec",
+    "Slice",
+    "Nice",
+    "OOMScoreAdjust",
+    "OOMPolicy",
+    "LimitNOFILE",
+    "CPUWeight",
+    "CPUQuota",
+    "IOWeight",
+    "TasksMax",
+    "MemoryMin",
+    "MemoryLow",
+    "MemoryHigh",
+    "MemoryMax",
+    "MemorySwapMax",
+];
+
 fn ordinary_unit(text: &str, executable: &Path) -> bool {
     if !executable.is_absolute() {
         return false;
@@ -81,6 +109,10 @@ fn ordinary_unit(text: &str, executable: &Path) -> bool {
     let mut section = "";
     let mut starts = 0;
     for line in text.lines().map(str::trim) {
+        // systemd also ends a line at a lone carriage return or a NUL.
+        if line.contains(['\r', '\0']) {
+            return false;
+        }
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
@@ -94,13 +126,13 @@ fn ordinary_unit(text: &str, executable: &Path) -> bool {
         let known = match (section, key) {
             ("Unit", "Description" | "After") | ("Install", "WantedBy") => true,
             ("Service", "Type") => value == "simple",
-            ("Service", "Restart") => value == "on-failure",
-            ("Service", "RestartSec") => value == "5s",
-            ("Service", "Environment") => value == "KACHE_LOG=kache=info",
+            // The manager reports the assignments it loaded from these.
+            ("Service", "Environment") => true,
             ("Service", "ExecStart") => {
                 starts += 1;
                 value == command
             }
+            ("Service", key) => INSTANCE_NEUTRAL.contains(&key),
             _ => false,
         };
         if !known {
@@ -110,12 +142,18 @@ fn ordinary_unit(text: &str, executable: &Path) -> bool {
     starts == 1
 }
 
-// Match the reported directory to the manager's HOME. The `!` prefix allows
-// a missing directory, so manager_environment also checks that HOME exists.
-fn ordinary_loaded_unit(unit: &Path, executable: &Path, text: &str, home: &Path) -> bool {
-    let Some(properties) = assignments(text) else {
-        return false;
-    };
+/// The environment the loaded unit sets, when the manager runs `unit` as
+/// written: no drop-in, environment file or wrapper command.
+///
+/// The reported directory must be the manager's HOME. The `!` prefix allows
+/// a missing directory, so manager_environment also checks that HOME exists.
+fn loaded_unit_environment(
+    unit: &Path,
+    executable: &Path,
+    text: &str,
+    home: &Path,
+) -> Option<BTreeMap<String, String>> {
+    let properties = assignments(text)?;
     let empty = ["DropInPaths", "EnvironmentFiles", "UnsetEnvironment"];
     if !empty
         .iter()
@@ -124,27 +162,72 @@ fn ordinary_loaded_unit(unit: &Path, executable: &Path, text: &str, home: &Path)
             .get("WorkingDirectory")
             .is_some_and(|v| v.is_empty() || v.strip_prefix('!').map(Path::new) == Some(home))
         || properties.get("NeedDaemonReload").map(String::as_str) != Some("no")
-        || !properties
-            .get("Environment")
-            .is_some_and(|v| v.is_empty() || v == "KACHE_LOG=kache=info")
     {
-        return false;
+        return None;
     }
-    let Some(fragment) = properties.get("FragmentPath") else {
-        return false;
-    };
+    let fragment = properties.get("FragmentPath")?;
     if super::canonical_or_original(Path::new(fragment)) != super::canonical_or_original(unit) {
-        return false;
+        return None;
     }
-    let Some(start) = properties.get("ExecStart") else {
-        return false;
-    };
+    let start = properties.get("ExecStart")?;
     let prefix = format!(
         "{{ path={} ; argv[]={} daemon run ; ",
         executable.display(),
         executable.display()
     );
-    start.starts_with(&prefix) && start.ends_with(" }") && start.matches("argv[]=").count() == 1
+    let ordinary = start.starts_with(&prefix)
+        && start.ends_with(" }")
+        && start.matches("argv[]=").count() == 1;
+    if !ordinary {
+        return None;
+    }
+    environment(listed_entries(properties.get("Environment")?)?)
+}
+
+/// The entries of a list as `systemctl show` prints it, separated by spaces.
+/// Since systemd 249 an entry that needs quoting is in double quotes, with
+/// `"`, `\`, `` ` `` and `$` escaped. Another escape, such as `\n` for a line
+/// break, or text after a closing quote proves nothing. Older releases print
+/// `[unprintable]` for an entry with a space, which is no assignment.
+fn listed_entries(text: &str) -> Option<Vec<String>> {
+    let mut entries = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (entry, after) = match rest.strip_prefix('"') {
+            Some(quoted) => quoted_entry(quoted)?,
+            None => {
+                let (entry, after) = rest.split_at(rest.find(' ').unwrap_or(rest.len()));
+                (entry.to_owned(), after)
+            }
+        };
+        entries.push(entry);
+        rest = match after.strip_prefix(' ') {
+            Some(next) => next,
+            None if after.is_empty() => after,
+            None => return None,
+        };
+    }
+    Some(entries)
+}
+
+/// A quoted entry's text up to its closing quote, and what follows the quote.
+fn quoted_entry(text: &str) -> Option<(String, &str)> {
+    let mut entry = String::new();
+    let mut characters = text.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '"' => return Some((entry, &text[index + 1..])),
+            '\\' => {
+                let (_, escaped) = characters.next()?;
+                if !"\"\\`$".contains(escaped) {
+                    return None;
+                }
+                entry.push(escaped);
+            }
+            other => entry.push(other),
+        }
+    }
+    None
 }
 
 fn assignments(text: &str) -> Option<BTreeMap<String, String>> {
@@ -161,14 +244,20 @@ fn assignments(text: &str) -> Option<BTreeMap<String, String>> {
 #[cfg(test)]
 fn configured_socket(text: &str) -> Option<PathBuf> {
     let (variables, home) = manager_environment(text)?;
-    socket_for(variables, home)
+    socket_for(variables, BTreeMap::new(), home)
 }
 
 fn manager_environment(text: &str) -> Option<(BTreeMap<String, String>, PathBuf)> {
+    let variables = environment(text.lines().map(shell_word).collect::<Option<Vec<_>>>()?)?;
+    let home = existing_home(&variables)?;
+    Some((variables, home))
+}
+
+/// The variables a list of assignments sets. A name set twice proves nothing.
+fn environment(assignments: Vec<String>) -> Option<BTreeMap<String, String>> {
     let mut variables = BTreeMap::new();
-    for line in text.lines() {
-        let word = shell_word(line)?;
-        let (key, value) = word.split_once('=')?;
+    for assignment in assignments {
+        let (key, value) = assignment.split_once('=')?;
         if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return None;
         }
@@ -176,17 +265,26 @@ fn manager_environment(text: &str) -> Option<(BTreeMap<String, String>, PathBuf)
             return None;
         }
     }
-    let home = PathBuf::from(variables.get("HOME")?);
-    if !home.is_absolute() || !home.is_dir() {
-        return None;
-    }
-    Some((variables, home))
+    Some(variables)
 }
 
-fn socket_for(variables: BTreeMap<String, String>, home: PathBuf) -> Option<PathBuf> {
+fn existing_home(variables: &BTreeMap<String, String>) -> Option<PathBuf> {
+    let home = PathBuf::from(variables.get("HOME")?);
+    (home.is_absolute() && home.is_dir()).then_some(home)
+}
+
+/// The socket of the daemon the manager starts in `directory`, its own home.
+/// The unit's assignments replace the manager's, as systemd applies them.
+fn socket_for(
+    mut variables: BTreeMap<String, String>,
+    unit: BTreeMap<String, String>,
+    directory: PathBuf,
+) -> Option<PathBuf> {
+    variables.extend(unit);
+    let home = existing_home(&variables)?;
     let environment = kache_config::InvocationEnv::from_parts(
         variables,
-        Some(home.clone()),
+        Some(directory),
         Some(home),
         PathBuf::from("/tmp"),
     );
@@ -370,6 +468,10 @@ mod tests {
         }
     }
 
+    fn loaded(unit: &Path, exe: &Path, text: &str, home: &Path) -> bool {
+        loaded_unit_environment(unit, exe, text, home).is_some()
+    }
+
     fn properties(unit: &Path, exe: &Path) -> String {
         format!(
             "FragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=KACHE_LOG=kache=info\nEnvironmentFiles=\nUnsetEnvironment=\nWorkingDirectory=\nExecStart={{ path={} ; argv[]={} daemon run ; ignore_errors=no ; }}\n",
@@ -392,23 +494,40 @@ mod tests {
             &text.replace(" daemon run", " other run"),
             exe
         ));
-        assert!(!ordinary_unit(
-            &(text.clone() + "Environment=KACHE_CONFIG=/other\n"),
-            exe
-        ));
+        for unknown in [
+            "ExecStartPre=/bin/true",
+            "EnvironmentFile=/other",
+            "PassEnvironment=KACHE_CONFIG",
+            "WorkingDirectory=/other",
+            "RootDirectory=/other",
+            "BindPaths=/other:/tmp",
+            "PrivateTmp=yes",
+            "Type=notify",
+            // systemd reads a second setting after a lone carriage return or NUL.
+            "Restart=always\rPrivateTmp=yes",
+            "Restart=always\0PrivateTmp=yes",
+            "# a comment\rPrivateTmp=yes",
+        ] {
+            assert!(
+                !ordinary_unit(&format!("{text}{unknown}\n"), exe),
+                "{unknown}"
+            );
+        }
         let home = Path::new("/home/someone");
         let valid = properties(&unit, exe);
-        assert!(ordinary_loaded_unit(&unit, exe, &valid, home));
+        assert!(loaded(&unit, exe, &valid, home));
         // A user manager reports its default working directory, the home.
         let default_directory =
             valid.replace("WorkingDirectory=\n", "WorkingDirectory=!/home/someone\n");
-        assert!(ordinary_loaded_unit(&unit, exe, &default_directory, home));
+        assert!(loaded(&unit, exe, &default_directory, home));
         for (old, new) in [
             ("DropInPaths=\n", "DropInPaths=/custom.conf\n"),
             ("NeedDaemonReload=no", "NeedDaemonReload=yes"),
+            ("Environment=KACHE_LOG=kache=info", "Environment=A=1 A=2"),
+            ("Environment=KACHE_LOG=kache=info", "Environment=unassigned"),
             (
                 "Environment=KACHE_LOG=kache=info",
-                "Environment=KACHE_CONFIG=/other",
+                r#"Environment="A=line\nbreak""#,
             ),
             ("EnvironmentFiles=\n", "EnvironmentFiles=/other\n"),
             ("UnsetEnvironment=\n", "UnsetEnvironment=HOME\n"),
@@ -416,18 +535,10 @@ mod tests {
             ("WorkingDirectory=\n", "WorkingDirectory=!/home/other\n"),
             ("argv[]=/opt/kache daemon run", "argv[]=/bin/sh -c command"),
         ] {
-            assert!(
-                !ordinary_loaded_unit(&unit, exe, &valid.replace(old, new), home),
-                "{new}"
-            );
+            assert!(!loaded(&unit, exe, &valid.replace(old, new), home), "{new}");
         }
-        assert!(!ordinary_loaded_unit(
-            &root.path().join("other"),
-            exe,
-            &valid,
-            home
-        ));
-        assert!(!ordinary_loaded_unit(&unit, exe, "", home));
+        assert!(!loaded(&root.path().join("other"), exe, &valid, home));
+        assert!(!loaded(&unit, exe, "", home));
         assert!(assignments("X=a\nX=b\n").is_none());
     }
 
@@ -444,14 +555,14 @@ mod tests {
             "WorkingDirectory=\n",
             &format!("WorkingDirectory=!{}\n", home.display()),
         );
-        assert!(ordinary_loaded_unit(&unit, exe, &text, &home));
-        assert!(!ordinary_loaded_unit(&unit, exe, &text, &build_home));
+        assert!(loaded(&unit, exe, &text, &home));
+        assert!(!loaded(&unit, exe, &text, &build_home));
         let missing_property = text
             .lines()
             .filter(|line| !line.starts_with("WorkingDirectory="))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!ordinary_loaded_unit(&unit, exe, &missing_property, &home));
+        assert!(!loaded(&unit, exe, &missing_property, &home));
     }
 
     #[test]
@@ -461,19 +572,153 @@ mod tests {
         let exe = Path::new("/opt/kache");
         let original = "{ path=/opt/kache ; argv[]=/opt/kache daemon run ; ignore_errors=no ; }";
         for replacement in [
+            "{ path=/opt/kache ; argv[]=/opt/kache daemon run ; ignore_errors=no ; ",
             "{ path=/usr/bin/env ; argv[]=/usr/bin/env KACHE_CONFIG=/other /opt/kache daemon run ; ignore_errors=no ; }",
             "{ path=/usr/bin/env ; argv[]=/opt/kache daemon run ; ignore_errors=no ; }",
             "{ path=/other/kache ; argv[]=/opt/kache daemon run ; ignore_errors=no ; }",
             "{ path=/opt/kache ; argv[]=/opt/kache daemon run ; ignore_errors=no ; } { path=/other ; argv[]=/other ; }",
         ] {
             let text = properties(&unit, exe).replace(original, replacement);
-            assert!(!ordinary_loaded_unit(&unit, exe, &text, root.path()));
+            assert!(!loaded(&unit, exe, &text, root.path()));
         }
-        assert!(ordinary_loaded_unit(
-            &unit,
-            exe,
-            &properties(&unit, exe),
-            root.path()
+        assert!(loaded(&unit, exe, &properties(&unit, exe), root.path()));
+    }
+
+    #[test]
+    fn a_declared_unit_may_set_restart_timing_and_resource_limits() {
+        let exe = Path::new("/opt/kache");
+        assert!(ordinary_unit(
+            &crate::service::systemd_unit_content(exe),
+            exe
         ));
+        let declared = "[Service]\nExecStart=/opt/kache daemon run\nRestart=always\n\
+            RestartSec=30s\nTimeoutStopSec=90\nSlice=build.slice\nMemoryMax=8G\n\
+            MemorySwapMax=0\nEnvironment=KACHE_CONFIG=/etc/kache/declared.toml\n\
+            Environment=\"KACHE_CACHE_DIR=/var/cache/kache\" KACHE_RUNTIME_DIR=/run/kache\n";
+        assert!(ordinary_unit(declared, exe));
+        for key in INSTANCE_NEUTRAL {
+            let text = format!("[Service]\nExecStart=/opt/kache daemon run\n{key}=1\n");
+            assert!(ordinary_unit(&text, exe), "{key}");
+            // The same name means something else outside the service section.
+            let text = format!("[Unit]\n{key}=1\n[Service]\nExecStart=/opt/kache daemon run\n");
+            assert!(!ordinary_unit(&text, exe), "{key}");
+        }
+    }
+
+    #[test]
+    fn listed_entries_are_plain_or_quoted_as_a_whole() {
+        let entries = |text| listed_entries(text).map(|entries| entries.join("|"));
+        assert_eq!(entries(""), Some(String::new()));
+        assert_eq!(entries("A=1"), Some("A=1".into()));
+        assert_eq!(entries("A=1 B=2"), Some("A=1|B=2".into()));
+        assert_eq!(entries(r#"A=1 "B=x y" C=3"#), Some("A=1|B=x y|C=3".into()));
+        // The four escapes systemd writes inside quotes.
+        assert_eq!(
+            entries(r#""A=say \"x y\" \\ \` \$5" B=2"#),
+            Some(r#"A=say "x y" \ ` $5|B=2"#.into())
+        );
+        assert_eq!(entries(r#""A=x\\" B=2"#), Some(r"A=x\|B=2".into()));
+        // A release before 249 prints an entry without a space as it is.
+        assert_eq!(
+            entries(r#"A=it's B=say"hi" C=a\b"#),
+            Some(r#"A=it's|B=say"hi"|C=a\b"#.into())
+        );
+        for unknown in [
+            r#""A=line\nbreak""#,
+            r#""A=tab\there""#,
+            r#""A=x"B=2"#,
+            r#""A=unclosed"#,
+            r#""A=x\"#,
+        ] {
+            assert_eq!(listed_entries(unknown), None, "{unknown}");
+        }
+        // An empty entry is no assignment.
+        assert_eq!(entries("A=1  B=2"), Some("A=1||B=2".into()));
+        assert_eq!(environment(listed_entries("A=1  B=2").unwrap()), None);
+        assert_eq!(environment(vec!["[unprintable]".into()]), None);
+    }
+
+    #[test]
+    fn a_loaded_unit_reports_the_assignments_it_sets() {
+        let root = tempfile::tempdir().unwrap();
+        let unit = root.path().join("kache.service");
+        let exe = Path::new("/opt/kache");
+        let own = |value: &str| {
+            let text = properties(&unit, exe).replace(
+                "Environment=KACHE_LOG=kache=info",
+                &format!("Environment={value}"),
+            );
+            loaded_unit_environment(&unit, exe, &text, root.path())
+        };
+        assert_eq!(own(""), Some(BTreeMap::new()));
+        let set = own(r#"KACHE_CONFIG=/etc/kache.toml KACHE_LOG=kache=info "NOTE=a \"b\" c""#);
+        let expected = [
+            ("KACHE_CONFIG", "/etc/kache.toml"),
+            ("KACHE_LOG", "kache=info"),
+            ("NOTE", "a \"b\" c"),
+        ]
+        .map(|(key, value)| (key.to_owned(), value.to_owned()));
+        assert_eq!(set, Some(BTreeMap::from(expected)));
+        let missing = properties(&unit, exe).replace("Environment=KACHE_LOG=kache=info\n", "");
+        assert!(!loaded(&unit, exe, &missing, root.path()));
+    }
+
+    #[test]
+    fn the_units_own_assignments_select_the_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let declared = home.join("declared");
+        let (manager, directory) = manager_environment(&manager(
+            home,
+            &format!("KACHE_RUNTIME_DIR={}\n", home.join("manager").display()),
+        ))
+        .unwrap();
+        let socket = |unit: &[(&str, &Path)]| {
+            let unit = unit
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.display().to_string()))
+                .collect();
+            socket_for(manager.clone(), unit, directory.clone())
+        };
+        assert_eq!(socket(&[]).unwrap(), home.join("manager/daemon.sock"));
+        // The unit's value replaces the manager's.
+        assert_eq!(
+            socket(&[("KACHE_RUNTIME_DIR", &declared)]).unwrap(),
+            declared.join("daemon.sock")
+        );
+        // A config only the unit names is read too.
+        let config = home.join("declared.toml");
+        std::fs::write(&config, "[cache]\nlocal_store = '~/declared-store'\n").unwrap();
+        let store = home.join("declared-store");
+        assert_eq!(
+            socket(&[("KACHE_CONFIG", &config), ("KACHE_RUNTIME_DIR", &store)]).unwrap(),
+            store.join("ipc/d.sock")
+        );
+    }
+
+    #[test]
+    fn a_unit_that_moves_home_keeps_the_managers_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("manager-home");
+        let moved = root.path().join("unit-home");
+        for directory in [&home, &moved] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        // Read relative to the working directory, the manager's home.
+        std::fs::write(
+            home.join("chosen.toml"),
+            "[cache]\nruntime_dir = '~/declared'\n",
+        )
+        .unwrap();
+        let (manager, directory) =
+            manager_environment(&manager(&home, "KACHE_CONFIG=chosen.toml\n")).unwrap();
+        let unit = |home: &Path| BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
+        // `~` is the unit's home.
+        assert_eq!(
+            socket_for(manager.clone(), unit(&moved), directory.clone()).unwrap(),
+            moved.join("declared/daemon.sock")
+        );
+        let missing = root.path().join("missing");
+        assert!(socket_for(manager, unit(&missing), directory).is_none());
     }
 }

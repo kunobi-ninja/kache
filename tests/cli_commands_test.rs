@@ -3353,7 +3353,8 @@ fn systemd_probe_script() -> &'static str {
     show)
       unit="$HOME/.config/systemd/user/kache.service"
       exe=$(sed -n 's/^ExecStart=//p' "$unit" | sed 's/ daemon run$//')
-      printf 'FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=\nEnvironmentFiles=\nUnsetEnvironment=\n' "$unit"
+      environment=$(sed -n 's/^Environment=//p' "$unit" | tr '\n' ' ' | sed 's/ $//')
+      printf 'FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=%s\nEnvironmentFiles=\nUnsetEnvironment=\n' "$unit" "$environment"
       printf 'WorkingDirectory=!%s\n' "$HOME"
       printf 'ExecStart={ path=%s ; argv[]=%s daemon run ; ignore_errors=no ; }\n' "$exe" "$exe"
       exit 0 ;;
@@ -3443,6 +3444,86 @@ exit 0
             "global={global_xdg}, private={private_home_cache}"
         );
         if !private_home_cache {
+            let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
+            let pid: u32 = std::fs::read_to_string(e.home.join("manager.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(state["pid"], pid);
+        }
+    }
+}
+
+/// A unit declared outside `kache daemon install` names its own config and
+/// store and adds a restart policy and resource limits. A build with another
+/// config for the same store asks the manager to start it instead of
+/// spawning a daemon with the build's config (kunobi-ninja/kache#2292). A
+/// unit that names another store is not this build's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_declared_unit_is_judged_by_the_environment_it_sets() {
+    for same_store in [true, false] {
+        let e = env();
+        let unit = e.home.join(".config/systemd/user/kache.service");
+        std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+        let declared = e.home.join("declared.toml");
+        std::fs::write(&declared, "").unwrap();
+        let unit_store = if same_store {
+            e.cache.clone()
+        } else {
+            e.home.join("another-store")
+        };
+        std::fs::write(
+            &unit,
+            format!(
+                "[Service]\nExecStart={KACHE_BIN} daemon run\nRestart=always\nMemoryMax=8G\n\
+                 Slice=build.slice\nEnvironment=KACHE_CONFIG={} KACHE_CACHE_DIR={store}\n\
+                 Environment=KACHE_RUNTIME_DIR={store}\n",
+                declared.display(),
+                store = unit_store.display(),
+            ),
+        )
+        .unwrap();
+        let calls = e.home.join("manager.calls");
+        // Start the daemon with the unit's own assignments, as systemd does.
+        let path = fake_systemd_path(
+            &e.home.join("bin"),
+            r#"
+printf 'start\n' >> "$KACHE_TEST_MANAGER_CALLS"
+for assignment in $(sed -n 's/^Environment=//p' "$HOME/.config/systemd/user/kache.service"); do
+  export "$assignment"
+done
+cd "$HOME" || exit 1
+"$KACHE_TEST_BIN" daemon run >/dev/null 2>&1 &
+echo $! > "$KACHE_TEST_MANAGER_PID"
+exit 0
+"#,
+        );
+        let output = e
+            .cmd()
+            .args(["daemon", "start"])
+            .env("PATH", path)
+            .env("KACHE_TEST_BIN", KACHE_BIN)
+            .env("KACHE_TEST_MANAGER_CALLS", &calls)
+            .env("KACHE_TEST_MANAGER_PID", e.home.join("manager.pid"))
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        let state = std::fs::read(e.socket().with_extension("state.json"));
+        // Both possible instances are task-owned; clean them even on failure.
+        for store in [&e.cache, &unit_store] {
+            e.cmd()
+                .args(["daemon", "stop"])
+                .env("KACHE_CACHE_DIR", store)
+                .env("KACHE_RUNTIME_DIR", store)
+                .output()
+                .unwrap();
+        }
+        assert!(output.status.success(), "{output:?}");
+        assert!(state.is_ok(), "requested instance did not become ready");
+        assert_eq!(calls.exists(), same_store, "same store: {same_store}");
+        if same_store {
             let state: serde_json::Value = serde_json::from_slice(&state.unwrap()).unwrap();
             let pid: u32 = std::fs::read_to_string(e.home.join("manager.pid"))
                 .unwrap()

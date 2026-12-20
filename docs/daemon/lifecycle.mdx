@@ -24,7 +24,9 @@ When an installed service manages this cache, `start`, `restart` and automatic s
 
 On Linux, Kache recognizes the user manager's home as the service's default working directory. Configuration paths relative to that directory are resolved from the manager's home.
 
-An installed service uses its manager's environment, which can differ from a build's XDG and `KACHE_*` settings. If Kache cannot verify which instance a service would start, it starts the requested instance directly. This includes unrecognized systemd units or drop-ins, commands wrapped by another executable, a manager inspection that exceeds its startup budget, and a nondefault `XDG_CONFIG_HOME` on macOS or Windows.
+A `kache.service` you write yourself, for example from configuration management, can also manage the cache. It may set `Environment=` assignments such as `KACHE_CONFIG`, a restart policy, start and stop timeouts, and resource limits such as `MemoryMax=` or `Slice=`. Kache applies the unit's assignments over the manager's environment to find the socket the service's daemon uses. When a build would use the same socket, Kache starts the service, and the daemon runs with the unit's configuration whatever config the build names.
+
+An installed service uses its manager's environment, which can differ from a build's XDG and `KACHE_*` settings. If Kache cannot verify which instance a service would start, it starts the requested instance directly. This includes systemd units with other settings, drop-ins, `EnvironmentFile=` or `UnsetEnvironment=`, an `Environment=` value that holds a line break or tab, commands wrapped by another executable, a manager inspection that exceeds its startup budget, and a nondefault `XDG_CONFIG_HOME` on macOS or Windows.
 
 On macOS and Windows, Kache checks whether the login service would use the
 same daemon socket with the default host file and with your `KACHE_HOST_CONFIG`

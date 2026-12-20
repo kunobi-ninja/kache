@@ -2917,6 +2917,13 @@ mod tests {
         fs::write(&root, "mod a {}").unwrap();
         assert!(!unit.returned_to_cached_sources(&mut state));
         fs::write(&root, "mod a;").unwrap();
+
+        // A corrupt dep-info file must not consume the transition. Only a
+        // missing file permits falling back to the crate root alone.
+        let dep_info = unit.dep_info.as_ref().unwrap();
+        fs::write(dep_info, [0xff]).unwrap();
+        assert!(!unit.returned_to_cached_sources(&mut state));
+        fs::remove_file(dep_info).unwrap();
         assert!(unit.returned_to_cached_sources(&mut state));
     }
 

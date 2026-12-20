@@ -151,7 +151,7 @@ impl Lease {
 
 /// The lock for every seed whose key starts with the same two hex digits.
 /// Never waits: a busy key is skipped.
-fn lock_key(profile: &Path, key: &str) -> Option<UnitLock> {
+fn key_lock_file(profile: &Path, key: &str) -> Option<File> {
     let prefix = key.get(..2).filter(|_| valid_hex_digest(key))?;
     let dir = profile.join(LOCKS_DIR);
     if fs::create_dir_all(&dir).is_err() || !real_directory(profile) || !real_directory(&dir) {
@@ -161,14 +161,24 @@ fn lock_key(profile: &Path, key: &str) -> Option<UnitLock> {
     if unsafe_file(&path) {
         return None;
     }
-    let file = OpenOptions::new()
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(path)
-        .ok()?;
+        .ok()
+}
+
+fn lock_key(profile: &Path, key: &str) -> Option<UnitLock> {
+    let file = key_lock_file(profile, key)?;
     file.try_lock().ok()?;
+    Some(UnitLock(file))
+}
+
+fn lock_for_import(profile: &Path, key: &str) -> Option<UnitLock> {
+    let file = key_lock_file(profile, key)?;
+    file.try_lock_shared().ok()?;
     Some(UnitLock(file))
 }
 
@@ -181,7 +191,7 @@ pub(super) fn import(
     key: &str,
     max_bytes: u64,
 ) -> bool {
-    let Some(_lock) = lock_key(&store.profile, key) else {
+    let Some(_lock) = lock_for_import(&store.profile, key) else {
         return false;
     };
     let seed = seed_root(&store.profile).join(key);
@@ -731,6 +741,28 @@ mod tests {
         fs::write(unit.rustc_dir.join(GRAPH), b"third").unwrap();
         assert!(!publish_with(&unit, &key, &profile, SMALL, now));
         assert_eq!(stored(&profile, &key).unwrap(), b"second");
+    }
+
+    #[test]
+    fn concurrent_seed_readers_exclude_publish_and_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"first");
+        let key = hex_key("a", 'a');
+        let now = SystemTime::now();
+        assert!(publish_with(&unit, &key, &profile, SMALL, now));
+        let receiver = unit_at(&root.join("receiver"));
+        let _receiver_lease = receiver.try_immediate().unwrap();
+        let reader = lock_for_import(&profile, &key).unwrap();
+        assert!(import(&receiver, &reading(&profile), &key, 1 << 20));
+        assert_eq!(received(&receiver).unwrap(), b"first");
+        let later = now + 2 * SMALL.republish_after;
+        assert!(!publish_with(&unit, &key, &profile, SMALL, later));
+        assert!(!remove_seed(&profile, &key));
+        assert_eq!(clear_seed_store(&root.join("cache")).unwrap(), 1);
+        assert_eq!(stored(&profile, &key).unwrap(), b"first");
+        drop(reader);
+        assert!(remove_seed(&profile, &key));
     }
 
     /// The lock covers every key with the same two leading digits, for import,

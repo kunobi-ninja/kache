@@ -4886,6 +4886,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
     let before = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v5",
         &parsed,
+        &parsed.probe_args(),
         &[],
         "test compiler version",
         None,
@@ -4896,6 +4897,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
     let content_only = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v6",
         &parsed,
+        &parsed.probe_args(),
         &[],
         "test compiler version",
         None,
@@ -4909,6 +4911,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
     let unguarded = cc_preprocess_memo_key_as(
         b"cc-preprocess-memo-v7",
         &parsed,
+        &parsed.probe_args(),
         &[],
         "test compiler version",
         None,
@@ -4938,6 +4941,7 @@ fn cc_preprocess_memo_key_is_blake3_digest() {
 fn test_memo_key(parsed: &CcArgs, maps: &[CcPrefixMap], version: &str) -> Option<String> {
     cc_preprocess_memo_key(
         parsed,
+        &parsed.probe_args(),
         maps,
         version,
         None,
@@ -11788,6 +11792,7 @@ fn a_read_set_memo_stands_only_for_the_driver_answer_it_was_recorded_under() {
     let key = |driver: Option<&crate::probe::DriverAnswer>| {
         cc_preprocess_memo_key(
             &parsed,
+            &parsed.probe_args(),
             &[],
             "test compiler version",
             driver,

@@ -219,6 +219,28 @@ A job that should read a shared store without writing to it can mount it read-on
 
 On a trusted builder that keeps a disk across jobs, point `KACHE_CACHE_DIR` at that disk and set `KACHE_TRUST_DOMAIN` to one label for the trust domain (for example `github.kunobi-ninja.kache`). Kache stores under `$KACHE_CACHE_DIR/<label>/`. Keep `KACHE_RUNTIME_DIR` on the job's scratch disk so sockets die with the pod. Do not mount that disk or export `KACHE_TRUST_DOMAIN` on public or fork jobs. An unusable label leaves `KACHE_CACHE_DIR` unchanged.
 
+### Keep space free between jobs
+
+If Cargo's build directories survive a job, give them a cleanup schedule too. `cache.local_max_size` limits the store. Build outputs can still hold the same files through hardlinks, so evicting a cache entry may free no disk space.
+
+A daemon that exits with each job can miss the quiet cleanup pass, which runs at most once an hour. Run a long-lived daemon with [target cleanup](/docs/getting-started/configuration#target-directory-cleanup) configured, or schedule `kache clean` between jobs. Run maintenance as the runner user with the same store, trust domain and filesystem paths as the builds. A container that cannot see a workspace can mistake it for a deleted one. Disable `cache.auto_clean_orphaned_targets` in that case and avoid orphan-based cleanup.
+
+For example, on a runner that can see all the workspaces, preview targets idle for a week and check the selection before automating removal.
+
+```bash
+kache clean --stale 7d --dry-run
+kache clean --stale 7d --yes
+```
+
+CI defaults to zero reserved free space. Set a floor in the configuration used by the jobs and any maintenance daemon. For example, to start evicting eligible store entries below 20 GiB free, use
+
+```toml
+[cache]
+auto_recover_min_free_bytes = "20GiB"
+```
+
+The floor alone does not remove build directories. Enable `cache.auto_recover_targets` only if the daemon may remove idle build outputs.
+
 ## Progress and reports
 
 Kache is quiet in compiler-wrapper mode by default because Cargo keeps a compiler's stderr and replays it when the unit is fresh. `KACHE_PROGRESS` turns on progress lines. From a terminal on Linux or macOS they go straight to it, out of Cargo's reach. On Windows and in CI they go to stderr, where Cargo keeps them, so a later Cargo command can replay a line for a unit Kache did not run again.

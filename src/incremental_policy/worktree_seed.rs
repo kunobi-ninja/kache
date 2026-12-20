@@ -541,7 +541,7 @@ fn import_with_budget(
         else {
             continue;
         };
-        if file.try_lock().is_err() {
+        if file.try_lock_shared().is_err() {
             continue;
         }
         let _lock = UnitLock(file);
@@ -1379,6 +1379,9 @@ mod tests {
             SEED_BUDGET,
             &mut remaining
         ));
+        let reader = File::open(&donor.lock_path).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(donor.try_immediate().is_none());
         assert!(import(&receiver, &profile, &key, SEED_BUDGET));
         let copied = receiver
             .rustc_dir

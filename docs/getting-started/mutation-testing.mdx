@@ -114,6 +114,12 @@ working directory; a debugger started elsewhere may need a source mapping.
 Relative source operands keep relative `file!()` values.
 Absolute source operands retain native path behavior and do not import a seed.
 
+Coverage-instrumented builds, trybuild test crates and builds with
+`KACHE_RUSTC_PATH_NORMALIZE=0` keep their real working directory, because
+coverage reports and trybuild snapshots name real paths. Kache adds no cwd
+remap to them, so they do not import a seed. One that passes its own
+`-Zremap-cwd-prefix` can still import one.
+
 Kache probes compiler support before using the flag. On stable and beta it sets
 `RUSTC_BOOTSTRAP=1` only in the selected rustc child and adds
 `-Zallow-features=` so source feature attributes remain forbidden. Cargo and

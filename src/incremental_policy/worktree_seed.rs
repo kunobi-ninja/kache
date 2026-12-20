@@ -80,6 +80,11 @@ impl Lease {
             .unstable_flags
             .iter()
             .find_map(|flag| flag.strip_prefix("remap-cwd-prefix="));
+        // Coverage maps and trybuild snapshots name real paths, so such a
+        // compile gets no cwd remap it did not ask for.
+        if prefix.is_none() && args.skip_path_remap() {
+            return isolated;
+        }
         let mut candidate = isolated.clone();
         if prefix.is_none() {
             candidate.push(format!("-Zremap-cwd-prefix={REMAP_PREFIX}"));
@@ -1617,6 +1622,51 @@ mod tests {
                 assert!(lease.worktree_portable());
             }
             assert!(!lease.worktree_bootstrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compile_that_keeps_real_paths_gets_no_cwd_remap_of_its_own() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _cache = crate::config::tests::set_env_for_test(
+            "KACHE_CACHE_DIR",
+            Some(temp.path().as_os_str()),
+        );
+        let compiler = temp.path().join("rustc-mock");
+        kache_fs::testutil::write_executable(
+            &compiler,
+            "#!/bin/sh\nprintf 'rustc test compiler\\n'\n",
+        );
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        for (index, (coverage, own_remap, private)) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (fixture, _) = fixture(&temp.path().join(index.to_string()));
+            let mut argv = fixture.all_args.clone();
+            argv.insert(0, compiler.display().to_string());
+            if !own_remap {
+                argv.retain(|arg| arg != &remap);
+            }
+            if coverage {
+                argv.push("-Cinstrument-coverage".into());
+            }
+            let args = RustcArgs::parse(&argv).unwrap();
+            let unit = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+            let mut lease = unit.try_immediate().unwrap();
+            lease.kind = LeaseKind::Active;
+            let isolated = lease.compiler_args(&args);
+            let prepared = lease.worktree_compiler_args(&args, None, true, SEED_BUDGET);
+            let case = format!("coverage {coverage}, own remap {own_remap}");
+            assert_eq!(lease.worktree_portable(), private, "{case}");
+            assert_eq!(prepared.contains(&remap), private, "{case}");
+            assert_eq!(prepared == isolated, own_remap || !private, "{case}");
         }
     }
 

@@ -690,6 +690,18 @@ pub(crate) fn place_linker_memoized_for(
     let LinkerQuery::Named(name) = selection.query()? else {
         return place_linker(&driver, selection, env);
     };
+    // On WSL, validating the memo probes every mounted PATH directory and
+    // linker candidate across the VM boundary, even when -B wins immediately.
+    if env.var_os("WSL_DISTRO_NAME").is_some()
+        && env
+            .var_os("PATH")
+            .is_some_and(|path| std::env::split_paths(&path).any(|dir| {
+                let drive = dir.strip_prefix("/mnt").ok().and_then(|p| p.iter().next());
+                matches!(drive.map(std::ffi::OsStr::as_encoded_bytes), Some([letter]) if letter.is_ascii_alphabetic())
+            }))
+    {
+        return place_linker(&driver, selection, env);
+    }
     let memo_dir = env
         .resolve(memo_dir)
         .context("resolving linker memo directory")?;
@@ -3532,6 +3544,39 @@ done
                 0o100640 // regular file with the permissions above
             ))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wsl_probes_the_driver_directly_only_with_drive_mounts_on_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (driver, log) = fake_linker_driver(&root);
+        let linker = root.join("libexec/ld.mold");
+        kache_fs::testutil::write_executable(&linker, "mold");
+        let selection = LinkerSelection::from_words(&words(&["-fuse-ld=mold"])).unwrap();
+        let search = DriverSearch::default();
+        let memo = tempfile::tempdir().unwrap();
+        for (wsl, path, expected_calls) in [
+            (false, "/usr/bin:/mnt/c/bin", 0),
+            (true, "/usr/bin:/mnt/c/bin", 1),
+            (true, "/usr/bin:/mnt/data/bin", 0),
+            (true, "/usr/bin:/mnt/1/bin", 0),
+            (true, "/usr/bin", 0),
+        ] {
+            let mut vars = vec![("PATH", std::ffi::OsString::from(path))];
+            if wsl {
+                vars.push(("WSL_DISTRO_NAME", "Ubuntu".into()));
+            }
+            let env = InvocationEnv::from_parts(vars, Some(root.clone()), None, root.clone());
+            let place = || {
+                place_linker_memoized_for(memo.path(), &driver, &selection, &search, &env).unwrap()
+            };
+            assert_eq!(place(), linker);
+            let before = driver_calls(&log);
+            assert_eq!(place(), linker);
+            assert_eq!(driver_calls(&log) - before, expected_calls, "{wsl} {path}");
+        }
     }
 
     /// The placement is remembered, a linker replaced in place re-keys

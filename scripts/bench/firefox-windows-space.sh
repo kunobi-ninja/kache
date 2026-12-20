@@ -17,20 +17,27 @@ fi
 echo "::error::Insufficient free space for Firefox on Windows"
 # These directories may contain other jobs' files. Report totals only.
 usage() {
-    local size
     [[ -d $2 ]] || return 0
-    if size=$(du -sk "$2" 2>/dev/null); then
-        echo "$1: ${size%%[[:space:]]*} KiB"
-    else
-        echo "$1: size unavailable"
-    fi
+    # Node is already on PATH in both jobs. Windows timeout.exe sleeps
+    # instead of limiting a command. Keep five scans below the five-minute cap.
+    node - "$1" "$2" <<'JS'
+const { spawnSync } = require('node:child_process')
+const [label, directory] = process.argv.slice(2)
+const result = spawnSync('du', ['-sk', directory], {
+    encoding: 'utf8', timeout: 40000, killSignal: 'SIGKILL'
+})
+const size = result.status === 0 && result.stdout.match(/^([0-9]+)\s/)
+if (size) console.log(label + ': ' + size[1] + ' KiB')
+else if (result.error?.code === 'ETIMEDOUT') console.log(label + ': scan timed out')
+else console.log(label + ': size unavailable')
+JS
 }
 usage 'Runner scratch' "$scratch"
 usage 'Checkout' .
-usage 'Shared Mozilla tools' 'C:/mozbuild-shared'
 if [[ -n ${LOCALAPPDATA:-} ]]; then
     local_data=${LOCALAPPDATA//\\//}
     usage 'Service account temp' "$local_data/Temp"
     usage 'Service account Kache' "$local_data/kache"
 fi
+usage 'Shared Mozilla tools' 'C:/mozbuild-shared'
 exit 1

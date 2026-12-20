@@ -1328,10 +1328,12 @@ async fn config_change_restarts_only_after_running_requests_finish() {
     );
 
     drop(compile);
-    tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
-        .await
-        .expect("the daemon must restart once no request is running")
-        .unwrap();
+    assert!(
+        tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+            .await
+            .expect("the daemon must restart once no request is running")
+            .unwrap()
+    );
     assert!(!lifecycle.accepting_calls());
 }
 
@@ -1343,10 +1345,12 @@ async fn config_change_restarts_an_idle_daemon() {
         CONFIG_WATCH_TICK,
         || true,
     ));
-    tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
-        .await
-        .expect("an idle daemon must restart on a config change")
-        .unwrap();
+    assert!(
+        tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+            .await
+            .expect("an idle daemon must restart on a config change")
+            .unwrap()
+    );
     assert!(!lifecycle.accepting_calls());
 }
 
@@ -1386,10 +1390,14 @@ async fn config_watcher_stops_when_the_daemon_drains_for_another_reason() {
             lifecycle.start_drain(),
             "the watcher must not drain while a request is running (change: {change})"
         );
-        tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
-            .await
-            .unwrap_or_else(|_| panic!("another drain must stop the watcher (change: {change})"))
-            .unwrap();
+        assert!(
+            !tokio::time::timeout(CONFIG_WATCH_BOUND, watcher)
+                .await
+                .unwrap_or_else(|_| panic!(
+                    "another drain must stop the watcher (change: {change})"
+                ))
+                .unwrap()
+        );
     }
 }
 

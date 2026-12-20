@@ -253,6 +253,14 @@ fn selection_lines(selection: &kache_shims::Selection) -> Vec<String> {
     lines
 }
 
+pub(crate) fn finish_launchd_reload(reload: bool, job: Option<&str>) -> Result<()> {
+    anyhow::ensure!(
+        !(reload && job == Some(LABEL)),
+        "configuration changed, requesting restart from launchd"
+    );
+    Ok(())
+}
+
 /// Render the launchd plist that runs `exe daemon run` with the given log paths.
 /// Pure (no I/O) so the generated XML is unit-testable without touching launchd.
 fn launchd_plist_content(
@@ -2166,6 +2174,14 @@ WantedBy=default.target
     #[test]
     fn test_unit_name_constant() {
         assert_eq!(UNIT_NAME, "kache.service");
+    }
+
+    #[test]
+    fn launchd_restarts_only_its_own_config_reload() {
+        assert!(finish_launchd_reload(true, Some("ninja.kunobi.kache")).is_err());
+        assert!(finish_launchd_reload(false, Some(LABEL)).is_ok());
+        assert!(finish_launchd_reload(true, None).is_ok());
+        assert!(finish_launchd_reload(true, Some("another.job")).is_ok());
     }
 
     #[test]

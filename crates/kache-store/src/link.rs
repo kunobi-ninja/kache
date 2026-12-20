@@ -2298,6 +2298,24 @@ fn rewrite_depinfo_content_with_prefixes_and_sentinel(
     )
 }
 
+fn depinfo_needs_rewrite(
+    content: &str,
+    prefixes: &[String],
+    sentinel: &str,
+    mode: DepInfoMode,
+    restore_on_windows: bool,
+) -> bool {
+    // Escaping can hide a prefix, and even a different root's separators
+    // may need normalization. Windows stores also match ASCII case aliases.
+    content.contains('\\')
+        || match mode {
+            DepInfoMode::Relativize => {
+                cfg!(windows) || prefixes.iter().any(|p| content.contains(p))
+            }
+            DepInfoMode::Expand => restore_on_windows || content.contains(sentinel),
+        }
+}
+
 /// `restore_on_windows` chooses the separator written back after a sentinel.
 /// It is not the prefix-spelling flag: a test can restore a Windows dep-info
 /// on any host. Store always uses `/` after the sentinel.
@@ -2308,6 +2326,9 @@ fn rewrite_depinfo_content_with_prefixes_for_restore(
     mode: DepInfoMode,
     restore_on_windows: bool,
 ) -> String {
+    if !depinfo_needs_rewrite(content, prefixes, sentinel, mode, restore_on_windows) {
+        return content.to_owned();
+    }
     let restore = DepInfoSeparatorMode::Restore {
         windows: restore_on_windows,
     };
@@ -6227,6 +6248,53 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
                 "env={env_value} {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn depinfo_skips_absent_roots_only_when_separators_are_stable() {
+        let needs_rewrite = |text, mode| {
+            depinfo_needs_rewrite(
+                text,
+                &["/src/".into(), "/alias/".into()],
+                "__kache_cwd__/",
+                mode,
+                false,
+            )
+        };
+        let plain = "out: /other/lib.rs\n";
+        assert_eq!(needs_rewrite(plain, DepInfoMode::Relativize), cfg!(windows));
+        assert!(!needs_rewrite(plain, DepInfoMode::Expand));
+        assert!(needs_rewrite(
+            "out: /alias/lib.rs\n",
+            DepInfoMode::Relativize
+        ));
+        assert!(needs_rewrite(
+            "out: __kache_cwd__/lib.rs\n",
+            DepInfoMode::Expand
+        ));
+    }
+
+    #[test]
+    fn depinfo_absent_root_still_normalizes_other_sentinels() {
+        let rewrite = |text, mode, windows| {
+            rewrite_depinfo_content_with_prefixes_for_restore(
+                text,
+                &["/absent/".to_string()],
+                "__kache_absent__/",
+                mode,
+                windows,
+            )
+        };
+        for mode in [DepInfoMode::Relativize, DepInfoMode::Expand] {
+            assert_eq!(
+                rewrite("out: __kache_cwd__/src\\lib.rs\n", mode, false),
+                "out: __kache_cwd__/src/lib.rs\n"
+            );
+        }
+        assert_eq!(
+            rewrite("out: __kache_cwd__/src/lib.rs\n", DepInfoMode::Expand, true),
+            "out: __kache_cwd__/src\\lib.rs\n"
+        );
     }
 
     #[test]

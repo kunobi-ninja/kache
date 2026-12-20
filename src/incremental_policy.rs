@@ -238,6 +238,9 @@ struct DiskState {
     /// through the cache, so an active unit returning to it looks it up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cached_sources: Option<String>,
+    /// Crate root at the last cached build, before any private edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_primary: Option<String>,
     /// The same digest at the unit's last private compile. Sources that did
     /// not move since then (a dependency-only rebuild) keep the fast path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,7 +249,7 @@ struct DiskState {
 
 enum LoadedState {
     Missing,
-    Valid(DiskState),
+    Valid(Box<DiskState>),
     /// The file is present and readable but its contents are wrong: not a
     /// regular file, oversized, unparsable, or failing validation. Callers
     /// reset the unit — the state is evidence of corruption and relearning is
@@ -340,7 +343,7 @@ impl AdaptiveUnit {
         let lock = self.lock()?;
         let previous = match self.load_state() {
             LoadedState::Valid(state) if !state.in_flight && state.phase == Phase::Learning => {
-                state
+                *state
             }
             _ => return None,
         };
@@ -365,6 +368,7 @@ impl AdaptiveUnit {
             last_used_secs: now,
             in_flight: true,
             cached_sources: previous.cached_sources.clone(),
+            cached_primary: None,
             last_sources: None,
         };
         if !self.store_state(&busy, true) {
@@ -392,13 +396,24 @@ impl AdaptiveUnit {
             return None;
         }
         let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut input).ok()?;
+        let read = std::io::copy(
+            &mut std::io::Read::take(&mut input, MAX_SOURCE_BYTES + 1),
+            &mut hash,
+        )
+        .ok()?;
+        if read > MAX_SOURCE_BYTES {
+            return None;
+        }
         Some(hash.finalize().to_hex().to_string())
     }
 
     /// Content digest of the sources the unit's dep-info names. It only
     /// decides whether an active unit looks up the cache; it never keys one.
     fn source_set_digest(&self) -> Option<String> {
+        self.source_digests().map(|(sources, _)| sources)
+    }
+
+    fn source_digests(&self) -> Option<(String, Option<String>)> {
         let dep_info = File::open(self.dep_info.as_ref()?).ok()?;
         if dep_info.metadata().ok()?.len() > MAX_DEP_INFO_BYTES {
             return None;
@@ -407,6 +422,7 @@ impl AdaptiveUnit {
         let sources = crate::cache_key::parse_dep_info(&dep_info);
         // Contents only, sorted: a restore may spell the same paths differently.
         let mut contents = Vec::with_capacity(sources.len());
+        let mut primary = None;
         let mut budget = MAX_SOURCE_BYTES;
         for source in sources {
             let path = if source.is_absolute() {
@@ -431,7 +447,11 @@ impl AdaptiveUnit {
             )
             .ok()?;
             budget = budget.checked_sub(read)?;
-            contents.push(*content.finalize().as_bytes());
+            let digest = content.finalize();
+            if self.source_file.as_ref() == Some(&path) {
+                primary = Some(digest.to_hex().to_string());
+            }
+            contents.push(*digest.as_bytes());
         }
         if contents.is_empty() {
             return None;
@@ -441,7 +461,7 @@ impl AdaptiveUnit {
         for content in &contents {
             hash.update(content);
         }
-        Some(hash.finalize().to_hex().to_string())
+        Some((hash.finalize().to_hex().to_string(), primary))
     }
 
     fn observation(&self, fingerprint: &KeyFingerprint, now: u64) -> Observation {
@@ -467,7 +487,7 @@ impl AdaptiveUnit {
         }
         let lock = self.lock()?;
         let previous = match self.load_state() {
-            LoadedState::Valid(state) if !state.in_flight => state,
+            LoadedState::Valid(state) if !state.in_flight => *state,
             LoadedState::Missing | LoadedState::Unavailable => return None,
             LoadedState::Valid(_) | LoadedState::Corrupt => {
                 reset_locked(self);
@@ -552,7 +572,7 @@ impl AdaptiveUnit {
         }
         let lock = self.lock()?;
         let state = match self.load_state() {
-            LoadedState::Valid(state) if !state.in_flight => state,
+            LoadedState::Valid(state) if !state.in_flight => *state,
             LoadedState::Missing | LoadedState::Unavailable => return None,
             LoadedState::Valid(_) | LoadedState::Corrupt => {
                 reset_locked(self);
@@ -564,18 +584,11 @@ impl AdaptiveUnit {
         }
         // A revert or branch switch back to cached sources restores this unit
         // and lets its dependents hit; the key path keeps this state on a miss.
-        let current = state
-            .cached_sources
-            .as_ref()
-            .and_then(|_| self.source_set_digest());
-        if current.is_some() && current == state.cached_sources && current != state.last_sources {
+        let mut busy = state;
+        if self.returned_to_cached_sources(&mut busy) {
             return None;
         }
 
-        let mut busy = state;
-        if current.is_some() {
-            busy.last_sources = current;
-        }
         busy.active_leases += 1;
         busy.in_flight = true;
         if !self.store_state(&busy, true) {
@@ -597,11 +610,44 @@ impl AdaptiveUnit {
         })
     }
 
+    fn returned_to_cached_sources(&self, state: &mut DiskState) -> bool {
+        let Some(cached) = &state.cached_sources else {
+            return false;
+        };
+        let primary = if let Some((current, primary)) = self.source_digests() {
+            if current == *cached && state.last_sources.as_ref() != Some(cached) {
+                return true;
+            }
+            state.last_sources = Some(current);
+            primary
+        } else if state.cached_primary.is_some()
+            && self
+                .dep_info
+                .as_ref()
+                .is_some_and(|path| matches!(path.try_exists(), Ok(false)))
+        {
+            // Cargo can remove the previous dep-info before invoking rustc.
+            self.primary_source_fingerprint()
+        } else {
+            return false;
+        };
+        // The previous compile's dep-info can omit a module the crate root
+        // just reintroduced. Only a full key lookup can validate that module.
+        if let Some(observation) = &mut state.observation
+            && let Some(primary) = primary
+        {
+            let previous = observation.primary_source.replace(primary);
+            return observation.primary_source == state.cached_primary
+                && previous != state.cached_primary;
+        }
+        false
+    }
+
     fn try_immediate_at(&self, _now: u64) -> Option<Lease> {
         let lock = self.lock()?;
         let restore = match self.load_state() {
             LoadedState::Missing => None,
-            LoadedState::Valid(state) if !state.in_flight => Some(state),
+            LoadedState::Valid(state) if !state.in_flight => Some(*state),
             // Decline rather than start fresh over a file that may be intact.
             LoadedState::Unavailable => return None,
             LoadedState::Valid(_) | LoadedState::Corrupt => {
@@ -622,6 +668,7 @@ impl AdaptiveUnit {
             last_used_secs: 0,
             in_flight: false,
             cached_sources: None,
+            cached_primary: None,
             last_sources: None,
         });
         busy.in_flight = true;
@@ -651,7 +698,7 @@ impl AdaptiveUnit {
         let fingerprint = key_fingerprint(cache_key, fields)?;
         let lock = self.lock()?;
         let previous = match self.load_state() {
-            LoadedState::Valid(state) if !state.in_flight => state,
+            LoadedState::Valid(state) if !state.in_flight => *state,
             LoadedState::Missing | LoadedState::Unavailable => return None,
             LoadedState::Valid(_) | LoadedState::Corrupt => {
                 reset_locked(self);
@@ -680,6 +727,7 @@ impl AdaptiveUnit {
             last_used_secs: now,
             in_flight: true,
             cached_sources: previous.cached_sources.clone(),
+            cached_primary: None,
             last_sources: None,
         };
         if !self.store_state(&busy, true) {
@@ -721,11 +769,13 @@ impl AdaptiveUnit {
         if !reset_locked(self) {
             return false;
         }
+        let observation = self.observation(&fingerprint, now);
         let learning = DiskState {
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Learning,
-            observation: Some(self.observation(&fingerprint, now)),
+            cached_primary: observation.primary_source.clone(),
+            observation: Some(observation),
             active_leases: 0,
             last_used_secs: now,
             in_flight: false,
@@ -810,7 +860,7 @@ impl AdaptiveUnit {
         if !valid_state(&state, &self.unit_key) {
             return LoadedState::Corrupt;
         }
-        LoadedState::Valid(state)
+        LoadedState::Valid(Box::new(state))
     }
 
     /// In-flight and reset markers are durable before any compiler or cleanup
@@ -931,6 +981,7 @@ impl AdaptiveUnit {
             last_used_secs: 0,
             in_flight: true,
             cached_sources: None,
+            cached_primary: None,
             last_sources: None,
         }
     }
@@ -980,6 +1031,7 @@ impl Lease {
             last_used_secs: now,
             in_flight: true,
             cached_sources: previous.cached_sources.clone(),
+            cached_primary: None,
             last_sources: None,
         };
         // The in-flight record already on disk covers this graph, and the
@@ -1078,6 +1130,7 @@ impl Lease {
                     .as_ref()
                     .and_then(|_| self.unit.source_set_digest()),
                 cached_sources: previous.cached_sources,
+                cached_primary: previous.cached_primary,
             }),
             // A failed seed leaves the unit as it found it; the next miss seeds again.
             (Completion::Seed { previous, .. }, _) => Some(previous),
@@ -1207,10 +1260,14 @@ fn valid_state(state: &DiskState, unit_key: &str) -> bool {
     {
         return false;
     }
-    if [&state.cached_sources, &state.last_sources]
-        .into_iter()
-        .flatten()
-        .any(|hash| !valid_hex_digest(hash))
+    if [
+        &state.cached_sources,
+        &state.last_sources,
+        &state.cached_primary,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|hash| !valid_hex_digest(hash))
     {
         return false;
     }
@@ -2841,6 +2898,29 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_dep_info_needs_a_transition_back_to_the_cached_root() {
+        let (_temp, checkout, unit) = fixture_with_sources();
+        teach(&unit, 100);
+        let mut state = read_state(&unit);
+        let root = checkout.join("src/lib.rs");
+        fs::write(unit.dep_info.as_ref().unwrap(), "out.d: src/lib.rs\n").unwrap();
+        assert!(!unit.returned_to_cached_sources(&mut state));
+
+        fs::write(&root, "mod a {}").unwrap();
+        assert!(!unit.returned_to_cached_sources(&mut state));
+        fs::write(&root, "mod a;").unwrap();
+        let mut legacy = state.clone();
+        legacy.cached_primary = None;
+        assert!(!unit.returned_to_cached_sources(&mut legacy));
+        assert!(unit.returned_to_cached_sources(&mut state));
+        fs::remove_file(unit.dep_info.as_ref().unwrap()).unwrap();
+        fs::write(&root, "mod a {}").unwrap();
+        assert!(!unit.returned_to_cached_sources(&mut state));
+        fs::write(&root, "mod a;").unwrap();
+        assert!(unit.returned_to_cached_sources(&mut state));
+    }
+
+    #[test]
     fn an_active_unit_back_at_cached_sources_looks_up_the_cache() {
         let (_temp, checkout, unit) = fixture_with_sources();
         let edit = |text: &str| fs::write(checkout.join("src/a.rs"), text).unwrap();
@@ -2941,12 +3021,15 @@ mod tests {
 
         // The budget on source bytes is inclusive.
         let big = checkout.join("src/big.rs");
+        unit.source_file = Some(big.clone());
         let sized = |len: u64| File::create(&big).unwrap().set_len(len).unwrap();
         write("out.d: src/big.rs\n");
         sized(MAX_SOURCE_BYTES);
         assert!(unit.source_set_digest().is_some());
+        assert!(unit.primary_source_fingerprint().is_some());
         sized(MAX_SOURCE_BYTES + 1);
         assert!(unit.source_set_digest().is_none());
+        assert!(unit.primary_source_fingerprint().is_none());
 
         // Spelling does not matter, but relative paths need the invocation
         // directory.
@@ -3260,6 +3343,7 @@ mod tests {
             last_used_secs: 100,
             in_flight: false,
             cached_sources: None,
+            cached_primary: None,
             last_sources: None,
         };
 
@@ -3596,8 +3680,11 @@ mod tests {
         state.in_flight = false;
         assert!(valid_state(&state, &unit.unit_key));
 
-        let digests: [fn(&mut DiskState) -> &mut Option<String>; 2] =
-            [|s| &mut s.cached_sources, |s| &mut s.last_sources];
+        let digests: [fn(&mut DiskState) -> &mut Option<String>; 3] = [
+            |s| &mut s.cached_sources,
+            |s| &mut s.last_sources,
+            |s| &mut s.cached_primary,
+        ];
         for field in digests {
             *field(&mut state) = Some("not-hex".into());
             assert!(!valid_state(&state, &unit.unit_key));
@@ -3666,6 +3753,7 @@ mod tests {
                     last_used_secs: 11,
                     in_flight: true,
                     cached_sources: None,
+                    cached_primary: None,
                     last_sources: None,
                 };
                 fs::write(&unit.state_path, serde_json::to_vec(&state).unwrap()).unwrap();

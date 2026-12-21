@@ -6510,6 +6510,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         self.evict_for(SweepOrigin::Requested)
     }
 
+    fn revision_pressure_policy(&self) -> Result<crate::eviction::RevisionPressurePolicy> {
+        // Retain normal priority for the two newest versions and timestamp
+        // ties. The inner lookup uses idx_entries_crate_unit.
+        let mut stmt = self.db.prepare(
+            "SELECT e.cache_key FROM entries e
+              WHERE e.size >= ?1 AND e.committed = 1 AND e.profile = 'dev'
+                AND e.unit_id <> '' AND e.registry_package IS NULL AND e.hit_count = 0
+                AND EXISTS (
+                    SELECT 1 FROM entries n
+                     WHERE n.crate_name = e.crate_name AND n.unit_id = e.unit_id
+                       AND n.committed = 1 AND n.profile = 'dev'
+                       AND n.registry_package IS NULL AND n.created_at > e.created_at
+                     LIMIT 1 OFFSET 1)",
+        )?;
+        let superseded = stmt
+            .query_map([crate::eviction::LARGE_REVISION_BYTES], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(crate::eviction::RevisionPressurePolicy { superseded })
+    }
+
     /// [`Self::evict`] for a sweep started by `origin`.
     pub fn evict_for(&self, origin: SweepOrigin) -> Result<GcStats> {
         self.refuse_write("evict")?;
@@ -6524,9 +6544,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             return Ok(GcStats::default());
         }
 
-        // The ranking is computed once and walked while deleting: each entry's
-        // score is independent of the others, so the order stays valid as rows
-        // disappear. The walk subtracts the bytes each removal actually freed
+        // Rank once using the revisions present before the sweep. The walk
+        // subtracts the bytes each removal actually freed
         // (last-reference blobs), so the stop condition tracks the physical
         // store without re-querying. A removal that frees less than its
         // ranked `reclaimable_bytes` promised (a twin evicted earlier in the
@@ -6535,7 +6554,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // probe measures it, is over the trigger; a requested one keeps the
         // band.
         self.evict_with_stop(
-            &crate::eviction::SizePressurePolicy,
+            &self.revision_pressure_policy()?,
             Some((size_before, target)),
             (origin == SweepOrigin::Automatic).then_some(self.config.max_size),
             true,

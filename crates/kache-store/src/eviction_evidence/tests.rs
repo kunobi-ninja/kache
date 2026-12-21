@@ -3,7 +3,7 @@ use rusqlite::params;
 
 fn database() -> Connection {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE eviction_tombstones(cache_key TEXT PRIMARY KEY, evicted_at TEXT, demanded_at TEXT, shadow_policy TEXT, shadow_would_evict INTEGER, size INTEGER, compile_time_ms INTEGER, hit_count INTEGER); CREATE TABLE shadow_victims(cache_key TEXT PRIMARY KEY, swept_at TEXT, shadow_policy TEXT, size INTEGER, compile_time_ms INTEGER, hit_count INTEGER); CREATE TABLE entries(cache_key TEXT PRIMARY KEY, last_accessed TEXT, hit_count INTEGER);").unwrap();
+    db.execute_batch("CREATE TABLE eviction_tombstones(cache_key TEXT PRIMARY KEY, evicted_at TEXT, demanded_at TEXT, shadow_policy TEXT, shadow_would_evict INTEGER, size INTEGER, compile_time_ms INTEGER, hit_count INTEGER, policy TEXT); CREATE TABLE shadow_victims(cache_key TEXT PRIMARY KEY, swept_at TEXT, shadow_policy TEXT, size INTEGER, compile_time_ms INTEGER, hit_count INTEGER, live_policy TEXT); CREATE TABLE entries(cache_key TEXT PRIMARY KEY, last_accessed TEXT, hit_count INTEGER);").unwrap();
     db
 }
 fn live(
@@ -15,10 +15,10 @@ fn live(
     size: i64,
     cost: i64,
 ) {
-    db.execute("INSERT OR REPLACE INTO eviction_tombstones VALUES (?1, datetime(?2, 'unixepoch'), datetime(?3, 'unixepoch'), 'value-density', ?4, ?5, ?6, 0)", params![key, start, demand, agreed, size, cost]).unwrap();
+    db.execute("INSERT OR REPLACE INTO eviction_tombstones VALUES (?1, datetime(?2, 'unixepoch'), datetime(?3, 'unixepoch'), 'value-density', ?4, ?5, ?6, 0, ?7)", params![key, start, demand, agreed, size, cost, crate::eviction::SIZE_PRESSURE_POLICY]).unwrap();
 }
 fn shadow(db: &Connection, key: &str, start: i64, hits: i64) {
-    db.execute("INSERT OR IGNORE INTO shadow_victims VALUES (?1, datetime(?2, 'unixepoch'), 'value-density', 100, 500, ?3)", params![key,start,hits]).unwrap();
+    db.execute("INSERT OR IGNORE INTO shadow_victims VALUES (?1, datetime(?2, 'unixepoch'), 'value-density', 100, 500, ?3, ?4)", params![key, start, hits, crate::eviction::SIZE_PRESSURE_POLICY]).unwrap();
 }
 fn hit(db: &Connection, key: &str, stamp: i64, hits: i64) {
     db.execute(
@@ -152,6 +152,29 @@ fn malformed_future_and_pre_observation_demands_are_separate_from_censoring() {
         (c.observations, c.invalid, c.mature, c.immature),
         (4, 4, 0, 0)
     );
+}
+
+#[test]
+fn sweeps_of_an_earlier_ranking_are_not_pooled_with_the_current_one() {
+    let db = database();
+    live(&db, "agreed", 100, Some(150), true, 100, 700);
+    live(&db, "kept", 100, Some(150), false, 100, 700);
+    shadow(&db, "own", 100, 5);
+    let counts = || {
+        let r = read(&db, 300, 100).unwrap();
+        (
+            r.live_shadow_agreed.observations,
+            r.live_shadow_kept.observations,
+            r.shadow_only.observations,
+        )
+    };
+    assert_eq!(counts(), (1, 1, 1));
+    db.execute_batch(
+        "UPDATE eviction_tombstones SET policy='size-pressure';
+         UPDATE shadow_victims SET live_policy='';",
+    )
+    .unwrap();
+    assert_eq!(counts(), (0, 0, 0));
 }
 
 #[test]

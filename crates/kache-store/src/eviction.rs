@@ -68,9 +68,8 @@ pub struct EntryFeatures {
     pub committed: bool,
     /// What a miss on this entry would cost to rebuild, in milliseconds
     /// (kunobi-ninja/kache#594). `0` means unknown — either a pre-#594 entry
-    /// not yet backfilled, or a compile too fast to register. No policy ships
-    /// today that reads this; it is here so a value-aware policy can be
-    /// written and shadow-evaluated against the current one.
+    /// not yet backfilled, or a compile too fast to register.
+    /// [`size_pressure_score`] gives an unknown cost unit weight.
     pub compile_time_ms: i64,
     /// Physical bytes evicting this entry would actually free right now:
     /// the sizes of blobs it holds every remaining reference to
@@ -166,9 +165,14 @@ fn size_pressure_rank(e: &EntryFeatures) -> (bool, bool, f64) {
 /// [`size_pressure_score`] orders the entries within each group.
 pub struct SizePressurePolicy;
 
+/// The live size-pressure ranking, as eviction records name it. Rename it
+/// when the ranking changes: the #594 comparison reads only records of the
+/// current name, so victims of two rankings are never pooled.
+pub const SIZE_PRESSURE_POLICY: &str = "size-pressure-cost";
+
 impl EvictionPolicy for SizePressurePolicy {
     fn name(&self) -> &'static str {
-        "size-pressure"
+        SIZE_PRESSURE_POLICY
     }
 
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {

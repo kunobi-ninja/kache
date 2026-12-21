@@ -8,7 +8,7 @@ jobs:
   validate:
     if: github.repository == 'kunobi-ninja/kache' && !github.event.repository.private && github.run_attempt == '1'
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 66
     env:
       RUSTC_WRAPPER: ""
       RUSTC_WORKSPACE_WRAPPER: ""
@@ -26,18 +26,18 @@ jobs:
           test "$KIND" = github-hosted
           git init -q
           git remote add origin https://github.com/kunobi-ninja/kache.git
-          git fetch --no-tags --depth=1 origin "$BASE"
+          git fetch --no-tags --depth=2 origin "$BASE" "$GITHUB_SHA" \
+            refs/pull/2306/head:refs/review/2306 refs/pull/2310/head:refs/review/2310 \
+            refs/pull/2311/head:refs/review/2311 refs/pull/2312/head:refs/review/2312
           git checkout --detach "$BASE"
           apply_reviewed() {
-            git fetch --no-tags --depth=2 origin "refs/pull/$1/head"
-            test "$(git rev-parse FETCH_HEAD)" = "$2"
+            test "$(git rev-parse "refs/review/$1")" = "$2"
             git -c core.hooksPath=/dev/null cherry-pick -n "$2"
           }
           apply_reviewed 2306 f583e14a6802b83d192e9c6978e7846519bb66aa
           apply_reviewed 2310 bf8116bac6d7336b737cd8ecd41b6a7b45c4f088
           apply_reviewed 2311 9727fb1397a7b4bfcffa7cee1fbc4b94083432d9
           apply_reviewed 2312 f66742f8988fc37059134bc0253425e416b6503e
-          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:maintainer-2306.patch" | git apply --index -
           test "$(git write-tree)" = "$TREE"
           git diff --exit-code

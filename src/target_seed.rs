@@ -1032,53 +1032,97 @@ fn asks_for_seed(enabled: bool, args: &[String]) -> bool {
     enabled && is_target_info_probe(args)
 }
 
-/// The wrapper's side: when `args` is the probe for a target directory Cargo
-/// has not built, ask the daemon to seed it and wait for the answer.
-///
-/// See [`asks_for_seed`] for which invocations qualify.
-pub(crate) fn before_probe_for(
+fn probe_seed(
     config: &crate::config::Config,
     args: &[String],
     env: &crate::invocation::InvocationEnv,
-) {
+) -> Option<(NewTarget, String)> {
     if !asks_for_seed(config.seed_new_targets, args) {
-        return;
+        return None;
     }
-    let Some(cwd) = env.cwd() else {
-        return;
-    };
-    let Some(workspace) = workspace_root(cwd) else {
-        return;
-    };
+    let cwd = env.cwd()?;
+    let workspace = workspace_root(cwd)?;
     let target_env = placement::override_target(env)
         .or_else(|| env.var_os("CARGO_TARGET_DIR"))
         .or_else(|| env.var_os("CARGO_BUILD_TARGET_DIR"));
     let build_env = placement::override_build(env).or_else(|| env.var_os("CARGO_BUILD_BUILD_DIR"));
-    let Some(cargo_home) = env
+    let cargo_home = env
         .var_os("CARGO_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| env.home_dir().map(|home| home.join(".cargo")))
-        .and_then(|path| env.resolve(&path))
-    else {
-        return;
-    };
-    let Some(directory) = placement::resolve(
+        .and_then(|path| env.resolve(&path))?;
+    let directory = placement::resolve(
         cwd,
         workspace,
         &cargo_home,
         target_env.as_deref(),
         build_env.as_deref(),
-    ) else {
-        return;
+    )?;
+    let target = new_target(cwd, Some(directory.as_os_str()), false)?;
+    let version = rustc_version_for(args.first().map(String::as_str), env)?;
+    Some((target, version))
+}
+
+// Keep unusual probes, including response files and redirected --print
+// outputs, ordered after seeding. Cargo's ordinary stdin probe only prints.
+fn prints_only(args: &[String]) -> bool {
+    let mut args = args.iter().skip(1).map(String::as_str);
+    if args.next() != Some("-") {
+        return false;
+    }
+    while let Some(arg) = args.next() {
+        match arg {
+            "--crate-name" if args.next() == Some("___") => {}
+            "--crate-type"
+                if args.next().is_some_and(|ty| {
+                    matches!(
+                        ty,
+                        "bin" | "lib" | "rlib" | "dylib" | "cdylib" | "staticlib" | "proc-macro"
+                    )
+                }) => {}
+            "--print=file-names"
+            | "--print=sysroot"
+            | "--print=split-debuginfo"
+            | "--print=crate-name"
+            | "--print=cfg"
+            | "-Wwarnings" => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn alongside_seed<T>(seed: impl Fn() + Sync, probe: impl FnOnce() -> T) -> T {
+    std::thread::scope(|scope| {
+        if std::thread::Builder::new()
+            .spawn_scoped(scope, &seed)
+            .is_err()
+        {
+            seed();
+        }
+        probe()
+    })
+}
+
+/// Cargo may examine fingerprints immediately on exit, even when the
+/// compiler finishes before the daemon. Join the seed on every return path.
+pub(crate) fn with_probe_seed<T>(
+    config: &crate::config::Config,
+    args: &[String],
+    env: &mut crate::invocation::InvocationEnv,
+    probe: impl FnOnce(&mut crate::invocation::InvocationEnv) -> T,
+) -> T {
+    let Some((target, version)) = probe_seed(config, args, env) else {
+        return probe(env);
     };
-    let Some(target) = new_target(cwd, Some(directory.as_os_str()), false) else {
-        return;
-    };
-    let Some(version) = rustc_version_for(args.first().map(String::as_str), env) else {
-        return;
-    };
-    crate::daemon::send_seed_target(config, &target, &version);
+    let seed = || crate::daemon::send_seed_target(config, &target, &version);
+    if prints_only(args) {
+        alongside_seed(seed, || probe(env))
+    } else {
+        seed();
+        probe(env)
+    }
 }
 
 /// `rustc -vV` from the compiler Cargo is probing.
@@ -1274,6 +1318,52 @@ source = "git+https://example.com/gitdep#abc"
             .map(|unit| (unit.package, unit.hash))
             .collect();
         assert_eq!(found, [("dep".to_string(), HASH.to_string())]);
+    }
+
+    #[test]
+    fn overlap_is_limited_to_stdout_only_cargo_probes() {
+        let probe = "rustc - --crate-name ___ --print=file-names --crate-type bin \
+                     --crate-type rlib --crate-type dylib --crate-type cdylib \
+                     --crate-type staticlib --crate-type proc-macro --print=sysroot \
+                     --print=split-debuginfo --print=crate-name --print=cfg -Wwarnings";
+        assert!(prints_only(&args(probe)));
+        for extra in [
+            "--print=cfg=out",
+            "--emit=link",
+            "@file",
+            "input.rs",
+            "--out-dir target",
+        ] {
+            assert!(!prints_only(&args(&format!("{probe} {extra}"))));
+        }
+        assert!(!prints_only(&args(
+            "rustc input.rs --crate-name ___ --print=file-names"
+        )));
+    }
+
+    #[test]
+    fn a_failing_probe_still_waits_for_the_seed() {
+        let (ready, started) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = std::sync::Mutex::new(wait);
+        let finished = std::sync::atomic::AtomicBool::new(false);
+        let result = alongside_seed(
+            || {
+                ready.send(()).unwrap();
+                wait.lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                finished.store(true, Ordering::SeqCst);
+            },
+            || {
+                started.recv_timeout(Duration::from_secs(5)).unwrap();
+                release.send(()).unwrap();
+                Err::<(), _>(7)
+            },
+        );
+        assert_eq!(result, Err(7));
+        assert!(finished.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -9260,7 +9260,7 @@ async fn sync_inner(
             .with_upload_memory(config.remote_upload_memory_bytes),
     );
     let manifest = match lock_path {
-        Some(lock_path) if lock_crates.is_some() => {
+        Some(lock_path) => {
             pull_build_manifest(
                 v3.as_ref(),
                 lock_path,
@@ -9268,7 +9268,7 @@ async fn sync_inner(
             )
             .await
         }
-        _ => None,
+        None => None,
     };
     let remote_cache: Arc<dyn crate::cache_remote::CacheRemote> = v3;
     sync_with_client_planned(

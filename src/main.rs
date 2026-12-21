@@ -1908,17 +1908,16 @@ fn run_compiler_invocation_inner(
     };
     let exit_code = match wrapper_target(adapter) {
         Some(WrapperTarget::Rustc) => {
-            // Cargo's first call for a target directory it has not built:
-            // let the daemon copy registry units in before Cargo looks.
-            target_seed::before_probe_for(&config, args, &env);
-            // Started here so the trace also covers the OUT_DIR alias check.
-            let trace = phase_trace::start_for("rustc", args, &env);
-            let exit = match out_dir_alias::apply_for(&config, args, &mut env) {
-                Some(exit) => exit,
-                None => wrapper::run_for(&config, args, &env)?,
-            };
-            drop(trace);
-            exit
+            target_seed::with_probe_seed(&config, args, &mut env, |env| {
+                // Started here so the trace also covers the OUT_DIR alias check.
+                let trace = phase_trace::start_for("rustc", args, env);
+                let exit = match out_dir_alias::apply_for(&config, args, env) {
+                    Some(exit) => Ok(exit),
+                    None => wrapper::run_for(&config, args, env),
+                };
+                drop(trace);
+                exit
+            })?
         }
         Some(WrapperTarget::Rustdoc) => compiler::rustdoc::run_for(&config, args, &env)?,
         Some(WrapperTarget::Cc) => wrapper::run_cc_for(&config, args, &env)?,

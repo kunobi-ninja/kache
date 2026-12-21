@@ -6833,6 +6833,39 @@ async fn unrelated_manifest_keeps_the_lockfile_listing() {
 }
 
 #[tokio::test]
+async fn pull_manifest_uses_current_lockfile_and_requires_a_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("Cargo.lock");
+    std::fs::write(&lock, "version = 4\n").unwrap();
+    let key = format!(
+        "id/{}/{}/release",
+        crate::identity::lockfile_digest(&lock).unwrap(),
+        crate::identity::host_target_triple()
+    );
+    let path = format!("prefix/_manifests/{key}.json");
+    let (_, mut manifest) = found_manifest().unwrap();
+    manifest.manifest_key = key.clone();
+    let backend = TestBackend::memory();
+    backend
+        .seed(&path, serde_json::to_vec(&manifest).unwrap())
+        .await;
+    let remote = test_remote_cfg();
+    let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
+
+    for profile in [None, Some("")] {
+        assert!(pull_build_manifest(&v3, &lock, profile).await.is_none());
+    }
+    assert!(backend.get_calls().is_empty());
+
+    let (selected, fetched) = pull_build_manifest(&v3, &lock, Some("release"))
+        .await
+        .unwrap();
+    assert_eq!(selected, key);
+    assert_eq!(fetched.entries[0].cache_key, sync_test_cache_key("a"));
+    assert_eq!(backend.get_calls(), vec![path]);
+}
+
+#[tokio::test]
 async fn first_build_manifest_tries_keys_in_order() {
     let remote = test_remote_cfg();
     let backend = TestBackend::memory();

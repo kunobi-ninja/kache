@@ -321,7 +321,7 @@ fn read_crt_memo(memo_dir: &Path, digest: &str) -> Option<CrtPlacementMemo> {
         return None;
     }
     for (directory, stamp) in &memo.stamps {
-        if location_stamp(directory).as_ref() != Some(stamp) {
+        if !location_matches(directory, stamp) {
             return None;
         }
     }
@@ -737,6 +737,22 @@ fn location_stamp(path: &Path) -> Option<String> {
     }
 }
 
+fn location_matches(path: &Path, stamp: &str) -> bool {
+    // Missing search candidates are common. A negative stat follows the
+    // driver's symlink lookup without canonicalizing each path component.
+    if stamp == "absent" {
+        // A regular file in PATH cannot contain the candidate either.
+        // Other errors leave the search unresolved and force a driver probe.
+        return std::fs::metadata(path).is_err_and(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            )
+        });
+    }
+    location_stamp(path).as_deref() == Some(stamp)
+}
+
 fn linker_memo_digest(
     driver: &Path,
     selection: &LinkerSelection,
@@ -768,7 +784,7 @@ fn linker_placement_memo_for(
         return None;
     }
     for (location, stamp) in &memo.locations {
-        if location_stamp(location).as_ref() != Some(stamp) {
+        if !location_matches(location, stamp) {
             return None;
         }
     }
@@ -3521,6 +3537,29 @@ done
         let selection = LinkerSelection::from_words(&words(&[])).unwrap();
         let linker = |cc: &str| linker_memo_digest(&driver, &selection, &with_cc(cc)).unwrap();
         assert_ne!(linker("gcc"), linker("clang"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absent_search_candidates_follow_symlinks_and_reject_lookup_errors() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("ld.lld");
+        let target = dir.path().join("linker");
+        let absent = location_stamp(&candidate).unwrap();
+        assert!(location_matches(&candidate, &absent));
+        symlink(&target, &candidate).unwrap();
+        assert!(location_matches(&candidate, &absent));
+        std::fs::write(&target, "linker").unwrap();
+        assert!(!location_matches(&candidate, &absent));
+        assert!(location_matches(&target.join("ld"), &absent));
+        let present = location_stamp(&candidate).unwrap();
+        assert!(location_matches(&candidate, &present));
+        std::fs::remove_file(&target).unwrap();
+        assert!(!location_matches(&candidate, &present));
+        symlink(&candidate, &target).unwrap();
+        assert!(!location_matches(&candidate, &absent));
     }
 
     #[cfg(unix)]

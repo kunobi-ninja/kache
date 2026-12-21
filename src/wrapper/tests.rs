@@ -7065,15 +7065,12 @@ printf 'state' > "$incremental/state.bin"
     assert!(unit.try_active().is_none());
 }
 
-/// A seed runs after both lookups missed, so it takes a scheduler slot and
-/// records the crate's weight like any miss. The immediate and active lanes
-/// run before any key work and take no slot.
 #[cfg(unix)]
 #[test]
-fn only_an_adaptive_seed_takes_a_scheduler_slot() {
+fn adaptive_compiles_take_slots_but_only_seeds_record_weight() {
     use crate::incremental_policy::LeaseKind;
     assert!(adaptive_lane_takes_permit(LeaseKind::Seed));
-    assert!(!adaptive_lane_takes_permit(LeaseKind::Active));
+    assert!(adaptive_lane_takes_permit(LeaseKind::Active));
     assert!(!adaptive_lane_takes_permit(LeaseKind::Immediate));
 
     let dir = tempfile::tempdir().unwrap();
@@ -7154,9 +7151,22 @@ done
     assert_eq!(compile(seed), 0);
     assert_eq!(recorded_weights(), 1, "the seed took no slot");
 
+    let weight = std::fs::read_dir(&weights)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&weight, "1073741824").unwrap();
+    assert_eq!(compile(unit.try_active().unwrap()), 0);
+    assert_eq!(std::fs::read_to_string(&weight).unwrap(), "1073741824");
+
+    let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
+    std::fs::remove_dir_all(&permits).unwrap();
     std::fs::remove_dir_all(&weights).unwrap();
     assert_eq!(compile(unit.try_active().unwrap()), 0);
-    assert_eq!(recorded_weights(), 0, "the active lane took a slot");
+    assert!(std::fs::read_dir(&permits).unwrap().next().is_some());
+    assert_eq!(recorded_weights(), 0, "the active lane recorded a weight");
 }
 
 #[test]

@@ -250,12 +250,11 @@ fn reentered_after_deferred_compile(precompiled: bool, emitted_closure_waiting: 
     precompiled || emitted_closure_waiting
 }
 
-/// Whether an adaptive compile takes a slot in the scheduler's pool. A seed
-/// runs after a local and a remote miss, often as a full compile, so it waits
-/// for a slot like any other miss. The active and immediate lanes run before
-/// any key work, as passthroughs do.
+/// Active worktrees share compiler capacity even when they skip key lookup.
+/// An explicit passthrough keeps its existing scheduling policy.
 fn adaptive_lane_takes_permit(kind: crate::incremental_policy::LeaseKind) -> bool {
-    kind == crate::incremental_policy::LeaseKind::Seed
+    use crate::incremental_policy::LeaseKind;
+    matches!(kind, LeaseKind::Seed | LeaseKind::Active)
 }
 
 /// Whether this unit is refused caching outright: the compiler's own refusal
@@ -9334,7 +9333,10 @@ fn adaptive_incremental_with_event<R: Into<String>>(
             native.execute_preserving_incremental(args, &compiler_args)
         };
     }
-    if let (Some(permit), Ok(_)) = (&permit, &compile) {
+    // A small incremental edit must not lower the next full build's weight.
+    if kind == crate::incremental_policy::LeaseKind::Seed
+        && let (Some(permit), Ok(_)) = (&permit, &compile)
+    {
         permit.record_compile_rss(crate_name);
     }
     drop(permit);

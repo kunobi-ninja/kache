@@ -1,0 +1,56 @@
+name: Adoption preflight 2289
+on:
+  push:
+    branches: [review-contribution/preflight-dec21]
+    paths: [.github/workflows/preflight-2289.yml]
+permissions: {}
+jobs:
+  validate:
+    if: github.repository == 'kunobi-ninja/kache' && !github.event.repository.private && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      RUSTC_WRAPPER: ""
+      RUSTC_WORKSPACE_WRAPPER: ""
+      KACHE_TEST_USE_CARGO_BIN_EXE: "1"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      BASE: 2f29e5bdc346afc124ec7f5cdf836f8cc8bee43b
+      TREE: c7092660fd345a402f02e761f99bd3586d96f7f5
+    steps:
+      - name: Verify public source pins and combined tree
+        env:
+          KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$KIND" = github-hosted
+          git init -q
+          git remote add origin https://github.com/kunobi-ninja/kache.git
+          git fetch --no-tags --depth=1 origin "$BASE"
+          git checkout --detach "$BASE"
+          apply_reviewed() {
+            git fetch --no-tags --depth=2 origin "refs/pull/$1/head"
+            test "$(git rev-parse FETCH_HEAD)" = "$2"
+            git -c core.hooksPath=/dev/null cherry-pick -n "$2"
+          }
+          apply_reviewed 2289 e04e8d0d4dd031d6c075347398f6b899aeffec17
+          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
+          git show "$GITHUB_SHA:maintainer-2289.patch" | git apply --index -
+          test "$(git write-tree)" = "$TREE"
+          git diff --exit-code
+          git diff --cached --stat
+          echo "Verified $TREE on $KIND"
+      - uses: zondax/actions/setup-runner@8d9900cca4563d4356c5e76c1fa49913158196d4
+      - uses: zondax/actions/setup-mise@14e656f2dcc6012c36298e3a6e95dc4ae0f022f0
+        with:
+          install: true
+          version: 2026.6.9
+          cache: false
+      - name: Run focused regression tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p kache --lib -- manifest_pull pull_manifest sync_manifest first_build_manifest build_manifest unrelated_manifest unusable_remote_manifests | tee "$RUNNER_TEMP/focused.log"
+          grep -E 'test result: ok. [1-9][0-9]* passed' "$RUNNER_TEMP/focused.log"
+          bash scripts/check-docs.sh
+      - name: Workspace checks
+        run: just check

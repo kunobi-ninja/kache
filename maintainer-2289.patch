@@ -1,0 +1,411 @@
+diff --git a/crates/kache-client/src/commands.rs b/crates/kache-client/src/commands.rs
+index 53b91720..df37e1bc 100644
+--- a/crates/kache-client/src/commands.rs
++++ b/crates/kache-client/src/commands.rs
+@@ -205,6 +205,9 @@ enum Commands {
+         /// Only download from the remote (skip uploads)
+         #[arg(long, conflicts_with = "push")]
+         pull: bool,
++        /// Prefer a matching build manifest to listing every dependency variant
++        #[arg(long, requires = "pull", conflicts_with_all = ["all", "workspace"])]
++        prefer_manifest: bool,
+         /// Only upload to the remote (skip downloads)
+         #[arg(long)]
+         push: bool,
+diff --git a/docs/commands/reference.mdx b/docs/commands/reference.mdx
+index 4e0574a6..c41ec9e8 100644
+--- a/docs/commands/reference.mdx
++++ b/docs/commands/reference.mdx
+@@ -266,7 +266,8 @@ Options:
+ | Flag | Effect |
+ | --- | --- |
+ | `--manifest-path <PATH>` | Cargo manifest whose workspace members filter what is pushed and, with `--workspace`, what is pulled. Defaults to `./Cargo.toml` when it exists; without one, pushes are not filtered and `--workspace` fails |
+-| `--pull` | Skip uploads. Pulls the entries of this lockfile's [build manifest](/docs/remote-cache/sync#filtering) when the remote has one |
++| `--pull` | Skip uploads |
++| `--prefer-manifest` | With `--pull`, try a [build manifest](/docs/remote-cache/sync#filtering) before listing dependencies. Conflicts with `--all` and `--workspace` |
+ | `--push` | Skip downloads |
+ | `--dry-run`, `-n` | Plan without transfer |
+ | `--all` | Ignore normal pull filtering |
+diff --git a/docs/remote-cache/sync.mdx b/docs/remote-cache/sync.mdx
+index 86458c3f..978cae8e 100644
+--- a/docs/remote-cache/sync.mdx
++++ b/docs/remote-cache/sync.mdx
+@@ -22,7 +22,7 @@ kache sync --allow-partial # report failures but exit successfully
+ Pull and push use different scopes:
+ 
+ - Pull uses the selected workspace's `Cargo.lock`, with package-name hyphens replaced by underscores, plus actual target names from `cargo metadata --locked --all-features`. This includes renamed library targets. With no usable lockfile it lists the full remote.
+-- `sync --pull` first looks for a [build manifest](/docs/commands/reference#kache-save-manifest) for this `Cargo.lock`, host target and profile (`KACHE_PROFILE` or `PROFILE`), then for those of up to three earlier committed revisions of `Cargo.lock`. These are the manifests the daemon prefetches from. With one, it pulls that build's entries for crates in `Cargo.lock`, lists only image-scoped build-script runs, and lists nothing else. Without one, or without a profile, it lists each crate as described above. `--all`, `--workspace` and a combined pull and push always list.
++- For a smaller download, use `kache sync --pull --prefer-manifest`. It looks for a build manifest for this lockfile, host target and profile (`KACHE_PROFILE` or `PROFILE`), then tries up to three earlier committed lockfiles. It downloads matching entries from that manifest and lists image-scoped build-script runs separately. A manifest can omit variants you need offline. Use plain `--pull` to fetch all variants for the selected dependencies. If the profile is missing or no usable manifest matches, Kache falls back to the usual listing.
+ - `--workspace` pulls only workspace members' targets. It conflicts with `--all`.
+ - Push uploads only workspace members' targets. Outside a Cargo project it uploads every local entry. Build-script runs stay local unless you configure a shared build image. With remote writes off (`remote_readonly` or the [CI write policy](/docs/remote-cache/ci#who-may-write)), push uploads nothing.
+ - `--manifest-path` selects the project for both pull and push. Without it, Kache finds the nearest ancestor `Cargo.toml`. A manifest that Cargo cannot read fails project-scoped operations before connecting to the remote. `--pull --all` skips Cargo metadata and can run without a valid Cargo project.
+diff --git a/src/cli.rs b/src/cli.rs
+index b1001596..0a1ca493 100644
+--- a/src/cli.rs
++++ b/src/cli.rs
+@@ -9168,6 +9168,7 @@ fn migration_summary(
+ ///
+ /// Works directly against the remote (no daemon required). Safe to run alongside the daemon —
+ /// downloads use atomic extraction, imports use INSERT OR REPLACE, and uploads are idempotent.
++#[allow(clippy::too_many_arguments)]
+ pub fn sync(
+     config: &Config,
+     manifest_path: Option<&str>,
+@@ -9177,6 +9178,7 @@ pub fn sync(
+     pull_all: bool,
+     pull_workspace: bool,
+     allow_partial: bool,
++    prefer_manifest: bool,
+ ) -> Result<()> {
+     let remote = config.require_remote()?;
+ 
+@@ -9215,7 +9217,7 @@ pub fn sync(
+         scope.pull.as_ref(),
+         pull_workspace,
+         allow_partial,
+-        scope.lock.as_deref(),
++        scope.lock.as_deref().filter(|_| prefer_manifest),
+     ))
+ }
+ 
+@@ -9258,8 +9260,13 @@ async fn sync_inner(
+             .with_upload_memory(config.remote_upload_memory_bytes),
+     );
+     let manifest = match lock_path {
+-        Some(lock_path) if pull_only && !pull_all && !pull_workspace => {
+-            first_build_manifest(v3.as_ref(), &pull_manifest_keys(lock_path).await).await
++        Some(lock_path) if lock_crates.is_some() => {
++            pull_build_manifest(
++                v3.as_ref(),
++                lock_path,
++                crate::identity::profile_from_env().as_deref(),
++            )
++            .await
+         }
+         _ => None,
+     };
+@@ -9281,18 +9288,19 @@ async fn sync_inner(
+     .await
+ }
+ 
+-/// Build manifests a pull can follow, best first: this lockfile's identity,
+-/// then the identities of its earlier committed revisions. The host-triple
+-/// key is left out: it names no lockfile or profile. Empty without a profile
+-/// (`KACHE_PROFILE` or `PROFILE`).
+-async fn pull_manifest_keys(lock_path: &std::path::Path) -> Vec<String> {
+-    let Some(identity) = crate::identity::profile_from_env().and_then(|profile| {
+-        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), &profile)
+-    }) else {
+-        return Vec::new();
+-    };
++/// Consult git history only after a miss for the current lockfile.
++async fn pull_build_manifest(
++    remote: &dyn crate::cache_remote::V3Prefetch,
++    lock_path: &std::path::Path,
++    profile: Option<&str>,
++) -> Option<(String, crate::remote::BuildManifest)> {
++    let identity =
++        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), profile?)?;
++    if let Some(found) = first_build_manifest(remote, std::slice::from_ref(&identity)).await {
++        return Some(found);
++    }
+     let previous = crate::identity::previous_identity_keys(lock_path, &identity).await;
+-    std::iter::once(identity).chain(previous).collect()
++    first_build_manifest(remote, &previous).await
+ }
+ 
+ /// The keys a manifest-driven pull fetches: the manifest's entries for crates
+@@ -9309,6 +9317,16 @@ fn manifest_pull_keys(
+         .collect()
+ }
+ 
++fn usable_pull_manifest(key: &str, manifest: &crate::remote::BuildManifest) -> bool {
++    manifest.version == 3
++        && manifest.manifest_key == key
++        && !manifest.entries.is_empty()
++        && manifest.entries.iter().all(|entry| {
++            crate::cache_key::is_valid_cache_key(&entry.cache_key)
++                && crate::cache_key::is_valid_crate_name(&entry.crate_name)
++        })
++}
++
+ /// The first of `keys` with a build manifest on the remote. A failed read
+ /// counts as absent: the caller then lists the remote as before.
+ async fn first_build_manifest(
+@@ -9317,8 +9335,10 @@ async fn first_build_manifest(
+ ) -> Option<(String, crate::remote::BuildManifest)> {
+     for key in keys {
+         match remote_cache.get_build_manifest(key).await {
+-            Ok(Some(manifest)) => return Some((key.clone(), manifest)),
+-            Ok(None) => {}
++            Ok(Some(manifest)) if usable_pull_manifest(key, &manifest) => {
++                return Some((key.clone(), manifest));
++            }
++            Ok(_) => {}
+             Err(error) => tracing::debug!("sync: build manifest '{key}': {error:#}"),
+         }
+     }
+@@ -9442,7 +9462,15 @@ async fn sync_with_client_planned(
+                     .as_deref()
+                     .is_some_and(|prefix| name.starts_with(prefix)))
+     };
+-    let manifest = manifest.filter(|_| pull_only && !pull_all && !pull_workspace);
++    let manifest = manifest.filter(|(_, manifest)| {
++        pull_only
++            && !pull_all
++            && !pull_workspace
++            && manifest
++                .entries
++                .iter()
++                .any(|entry| lock_crates.is_some_and(|names| names.contains(&entry.crate_name)))
++    });
+     let s3_keys = if let Some((manifest_key, manifest)) = manifest {
+         // A manifest lists one build's keys for this lockfile, target and
+         // profile. Listing each crate instead finds every key any build
+diff --git a/src/cli/tests.rs b/src/cli/tests.rs
+index 71b0bb1d..e17583f8 100644
+--- a/src/cli/tests.rs
++++ b/src/cli/tests.rs
+@@ -5974,8 +5974,10 @@ fn sync_without_remote_errors() {
+     // remote is configured. Covers sync()'s no-remote guard.
+     let dir = tempfile::tempdir().unwrap();
+     let config = save_manifest_config(dir.path().join("cache"), None);
+-    let err = sync(&config, None, false, false, false, false, false, false)
+-        .expect_err("sync without a remote must error");
++    let err = sync(
++        &config, None, false, false, false, false, false, false, false,
++    )
++    .expect_err("sync without a remote must error");
+     assert!(
+         err.to_string().contains("no remote configured"),
+         "got: {err}"
+@@ -6737,7 +6739,7 @@ fn pull_manifest_json(entries: &[(&str, &str)]) -> Vec<u8> {
+         })
+         .collect::<Vec<_>>();
+     serde_json::to_vec(&serde_json::json!({
+-        "version": 3, "created": "2026-12-18T00:00:00Z", "manifest_key": "id/m", "entries": entries
++        "version": 3, "created": "2026-12-18T00:00:00Z", "manifest_key": "id/lock/target/release", "entries": entries
+     }))
+     .unwrap()
+ }
+@@ -6757,26 +6759,34 @@ fn manifest_pull_keys_keep_the_lockfile_crates() {
+ /// A dry-run sync for `Cargo.lock` that the caller found `manifest` for:
+ /// returns the LIST calls it made.
+ async fn planned_pull_lists(
+-    pull_only: bool,
++    mode: &str,
+     manifest: Option<(String, crate::remote::BuildManifest)>,
+ ) -> Vec<String> {
+     let dir = tempfile::tempdir().unwrap();
+-    let config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
++    let mut config = save_manifest_config(dir.path().to_path_buf(), Some(test_remote_cfg()));
+     let store = Store::open(&config).unwrap();
+     let remote = test_remote_cfg();
+-    let lock = std::collections::HashSet::from(["dep_a".to_string(), "dep_b".to_string()]);
++    let mut lock = std::collections::HashSet::from(["dep_a".to_string(), "dep_b".to_string()]);
++    if mode == "image" {
++        let image = format!("sha256:{}", "a".repeat(64));
++        lock.insert(crate::build_script::image::package_namespace(
++            &image, "dep_a",
++        ));
++        config.build_script_image = Some(image);
++    }
++    let workspace = std::collections::HashSet::from(["member".to_string()]);
+     let backend = TestBackend::memory();
+     sync_with_client_planned(
+         &as_cache_remote(as_remote_backend(&backend), &remote),
+         &config,
+         &store,
+-        None,
+-        pull_only,
++        Some(&workspace),
++        mode != "both",
+         false,
+         true,
+-        false,
++        mode == "all",
+         Some(&lock),
+-        false,
++        mode == "workspace",
+         false,
+         manifest,
+     )
+@@ -6793,6 +6803,68 @@ fn found_manifest() -> Option<(String, crate::remote::BuildManifest)> {
+     Some(("id/lock/target/release".into(), manifest))
+ }
+ 
++#[test]
++fn unusable_remote_manifests_do_not_replace_a_listing() {
++    let (key, mut manifest) = found_manifest().unwrap();
++    assert!(usable_pull_manifest(&key, &manifest));
++    assert!(!usable_pull_manifest("different", &manifest));
++    manifest.version = 2;
++    assert!(!usable_pull_manifest(&key, &manifest));
++    manifest.version = 3;
++    manifest.entries[0].crate_name = "../bad".into();
++    assert!(!usable_pull_manifest(&key, &manifest));
++    manifest.entries[0].crate_name = "dep_a".into();
++    manifest.entries[0].cache_key = "bad".into();
++    assert!(!usable_pull_manifest(&key, &manifest));
++    manifest.entries.clear();
++    assert!(!usable_pull_manifest(&key, &manifest));
++}
++
++#[tokio::test]
++async fn unrelated_manifest_keeps_the_lockfile_listing() {
++    let (key, mut manifest) = found_manifest().unwrap();
++    manifest.entries[0].crate_name = "gone".into();
++    assert_eq!(
++        planned_pull_lists("pull", Some((key, manifest)))
++            .await
++            .len(),
++        2
++    );
++}
++
++#[tokio::test]
++async fn pull_manifest_uses_current_lockfile_and_requires_a_profile() {
++    let dir = tempfile::tempdir().unwrap();
++    let lock = dir.path().join("Cargo.lock");
++    std::fs::write(&lock, "version = 4\n").unwrap();
++    let key = format!(
++        "id/{}/{}/release",
++        crate::identity::lockfile_digest(&lock).unwrap(),
++        crate::identity::host_target_triple()
++    );
++    let path = format!("prefix/_manifests/{key}.json");
++    let (_, mut manifest) = found_manifest().unwrap();
++    manifest.manifest_key = key.clone();
++    let backend = TestBackend::memory();
++    backend
++        .seed(&path, serde_json::to_vec(&manifest).unwrap())
++        .await;
++    let remote = test_remote_cfg();
++    let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
++
++    for profile in [None, Some("")] {
++        assert!(pull_build_manifest(&v3, &lock, profile).await.is_none());
++    }
++    assert!(backend.get_calls().is_empty());
++
++    let (selected, fetched) = pull_build_manifest(&v3, &lock, Some("release"))
++        .await
++        .unwrap();
++    assert_eq!(selected, key);
++    assert_eq!(fetched.entries[0].cache_key, sync_test_cache_key("a"));
++    assert_eq!(backend.get_calls(), vec![path]);
++}
++
+ #[tokio::test]
+ async fn first_build_manifest_tries_keys_in_order() {
+     let remote = test_remote_cfg();
+@@ -6800,7 +6872,7 @@ async fn first_build_manifest_tries_keys_in_order() {
+     backend
+         .seed(
+             "prefix/_manifests/id/lock/target/release.json",
+-            pull_manifest_json(&[("k1", "dep_a")]),
++            pull_manifest_json(&[(&sync_test_cache_key("a"), "dep_a")]),
+         )
+         .await;
+     let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
+@@ -6823,24 +6895,39 @@ async fn first_build_manifest_tries_keys_in_order() {
+ 
+ #[tokio::test]
+ async fn a_pull_follows_a_build_manifest_without_listing() {
+-    let lists = planned_pull_lists(true, found_manifest()).await;
++    let lists = planned_pull_lists("pull", found_manifest()).await;
+     assert!(
+         lists.is_empty(),
+         "a manifest-driven pull must not list: {lists:?}"
+     );
+ }
+ 
++#[tokio::test]
++async fn manifest_pull_respects_explicit_scopes_and_image_runs() {
++    assert!(!planned_pull_lists("all", found_manifest()).await.is_empty());
++    assert_eq!(
++        planned_pull_lists("workspace", found_manifest()).await,
++        vec!["prefix/v3/manifests/member/"]
++    );
++    let image = format!("sha256:{}", "a".repeat(64));
++    let name = crate::build_script::image::package_namespace(&image, "dep_a");
++    assert_eq!(
++        planned_pull_lists("image", found_manifest()).await,
++        vec![format!("prefix/v3/manifests/{name}/")]
++    );
++}
++
+ #[tokio::test]
+ async fn a_pull_without_a_build_manifest_lists_each_lockfile_crate() {
+     assert_eq!(
+-        planned_pull_lists(true, None).await,
++        planned_pull_lists("pull", None).await,
+         vec!["prefix/v3/manifests/dep_a/", "prefix/v3/manifests/dep_b/"]
+     );
+ }
+ 
+ #[tokio::test]
+ async fn a_two_way_sync_lists_the_remote_even_with_a_build_manifest() {
+-    assert_eq!(planned_pull_lists(false, found_manifest()).await.len(), 2);
++    assert_eq!(planned_pull_lists("both", found_manifest()).await.len(), 2);
+ }
+ 
+ #[tokio::test]
+diff --git a/src/main.rs b/src/main.rs
+index dc81a4b9..faeb6772 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1029,6 +1029,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
+             all,
+             workspace,
+             allow_partial,
++            prefer_manifest,
+         }) => cli::sync(
+             &config,
+             manifest_path.as_deref(),
+@@ -1038,6 +1039,7 @@ fn run_cli(cli: Cli, readiness: Option<kunobi_daemon::readiness::channel::Notifi
+             all,
+             workspace,
+             allow_partial,
++            prefer_manifest,
+         ),
+         Some(Commands::SaveManifest {
+             manifest_key,
+@@ -3120,6 +3122,7 @@ mod tests {
+                 all: false,
+                 workspace: false,
+                 allow_partial: false,
++                prefer_manifest: false,
+             })),
+             Some(general)
+         );
+@@ -3446,6 +3449,29 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn sync_manifest_is_opt_in_for_scoped_pulls() {
++        let parse = |extra: &[&str]| {
++            Cli::try_parse_from(["kache", "sync"].into_iter().chain(extra.iter().copied()))
++        };
++        for (args, expected) in [
++            (&["--pull"][..], false),
++            (&["--pull", "--prefer-manifest"][..], true),
++        ] {
++            let Some(Commands::Sync {
++                prefer_manifest, ..
++            }) = parse(args).unwrap().command
++            else {
++                panic!("expected sync");
++            };
++            assert_eq!(prefer_manifest, expected);
++        }
++        assert!(parse(&["--prefer-manifest"]).is_err());
++        for flag in ["--all", "--workspace", "--push"] {
++            assert!(parse(&["--prefer-manifest", "--pull", flag]).is_err());
++        }
++    }
++
+     #[test]
+     fn dry_run_spellings_reach_every_preview() {
+         for spelling in ["--check", "--dry-run", "-n"] {

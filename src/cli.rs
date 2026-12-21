@@ -9261,7 +9261,12 @@ async fn sync_inner(
     );
     let manifest = match lock_path {
         Some(lock_path) if lock_crates.is_some() => {
-            pull_build_manifest(v3.as_ref(), lock_path).await
+            pull_build_manifest(
+                v3.as_ref(),
+                lock_path,
+                crate::identity::profile_from_env().as_deref(),
+            )
+            .await
         }
         _ => None,
     };
@@ -9287,10 +9292,10 @@ async fn sync_inner(
 async fn pull_build_manifest(
     remote: &dyn crate::cache_remote::V3Prefetch,
     lock_path: &std::path::Path,
+    profile: Option<&str>,
 ) -> Option<(String, crate::remote::BuildManifest)> {
-    let profile = crate::identity::profile_from_env()?;
     let identity =
-        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), &profile)?;
+        crate::identity::identity_key(lock_path, &crate::identity::host_target_triple(), profile?)?;
     if let Some(found) = first_build_manifest(remote, std::slice::from_ref(&identity)).await {
         return Some(found);
     }

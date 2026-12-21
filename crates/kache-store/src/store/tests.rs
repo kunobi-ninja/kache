@@ -6296,7 +6296,10 @@ fn eviction_records_a_tombstone_and_a_later_lookup_marks_demand() {
         )
         .unwrap();
     assert_eq!(key, "doomed");
-    assert_eq!(policy, "size-pressure", "records which policy chose it");
+    assert_eq!(
+        policy, "size-pressure-cost",
+        "records which policy chose it"
+    );
     assert_eq!(cost, 2500, "records the rebuild cost that was destroyed");
     assert!(demanded.is_none(), "not demanded yet");
     assert_eq!(store.tombstone_stats().unwrap(), (1, 0));
@@ -6389,7 +6392,11 @@ fn tombstones_are_pruned_by_age_and_re_eviction_resets_the_record() {
         recently_imported: false,
         outdated: false,
     };
-    store.record_tombstone(&features, "size-pressure", Some(("value-density", false)));
+    store.record_tombstone(
+        &features,
+        "size-pressure-cost",
+        Some(("value-density", false)),
+    );
     assert_eq!(
         store.tombstone_stats().unwrap(),
         (1, 0),
@@ -12085,12 +12092,13 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
             .execute_batch(
                 "INSERT INTO eviction_tombstones
                     (cache_key, policy, compile_time_ms, shadow_policy, shadow_would_evict, demanded_at)
-                 VALUES ('agreed_row', 'size-pressure', 500, 'value-density', 1, datetime('now'));
+                 VALUES ('agreed_row', 'size-pressure-cost', 500, 'value-density', 1, datetime('now')),
+                        ('earlier_ranking', 'size-pressure', 500, 'value-density', 1, datetime('now'));
                  INSERT INTO eviction_tombstones (cache_key, policy, compile_time_ms)
-                 VALUES ('pre_shadow_row', 'size-pressure', 500);
+                 VALUES ('pre_shadow_row', 'size-pressure-cost', 500);
                  INSERT INTO eviction_tombstones
                     (cache_key, policy, compile_time_ms, shadow_policy, shadow_would_evict)
-                 VALUES ('unknown_cost_row', 'size-pressure', 0, 'value-density', 0);",
+                 VALUES ('unknown_cost_row', 'size-pressure-cost', 0, 'value-density', 0);",
             )
             .unwrap();
     assert_eq!(
@@ -12213,12 +12221,29 @@ fn size_sweep_records_the_shadows_own_victims_for_both_sided_cost() {
         .into_iter()
         .find(|entry| entry.key == "small_cheap")
         .unwrap();
-    store.record_shadow_victims("value-density", "2026-01-01 00:00:00", &[&victim]);
+    let live = crate::eviction::SIZE_PRESSURE_POLICY;
+    store.record_shadow_victims(live, "value-density", "2026-01-01 00:00:00", &[&victim]);
     let again: String = store
         .db
         .query_row("SELECT swept_at FROM shadow_victims", [], |row| row.get(0))
         .unwrap();
     assert_eq!(again, first);
+
+    // Rows of an earlier ranking are left out of the comparison, and the
+    // next sweep of the current one replaces them.
+    store
+        .db
+        .execute_batch(
+            "UPDATE shadow_victims SET live_policy = '';
+             INSERT INTO eviction_tombstones
+                (cache_key, policy, size, compile_time_ms, shadow_policy, shadow_would_evict)
+             VALUES ('earlier', 'size-pressure', 9, 9, 'value-density', 1);",
+        )
+        .unwrap();
+    assert_eq!(store.shadow_counterfactual().unwrap().shadow.evicted, 0);
+    store.record_shadow_victims(live, "value-density", "2026-01-01 00:00:00", &[&victim]);
+    let replaced = store.shadow_counterfactual().unwrap();
+    assert_eq!((replaced.live.evicted, replaced.shadow.evicted), (1, 1));
 
     // Retention follows the tombstones.
     store.prune_tombstones(0).unwrap();
@@ -15940,27 +15965,36 @@ fn eviction_requires_two_strictly_newer_local_dev_builds_of_the_same_unit() {
 
 #[test]
 fn eviction_reclaims_a_superseded_dev_revision_before_a_larger_current_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = test_config(dir.path());
-    config.max_size = 64 << 20;
-    let store = Store::open(&config).unwrap();
-    for (key, size) in [("old", 32 << 20), ("previous", 1024), ("current", 36 << 20)] {
-        put_idle_entry(&store, dir.path(), key, size);
+    for disk_pressure in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.max_size = 64 << 20;
+        let store = Store::open(&config).unwrap();
+        for (key, size) in [("old", 32 << 20), ("previous", 1024), ("current", 36 << 20)] {
+            put_idle_entry(&store, dir.path(), key, size);
+        }
+        store
+            .db
+            .execute_batch(
+                "UPDATE entries SET crate_name='app', unit_id='abc', hit_count=0,
+                last_accessed=datetime('now','-4 hours'),
+                created_at=datetime('now',CASE cache_key WHEN 'old' THEN '-6 hours'
+                    WHEN 'previous' THEN '-5 hours' ELSE '-4 hours' END);",
+            )
+            .unwrap();
+        let stats = if disk_pressure {
+            // Free space recovers once the first entry is gone.
+            store
+                .evict_for_disk_pressure(|| !store.contains("old") || !store.contains("current"))
+                .unwrap()
+        } else {
+            store.evict().unwrap()
+        };
+        assert_eq!(stats.entries_evicted, 1, "disk pressure: {disk_pressure}");
+        assert!(!store.contains("old"));
+        assert!(store.contains("previous") && store.contains("current"));
+        assert_eq!(store.physical_size().unwrap(), (36 << 20) + 1024);
     }
-    store
-        .db
-        .execute_batch(
-            "UPDATE entries SET crate_name='app', unit_id='abc', hit_count=0,
-            last_accessed=datetime('now','-4 hours'),
-            created_at=datetime('now',CASE cache_key WHEN 'old' THEN '-6 hours'
-                WHEN 'previous' THEN '-5 hours' ELSE '-4 hours' END);",
-        )
-        .unwrap();
-    let stats = store.evict().unwrap();
-    assert_eq!(stats.entries_evicted, 1);
-    assert!(!store.contains("old"));
-    assert!(store.contains("previous") && store.contains("current"));
-    assert_eq!(store.physical_size().unwrap(), (36 << 20) + 1024);
 }
 
 /// Bytes a target directory still holds are not bytes a sweep can free,
@@ -17224,7 +17258,7 @@ fn eviction_horizon_public_api_reads_existing_observations_without_writes() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let owner = Store::open(&config).unwrap();
-    owner.db.execute("INSERT INTO eviction_tombstones(cache_key,evicted_at,policy,size,hit_count,idle_hours,compile_time_ms,demanded_at,shadow_policy,shadow_would_evict) VALUES ('old',datetime(100,'unixepoch'),'lru',1073741824,0,0,900,datetime(150,'unixepoch'),'value-density',1)",[]).unwrap();
+    owner.db.execute("INSERT INTO eviction_tombstones(cache_key,evicted_at,policy,size,hit_count,idle_hours,compile_time_ms,demanded_at,shadow_policy,shadow_would_evict) VALUES ('old',datetime(100,'unixepoch'),'size-pressure-cost',1073741824,0,0,900,datetime(150,'unixepoch'),'value-density',1)",[]).unwrap();
     let reader = Store::open_read_only(&config).unwrap();
     let changes = reader.db.total_changes();
     let report = reader.eviction_horizon_evidence(200, 100).unwrap();

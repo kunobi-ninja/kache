@@ -2383,6 +2383,11 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
             compile_time_ms INTEGER NOT NULL DEFAULT 0
         );",
     )?;
+    // The live policy that kept the entry. Empty on rows from releases that
+    // did not record it.
+    let _ = db.execute_batch(
+        "ALTER TABLE shadow_victims ADD COLUMN live_policy TEXT NOT NULL DEFAULT ''",
+    );
 
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS incremental_dirs (
@@ -6322,7 +6327,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         if let (Some(shadow), Some(swept_at)) = (shadow, swept_at) {
             let kept =
                 shadow_only_victims(shadow, &evicted, by_key, durable_upload_keys, &held.refused);
-            self.record_shadow_victims(shadow.policy, &swept_at, &kept);
+            self.record_shadow_victims(policy, shadow.policy, &swept_at, &kept);
         }
         stats
     }
@@ -6573,7 +6578,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             return Ok(GcStats::default());
         }
         self.evict_with_stop(
-            &crate::eviction::SizePressurePolicy,
+            &self.revision_pressure_policy()?,
             None,
             None,
             false,
@@ -6912,10 +6917,11 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// Record the entries the shadow policy would have evicted in this sweep
     /// that the live one kept (kunobi-ninja/kache#594). A key already
-    /// recorded keeps its first sweep. Best-effort, like
-    /// [`Self::record_tombstone`].
+    /// recorded against the same live policy keeps its first sweep.
+    /// Best-effort, like [`Self::record_tombstone`].
     fn record_shadow_victims(
         &self,
+        live_policy: &str,
         policy: &str,
         swept_at: &str,
         victims: &[&crate::eviction::EntryFeatures],
@@ -6927,9 +6933,18 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             let tx = self.db.unchecked_transaction()?;
             {
                 let mut insert = tx.prepare(
-                    "INSERT OR IGNORE INTO shadow_victims
-                        (cache_key, swept_at, shadow_policy, size, hit_count, compile_time_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO shadow_victims
+                        (cache_key, swept_at, shadow_policy, size, hit_count, compile_time_ms,
+                         live_policy)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(cache_key) DO UPDATE SET
+                        swept_at = excluded.swept_at,
+                        shadow_policy = excluded.shadow_policy,
+                        size = excluded.size,
+                        hit_count = excluded.hit_count,
+                        compile_time_ms = excluded.compile_time_ms,
+                        live_policy = excluded.live_policy
+                     WHERE shadow_victims.live_policy <> excluded.live_policy",
                 )?;
                 for victim in victims {
                     insert.execute(params![
@@ -6939,6 +6954,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                         victim.size,
                         victim.hit_count,
                         victim.compile_time_ms,
+                        live_policy,
                     ])?;
                 }
             }
@@ -6950,7 +6966,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// What each policy's evictions cost in later recompilation, over the
-    /// sweeps both sides were recorded for (kunobi-ninja/kache#594).
+    /// sweeps of the current live policy that both sides were recorded for
+    /// (kunobi-ninja/kache#594).
     ///
     /// The live side is every shadowed tombstone since the first recorded
     /// shadow victim. The shadow side is the tombstones it agreed with plus
@@ -6961,10 +6978,12 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     /// unknown cost are left out, as in [`Self::shadow_demand_split`].
     pub fn shadow_counterfactual(&self) -> Result<ShadowCounterfactual> {
         let row = self.db.query_row(
-            "WITH since AS (SELECT MIN(swept_at) AS t FROM shadow_victims),
+            "WITH shadowed AS (SELECT * FROM shadow_victims WHERE live_policy = ?1),
+             since AS (SELECT MIN(swept_at) AS t FROM shadowed),
              live AS (
                 SELECT * FROM eviction_tombstones
-                 WHERE shadow_policy = 'value-density' AND compile_time_ms > 0
+                 WHERE policy = ?1
+                   AND shadow_policy = 'value-density' AND compile_time_ms > 0
                    AND evicted_at >= (SELECT t FROM since)
              ),
              own AS (
@@ -6972,7 +6991,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                        (COALESCE(e.hit_count, 0) > sv.hit_count
                         OR COALESCE(t.hit_count, 0) > sv.hit_count
                         OR t.demanded_at IS NOT NULL) AS demanded
-                  FROM shadow_victims sv
+                  FROM shadowed sv
                   LEFT JOIN entries e ON e.cache_key = sv.cache_key
                   LEFT JOIN eviction_tombstones t
                          ON t.cache_key = sv.cache_key AND t.evicted_at >= sv.swept_at
@@ -6984,17 +7003,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 (SELECT COALESCE(SUM(compile_time_ms), 0) FROM live WHERE demanded_at IS NOT NULL),
                 (SELECT COUNT(*) FROM live
                   WHERE shadow_would_evict = 1
-                    AND cache_key NOT IN (SELECT cache_key FROM shadow_victims))
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
                   + (SELECT COUNT(*) FROM own),
                 (SELECT COALESCE(SUM(size), 0) FROM live
                   WHERE shadow_would_evict = 1
-                    AND cache_key NOT IN (SELECT cache_key FROM shadow_victims))
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
                   + (SELECT COALESCE(SUM(size), 0) FROM own),
                 (SELECT COALESCE(SUM(compile_time_ms), 0) FROM live
                   WHERE shadow_would_evict = 1 AND demanded_at IS NOT NULL
-                    AND cache_key NOT IN (SELECT cache_key FROM shadow_victims))
+                    AND cache_key NOT IN (SELECT cache_key FROM shadowed))
                   + (SELECT COALESCE(SUM(compile_time_ms), 0) FROM own WHERE demanded)",
-            [],
+            [crate::eviction::SIZE_PRESSURE_POLICY],
             |row| {
                 let count = |i: usize| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
                 Ok(ShadowCounterfactual {
@@ -7170,8 +7189,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 COUNT(CASE WHEN shadow_would_evict = 0 THEN 1 END),
                 COUNT(CASE WHEN shadow_would_evict = 0 AND demanded_at IS NOT NULL THEN 1 END)
              FROM eviction_tombstones
-             WHERE shadow_policy = 'value-density' AND compile_time_ms > 0",
-            [],
+             WHERE policy = ?1 AND shadow_policy = 'value-density' AND compile_time_ms > 0",
+            [crate::eviction::SIZE_PRESSURE_POLICY],
             |row| {
                 Ok(ShadowDemandSplit {
                     agreed: row.get::<_, i64>(0)?.max(0) as usize,

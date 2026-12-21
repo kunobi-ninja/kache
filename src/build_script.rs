@@ -2485,12 +2485,9 @@ impl Run {
         if scan.names_checkout_beside_roots(stdout) {
             named.insert(CHECKOUT_PLACEHOLDER);
         }
-        for root in named {
-            if !embedded.iter().any(|known| known == root) {
-                embedded.push(root.to_string());
-            }
-        }
+        embedded.extend(named.into_iter().map(str::to_string));
         embedded.sort();
+        embedded.dedup();
         let mut prediction = recorded_prediction(
             inputs,
             env,
@@ -4182,6 +4179,7 @@ mod tests {
             ("file", false),
             ("stdout", false),
             ("stdout, hidden by a shorter root", false),
+            ("both, and a root in the file", false),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path().canonicalize().unwrap();
@@ -4214,6 +4212,11 @@ mod tests {
                     }
                     stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display());
                 }
+                "both, and a root in the file" => {
+                    let cargo_home = base.join("cargo/registry/src/y-1/y.c");
+                    file = format!("\0{}\0{}", named.display(), cargo_home.display());
+                    stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display());
+                }
                 "stdout" => stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display()),
                 _ => {}
             }
@@ -4221,6 +4224,13 @@ mod tests {
             let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
             a.record(stdout.as_bytes(), b"", 5, after).unwrap();
             let prediction = a.prediction().unwrap().unwrap();
+            let expected: &[&str] = match what {
+                "portable" => &[],
+                "both, and a root in the file" => &["${KACHE_CARGO_HOME}", CHECKOUT_PLACEHOLDER],
+                _ => &[CHECKOUT_PLACEHOLDER],
+            };
+            let embedded = prediction.embedded_roots.as_deref().unwrap();
+            assert_eq!(embedded, expected, "{what}: each root once");
             let key = a.action_key(&prediction).unwrap();
             assert!(a.store.get(&key).unwrap().is_some(), "{what}");
             assert_eq!(key == b.action_key(&prediction).unwrap(), shared, "{what}");

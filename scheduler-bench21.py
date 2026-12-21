@@ -88,10 +88,15 @@ def build(location, env, step):
         code = f"pub fn answer() -> u64 {{ {answer} }}\n"
         code += "".join(f"pub fn f{i}(x:u64)->u64 {{ x.wrapping_add({answer+i}) }}\n" for i in range(900))
         source.write_text(code)
-        ts = 1700000000 + step
+        ts = int(time.time()) - 3600 + step
         os.utime(source, (ts, ts))
-        for folder in (target/"debug/.fingerprint").glob("adaptive-fixture-*"):
-            shutil.rmtree(folder)
+        fingerprints = list((target/"debug/.fingerprint").glob("adaptive-fixture-*"))
+        fingerprints.extend((target/"debug/build/adaptive-fixture").glob("*/fingerprint"))
+        if step > 1 and not fingerprints:
+            raise RuntimeError(f"no fingerprint found for {repo}")
+        for folder in fingerprints:
+            if folder.is_dir():
+                shutil.rmtree(folder)
         jobs.append((repo, answer, dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(target))))
     before = len(events(location))
     procs = []
@@ -126,7 +131,11 @@ def build(location, env, step):
         lib = repo/"target/debug/libadaptive_fixture.rlib"
         exe = location/"consumer"
         run(["rustc",str(src),"--edition=2024","--extern",f"adaptive_fixture={lib}","-o",str(exe)],location,env0)
-        if run([str(exe)], location, env0) != str(answer).encode():
+        actual = run([str(exe)], location, env0)
+        if actual != str(answer).encode():
+            rows = events(location)[before:]
+            emit(version=location.name, step=step, lane=repo.name, expected=answer,
+                 actual=actual.decode(), routes=[r.get('result') for r in rows])
             raise RuntimeError("stale output")
     rows = events(location)[before:]
     valid = len(rows)==2 and samples and all(

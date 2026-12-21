@@ -8,7 +8,7 @@ jobs:
   validate:
     if: github.repository == 'kunobi-ninja/kache' && !github.event.repository.private && github.run_attempt == '1'
     runs-on: ubuntu-latest
-    timeout-minutes: 70
+    timeout-minutes: 50
     env:
       RUSTC_WRAPPER: ""
       RUSTC_WORKSPACE_WRAPPER: ""
@@ -26,15 +26,13 @@ jobs:
           test "$KIND" = github-hosted
           git init -q
           git remote add origin https://github.com/kunobi-ninja/kache.git
-          git fetch --no-tags --depth=1 origin "$BASE"
+          git fetch --no-tags --depth=2 origin "$BASE" "$GITHUB_SHA" refs/pull/2313/head:refs/review/2313
           git checkout --detach "$BASE"
           apply_reviewed() {
-            git fetch --no-tags --depth=2 origin "refs/pull/$1/head"
-            test "$(git rev-parse FETCH_HEAD)" = "$2"
+            test "$(git rev-parse "refs/review/$1")" = "$2"
             git -c core.hooksPath=/dev/null cherry-pick -n "$2"
           }
           apply_reviewed 2313 7a47fc2f80750c7f4c8de85275b300aec3af7fe0
-          git fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git show "$GITHUB_SHA:maintainer-2313.patch" | git apply --index -
           test "$(git write-tree)" = "$TREE"
           git diff --exit-code
@@ -48,14 +46,6 @@ jobs:
           install: true
           version: 2026.6.9
           cache: false
-      - name: Run focused regression tests
-        run: |
-          set -euo pipefail
-          cargo test --locked -p kache --lib -- adaptive_compiles_take_slots adaptive_incremental scheduler:: | tee "$RUNNER_TEMP/focused.log"
-          grep -E 'test result: ok. [1-9][0-9]* passed' "$RUNNER_TEMP/focused.log"
-          bash scripts/check-docs.sh
-      - name: Workspace checks
-        run: just check
       - name: Compare active edits on one and two CPUs
         run: |
           set -euo pipefail

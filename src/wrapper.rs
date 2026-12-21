@@ -4496,16 +4496,15 @@ fn run_parsed_rustc(
     // a unit left without state has no lane its key could open. When no lane
     // takes its miss, such a unit compiles before keying again after all
     // ([`compile_before_key_after_miss`]).
-    // A learning unit has no graph to reuse. Reserve a cold private compile
-    // before discovery, then qualify its seed from rustc's emitted closure.
-    let mut deferred_seed = if adaptive_policy_for_invocation
+    // Reserve learning state, but leave it untouched if discovery finds a key.
+    let deferred_seed = if adaptive_policy_for_invocation
         && precompiled.is_none()
         && stop_on_hit_allowed(args)
         && deferral_allowed(config, args, false, extra_inputs)
     {
         adaptive_unit
             .as_ref()
-            .and_then(AdaptiveUnit::try_deferred_seed)
+            .and_then(AdaptiveUnit::reserve_deferred_seed)
     } else {
         None
     };
@@ -4549,9 +4548,7 @@ fn run_parsed_rustc(
     ) {
         Ok(keyed) => keyed,
         Err(e) => {
-            if let Some(lease) = deferred_seed.take() {
-                let _ = lease.finish(CompileOutcome::Abnormal);
-            }
+            drop(deferred_seed);
             if let Some(exit) = leftover_reader_exit(&e) {
                 return Ok(exit);
             }
@@ -4610,7 +4607,7 @@ fn run_parsed_rustc(
         event_root: &event_root,
     };
     if deferred {
-        if let Some(lease) = deferred_seed.take() {
+        if let Some(lease) = deferred_seed.and_then(|start| start()) {
             // Private compilations can finish without publishing anything.
             // Peers must not wait for an artifact or closure.
             drop(discovery_flight);
@@ -4638,9 +4635,7 @@ fn run_parsed_rustc(
             key_hash_stats,
         );
     }
-    if let Some(lease) = deferred_seed.take() {
-        let _ = lease.finish(CompileOutcome::Abnormal);
-    }
+    drop(deferred_seed);
     crate::out_dir_alias::register_after_key(key_outputs.bakes_out_dir);
     // A force-list request that could not obtain its immediate lease must not
     // retry through the post-key adaptive seed path in the same invocation.

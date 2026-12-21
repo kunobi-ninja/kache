@@ -479,9 +479,14 @@ impl AdaptiveUnit {
         self.try_seed_at(cache_key, fields, now_secs())
     }
 
-    /// Start a cold compile while retaining a learning observation. The
-    /// wrapper must qualify its exact emitted-dep-info key after a local miss.
+    #[cfg(test)]
     pub(crate) fn try_deferred_seed(&self) -> Option<Lease> {
+        self.reserve_deferred_seed()?()
+    }
+
+    /// Hold the learning observation across discovery. Only a compile needs
+    /// to publish the in-flight marker and prepare a private graph.
+    pub(crate) fn reserve_deferred_seed(&self) -> Option<impl FnOnce() -> Option<Lease> + '_> {
         if definitely_missing(&self.state_path) {
             return None;
         }
@@ -497,7 +502,10 @@ impl AdaptiveUnit {
         if previous.phase != Phase::Learning {
             return None;
         }
+        Some(move || self.start_deferred_seed(lock, previous))
+    }
 
+    fn start_deferred_seed(&self, lock: UnitLock, previous: DiskState) -> Option<Lease> {
         let mut busy = previous.clone();
         busy.in_flight = true;
         // The old graph must remain whole if publishing the marker fails.
@@ -1714,6 +1722,21 @@ mod tests {
     }
 
     #[test]
+    fn discovery_without_compilation_never_publishes_a_seed() {
+        let (_temp, _args, unit) = fixture();
+        teach(&unit, 100);
+        let original = fs::read(&unit.state_path).unwrap();
+        let reservation = unit.reserve_deferred_seed().unwrap();
+        assert!(unit.lock().is_none());
+        assert_eq!(fs::read(&unit.state_path).unwrap(), original);
+        assert!(!unit.unit_dir.join(DEFERRED_GRAPH).exists());
+        assert!(!unit.rustc_dir.exists());
+        drop(reservation);
+        assert_eq!(fs::read(&unit.state_path).unwrap(), original);
+        assert!(unit.lock().is_some());
+    }
+
+    #[test]
     fn deferred_seed_starts_cold_and_rewrites_only_its_own_unit() {
         let (_temp, args, unit) = fixture();
         teach(&unit, 100);
@@ -1839,11 +1862,13 @@ mod tests {
         let before = fs::read(&unit.state_path).unwrap();
         fs::create_dir(&unit.rustc_dir).unwrap();
         fs::write(unit.rustc_dir.join("old"), b"whole").unwrap();
+        let start = unit.reserve_deferred_seed().unwrap();
         fs::set_permissions(&unit.unit_dir, fs::Permissions::from_mode(0o500)).unwrap();
-        let refused = unit.try_deferred_seed().is_none();
+        let refused = start().is_none();
         fs::set_permissions(&unit.unit_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert!(refused);
+        assert!(unit.lock().is_some());
         assert_eq!(fs::read(&unit.state_path).unwrap(), before);
         assert_eq!(fs::read(unit.rustc_dir.join("old")).unwrap(), b"whole");
     }

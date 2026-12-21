@@ -116,8 +116,9 @@ pub trait EvictionPolicy {
 /// from dividing by zero — a fully-shared entry thus ranks as if it were
 /// tiny, i.e. last among equally stale candidates.
 ///
-/// Unknown rebuild times retain the original score. Sublinear weighting
-/// limits the influence of a single compile measured under contention.
+/// Fresh entries keep their original order during a burst of builds.
+/// For stale entries, sublinear weighting limits the influence of a single
+/// compile measured under contention. Unknown costs retain unit weight.
 ///
 /// The score falls in proportion to size, so on its own it ranks a large
 /// entry stored minutes ago below a small one idle for a week.
@@ -127,7 +128,11 @@ pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     let idle = e.idle_hours.max(0.01);
     let bytes = e.reclaimable_bytes.unwrap_or(e.size);
     let size_mb = (bytes as f64 / 1_048_576.0).max(0.001);
-    let rebuild = (1.0 + e.compile_time_ms.max(0) as f64 / 1000.0).sqrt();
+    let rebuild = if is_fresh(e) {
+        1.0
+    } else {
+        (1.0 + e.compile_time_ms.max(0) as f64 / 1000.0).sqrt()
+    };
     (e.hit_count as f64 + 1.0) * rebuild / (idle * size_mb)
 }
 
@@ -167,9 +172,37 @@ impl EvictionPolicy for SizePressurePolicy {
     }
 
     fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
+        RevisionPressurePolicy::default().select(candidates)
+    }
+}
+
+pub(crate) const LARGE_REVISION_BYTES: i64 = 32 << 20;
+
+#[derive(Default)]
+pub(crate) struct RevisionPressurePolicy {
+    pub superseded: std::collections::HashSet<String>,
+}
+
+impl EvictionPolicy for RevisionPressurePolicy {
+    fn name(&self) -> &'static str {
+        SizePressurePolicy.name()
+    }
+
+    fn select(&self, candidates: &[EntryFeatures]) -> Vec<String> {
         let mut ranked: Vec<_> = candidates
             .iter()
-            .map(|e| (size_pressure_rank(e), &e.key))
+            .map(|e| {
+                let (current, fresh, score) = size_pressure_rank(e);
+                let superseded = !fresh
+                    && e.hit_count == 0
+                    && e.reclaimable_bytes
+                        .is_some_and(|n| n >= LARGE_REVISION_BYTES)
+                    && self.superseded.contains(&e.key);
+                // One reuse doubles the baseline score. Give a superseded
+                // build the inverse adjustment so rebuild cost still matters.
+                let adjusted = if superseded { score * 0.5 } else { score };
+                ((current, fresh, adjusted), &e.key)
+            })
             .collect();
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
         ranked.into_iter().map(|(_, key)| key.clone()).collect()
@@ -400,6 +433,30 @@ mod tests {
 
         let order = SizePressurePolicy.select(&[small_hot, big_stale]);
         assert_eq!(order, vec!["big", "small"]);
+    }
+
+    #[test]
+    fn revision_priority_requires_stale_unused_and_exclusive_bytes() {
+        let policy = RevisionPressurePolicy {
+            superseded: ["old".to_owned()].into(),
+        };
+        let current = feat("current", 40 << 20, 0, 2.0);
+        for (hits, age, bytes, first) in [
+            (0, 2.0, Some(32 << 20), "old"),
+            (1, 2.0, Some(32 << 20), "current"),
+            (0, 1.9, Some(32 << 20), "current"),
+            (0, 2.0, Some((32 << 20) - 1), "current"),
+            (0, 2.0, Some(0), "current"),
+            (0, 2.0, None, "current"),
+        ] {
+            let mut old = feat("old", 32 << 20, hits, age);
+            old.reclaimable_bytes = bytes;
+            assert_eq!(policy.select(&[old, current.clone()])[0], first);
+        }
+        let mut costly = feat("old", 32 << 20, 0, 2.0);
+        costly.reclaimable_bytes = Some(32 << 20);
+        costly.compile_time_ms = 300_000;
+        assert_eq!(policy.select(&[costly, current])[0], "current");
     }
 
     #[test]

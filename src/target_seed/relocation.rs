@@ -81,6 +81,14 @@ impl Relocation {
         })
     }
 
+    pub(super) fn compiler_archive(&self, path: &Path) -> bool {
+        path.extension() == Some(std::ffi::OsStr::new("rlib"))
+            && self
+                .depinfo_dirs
+                .first()
+                .is_some_and(|dir| path.parent() == Some(dir))
+    }
+
     pub(super) fn contents(
         &self,
         path: &Path,

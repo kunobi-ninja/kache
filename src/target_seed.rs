@@ -21,7 +21,8 @@
 //!   from a checkout with different sources could pass as fresh.
 //! - Modification times are kept: Cargo rebuilds a unit whose dependencies'
 //!   outputs are newer than its own.
-//! - Files are cloned where the filesystem can, else copied. Each unit's
+//! - Files are cloned where the filesystem can, else copied or, on Linux,
+//!   linked from a private read-only compiler archive. Each unit's
 //!   fingerprint is put in place last, so an interrupted copy leaves a unit
 //!   Cargo rebuilds rather than one it trusts.
 //! - Compiler dep-info paths and paired build-script stdout/root-output are
@@ -723,7 +724,44 @@ fn copy_tree(
         .map(|relocation| relocation.contents(from, deadline))
         .transpose()?
         .flatten();
-    copy_file(from, to, &metadata, contents.as_deref())
+    let archive = tree.relocation.is_some_and(|r| r.compiler_archive(from));
+    copy_file(from, to, &metadata, contents.as_deref(), archive)
+}
+
+#[cfg(target_os = "linux")]
+fn link_private_archive(
+    from: &Path,
+    to: &Path,
+    metadata: &std::fs::Metadata,
+) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    // A second link might be the store blob. Leave its single-consumer
+    // rule intact even when several receivers seed from the same donor.
+    if metadata.nlink() != 1
+        || !metadata.permissions().readonly()
+        || kache_store::workspace::current().is_some()
+    {
+        return Ok(false);
+    }
+    if let Err(error) = std::fs::hard_link(from, to) {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+        return Ok(false);
+    }
+    let linked = std::fs::symlink_metadata(to)?;
+    if !linked.is_file()
+        || linked.dev() != metadata.dev()
+        || linked.ino() != metadata.ino()
+        || !linked.permissions().readonly()
+    {
+        return Err(std::io::Error::other("seed archive changed while linking"));
+    }
+    if linked.nlink() != 2 {
+        std::fs::remove_file(to)?;
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Copy the file `from` to `to`, giving it `metadata`'s permissions and
@@ -734,10 +772,16 @@ fn copy_file(
     to: &Path,
     metadata: &std::fs::Metadata,
     contents: Option<&[u8]>,
+    _compiler_archive: bool,
 ) -> std::io::Result<()> {
     if let Some(contents) = contents {
         std::fs::write(to, contents)?;
     } else if kache_store::link::try_reflink(from, to).is_err() {
+        #[cfg(target_os = "linux")]
+        if _compiler_archive && link_private_archive(from, to, metadata)? {
+            // Seeding preserves the donor's mtime. Never stamp a shared inode.
+            return Ok(());
+        }
         std::fs::copy(from, to)?;
     }
     filetime::set_file_mtime(
@@ -1823,6 +1867,104 @@ source = "git+https://example.com/gitdep#abc"
                 ),
                 Seeded::default(),
                 "{layout:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seed_shares_only_detached_readonly_archives_without_restamping() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        for layout in [Layout::Shared, Layout::PerUnit] {
+            let dir = tempfile::tempdir().unwrap();
+            let donor = donor(dir.path(), "a", layout);
+            let cache = cache_storing(&dir.path().join("cache"), &["rlib", "rmeta"]);
+            let profile = donor.target_dir.join(PROFILE);
+            let relative = match layout {
+                Layout::Shared => PathBuf::from(format!("deps/libdep-{HASH}.rlib")),
+                Layout::PerUnit => PathBuf::from(format!("build/dep/{HASH}/out/lib.rlib")),
+            };
+            let source = profile.join(&relative);
+            let meta = source.with_extension("rmeta");
+            write(&meta, "rmeta");
+            let old = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+            for file in [&source, &meta] {
+                filetime::set_file_mtime(file, old).unwrap();
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            let clone = dir.path().join("clone");
+            let reflink = kache_fs::try_reflink(&source, &clone).is_ok();
+            let target = checkout(dir.path(), "b");
+            let donors = std::slice::from_ref(&donor);
+            assert_eq!(seed(&target, VERSION, donors, &cache, later()).units, 1);
+            let copy = target.target_dir.join(PROFILE).join(&relative);
+            let inode = |path: &Path| std::fs::metadata(path).unwrap().ino();
+            assert_eq!(inode(&source) == inode(&copy), !reflink);
+            assert_ne!(inode(&meta), inode(&copy.with_extension("rmeta")));
+            std::fs::remove_file(&copy).unwrap();
+            write(&copy, "replacement");
+            assert_eq!(std::fs::read_to_string(&source).unwrap(), "rlib");
+            let after = std::fs::metadata(&source).unwrap();
+            assert_eq!(filetime::FileTime::from_last_modification_time(&after), old);
+            assert!(after.permissions().readonly());
+
+            std::fs::hard_link(&source, dir.path().join("carrier")).unwrap();
+            let other = checkout(dir.path(), "c");
+            assert_eq!(seed(&other, VERSION, donors, &cache, later()).units, 1);
+            let other_copy = other.target_dir.join(PROFILE).join(&relative);
+            assert_ne!(inode(&source), inode(&other_copy));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archive_link_rechecks_identity_and_link_count_before_publication() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("archive");
+        let other = dir.path().join("other");
+        let staged = dir.path().join("staged");
+        write(&source, "original");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let original = std::fs::metadata(&source).unwrap();
+        write(&staged, "occupied");
+        let error = link_private_archive(&source, &staged, &original).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "occupied");
+        std::fs::remove_file(&staged).unwrap();
+
+        std::fs::hard_link(&source, &other).unwrap();
+        assert!(!link_private_archive(&source, &staged, &original).unwrap());
+        assert!(!staged.exists());
+        std::fs::remove_file(&source).unwrap();
+        write(&source, "replacement");
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(link_private_archive(&source, &staged, &original).is_err());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "original");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn seed_keeps_writable_archives_and_script_outputs_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let donor = donor(dir.path(), "a", Layout::PerUnit);
+        let cache = cache_storing(&dir.path().join("cache"), &["rlib"]);
+        let relative = format!("build/dep/{HASH}/out/lib.rlib");
+        let profile = donor.target_dir.join(PROFILE);
+        let source = profile.join(&relative);
+        for lane in ["plain", "script"] {
+            if lane == "script" {
+                std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+                write_script_stdout(&profile, Layout::PerUnit, "cargo:warning=generated");
+            }
+            let new = checkout(dir.path(), lane);
+            let donors = std::slice::from_ref(&donor);
+            assert_eq!(seed(&new, VERSION, donors, &cache, later()).units, 1);
+            let copy = new.target_dir.join(PROFILE).join(&relative);
+            assert_ne!(
+                std::fs::metadata(copy).unwrap().ino(),
+                std::fs::metadata(&source).unwrap().ino()
             );
         }
     }
@@ -3244,7 +3386,8 @@ source = "git+https://example.com/gitdep#abc"
         write(&recorded, "");
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o751)).unwrap();
         let to = dir.path().join("copy");
-        copy_file(&from, &to, &std::fs::metadata(&recorded).unwrap(), None).unwrap();
+        let metadata = std::fs::metadata(&recorded).unwrap();
+        copy_file(&from, &to, &metadata, None, false).unwrap();
         let mode = std::fs::metadata(&to).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o751);
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "binary");
@@ -3262,7 +3405,8 @@ source = "git+https://example.com/gitdep#abc"
         permissions.set_readonly(true);
         std::fs::set_permissions(&recorded, permissions).unwrap();
         let to = dir.path().join("copy");
-        copy_file(&from, &to, &std::fs::metadata(&recorded).unwrap(), None).unwrap();
+        let metadata = std::fs::metadata(&recorded).unwrap();
+        copy_file(&from, &to, &metadata, None, false).unwrap();
         assert!(std::fs::metadata(&to).unwrap().permissions().readonly());
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "binary");
     }

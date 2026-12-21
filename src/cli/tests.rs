@@ -6875,9 +6875,17 @@ async fn first_build_manifest_tries_keys_in_order() {
             pull_manifest_json(&[(&sync_test_cache_key("a"), "dep_a")]),
         )
         .await;
+    // A readable manifest for a different identity must not win the lookup.
+    backend
+        .seed(
+            "prefix/_manifests/id/stale/target/release.json",
+            pull_manifest_json(&[(&sync_test_cache_key("b"), "dep_b")]),
+        )
+        .await;
     let v3 = as_cache_remote(as_remote_backend(&backend), &remote);
     let keys = [
         "id/missing/target/release".to_string(),
+        "id/stale/target/release".to_string(),
         "id/lock/target/release".to_string(),
     ];
     let (key, manifest) = first_build_manifest(&v3, &keys).await.unwrap();
@@ -6887,10 +6895,11 @@ async fn first_build_manifest_tries_keys_in_order() {
         backend.get_calls(),
         vec![
             "prefix/_manifests/id/missing/target/release.json",
+            "prefix/_manifests/id/stale/target/release.json",
             "prefix/_manifests/id/lock/target/release.json",
         ]
     );
-    assert!(first_build_manifest(&v3, &keys[..1]).await.is_none());
+    assert!(first_build_manifest(&v3, &keys[..2]).await.is_none());
 }
 
 #[tokio::test]

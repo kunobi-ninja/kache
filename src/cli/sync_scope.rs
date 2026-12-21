@@ -113,7 +113,7 @@ fn resolve_at(
                  using normalized package names. Use `kache sync --pull --all` for every remote crate."
             );
         }
-        let lock = Some(cwd.join("Cargo.lock")).filter(|path| path.is_file());
+        let lock = pull.as_ref().map(|_| cwd.join("Cargo.lock"));
         return Ok(Scope {
             workspace: None,
             pull,
@@ -157,8 +157,10 @@ fn resolve_at(
     }
     Ok(Scope {
         workspace: Some(workspace_names),
+        lock: pull
+            .as_ref()
+            .map(|_| workspace.workspace_root.join("Cargo.lock")),
         pull,
-        lock: Some(workspace.workspace_root.join("Cargo.lock")),
     })
 }
 
@@ -234,6 +236,7 @@ mod tests {
                 HashSet::from(["custom_member".into()])
             );
             assert!(scope.pull.is_none());
+            assert!(scope.lock.is_none());
         }
         std::fs::write(
             root.path().join("Cargo.lock"),
@@ -252,6 +255,7 @@ mod tests {
         )
         .unwrap();
         assert!(scope.pull.is_none());
+        assert!(scope.lock.is_none());
         assert!(
             resolve_at(
                 Some("Cargo.toml"),
@@ -293,6 +297,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(scope.lock, Some(root.path().join("Cargo.lock")));
         assert_eq!(
             scope.workspace.unwrap(),
             HashSet::from(["custom_member".into()])
@@ -357,6 +362,7 @@ mod tests {
             })
             .unwrap();
             assert!(scope.workspace.is_none());
+            assert_eq!(scope.lock, filtered.then(|| root.path().join("Cargo.lock")));
             assert_eq!(
                 scope.pull,
                 filtered.then(|| HashSet::from(["stand_alone".into()]))

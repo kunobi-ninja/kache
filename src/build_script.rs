@@ -99,8 +99,10 @@ pub(crate) const SHIM_DIR: &str = ".kache-build-script-shims";
 /// The launcher binary for this target, built from `launcher/build_script.rs`.
 #[cfg(unix)]
 const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/build-script-launcher"));
-// Version 1 could omit whitespace-padded Cargo declarations.
-const PREDICTION_SCHEMA: u32 = 2;
+// Version 1 could omit whitespace-padded Cargo declarations. Version 2 could
+// call a run portable whose output named the checkout beside the package, or
+// a root with its separators escaped.
+const PREDICTION_SCHEMA: u32 = 3;
 const PREDICTION_PREFIX: &str = "build-script:";
 /// A v2 key could replay a search path in a sibling Cargo build unit without
 /// restoring its library. Version 3 refuses those runs unless a dependency
@@ -1282,12 +1284,52 @@ impl Environment {
             )
     }
 
-    /// The placeholders of the roots `contents` spells.
-    fn spelled_roots(&self, contents: &[u8]) -> BTreeSet<&'static str> {
-        self.roots()
-            .filter(|(root, _)| find_bytes(contents, root.as_os_str().as_encoded_bytes()).is_some())
-            .map(|(_, placeholder)| placeholder)
-            .collect()
+    /// The directories a path beside the package can start at: the package's
+    /// checkout, its Cargo workspace and the directory that holds the target
+    /// directory, in every spelling. They differ between checkouts but have
+    /// no placeholder a file could be written back with.
+    fn checkout_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = self
+            .target_roots()
+            .filter_map(Path::parent)
+            .map(Path::to_path_buf)
+            .collect();
+        if let Some(checkout) = self.checkout() {
+            // The same directory as Cargo spelled it, when the package is
+            // reached through a symlink.
+            dirs.extend(
+                self.manifest_dir
+                    .ancestors()
+                    .find(|dir| dir.canonicalize().is_ok_and(|dir| dir == checkout))
+                    .map(Path::to_path_buf),
+            );
+            dirs.push(checkout);
+            if let Some(workspace) = crate::cli::cargo_workspace_root(&self.manifest_dir) {
+                dirs.extend(outside::path_aliases(&workspace));
+            }
+        }
+        // The file system root would match every path.
+        dirs.retain(|dir| dir.parent().is_some());
+        dirs.sort();
+        // A directory inside another is found with it. Leaving it out keeps
+        // the value the same for `target` and `target/other` in one checkout.
+        dirs.dedup_by(|inner, outer| inner.starts_with(outer));
+        dirs
+    }
+
+    /// What [`RootScan`] looks for, resolved once per run.
+    fn root_scan(&self) -> RootScan {
+        RootScan {
+            roots: self
+                .roots()
+                .map(|(root, placeholder)| (path_spellings(root), placeholder))
+                .collect(),
+            checkouts: self
+                .checkout_dirs()
+                .iter()
+                .flat_map(|dir| path_spellings(dir))
+                .collect(),
+        }
     }
 
     /// `contents` with the roots as placeholders, when it is text that spells
@@ -1382,9 +1424,10 @@ impl Environment {
         let mut leftovers = Vec::new();
         let mut leftover_roots = BTreeSet::new();
         let workspace_aliases = std::cell::OnceCell::new();
+        let scan = self.root_scan();
         for (index, (path, name)) in files.into_iter().enumerate() {
             let contents = std::fs::read(&path)?;
-            let spelled = self.spelled_roots(&contents);
+            let spelled = scan.spelled(&contents);
             if spelled.is_empty() {
                 stored.push((path, name));
                 continue;
@@ -1417,7 +1460,7 @@ impl Environment {
             };
             // What the mappings do not cover (a base dir outside them)
             // still binds the result.
-            embedded.extend(self.spelled_roots(&normalized));
+            embedded.extend(scan.spelled(&normalized));
             let copy = staging.join(format!("rewritten-{index}"));
             std::fs::write(&copy, &normalized)?;
             std::fs::set_permissions(&copy, std::fs::metadata(&path)?.permissions())?;
@@ -1441,19 +1484,78 @@ impl Environment {
     }
 
     /// The values of a root, every spelling, in a stable order.
-    fn root_values(&self, placeholder: &str) -> Vec<&[u8]> {
-        let mut values: Vec<&[u8]> = self
+    fn root_values(&self, placeholder: &str) -> Vec<Vec<u8>> {
+        let bytes = |path: &Path| path.as_os_str().as_encoded_bytes().to_vec();
+        if placeholder == CHECKOUT_PLACEHOLDER {
+            return self.checkout_dirs().iter().map(|dir| bytes(dir)).collect();
+        }
+        let mut values: Vec<Vec<u8>> = self
             .roots()
             .filter(|(_, candidate)| *candidate == placeholder)
-            .map(|(root, _)| root.as_os_str().as_encoded_bytes())
+            .map(|(root, _)| bytes(root))
             .collect();
         values.sort_unstable();
         values
     }
 }
 
+/// Finds the roots an output spells, whatever separators it writes them with.
+struct RootScan {
+    roots: Vec<(Vec<Vec<u8>>, &'static str)>,
+    checkouts: Vec<Vec<u8>>,
+}
+
+impl RootScan {
+    /// The placeholders of the roots `contents` spells.
+    fn spelled(&self, contents: &[u8]) -> BTreeSet<&'static str> {
+        let mut spelled: BTreeSet<&'static str> = self
+            .roots
+            .iter()
+            .filter(|(root, _)| root.iter().any(|path| find_bytes(contents, path).is_some()))
+            .map(|(_, placeholder)| *placeholder)
+            .collect();
+        if self.names_checkout_beside_roots(contents) {
+            spelled.insert(CHECKOUT_PLACEHOLDER);
+        }
+        spelled
+    }
+
+    /// Whether `contents` names a checkout other than as a root, or as the
+    /// start of one inside it. Those bind by themselves: an object that names
+    /// registry sources is shared by every checkout, also when the Cargo home
+    /// is below this one. A longer name (`/ws` in `/ws2`) counts: strings in a
+    /// binary run into each other, so the next byte proves nothing.
+    fn names_checkout_beside_roots(&self, contents: &[u8]) -> bool {
+        self.checkouts.iter().any(|checkout| {
+            memchr::memmem::find_iter(contents, checkout).any(|at| {
+                !self
+                    .roots
+                    .iter()
+                    .flat_map(|(root, _)| root)
+                    .any(|root| root.len() >= checkout.len() && contents[at..].starts_with(root))
+            })
+        })
+    }
+}
+
+/// `path` as a file may write it: as the platform does and, for one with `\`
+/// separators, with each doubled, as `{:?}` and string literals do, or with
+/// `/`, as CMake does.
+fn path_spellings(path: &Path) -> Vec<Vec<u8>> {
+    let native = path.as_os_str().as_encoded_bytes();
+    let mut spellings = vec![native.to_vec()];
+    if native.contains(&b'\\') {
+        spellings.push(replace_all(native, br"\", br"\\"));
+        spellings.push(replace_all(native, br"\", b"/"));
+    }
+    spellings
+}
+
 const BASE_DIR_PLACEHOLDER: &str = "${KACHE_BASE_DIR}";
 const TARGET_DIR_PLACEHOLDER: &str = "${KACHE_TARGET_DIR}";
+/// Names [`Environment::checkout_dirs`] in a prediction. Never written into a
+/// file.
+const CHECKOUT_PLACEHOLDER: &str = "${KACHE_CHECKOUT}";
 
 /// Every placeholder starts with this.
 const PLACEHOLDER_PREFIX: &[u8] = b"${KACHE_";
@@ -2072,7 +2174,7 @@ impl Run {
                 for placeholder in embedded {
                     fold(&mut hasher, "embedded_root", placeholder.as_bytes());
                     for value in self.environment.root_values(placeholder) {
-                        fold(&mut hasher, "embedded_root_value", value);
+                        fold(&mut hasher, "embedded_root_value", &value);
                     }
                 }
                 // Kache versions that cannot write the files back never
@@ -2088,7 +2190,7 @@ impl Run {
             fold(&mut hasher, "leftover_root", placeholder.as_bytes());
             if readers == leftovers::Readers::Seen {
                 for value in self.environment.root_values(placeholder) {
-                    fold(&mut hasher, "leftover_root_value", value);
+                    fold(&mut hasher, "leftover_root_value", &value);
                 }
             }
         }
@@ -2367,10 +2469,28 @@ impl Run {
         let OutputRoots {
             files,
             rewritten,
-            embedded,
+            mut embedded,
             leftovers,
             leftover_roots,
         } = self.environment.classify_outputs(files, staging.path())?;
+        // Directives are replayed with this run's roots. One that names a
+        // root in a spelling the replacement misses, or the checkout beside
+        // the package (`cargo:rustc-env=PROTO=<workspace>/proto`), would
+        // reach another checkout as it is.
+        let normalized_stdout = self.environment.normalize(stdout);
+        let scan = self.environment.root_scan();
+        let mut named = scan.spelled(&normalized_stdout);
+        // Before the replacement, which can put a placeholder in the middle
+        // of the checkout's path.
+        if scan.names_checkout_beside_roots(stdout) {
+            named.insert(CHECKOUT_PLACEHOLDER);
+        }
+        for root in named {
+            if !embedded.iter().any(|known| known == root) {
+                embedded.push(root.to_string());
+            }
+        }
+        embedded.sort();
         let mut prediction = recorded_prediction(
             inputs,
             env,
@@ -2402,7 +2522,7 @@ impl Run {
             empty_files,
             symlinks,
             rooted_symlinks,
-            stdout: String::from_utf8_lossy(&self.environment.normalize(stdout)).into_owned(),
+            stdout: String::from_utf8_lossy(&normalized_stdout).into_owned(),
             stderr: String::from_utf8_lossy(&self.environment.normalize(stderr)).into_owned(),
             rewritten,
             leftovers,
@@ -3946,6 +4066,165 @@ mod tests {
             .unwrap();
         let stored = std::fs::read(&roots.files[0].0).unwrap();
         (roots, stored)
+    }
+
+    /// `{:?}`, JSON and string literals double each `\`, and CMake writes `/`:
+    /// such a file names the recording checkout as much as a plain path does.
+    #[test]
+    fn a_root_binds_however_its_separators_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = environment(dir.path(), Path::new(r"C:\ws\pkg"));
+        for text in [
+            r#"include_str!("C:\\ws\\pkg\\data\\a.txt")"#,
+            r#"set(SRC "C:/ws/pkg/data")"#,
+            "\0C:\\ws\\pkg\\data",
+        ] {
+            let (roots, stored) = classify_one(&env, "gen.rs", text.as_bytes());
+            assert_eq!(roots.embedded, ["${KACHE_MANIFEST_DIR}"], "{text}");
+            assert!(roots.rewritten.is_empty(), "{text}");
+            assert_eq!(stored, text.as_bytes());
+        }
+        assert_eq!(
+            path_spellings(Path::new("/ws/pkg")),
+            [b"/ws/pkg".to_vec()],
+            "one search per root where separators have one spelling"
+        );
+    }
+
+    /// A path beside the package differs between checkouts although it starts
+    /// at no root a placeholder stands for.
+    #[test]
+    fn a_path_beside_the_package_binds_the_run_to_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        // The target directory is elsewhere: only the checkout names `ws`.
+        let env = package_environment(&base.join("t/target"), &ws.join("cargo"), &ws.join("pkg"));
+        let shared = ws.join("shared/a.txt");
+        let (roots, _) = classify_one(&env, "gen.txt", shared.as_os_str().as_encoded_bytes());
+        assert_eq!(roots.embedded, [CHECKOUT_PLACEHOLDER]);
+
+        // Registry sources are the same for every checkout that shares this
+        // Cargo home, also one below the checkout.
+        let registry = ws.join("cargo/registry/src/y-1/y.c");
+        let object = [b"\0".as_slice(), registry.as_os_str().as_encoded_bytes()].concat();
+        let (roots, _) = classify_one(&env, "y.o", &object);
+        assert_eq!(roots.embedded, ["${KACHE_CARGO_HOME}"]);
+        // Both in one file: the second is still found.
+        let both = [
+            object,
+            b"\0".to_vec(),
+            shared.into_os_string().into_encoded_bytes(),
+        ]
+        .concat();
+        let (roots, _) = classify_one(&env, "both.o", &both);
+        assert_eq!(
+            roots.embedded,
+            ["${KACHE_CARGO_HOME}", CHECKOUT_PLACEHOLDER]
+        );
+
+        // The directory that holds the target directory counts too, as it
+        // does for a registry package that looks for the workspace there.
+        let env = checkout_environment(&base.join("t/target"), &base.join("cargo"));
+        let beside = base.join("t/schema.json");
+        let (roots, _) = classify_one(&env, "gen.txt", beside.as_os_str().as_encoded_bytes());
+        assert_eq!(roots.embedded, [CHECKOUT_PLACEHOLDER]);
+        let (roots, _) = classify_one(&env, "gen.txt", b"/usr/include/zlib.h");
+        assert!(roots.embedded.is_empty());
+    }
+
+    #[test]
+    fn checkout_dirs_cover_the_workspace_and_leave_out_the_file_system_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("pkg")).unwrap();
+        // No VCS metadata: the workspace manifest is what marks the checkout.
+        std::fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"pkg\"]\n").unwrap();
+        std::fs::write(ws.join("pkg/Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        let mut env =
+            package_environment(&base.join("t/target"), &base.join("cargo"), &ws.join("pkg"));
+        assert_eq!(env.checkout_dirs(), [base.join("t"), ws.clone()]);
+        env.mappings = vec![(PathBuf::from("/target"), TARGET_DIR_PLACEHOLDER)];
+        assert_eq!(env.checkout_dirs(), std::slice::from_ref(&ws));
+        env.mappings = vec![(ws.join("target/other"), TARGET_DIR_PLACEHOLDER)];
+        assert_eq!(env.checkout_dirs(), [ws], "whichever target directory");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkout_reached_through_a_symlink_is_found_in_both_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let env = package_environment(
+            &base.join("t/target"),
+            &base.join("cargo"),
+            &link.join("pkg"),
+        );
+        for checkout in [real, link] {
+            let shared = checkout.join("shared/a.txt");
+            let (roots, _) = classify_one(&env, "gen.txt", shared.as_os_str().as_encoded_bytes());
+            assert_eq!(roots.embedded, [CHECKOUT_PLACEHOLDER], "{shared:?}");
+        }
+    }
+
+    /// The recorded run is found again in its own checkout, and in another
+    /// one only when neither its files nor its directives name the first.
+    #[test]
+    fn a_run_that_names_its_checkout_is_not_found_from_another() {
+        let _lock = crate::test_support::process_state_test_lock();
+        for (what, shared) in [
+            ("portable", true),
+            ("file", false),
+            ("stdout", false),
+            ("stdout, hidden by a shorter root", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let config = crate::test_support::test_config(base.join("cache"));
+            let run = |checkout: &str| {
+                let ws = base.join(checkout);
+                std::fs::create_dir_all(ws.join(".git")).unwrap();
+                Run {
+                    store: Store::open(&config).unwrap(),
+                    config: config.clone(),
+                    binary_hash: "aaaa".to_string(),
+                    environment: package_environment(
+                        &ws.join("target"),
+                        &base.join("cargo"),
+                        &ws.join("pkg"),
+                    ),
+                    start: std::time::Instant::now(),
+                }
+            };
+            let (mut a, mut b) = (run("a"), run("b"));
+            let named = base.join("a/shared");
+            let mut stdout = "cargo:rerun-if-env-changed=KACHE_TEST_UNSET\n".to_string();
+            let mut file = "pub const X: u8 = 1;".to_string();
+            match what {
+                "file" => file = format!("include!({named:?});"),
+                "stdout, hidden by a shorter root" => {
+                    for run in [&mut a, &mut b] {
+                        let mapping = (PathBuf::from("/a"), "${KACHE_CARGO_HOME}");
+                        run.environment.mappings.push(mapping);
+                    }
+                    stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display());
+                }
+                "stdout" => stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display()),
+                _ => {}
+            }
+            std::fs::write(a.environment.out_dir.join("gen.rs"), file).unwrap();
+            let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+            a.record(stdout.as_bytes(), b"", 5, after).unwrap();
+            let prediction = a.prediction().unwrap().unwrap();
+            let key = a.action_key(&prediction).unwrap();
+            assert!(a.store.get(&key).unwrap().is_some(), "{what}");
+            assert_eq!(key == b.action_key(&prediction).unwrap(), shared, "{what}");
+        }
     }
 
     /// Older kache reads `portable_out_dir` alone: it must be true only for
@@ -7641,7 +7920,14 @@ mod tests {
         let (roots, stored) = classify("out/build/Makefile", sibling.as_bytes());
         assert_eq!(String::from_utf8(stored).unwrap(), sibling);
         assert!(roots.leftovers.is_empty() && roots.rewritten.is_empty());
-        assert_eq!(roots.embedded, ["${KACHE_OUT_DIR}", "${KACHE_TARGET_DIR}"]);
+        assert_eq!(
+            roots.embedded,
+            [
+                CHECKOUT_PLACEHOLDER,
+                "${KACHE_OUT_DIR}",
+                "${KACHE_TARGET_DIR}"
+            ]
+        );
 
         // Text every path of which starts at a root is no leftover.
         let exact = format!("prefix={}\n", out.display());

@@ -413,6 +413,11 @@ pub(crate) enum Cause {
     /// No earlier compile of this crate in this build tree is in the loaded
     /// history. A cold cache or the `--since` cutoff; the events cannot tell.
     NoHistory,
+    /// The crate compiled in this build tree before, but never as this Cargo
+    /// unit. Cargo gives a crate a new unit (`-C extra-filename`) when its
+    /// dependencies, features, profile or target change, and every crate
+    /// built on it gets one too, so there is no earlier compile to diff.
+    NewUnit,
     /// Earlier compiles exist but the wrapper recorded nothing that
     /// explains the change. Recording is off, the event predates it, or the
     /// root is unknown.
@@ -446,6 +451,9 @@ impl Cause {
                 groups.join(", ")
             ),
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
+            Cause::NewUnit => {
+                "new Cargo unit: dependencies, features or profile changed".to_string()
+            }
             Cause::Unexplained => "miss details were not recorded".to_string(),
         }
     }
@@ -757,13 +765,24 @@ struct History<'a> {
     first_compile: HashMap<(&'a str, &'a str), usize>,
     /// First event that stored or served each cache key.
     first_stored: HashMap<&'a str, usize>,
+    /// For each event, the last earlier event of the same Cargo unit in the
+    /// same build tree. `None` when the event carries no unit id.
+    previous_unit: Vec<Option<usize>>,
 }
 
 impl<'a> History<'a> {
     fn of(events: &'a [BuildEvent]) -> Self {
         let mut first_compile = HashMap::new();
         let mut first_stored = HashMap::new();
+        let mut last_unit = HashMap::new();
+        let mut previous_unit = Vec::with_capacity(events.len());
         for (index, event) in events.iter().enumerate() {
+            let unit = (!event.unit_id.is_empty()).then_some((
+                event.root.as_str(),
+                event.crate_name.as_str(),
+                event.unit_id.as_str(),
+            ));
+            previous_unit.push(unit.and_then(|unit| last_unit.insert(unit, index)));
             let compiled = is_lookup(event)
                 || (matches!(event.result, EventResult::Passthrough) && !is_probe(event));
             if compiled && !event.root.is_empty() {
@@ -780,6 +799,7 @@ impl<'a> History<'a> {
         Self {
             first_compile,
             first_stored,
+            previous_unit,
         }
     }
 
@@ -850,6 +870,12 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         groups.dedup();
         return Cause::OwnInputs(groups);
     }
+    // The wrapper diffs only against the unit's last hit. A unit that missed
+    // last time too is diffed here against that compile's recorded groups.
+    let previous_unit = history.previous_unit[index];
+    if let Some(groups) = previous_unit.and_then(|before| changed_groups(&events[before], event)) {
+        return Cause::OwnInputs(groups);
+    }
     // The first compile in a new worktree has no same-tree diff; another build
     // tree of the same unit can still name the inputs that differ.
     if let Some(checkout) = miss_chain::compare_checkout(events, index)
@@ -869,11 +895,25 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         .first_compile
         .get(&(event.root.as_str(), event.crate_name.as_str()))
         .is_some_and(|&first| first < index);
-    if seen_before {
+    if !seen_before {
+        Cause::NoHistory
+    } else if event.unit_id.is_empty() || previous_unit.is_some() {
         Cause::Unexplained
     } else {
-        Cause::NoHistory
+        Cause::NewUnit
     }
+}
+
+/// The key groups whose digests differ between two compiles of one unit,
+/// sorted, or `None` when every recorded group matches.
+fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> {
+    let groups: std::collections::BTreeSet<&String> = before
+        .key_fields
+        .keys()
+        .chain(now.key_fields.keys())
+        .filter(|group| before.key_fields.get(*group) != now.key_fields.get(*group))
+        .collect();
+    (!groups.is_empty()).then(|| groups.into_iter().cloned().collect())
 }
 
 /// Misses in `indices` whose cause is [`Cause::Unexplained`].
@@ -1516,6 +1556,89 @@ mod tests {
             Cause::NoHistory.describe(),
             "no earlier compile in the loaded history"
         );
+    }
+
+    /// A unit with no earlier hit is diffed against its last compile, even a
+    /// miss, and a crate that compiled before under another Cargo unit gets
+    /// its own cause. Neither reads as details that were not recorded.
+    #[test]
+    fn misses_without_an_earlier_hit_are_explained_from_the_unit_history() {
+        let unit = |e: BuildEvent, unit: &str, sources: &str| {
+            let mut e = with_fields(e, &[("args", "a1"), ("sources", sources)]);
+            e.unit_id = unit.to_string();
+            e
+        };
+        let events = vec![
+            unit(
+                event("edited", EventResult::Miss, 0, "/w", "before"),
+                "u1",
+                "s1",
+            ),
+            unit(
+                event("rewired", EventResult::Miss, 0, "/w", "before"),
+                "u2",
+                "s1",
+            ),
+            unit(
+                event("again", EventResult::Miss, 0, "/w", "before"),
+                "u3",
+                "s1",
+            ),
+            // Only its sources changed, and the last compile of its unit missed.
+            unit(
+                event("edited", EventResult::Miss, 100, "/w", "now"),
+                "u1",
+                "s2",
+            ),
+            // A dependency changed, so Cargo gave it a new unit.
+            unit(
+                event("rewired", EventResult::Miss, 100, "/w", "now"),
+                "u9",
+                "s1",
+            ),
+            // The same unit with the same recorded groups: nothing to name.
+            unit(
+                event("again", EventResult::Dup, 100, "/w", "now"),
+                "u3",
+                "s1",
+            ),
+        ];
+        let analysis = analyze_one(&events);
+        let cause = |name: &str| -> Cause {
+            analysis
+                .causes
+                .iter()
+                .find(|g| g.examples.iter().any(|e| e == name))
+                .map(|g| g.cause.clone())
+                .unwrap()
+        };
+        assert_eq!(cause("edited"), Cause::OwnInputs(vec!["sources".into()]));
+        assert_eq!(cause("rewired"), Cause::NewUnit);
+        assert_eq!(cause("again"), Cause::Unexplained);
+        let now: Vec<usize> = (3..events.len()).collect();
+        assert_eq!(unexplained_misses(&events, &now), 1);
+        assert_eq!(
+            Cause::NewUnit.describe(),
+            "new Cargo unit: dependencies, features or profile changed"
+        );
+    }
+
+    /// Groups that only one of two compiles recorded count as changed.
+    #[test]
+    fn changed_groups_cover_groups_on_either_side() {
+        let before = with_fields(
+            event("c", EventResult::Miss, 0, "/w", "a"),
+            &[("args", "1"), ("link", "1")],
+        );
+        let now = with_fields(
+            event("c", EventResult::Miss, 1, "/w", "b"),
+            &[("args", "1"), ("sources", "1")],
+        );
+        assert_eq!(
+            changed_groups(&before, &now),
+            Some(vec!["link".to_string(), "sources".to_string()])
+        );
+        assert_eq!(changed_groups(&before, &before), None);
     }
 
     fn with_externs(mut e: BuildEvent, externs: &[(&str, &str)]) -> BuildEvent {

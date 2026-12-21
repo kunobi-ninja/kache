@@ -69,6 +69,10 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
         Cause::NoHistory => {
             "no earlier compile was retained; later builds can reuse a stored result".to_string()
         }
+        Cause::NewUnit => {
+            "a dependency, feature or profile change gives every crate built on it a new unit; later builds of the same unit reuse the result"
+                .to_string()
+        }
         Cause::Unexplained => {
             "`kache config set cache.explain_miss true` records details for future builds; earlier details cannot be reconstructed"
                 .to_string()
@@ -694,6 +698,10 @@ mod tests {
             "its source files changed, an environment variable it reads changed; `kache explain <crate>` names the exact input"
         );
         assert!(fix(&Cause::NoHistory, max).starts_with("no earlier compile was retained"));
+        assert!(
+            fix(&Cause::NewUnit, max)
+                .starts_with("a dependency, feature or profile change gives every crate")
+        );
         let checkout = |groups: &[&str]| {
             fix(
                 &Cause::OtherCheckout {

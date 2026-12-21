@@ -15898,6 +15898,71 @@ fn put_idle_entry(store: &Store, dir: &Path, key: &str, size: usize) -> PathBuf 
     store.blob_path(&meta.files[0].hash)
 }
 
+#[test]
+fn eviction_requires_two_strictly_newer_local_dev_builds_of_the_same_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, unit_id, committed, profile, size, created_at)
+             VALUES ('a','app','u',1,'dev',33554432,'2026-01-01'),
+                    ('b','app','u',1,'dev',33554432,'2026-01-02'),
+                    ('c','app','u',1,'dev',33554432,'2026-01-03');",
+        )
+        .unwrap();
+    let selected = || store.revision_pressure_policy().unwrap().superseded;
+    assert_eq!(selected(), ["a".to_owned()].into());
+    for change in [
+        "profile='release'",
+        "unit_id=''",
+        "registry_package='app@1'",
+        "committed=0",
+        "hit_count=1 WHERE cache_key='a'",
+        "crate_name='other' WHERE cache_key='b'",
+        "unit_id='other' WHERE cache_key='c'",
+        "profile='release' WHERE cache_key='c'",
+        "registry_package='app@1' WHERE cache_key='b'",
+        "committed=0 WHERE cache_key='b'",
+        "created_at='2026-01-01' WHERE cache_key='b'",
+    ] {
+        store
+            .db
+            .execute_batch(&format!("SAVEPOINT test; UPDATE entries SET {change};"))
+            .unwrap();
+        assert!(selected().is_empty(), "{change}");
+        store
+            .db
+            .execute_batch("ROLLBACK TO test; RELEASE test;")
+            .unwrap();
+    }
+}
+
+#[test]
+fn eviction_reclaims_a_superseded_dev_revision_before_a_larger_current_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_size = 64 << 20;
+    let store = Store::open(&config).unwrap();
+    for (key, size) in [("old", 32 << 20), ("previous", 1024), ("current", 36 << 20)] {
+        put_idle_entry(&store, dir.path(), key, size);
+    }
+    store
+        .db
+        .execute_batch(
+            "UPDATE entries SET crate_name='app', unit_id='abc', hit_count=0,
+            last_accessed=datetime('now','-4 hours'),
+            created_at=datetime('now',CASE cache_key WHEN 'old' THEN '-6 hours'
+                WHEN 'previous' THEN '-5 hours' ELSE '-4 hours' END);",
+        )
+        .unwrap();
+    let stats = store.evict().unwrap();
+    assert_eq!(stats.entries_evicted, 1);
+    assert!(!store.contains("old"));
+    assert!(store.contains("previous") && store.contains("current"));
+    assert_eq!(store.physical_size().unwrap(), (36 << 20) + 1024);
+}
+
 /// Bytes a target directory still holds are not bytes a sweep can free,
 /// so they do not count toward what it has to free (#1206). The sweep
 /// used to evict every other entry trying to get under a budget those

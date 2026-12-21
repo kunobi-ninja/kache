@@ -1093,7 +1093,11 @@ fn prints_only(args: &[String]) -> bool {
     true
 }
 
-fn alongside_seed<T>(seed: impl Fn() + Sync, probe: impl FnOnce() -> T) -> T {
+fn run_seeded_probe<T>(args: &[String], seed: impl Fn() + Sync, probe: impl FnOnce() -> T) -> T {
+    if !prints_only(args) {
+        seed();
+        return probe();
+    }
     std::thread::scope(|scope| {
         if std::thread::Builder::new()
             .spawn_scoped(scope, &seed)
@@ -1117,12 +1121,7 @@ pub(crate) fn with_probe_seed<T>(
         return probe(env);
     };
     let seed = || crate::daemon::send_seed_target(config, &target, &version);
-    if prints_only(args) {
-        alongside_seed(seed, || probe(env))
-    } else {
-        seed();
-        probe(env)
-    }
+    run_seeded_probe(args, seed, || probe(env))
 }
 
 /// `rustc -vV` from the compiler Cargo is probing.
@@ -1342,12 +1341,31 @@ source = "git+https://example.com/gitdep#abc"
     }
 
     #[test]
+    fn redirected_probe_runs_after_seeding_on_the_calling_thread() {
+        let caller = std::thread::current().id();
+        let seeded = std::sync::atomic::AtomicBool::new(false);
+        let result = run_seeded_probe(
+            &args("rustc - --crate-name ___ --print=file-names --print=cfg=out"),
+            || {
+                assert_eq!(std::thread::current().id(), caller);
+                seeded.store(true, Ordering::SeqCst);
+            },
+            || {
+                assert!(seeded.load(Ordering::SeqCst));
+                42
+            },
+        );
+        assert_eq!(result, 42);
+    }
+
+    #[test]
     fn a_failing_probe_still_waits_for_the_seed() {
         let (ready, started) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let wait = std::sync::Mutex::new(wait);
         let finished = std::sync::atomic::AtomicBool::new(false);
-        let result = alongside_seed(
+        let result = run_seeded_probe(
+            &args("rustc - --crate-name ___ --print=file-names --crate-type bin"),
             || {
                 ready.send(()).unwrap();
                 wait.lock()

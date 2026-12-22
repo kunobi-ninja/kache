@@ -144,6 +144,7 @@ fn bootstrap_kache() -> Result<PathBuf, String> {
             target_dir.to_str().expect("bootstrap target dir is utf-8"),
             "--config",
             "build.rustc-wrapper=\"\"",
+            "--message-format=json-render-diagnostics",
         ])
         .env_remove("RUSTC_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
@@ -160,17 +161,59 @@ fn bootstrap_kache() -> Result<PathBuf, String> {
         ));
     }
 
-    let mut bin = target_dir.join("debug").join("kache");
-    if cfg!(windows) {
-        bin.set_extension("exe");
-    }
-    if !bin.is_file() {
-        return Err(format!(
-            "kache build reported success but {} is missing",
-            bin.display()
-        ));
-    }
-    Ok(bin)
+    // Cargo says where the binary is: a `build.target` in the developer's
+    // config adds a directory for the triple.
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|message| message["target"]["name"] == "kache" && message["executable"].is_string())
+        .and_then(|message| message["executable"].as_str().map(PathBuf::from))
+        .filter(|bin| bin.is_file())
+        .ok_or_else(|| {
+            format!(
+                "kache build reported success but no kache binary in {}",
+                target_dir.display()
+            )
+        })
+}
+
+/// The last directory a child searches for `.cargo/config.toml`, read by both
+/// Cargo and Kache. [`isolate_cargo`] sets it to the temporary directory. A
+/// test whose project is elsewhere overrides it with a directory above it.
+pub const CARGO_SEARCH_ROOT: &str = "__CARGO_TEST_ROOT";
+
+/// Keep the developer's Cargo settings away from a child `cargo` or `kache`.
+///
+/// `CARGO_HOME` is an empty directory. The search through the parents of the
+/// working directory needs its own limit, because the temporary directory is
+/// inside the home directory on Windows.
+pub fn isolate_cargo(command: &mut Command) -> &mut Command {
+    let home = bootstrap_target_dir().with_file_name("kache-test-cargo-home");
+    std::fs::create_dir_all(&home).expect("creating the test Cargo home");
+    let temp = std::env::temp_dir();
+    // A child sees its working directory without symlinks on Unix.
+    let root = if cfg!(unix) {
+        temp.canonicalize().unwrap_or(temp)
+    } else {
+        temp
+    };
+    command
+        .env("CARGO_HOME", home)
+        .env(CARGO_SEARCH_ROOT, root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .env_remove("CARGO_BUILD_TARGET")
+}
+
+/// `cargo` without Kache or the developer's Cargo settings.
+#[allow(dead_code)]
+pub fn plain_cargo() -> Command {
+    let mut command = Command::new("cargo");
+    isolate_cargo(&mut command)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+    command
 }
 
 /// A proc macro that lists `$CARGO_MANIFEST_DIR/assets`, which may be
@@ -232,6 +275,8 @@ pub fn cc_published_crate_name(source: &str) -> String {
 /// overrides; a later `env` call on the same key wins.
 /// Remote selectors are cleared so a cold daemon cannot inherit runner settings.
 ///
+/// Cargo's own settings are isolated too, see [`isolate_cargo`].
+///
 /// `config` pins `KACHE_CONFIG`. `None` unsets it so the child discovers its
 /// configuration the way a real build would.
 ///
@@ -248,7 +293,7 @@ pub fn hermetic_command(
     config: Option<&Path>,
 ) -> Command {
     let mut command = Command::new(program);
-    command
+    isolate_cargo(&mut command)
         .env("KACHE_CACHE_DIR", cache_dir)
         .env("KACHE_RUNTIME_DIR", cache_dir)
         // Cache-contract fixtures require the first native compile to store.

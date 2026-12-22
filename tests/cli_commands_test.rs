@@ -2481,6 +2481,40 @@ fn doctor_probes_the_cargo_target_dir_for_the_link_layout() {
     );
 }
 
+/// Fixtures rely on this to stay clear of the config in the home directory.
+#[test]
+fn doctor_stops_looking_for_cargo_config_where_cargo_does() {
+    let e = env();
+    let outer = TempDir::new().unwrap();
+    let project = outer.path().join("root/project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(outer.path().join(".cargo")).unwrap();
+    std::fs::write(
+        outer.path().join(".cargo/config.toml"),
+        "[build]\nbuild-dir = \"{unknown}\"\n",
+    )
+    .unwrap();
+    let resolved = |root: &Path| {
+        let output = kache_process_as(Path::new(KACHE_BIN), &e.home, &e.cache)
+            .env(common::CARGO_SEARCH_ROOT, root)
+            .arg("doctor")
+            .current_dir(&project)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("Link layout"), "{text}");
+        !text.contains("could not be resolved")
+    };
+    let root = outer.path().canonicalize().unwrap().join("root");
+    let root = if cfg!(unix) {
+        root
+    } else {
+        outer.path().join("root")
+    };
+    assert!(resolved(&root));
+    assert!(!resolved(outer.path().parent().unwrap()));
+}
+
 #[test]
 fn doctor_reports_an_unresolved_output_directory_without_claiming_link_support() {
     let e = env();

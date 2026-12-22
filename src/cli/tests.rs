@@ -12491,17 +12491,24 @@ fn compact_stats_label_scheduler_evidence_as_recorded_history() {
 
 #[test]
 fn doctor_memo_roots_name_this_workspace_and_cargo_home() {
-    // Unit tests run from the package root, which is the workspace root.
-    let roots = doctor_memo_roots();
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().join("workspace");
+    let member = workspace.join("member");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(workspace.join("Cargo.toml"), "[workspace]\n").unwrap();
+    let target = dir.path().join("target");
+    fs::create_dir_all(&target).unwrap();
+    let env = CargoEnvironment {
+        target_dir: os(&target),
+        cargo_home: os(&dir.path().join("cargo-home")),
+        ..environment()
+    };
+    let roots = doctor_memo_roots(&member, &env);
     let names: Vec<_> = roots.iter().map(|(name, _)| *name).collect();
     assert_eq!(names, ["workspace", "Cargo home", "target directory"]);
-    assert_eq!(
-        roots[0].1.canonicalize().unwrap(),
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .canonicalize()
-            .unwrap()
-    );
-    assert_eq!(roots[1].1, cargo_home_dir());
+    assert_eq!(roots[0].1, workspace);
+    assert_eq!(roots[1].1, dir.path().join("cargo-home"));
+    assert_eq!(roots[2].1, target);
 }
 
 #[test]

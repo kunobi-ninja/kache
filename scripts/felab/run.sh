@@ -30,6 +30,8 @@ git -C "$FE_ROOT/src/$project" -c core.hooksPath=/dev/null checkout --quiet --de
 (cd "$FE_ROOT/src/$project" && env -i PATH="$FE_TOOLCHAIN_BIN:/usr/bin:/bin" HOME="$FE_ROOT/home" \
   CARGO_HOME="$FE_ROOT/cargo-home" cargo fetch --locked)
 
+[ -z "${FE_SETUP_ONLY:-}" ] || exit 0
+
 variants=("$@")
 for rep in $(seq 1 "$reps"); do
   order=("${variants[@]}")

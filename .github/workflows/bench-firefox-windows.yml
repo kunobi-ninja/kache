@@ -9,13 +9,13 @@ on:
   workflow_dispatch:
     inputs:
       arm:
-        description: "Unused on this branch"
+        description: "cross-clone: timings. daily-pull: rustc pass report."
         type: choice
         default: cross-clone
         options: [both, cross-clone, daily-pull]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-felab
+  group: ${{ github.workflow }}-${{ github.ref }}-felab-${{ inputs.arm }}
   cancel-in-progress: false
 
 permissions:
@@ -27,7 +27,7 @@ env:
 jobs:
   lab:
     name: First edit, ${{ matrix.case.name }} (${{ matrix.os }})
-    if: github.repository == 'kunobi-ninja/kache'
+    if: github.repository == 'kunobi-ninja/kache' && inputs.arm != 'daily-pull'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     strategy:
@@ -74,5 +74,40 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: felab-${{ matrix.case.name }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/fe/out
+          if-no-files-found: warn
+
+  diag:
+    name: Pass report, ${{ matrix.case.name }} (${{ matrix.os }})
+    if: github.repository == 'kunobi-ninja/kache' && inputs.arm == 'daily-pull'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        case:
+          - { name: hk, project: hk, edit: main, crate: hk }
+          - { name: aube-top, project: aube, edit: top, crate: aube }
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        timeout-minutes: 10
+      - name: Build kache
+        run: |
+          cargo build --release -p kache
+          mkdir -p "$RUNNER_TEMP/kache-bin"
+          cp target/release/kache target/release/kache-engine "$RUNNER_TEMP/kache-bin/"
+          rm -rf target
+        env:
+          RUSTC_WRAPPER: ""
+      - name: Report
+        run: |
+          bash scripts/felab/diag.sh "$RUNNER_TEMP/kache-bin/kache" \
+            ${{ matrix.case.project }} ${{ matrix.case.edit }} ${{ matrix.case.crate }}
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fediag-${{ matrix.case.name }}-${{ matrix.os }}
           path: ${{ runner.temp }}/fe/out
           if-no-files-found: warn

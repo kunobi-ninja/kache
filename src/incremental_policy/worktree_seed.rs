@@ -67,7 +67,11 @@ impl Lease {
         // finds the state already there.
         self.worktree_bootstrap = false;
         let isolated = self.compiler_args(args);
-        if !enabled || args.inner_rustc.is_some() || path_exists(&self.bootstrap_env_marker()) {
+        // Clippy is the one wrapper whose inputs beyond its arguments are known.
+        if !enabled
+            || (args.inner_rustc.is_some() && !args.is_clippy_chain())
+            || path_exists(&self.bootstrap_env_marker())
+        {
             return isolated;
         }
         let Some(cwd) = args.invocation_env().cwd().map(Path::to_owned) else {
@@ -148,12 +152,22 @@ impl Lease {
                 values.push("-Zallow-features=".into());
             }
         }
-        let Some(identity) =
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env())
+        let compiler = args.inner_rustc.as_deref().unwrap_or(&args.rustc);
+        let Some(mut identity) =
+            crate::cache_key::rustc_version_text_for(compiler, args.invocation_env())
                 .filter(|text| !text.is_empty())
         else {
             return isolated;
         };
+        if args.is_clippy_chain() {
+            let Ok(clippy) =
+                crate::cache_key::clippy_seed_identity(&args.rustc, args.invocation_env())
+            else {
+                return isolated;
+            };
+            identity.push('\0');
+            identity.push_str(&clippy);
+        }
         let key = portable_key(
             args,
             keyed.as_deref().unwrap_or(&normalized),
@@ -1623,6 +1637,42 @@ mod tests {
             }
             assert!(!lease.worktree_bootstrap());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clippy_chain_prepares_portable_state_keyed_by_its_configuration() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let _cache = crate::config::tests::set_env_for_test(
+            "KACHE_CACHE_DIR",
+            Some(temp.path().as_os_str()),
+        );
+        let conf = temp.path().join("conf");
+        fs::create_dir(&conf).unwrap();
+        let _conf =
+            crate::config::tests::set_env_for_test("CLIPPY_CONF_DIR", Some(conf.as_os_str()));
+        let rustc = temp.path().join("rustc-mock");
+        let driver = temp.path().join("clippy-driver");
+        for (path, version) in [(&rustc, "rustc test compiler"), (&driver, "clippy 0.1.98")] {
+            kache_fs::testutil::write_executable(
+                path,
+                format!("#!/bin/sh\nprintf '{version}\\n'\n"),
+            );
+        }
+        let key = |checkout: &str, config: &str| {
+            fs::write(conf.join("clippy.toml"), config).unwrap();
+            let (mut args, _) = fixture(&temp.path().join(checkout));
+            args.rustc = driver.clone();
+            args.inner_rustc = Some(rustc.clone());
+            let unit = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+            let mut lease = unit.try_immediate().unwrap();
+            let _ = lease.worktree_compiler_args(&args, None, true, SEED_BUDGET);
+            lease.worktree_seed_key.clone().expect("a portable lease")
+        };
+        let plain = key("one", "");
+        assert_eq!(plain, key("two", ""), "another checkout, same lints");
+        assert_ne!(plain, key("three", "too-many-arguments-threshold = 3\n"));
     }
 
     #[cfg(unix)]

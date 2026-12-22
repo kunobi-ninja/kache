@@ -138,10 +138,21 @@ fn managed_command(
     force: bool,
     library: bool,
 ) -> std::process::Command {
+    managed_cargo("build", root, cache, enabled, force, library)
+}
+
+fn managed_cargo(
+    subcommand: &str,
+    root: &Path,
+    cache: &Path,
+    enabled: bool,
+    force: bool,
+    library: bool,
+) -> std::process::Command {
     let mut command = common::hermetic_command("cargo", cache, Some(&cache.join("absent.toml")));
     command
         .current_dir(root)
-        .args(["build", "--offline", "--quiet"])
+        .args([subcommand, "--offline", "--quiet"])
         .env("RUSTC_WRAPPER", env!("CARGO_BIN_EXE_kache"))
         .env("CARGO_TARGET_DIR", root.join("target"))
         .env("CARGO_BUILD_BUILD_DIR", root.join("target"))
@@ -308,6 +319,69 @@ fn default_policy_finds_a_donor_after_an_unchanged_cache_restore() {
             .any(|event| event["root"] == opted_out.to_str().unwrap()
                 && event["passthrough_reason"] == "automatic worktree seed"),
         "opt-out must not import"
+    );
+}
+
+/// `cargo clippy` runs `clippy-driver rustc …`, so its units seed like any
+/// other, but only from a checkout that linted under the same configuration.
+#[test]
+fn clippy_imports_a_seed_and_still_reports_its_lints() {
+    let clippy = std::process::Command::new("cargo")
+        .args(["clippy", "--version"])
+        .output()
+        .is_ok_and(|output| output.status.success());
+    if !clippy || !automatic_supported() {
+        eprintln!("skipping: needs cargo clippy and rustc 1.98");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let cache = root.join("cache");
+    let _daemon = common::DaemonGuard::new(common::kache_binary(), &cache);
+    let lint = |name: &str, answer: u64, config: Option<&str>| {
+        let repo = root.join(name);
+        project(&repo, 0);
+        // The first lint is the donor's too; only the second is this edit's.
+        fs::write(
+            repo.join("src/lib.rs"),
+            format!(
+                "pub fn kept() -> u64 {{ return 7; }}\npub fn edited(v: &[u64]) -> bool {{ v.len() == 0 && v.len() != {answer} }}\n"
+            ),
+        )
+        .unwrap();
+        if let Some(config) = config {
+            fs::write(repo.join("clippy.toml"), config).unwrap();
+        }
+        let output = managed_cargo("clippy", &repo, &cache, true, true, true)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        for lint in ["clippy::needless_return", "clippy::len_zero"] {
+            assert!(stderr.contains(lint), "{name} lost {lint}: {stderr}");
+        }
+        fs::read_to_string(cache.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| {
+                event["crate_name"] == "worktree_probe" && event["root"] == repo.to_str().unwrap()
+            })
+            .expect("clippy compile event")
+    };
+
+    let donor = lint("donor", 1, None);
+    assert_eq!(donor["incremental_seed_attempt"], "no-donor", "{donor}");
+    let receiver = lint("receiver", 2, None);
+    assert_eq!(
+        receiver["incremental_seed_attempt"], "imported",
+        "{receiver}"
+    );
+    let configured = lint("configured", 3, Some("too-many-arguments-threshold = 3\n"));
+    assert_eq!(
+        configured["incremental_seed_attempt"], "no-donor",
+        "another Clippy configuration is another seed: {configured}"
     );
 }
 

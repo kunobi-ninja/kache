@@ -12351,6 +12351,16 @@ pub(crate) fn clippy_identity_for(
     )
 }
 
+/// [`clippy_identity_for`] read straight from the caller's environment, for an
+/// incremental seed: it enters no artifact key.
+pub(crate) fn clippy_seed_identity(driver: &Path, invocation: &InvocationEnv) -> Result<String> {
+    clippy_identity_with_version(
+        get_clippy_version_for(driver, invocation)?,
+        |name| invocation.var_os(name),
+        invocation.cwd().map(Path::to_path_buf),
+    )
+}
+
 #[cfg(all(test, unix))]
 fn clippy_identity_in(
     driver: &Path,

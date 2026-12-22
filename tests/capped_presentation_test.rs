@@ -163,6 +163,43 @@ fn capped_unit_hits_across_message_formats_and_lint_levels() {
     assert!(!denied.status.success(), "{denied:?}");
 }
 
+/// Cargo 1.100 asks every dependency for a silent unused-dependency report.
+#[test]
+fn capped_unit_replays_the_silent_unused_dependency_report_across_formats() {
+    build_kache();
+    let fixture = tempfile::tempdir_in(common::scratch_dir()).unwrap();
+    let project = fixture.path();
+    let cache = project.join("cache");
+    write_config(&cache);
+    let _daemon = common::DaemonGuard::new(kache_binary(), &cache);
+    fs::write(
+        project.join("lib.rs"),
+        "pub fn answer() -> u32 { let unused = 1; 42 }\n",
+    )
+    .unwrap();
+    let report = [
+        "--json=unused-externs-silent",
+        "--cap-lints=allow",
+        "--force-warn=unused_crate_dependencies",
+    ];
+    for base in [HUMAN, SHORT] {
+        let flags = with(base, &report);
+        let direct = compile(project, &cache, false, &flags);
+        assert!(direct.status.success(), "{flags:?}: {direct:?}");
+        assert!(
+            String::from_utf8_lossy(&direct.stderr).contains("\"unused_extern\""),
+            "{direct:?}"
+        );
+        let cached = compile(project, &cache, true, &flags);
+        assert!(cached.status.success(), "{flags:?}: {cached:?}");
+        assert_eq!(lines(&cached), lines(&direct), "{flags:?}");
+    }
+    let recorded = events(&cache, "capped_fixture");
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0]["result"], "miss");
+    assert_eq!(recorded[1]["result"], "local_hit", "{recorded:?}");
+}
+
 #[test]
 fn capped_unit_keeps_argument_errors_and_forced_warnings_keyed() {
     build_kache();

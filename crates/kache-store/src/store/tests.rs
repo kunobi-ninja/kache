@@ -6297,7 +6297,7 @@ fn eviction_records_a_tombstone_and_a_later_lookup_marks_demand() {
         .unwrap();
     assert_eq!(key, "doomed");
     assert_eq!(
-        policy, "size-pressure-cost",
+        policy, "size-pressure-first-hit",
         "records which policy chose it"
     );
     assert_eq!(cost, 2500, "records the rebuild cost that was destroyed");
@@ -6391,10 +6391,11 @@ fn tombstones_are_pruned_by_age_and_re_eviction_resets_the_record() {
         recently_accessed: false,
         recently_imported: false,
         outdated: false,
+        executable: false,
     };
     store.record_tombstone(
         &features,
-        "size-pressure-cost",
+        "size-pressure-first-hit",
         Some(("value-density", false)),
     );
     assert_eq!(
@@ -12092,13 +12093,13 @@ fn size_sweep_records_shadow_verdicts_and_demand_splits() {
             .execute_batch(
                 "INSERT INTO eviction_tombstones
                     (cache_key, policy, compile_time_ms, shadow_policy, shadow_would_evict, demanded_at)
-                 VALUES ('agreed_row', 'size-pressure-cost', 500, 'value-density', 1, datetime('now')),
+                 VALUES ('agreed_row', 'size-pressure-first-hit', 500, 'value-density', 1, datetime('now')),
                         ('earlier_ranking', 'size-pressure', 500, 'value-density', 1, datetime('now'));
                  INSERT INTO eviction_tombstones (cache_key, policy, compile_time_ms)
-                 VALUES ('pre_shadow_row', 'size-pressure-cost', 500);
+                 VALUES ('pre_shadow_row', 'size-pressure-first-hit', 500);
                  INSERT INTO eviction_tombstones
                     (cache_key, policy, compile_time_ms, shadow_policy, shadow_would_evict)
-                 VALUES ('unknown_cost_row', 'size-pressure-cost', 0, 'value-density', 0);",
+                 VALUES ('unknown_cost_row', 'size-pressure-first-hit', 0, 'value-density', 0);",
             )
             .unwrap();
     assert_eq!(
@@ -12266,6 +12267,7 @@ fn shadow_only_victims_skip_what_the_sweep_protects() {
         recently_accessed: key == "recent",
         recently_imported: key == "imported",
         outdated: false,
+        executable: false,
     };
     let all: Vec<_> = ["evicted", "durable", "held", "recent", "imported", "plain"]
         .into_iter()
@@ -15997,6 +15999,32 @@ fn eviction_reclaims_a_superseded_dev_revision_before_a_larger_current_one() {
     }
 }
 
+#[test]
+fn eviction_candidates_tell_executables_from_shared_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO entries (cache_key, crate_name, crate_type, profile, committed)
+             VALUES ('test','app','','dev',1),
+                    ('program','app','bin','release',1),
+                    ('library','app','lib','dev',1),
+                    ('build-script','build_script_build','bin','dev',1),
+                    ('c-object','app.c','','',1);",
+        )
+        .unwrap();
+    let mut executables: Vec<_> = store
+        .eviction_candidates()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.executable)
+        .map(|e| e.key)
+        .collect();
+    executables.sort();
+    assert_eq!(executables, ["program", "test"]);
+}
+
 /// Bytes a target directory still holds are not bytes a sweep can free,
 /// so they do not count toward what it has to free (#1206). The sweep
 /// used to evict every other entry trying to get under a budget those
@@ -17258,7 +17286,7 @@ fn eviction_horizon_public_api_reads_existing_observations_without_writes() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
     let owner = Store::open(&config).unwrap();
-    owner.db.execute("INSERT INTO eviction_tombstones(cache_key,evicted_at,policy,size,hit_count,idle_hours,compile_time_ms,demanded_at,shadow_policy,shadow_would_evict) VALUES ('old',datetime(100,'unixepoch'),'size-pressure-cost',1073741824,0,0,900,datetime(150,'unixepoch'),'value-density',1)",[]).unwrap();
+    owner.db.execute("INSERT INTO eviction_tombstones(cache_key,evicted_at,policy,size,hit_count,idle_hours,compile_time_ms,demanded_at,shadow_policy,shadow_would_evict) VALUES ('old',datetime(100,'unixepoch'),'size-pressure-first-hit',1073741824,0,0,900,datetime(150,'unixepoch'),'value-density',1)",[]).unwrap();
     let reader = Store::open_read_only(&config).unwrap();
     let changes = reader.db.total_changes();
     let report = reader.eviction_horizon_evidence(200, 100).unwrap();

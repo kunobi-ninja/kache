@@ -88,6 +88,9 @@ pub struct EntryFeatures {
     /// Built from a registry package version that no tracked checkout's
     /// `Cargo.lock` lists any more. A deleted worktree can cause this too.
     pub outdated: bool,
+    /// A program or test executable, but not a build script, which builds
+    /// share as often as libraries.
+    pub executable: bool,
 }
 
 /// Ranks or filters eviction candidates. Pure: no I/O, no store mutation.
@@ -115,19 +118,20 @@ pub trait EvictionPolicy {
 /// from dividing by zero — a fully-shared entry thus ranks as if it were
 /// tiny, i.e. last among equally stale candidates.
 ///
-/// Fresh entries keep their original order during a burst of builds.
-/// For stale entries, sublinear weighting limits the influence of a single
+/// Protected fresh entries keep their original order during a burst of builds.
+/// For the others, sublinear weighting limits the influence of a single
 /// compile measured under contention. Unknown costs retain unit weight.
 ///
 /// The score falls in proportion to size, so on its own it ranks a large
 /// entry stored minutes ago below a small one idle for a week.
 /// [`SizePressurePolicy`] therefore ranks entries stored or hit in the last
-/// two hours after stale ones; its docs give the full order.
+/// two hours after stale ones, except executables that were never hit; its
+/// docs give the full order.
 pub fn size_pressure_score(e: &EntryFeatures) -> f64 {
     let idle = e.idle_hours.max(0.01);
     let bytes = e.reclaimable_bytes.unwrap_or(e.size);
     let size_mb = (bytes as f64 / 1_048_576.0).max(0.001);
-    let rebuild = if is_fresh(e) {
+    let rebuild = if is_protected(e) {
         1.0
     } else {
         (1.0 + e.compile_time_ms.max(0) as f64 / 1000.0).sqrt()
@@ -149,26 +153,35 @@ pub(crate) fn is_fresh(e: &EntryFeatures) -> bool {
     e.idle_hours < FRESH_ENTRY_HOURS
 }
 
+/// Whether `e` keeps its place behind the stale entries. A [fresh](is_fresh)
+/// executable earns it with its first hit. Without that condition one build
+/// that writes many large test executables pushes every stale entry out,
+/// including the small libraries that later builds reuse.
+fn is_protected(e: &EntryFeatures) -> bool {
+    is_fresh(e) && (!e.executable || e.hit_count > 0)
+}
+
 /// The size-pressure order of `e`; **lower is evicted first**: obsolete
-/// entries, then stale ones before [fresh](is_fresh) ones, ordered within
+/// entries, then the others before [protected](is_protected) ones, ordered within
 /// each tier by [`size_pressure_score`]. Fresh entries can still be evicted,
 /// so a store full of them still frees bytes.
 fn size_pressure_rank(e: &EntryFeatures) -> (bool, bool, f64) {
     // A short-lived worktree can disappear between daily builds. Keep
     // measured dependencies in the normal ranking for that interval.
     let obsolete = e.outdated && (e.compile_time_ms <= 0 || e.idle_hours >= 24.0);
-    (!obsolete, is_fresh(e), size_pressure_score(e))
+    (!obsolete, is_protected(e), size_pressure_score(e))
 }
 
 /// Size-pressure eviction: obsolete entries first, then entries idle for two
-/// hours or more, then entries stored or hit in the last two hours.
-/// [`size_pressure_score`] orders the entries within each group.
+/// hours or more and executables never hit, then the remaining entries stored
+/// or hit in the last two hours. [`size_pressure_score`] orders the entries
+/// within each group.
 pub struct SizePressurePolicy;
 
 /// The live size-pressure ranking, as eviction records name it. Rename it
 /// when the ranking changes: the #594 comparison reads only records of the
 /// current name, so victims of two rankings are never pooled.
-pub const SIZE_PRESSURE_POLICY: &str = "size-pressure-cost";
+pub const SIZE_PRESSURE_POLICY: &str = "size-pressure-first-hit";
 
 impl EvictionPolicy for SizePressurePolicy {
     fn name(&self) -> &'static str {
@@ -424,6 +437,7 @@ mod tests {
             recently_accessed: false,
             recently_imported: false,
             outdated: false,
+            executable: false,
         }
     }
 
@@ -541,6 +555,28 @@ mod tests {
         assert!(size_pressure_score(&fresh_big) < size_pressure_score(&stale_small));
         let order = SizePressurePolicy.select(&[fresh_small, fresh_big, stale_small]);
         assert_eq!(order, vec!["stale-small", "fresh-big", "fresh-small"]);
+    }
+
+    /// A fresh executable that was never hit competes with the stale entries.
+    /// One that was hit, and any fresh library, stays behind them.
+    #[test]
+    fn size_pressure_protects_a_fresh_executable_only_after_a_hit() {
+        let mut unused = feat("unused-executable", 200 << 20, 0, 1.0);
+        unused.executable = true;
+        let mut reused = feat("reused-executable", 200 << 20, 1, 1.0);
+        reused.executable = true;
+        let library = feat("fresh-library", 200 << 20, 0, 1.0);
+        let stale = feat("stale-reused", 1 << 20, 1, 150.0);
+        let order = SizePressurePolicy.select(&[stale, reused, library, unused]);
+        assert_eq!(
+            order,
+            [
+                "unused-executable",
+                "stale-reused",
+                "fresh-library",
+                "reused-executable"
+            ]
+        );
     }
 
     /// Freshness ends at exactly two hours idle. An entry with a negative
@@ -794,6 +830,7 @@ mod tests {
                             recently_accessed: false,
                             recently_imported: false,
                             outdated: false,
+                            executable: false,
                         },
                     )
                     .collect()

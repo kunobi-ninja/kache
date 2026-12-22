@@ -5630,6 +5630,40 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
 }
 
 #[test]
+fn materialize_refuses_dep_info_that_lacks_environment_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let mut env = crate::invocation::InvocationEnv::capture();
+    env.set("KACHE_T_TOKEN", "abc");
+    let dep_info = "foo: foo.rs\n\n# env-dep:KACHE_T_TOKEN=abc\n";
+    let stored = crate::env_values::withhold_from_dep_info(dep_info, &env).unwrap();
+    let hash = blake3::hash(stored.as_bytes()).to_hex().to_string();
+    create_blob(&store, &hash, stored.as_bytes());
+    let target = dir.path().join("foo.d");
+    let result = materialize_cached_artifact(
+        crate::config::DEFAULT_RESTORE_MAX_SIZE,
+        &store,
+        &cached_file("foo.d", &hash),
+        &target,
+        ArtifactKind::DepInfo,
+        None,
+        dir.path(),
+        dir.path(),
+        None,
+        &[],
+        &*platform::current(),
+        "test restore",
+        RustDepInfo::Unvalidated(None),
+    );
+    let Err(error) = result else {
+        panic!("the file is incomplete");
+    };
+    assert!(format!("{error:#}").contains("lacks environment values"));
+    assert!(!target.exists());
+}
+
+#[test]
 fn materialize_non_utf8_dep_info_requires_extra_inputs_to_be_inactive() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path().join("cache"));

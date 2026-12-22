@@ -45,6 +45,7 @@ mod key_inputs;
 use kache_store::link;
 mod cache_remote;
 mod embedded_checkout;
+mod env_values;
 mod link_probe;
 mod machine;
 mod macho_header;

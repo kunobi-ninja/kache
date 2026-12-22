@@ -4681,6 +4681,11 @@ fn compute_key_into(
                     normalized_env_dep.value.as_bytes(),
                 );
             }
+            // Earlier entries hold this value in their dep-info, and earlier
+            // releases cannot write it back.
+            if crate::env_values::withheld(var, val, args.invocation_env()) {
+                fold_field(&mut hasher, b"env_dep_withheld.v1:", b"");
+            }
             tracing::trace!(
                 "[key:{}] env_dep:{}={} ({})",
                 crate_name,
@@ -8154,7 +8159,16 @@ impl InputPrediction {
         Self {
             schema: PREDICTION_SCHEMA,
             sources: dep_info.source_files.clone(),
-            env_deps: dep_info.env_deps.clone(),
+            env_deps: dep_info
+                .env_deps
+                .iter()
+                .map(|(name, value)| {
+                    let value = value
+                        .as_deref()
+                        .map(|value| crate::env_values::recorded(name, value).into_owned());
+                    (name.clone(), value)
+                })
+                .collect(),
             tree,
         }
     }
@@ -8227,7 +8241,7 @@ pub(crate) fn portable_prediction(
         .iter()
         .map(|(name, value)| {
             let value = match value {
-                Some(value) => Some(portable_env_value(value, roots)?),
+                Some(value) => Some(portable_env_value(name, value, roots)?),
                 None => None,
             };
             Some((name.clone(), value))
@@ -8251,7 +8265,7 @@ fn portable_source(source: &Path, roots: &PortableRoots) -> Option<Portable> {
     Some(Portable::Literal(source.to_str()?.to_string()))
 }
 
-fn portable_env_value(value: &str, roots: &PortableRoots) -> Option<Portable> {
+fn portable_env_value(name: &str, value: &str, roots: &PortableRoots) -> Option<Portable> {
     if let Some(suffix) = out_dir_suffix(std::ffi::OsStr::new(value), &roots.out_dir) {
         return Some(Portable::OutDir(suffix));
     }
@@ -8263,7 +8277,8 @@ fn portable_env_value(value: &str, roots: &PortableRoots) -> Option<Portable> {
     if spells(&roots.target) || spells(&roots.canonical_target) {
         return None;
     }
-    Some(Portable::Literal(value.to_string()))
+    let value = crate::env_values::recorded(name, value);
+    Some(Portable::Literal(value.into_owned()))
 }
 
 trait ResolvePortablePrediction {
@@ -8577,10 +8592,15 @@ fn workspace_portable_prediction(
         .iter()
         .map(|(name, value)| {
             let value = match value {
-                Some(value) => Some(workspace_portable_value(
-                    std::ffi::OsStr::new(value),
-                    workspace,
-                )?),
+                Some(value) => {
+                    let placed = workspace_portable_value(std::ffi::OsStr::new(value), workspace)?;
+                    Some(match placed {
+                        Portable::Literal(value) => Portable::Literal(
+                            crate::env_values::recorded(name, &value).into_owned(),
+                        ),
+                        placed => placed,
+                    })
+                }
                 None => None,
             };
             Some((name.clone(), value))
@@ -8784,19 +8804,25 @@ pub(crate) fn validate_prediction(
             return Err(Rejection::Sibling);
         }
     }
+    let mut env_deps = Vec::with_capacity(record.env_deps.len());
     for (var, recorded) in &record.env_deps {
         // Raw values, because the key normalises OUT_DIR-like ones to a
         // sentinel: the raw value is the only signal that an included file
         // moved. A value that is no longer valid UTF-8 reads as changed,
         // which is the safe direction.
-        let matches = env_value(var).as_deref() == recorded.as_deref().map(std::ffi::OsStr::new);
-        if !matches {
-            return Err(Rejection::EnvChanged);
-        }
+        let current = match (recorded, env_value(var)) {
+            (None, None) => None,
+            (Some(recorded), Some(current)) => Some(
+                crate::env_values::matching(var, recorded, &current)
+                    .ok_or(Rejection::EnvChanged)?,
+            ),
+            _ => return Err(Rejection::EnvChanged),
+        };
+        env_deps.push((var.clone(), current));
     }
     Ok(DepInfo {
         source_files: record.sources.clone(),
-        env_deps: record.env_deps.clone(),
+        env_deps,
     })
 }
 
@@ -11830,7 +11856,7 @@ pub(crate) fn parse_env_dep_info(dep_info: &str) -> Vec<(String, Option<String>)
 /// its absolute path into the key — defeating cross-path cache hits on
 /// Windows (kunobi-ninja/kache#201). On Unix, paths rarely contain
 /// backslashes, so this was latent.
-fn unescape_env_dep_value(s: &str) -> String {
+pub(crate) fn unescape_env_dep_value(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {

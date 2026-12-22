@@ -5443,6 +5443,7 @@ fn run_parsed_rustc(
         depinfo_working_dir,
         depinfo_workspace_dir,
         &depinfo_configured_roots,
+        args.invocation_env(),
         args.invocation_env().temp_dir(),
         crate::build_script::is_launcher_compilation(args),
     ) {
@@ -5935,17 +5936,20 @@ fn prepare_rustc_store_files(
         working_dir,
         workspace_dir,
         configured_roots,
+        &crate::invocation::InvocationEnv::capture(),
         crate::invocation::InvocationEnv::capture().temp_dir(),
         false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_rustc_store_files_for(
     artifacts: &ArtifactSet,
     target_dir: Option<&Path>,
     working_dir: &Path,
     workspace_dir: Option<&Path>,
     configured_roots: &[(PathBuf, String, u8)],
+    env: &crate::invocation::InvocationEnv,
     temp_dir: &Path,
     protect_build_script: bool,
 ) -> Result<PreparedRustcStoreFiles> {
@@ -5979,6 +5983,7 @@ fn prepare_rustc_store_files_for(
             .with_context(|| {
                 format!("rustc store: reading dep-info {}", artifact.path.display())
             })?;
+        let content = crate::env_values::withhold_from_dep_info(&content, env)?;
         let normalized = link::rewrite_rustc_depinfo_content_with_configured_roots(
             &content,
             anchor,
@@ -6424,15 +6429,21 @@ fn materialize_cached_artifact(
                 }
                 if kind == ArtifactKind::DepInfo {
                     content = match String::from_utf8(content) {
-                        Ok(text) => expand_rust_dep_info(
-                            &text,
-                            depinfo_anchor,
-                            depinfo_working_dir,
-                            depinfo_workspace_dir,
-                            depinfo_configured_roots,
-                            extra_inputs,
-                        )?
-                        .into_bytes(),
+                        Ok(text) => {
+                            anyhow::ensure!(
+                                !crate::env_values::lacks_values(&text),
+                                "{context}: dep-info lacks environment values"
+                            );
+                            expand_rust_dep_info(
+                                &text,
+                                depinfo_anchor,
+                                depinfo_working_dir,
+                                depinfo_workspace_dir,
+                                depinfo_configured_roots,
+                                extra_inputs,
+                            )?
+                            .into_bytes()
+                        }
                         Err(error) if extra_inputs.is_some() => {
                             return Err(error).with_context(|| {
                                 format!("{context}: dep-info is not valid UTF-8")
@@ -8530,6 +8541,21 @@ fn restore_from_cache_with_memo_store(
     // Validate every referenced path BEFORE materializing anything; a
     // miss evicts the entry so the recompile stores a portable one —
     // self-healing, mirroring the emit-coverage gate above.
+    let expand = |raw: &str| {
+        // Older blobs can also carry the generic target sentinel in
+        // dependency paths. Match the materializer's expansion order.
+        let legacy_expanded =
+            link::rewrite_depinfo_content(raw, &depinfo_anchor, link::DepInfoMode::Expand);
+        let expanded = expand_rust_dep_info(
+            &legacy_expanded,
+            &depinfo_anchor,
+            &depinfo_working_dir,
+            depinfo_workspace_dir,
+            &depinfo_configured_roots,
+            extra_inputs,
+        )?;
+        crate::env_values::restore_in_dep_info(&expanded, args.invocation_env())
+    };
     let mut validated_dep_info = Vec::new();
     for (index, cached_file) in meta.files.iter().enumerate() {
         if !matches!(
@@ -8541,6 +8567,14 @@ fn restore_from_cache_with_memo_store(
         if expected_dep_info_name.as_ref().is_some_and(|expected| {
             Path::new(&cached_file.name).file_name() != Some(expected.as_os_str())
         }) {
+            // Cargo reads another file, so this one's paths are not checked.
+            if let Ok(Some(raw)) =
+                read_cached_dep_info_blob(&store.blob_path(&cached_file.hash), false)
+            {
+                let expanded = expand(&raw)?;
+                validated_dep_info.resize(index, None);
+                validated_dep_info.push(Some((expanded != raw).then(|| expanded.into_bytes())));
+            }
             continue;
         }
         let blob = store.blob_path(&cached_file.hash);
@@ -8557,18 +8591,7 @@ fn restore_from_cache_with_memo_store(
                 });
             }
         };
-        // Older blobs can also carry the generic target sentinel in
-        // dependency paths. Match the materializer's expansion order.
-        let legacy_expanded =
-            link::rewrite_depinfo_content(&raw, &depinfo_anchor, link::DepInfoMode::Expand);
-        let expanded = match expand_rust_dep_info(
-            &legacy_expanded,
-            &depinfo_anchor,
-            &depinfo_working_dir,
-            depinfo_workspace_dir,
-            &depinfo_configured_roots,
-            extra_inputs,
-        ) {
+        let expanded = match expand(&raw) {
             Ok(expanded) => expanded,
             Err(error) => {
                 let _ = store.remove_entry(&meta.cache_key);

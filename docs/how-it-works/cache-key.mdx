@@ -362,6 +362,12 @@ For an input no build script declares, or one another package's build script dec
 
 See [Configuration](/docs/getting-started/configuration) for syntax and safety limits.
 
+## Environment values in the cache
+
+The value of a variable a crate reads with `env!` or `option_env!` is part of the key, as a hash. Kache leaves the value itself out of the dep-info it stores, and writes the current one back when it restores the file. Its record of the unit's inputs holds a digest. Variables Cargo sets from the manifest, such as `CARGO_PKG_VERSION`, are stored as they are, and so is a value passed with `--env-set`. A path stays readable in the record. One inside the workspace, the Cargo registry or `OUT_DIR` can be uploaded relative to it. A record with any other absolute path is never uploaded.
+
+Do not pass secrets to a compile because of this. If the code uses the value, the compiled artifact contains it. A library's metadata can contain it even when the code only takes its length. A short value can be guessed from its digest. Entries written by earlier releases keep the values they had until they are evicted, so replace any secret that reached a shared cache.
+
 ## Explain a miss
 
 ```bash

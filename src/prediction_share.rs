@@ -57,6 +57,17 @@ fn for_remote_value(value: &str, registry: Option<&Path>) -> Option<Portable> {
     Some(Portable::Registry(suffix))
 }
 
+/// [`for_remote_entry`] for the value of `name`. Rows recorded by earlier
+/// releases hold it as it was.
+fn for_remote_env(name: &str, entry: &Portable, registry: Option<&Path>) -> Option<Portable> {
+    Some(match for_remote_entry(entry, registry)? {
+        Portable::Literal(value) => {
+            Portable::Literal(crate::env_values::recorded(name, &value).into_owned())
+        }
+        relative => relative,
+    })
+}
+
 fn for_remote_entry(entry: &Portable, registry: Option<&Path>) -> Option<Portable> {
     match entry {
         Portable::Literal(value) => for_remote_value(value, registry),
@@ -82,7 +93,7 @@ pub(crate) fn for_remote_portable(
             .iter()
             .map(|(name, value)| {
                 let value = match value {
-                    Some(value) => Some(for_remote_entry(value, registry)?),
+                    Some(value) => Some(for_remote_env(name, value, registry)?),
                     None => None,
                 };
                 Some((name.clone(), value))
@@ -106,7 +117,10 @@ pub(crate) fn for_remote_plain(row: &InputPrediction, registry: &Path) -> Option
             .iter()
             .map(|(name, value)| {
                 let value = match value {
-                    Some(value) => Some(for_remote_value(value, Some(registry))?),
+                    Some(value) => {
+                        let entry = Portable::Literal(value.clone());
+                        Some(for_remote_env(name, &entry, Some(registry))?)
+                    }
                     None => None,
                 };
                 Some((name.clone(), value))
@@ -263,7 +277,11 @@ mod tests {
             resolved.env_deps[0].1, resolved.env_deps[1].1,
             "a shared row keeps ABSENT apart from EMPTY"
         );
-        assert_eq!(resolved.env_deps, local.env_deps);
+        assert_eq!(resolved.env_deps[0], local.env_deps[0]);
+        assert!(!String::from_utf8_lossy(&bytes).contains("hello"));
+        let recorded = resolved.env_deps[2].1.as_deref().unwrap();
+        let current = std::ffi::OsStr::new("hello");
+        assert!(crate::env_values::matching("VALUE", recorded, current).is_some());
     }
 
     #[test]

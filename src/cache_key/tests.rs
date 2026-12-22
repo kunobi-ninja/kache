@@ -9175,6 +9175,48 @@ fn a_relocated_record_is_checked_against_this_out_dir_and_guard() {
     assert_eq!(check("tree-2", "/u/out"), Err(Rejection::TreeChanged));
 }
 
+/// `env_deps` as an input prediction holds them.
+fn recorded_env_deps(env_deps: &[(String, Option<String>)]) -> Vec<(String, Option<String>)> {
+    InputPrediction::from_dep_info(
+        &DepInfo {
+            source_files: vec![],
+            env_deps: env_deps.to_vec(),
+        },
+        None,
+    )
+    .env_deps
+}
+
+#[test]
+fn a_prediction_returns_the_current_env_values_only_when_they_match() {
+    let env_deps = vec![
+        ("ABSENT".to_string(), None),
+        ("VALUE".to_string(), Some("hello".to_string())),
+    ];
+    let record = InputPrediction {
+        schema: PREDICTION_SCHEMA,
+        sources: vec![],
+        env_deps: recorded_env_deps(&env_deps),
+        tree: None,
+    };
+    let check = |absent: Option<&str>, value: Option<&str>| {
+        validate_prediction(
+            &record,
+            |_| None,
+            |_| false,
+            |var| match var {
+                "ABSENT" => absent.map(Into::into),
+                _ => value.map(Into::into),
+            },
+        )
+        .map(|dep_info| dep_info.env_deps)
+    };
+    assert_eq!(check(None, Some("hello")), Ok(env_deps));
+    assert_eq!(check(None, Some("other")), Err(Rejection::EnvChanged));
+    assert_eq!(check(None, None), Err(Rejection::EnvChanged));
+    assert_eq!(check(Some(""), Some("hello")), Err(Rejection::EnvChanged));
+}
+
 #[test]
 fn portable_predictions_preserve_absent_and_empty_env_values() {
     let roots = portable_roots_for_test();
@@ -9196,7 +9238,8 @@ fn portable_predictions_preserve_absent_and_empty_env_values() {
         resolved.env_deps[0].1, resolved.env_deps[1].1,
         "a relocated record keeps ABSENT apart from EMPTY"
     );
-    assert_eq!(resolved.env_deps, dep_info.env_deps);
+    assert!(!serialized.contains("hello"));
+    assert_eq!(resolved.env_deps, recorded_env_deps(&dep_info.env_deps));
 }
 
 #[test]

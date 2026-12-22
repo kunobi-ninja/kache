@@ -92,22 +92,46 @@ fn build_script_store_inputs_are_frozen_before_another_install_replaces_them() {
         kind: ArtifactKind::Executable,
         required: true,
     }]);
-    let prepared =
-        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), true)
-            .unwrap();
+    let prepared = prepare_rustc_store_files_for(
+        &outputs,
+        None,
+        dir.path(),
+        None,
+        &[],
+        &crate::invocation::InvocationEnv::capture(),
+        dir.path(),
+        true,
+    )
+    .unwrap();
     assert_ne!(prepared.files[0].0, executable);
     crate::build_script::install(&executable).unwrap();
     assert_eq!(
         std::fs::read(&prepared.files[0].0).unwrap(),
         b"#!/bin/sh\necho real\n"
     );
-    let error =
-        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), true)
-            .unwrap_err();
+    let error = prepare_rustc_store_files_for(
+        &outputs,
+        None,
+        dir.path(),
+        None,
+        &[],
+        &crate::invocation::InvocationEnv::capture(),
+        dir.path(),
+        true,
+    )
+    .unwrap_err();
     assert!(format!("{error:#}").contains("refusing to cache"));
-    let ordinary =
-        prepare_rustc_store_files_for(&outputs, None, dir.path(), None, &[], dir.path(), false)
-            .unwrap();
+    let ordinary = prepare_rustc_store_files_for(
+        &outputs,
+        None,
+        dir.path(),
+        None,
+        &[],
+        &crate::invocation::InvocationEnv::capture(),
+        dir.path(),
+        false,
+    )
+    .unwrap();
     assert_eq!(ordinary.files[0].0, executable);
 }
 
@@ -4187,6 +4211,7 @@ fn rustc_store_staging_round_trips_depinfo_without_mutating_outputs() {
         &producing_working_dir,
         Some(&producing_workspace),
         &[],
+        &crate::invocation::InvocationEnv::capture(),
         &client_temp,
         false,
     )
@@ -4276,6 +4301,7 @@ fn stored_dep_info_blobs_are_world_readable() {
         &workspace,
         Some(&workspace),
         &[],
+        &crate::invocation::InvocationEnv::capture(),
         &temp,
         false,
     )

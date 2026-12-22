@@ -2,9 +2,11 @@
 
 pub use crate::cc_memo::{CcPreprocessMemo, CcPreprocessMemoInput};
 pub use crate::index_compaction::{IndexCompaction, IndexPageStats, index_page_stats};
+use crate::store::{PRUNE_LOCK_GAP, PRUNE_LOCK_HOLD};
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 pub const MIN_PERSISTED_HASH_BYTES: i64 = 64 * 1024;
 
@@ -485,8 +487,88 @@ impl<'db> FileHashCache<'db> {
     /// [`Self::prune_input_predictions`]. A lookup never refreshes a row, so
     /// that the hit path stays read-only; the price is one re-hash a month
     /// for a file read that whole time without changing.
+    ///
+    /// Rows below a directory that no longer exists go at once, up to
+    /// [`GONE_DIRECTORY_PRUNE_ROWS`] a pass.
     pub fn prune_file_hashes(&self) -> rusqlite::Result<usize> {
-        self.prune_file_hashes_at(unix_now())
+        let old = self.prune_file_hashes_at(unix_now())?;
+        Ok(old + self.prune_gone_directories(GONE_DIRECTORY_PRUNE_ROWS)?)
+    }
+
+    /// Delete up to `limit` rows whose file lay below a directory that is
+    /// gone, such as a removed worktree. Paths are read in order without the
+    /// write lock, and a missing directory's rows go as one key range, so a
+    /// pass costs one stat for each run of files in a directory and not one
+    /// for each deleted row. After each [`PRUNE_LOCK_HOLD`] of deleting, the
+    /// lock stays free for [`PRUNE_LOCK_GAP`].
+    fn prune_gone_directories(&self, limit: usize) -> rusqlite::Result<usize> {
+        let db = self.db();
+        let mut page =
+            db.prepare("SELECT path FROM file_hashes WHERE path >= ?1 ORDER BY path LIMIT 1000")?;
+        let mut removed = 0;
+        let mut held = Duration::ZERO;
+        let mut from = String::new();
+        let mut live = PathBuf::new();
+        'pages: loop {
+            let paths = page
+                .query_map([&from], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            let Some(last) = paths.last() else { break };
+            for path in &paths {
+                let Some(dir) = Path::new(path).parent() else {
+                    continue;
+                };
+                if dir == live {
+                    continue;
+                }
+                let Some((start, end)) = gone_directory_range(path, dir) else {
+                    live = dir.to_path_buf();
+                    continue;
+                };
+                removed += self.delete_file_hash_range(&start, &end, limit - removed, &mut held)?;
+                if removed == limit {
+                    break 'pages;
+                }
+                // Past this row even if the range did not cover it.
+                from = end.max(format!("{path}\0"));
+                continue 'pages;
+            }
+            // The smallest string after `last`.
+            from = format!("{last}\0");
+        }
+        Ok(removed)
+    }
+
+    /// Delete up to `limit` rows with `start <= path < end`. `held` is the
+    /// time spent deleting since the last [`PRUNE_LOCK_GAP`].
+    fn delete_file_hash_range(
+        &self,
+        start: &str,
+        end: &str,
+        limit: usize,
+        held: &mut Duration,
+    ) -> rusqlite::Result<usize> {
+        const BATCH: usize = 500;
+        let mut removed = 0;
+        for _ in 0..limit.div_ceil(BATCH) {
+            yield_write_lock(held);
+            let batch = BATCH.min(limit - removed);
+            let started = Instant::now();
+            let deleted = self
+                .db()
+                .prepare_cached(
+                    "DELETE FROM file_hashes WHERE path IN
+                         (SELECT path FROM file_hashes
+                          WHERE path >= ?1 AND path < ?2 LIMIT ?3)",
+                )?
+                .execute(params![start, end, batch as i64])?;
+            *held += started.elapsed();
+            removed += deleted;
+            if deleted == 0 {
+                break;
+            }
+        }
+        Ok(removed)
     }
 
     /// Rebuild an older store's `file_hashes` as a `WITHOUT ROWID` table,
@@ -559,6 +641,41 @@ impl<'db> FileHashCache<'db> {
 /// the table kept every path any build ever hashed, so worktrees and
 /// checkouts deleted long ago stayed in it for good (kunobi-ninja/kache#1206).
 pub const FILE_HASH_RETENTION_SECS: i64 = 30 * 86_400;
+
+/// Rows one prune deletes for directories that are gone. The rest waits for
+/// the next sweep, so an index that collected them for weeks does not keep
+/// one sweep busy.
+const GONE_DIRECTORY_PRUNE_ROWS: usize = 100_000;
+
+/// Leave the index's write lock free for [`PRUNE_LOCK_GAP`] once `held`
+/// reaches [`PRUNE_LOCK_HOLD`].
+fn yield_write_lock(held: &mut Duration) {
+    if *held >= PRUNE_LOCK_HOLD {
+        std::thread::sleep(PRUNE_LOCK_GAP);
+        *held = Duration::ZERO;
+    }
+}
+
+/// The key range below the topmost missing ancestor of `dir`, the parent of
+/// `path`. `None` when `dir` exists or cannot be judged: a relative path
+/// depends on the reader's working directory, and a missing root is a volume
+/// that is not mounted.
+fn gone_directory_range(path: &str, dir: &Path) -> Option<(String, String)> {
+    let gone = dir
+        .ancestors()
+        .take_while(|dir| {
+            dir.metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+        .last()?;
+    if !dir.is_absolute() || gone.parent().is_none() {
+        return None;
+    }
+    let name = &path[..gone.as_os_str().len()];
+    let separator = path[name.len()..].chars().next()?;
+    let after = char::from_u32(separator as u32 + 1)?;
+    Some((format!("{name}{separator}"), format!("{name}{after}")))
+}
 
 /// A prediction hit refreshes `last_used` only when the stamp is this old.
 pub const INPUT_PREDICTION_TOUCH_INTERVAL_SECS: i64 = 86_400;
@@ -1612,6 +1729,68 @@ mod tests {
             2,
             "real clock: both are years old"
         );
+    }
+
+    #[test]
+    fn file_hash_rows_below_a_gone_directory_are_pruned_up_to_the_limit() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        ensure_file_hash_cache_schema(&db).unwrap();
+        let cache = FileHashCache::Borrowed(&db);
+        let dir = tempfile::tempdir().unwrap();
+        // `gone.d` and `gone0` sort right before and after what is below `gone`.
+        for live in ["gone.d", "gone0"] {
+            std::fs::create_dir(dir.path().join(live)).unwrap();
+        }
+        let row = |path: &Path| {
+            db.execute(
+                "INSERT INTO file_hashes (path, size, mtime_ns, hash) VALUES (?1, 1, 1, 'h')",
+                [path.to_str().unwrap()],
+            )
+            .unwrap();
+        };
+        let kept = [
+            // Tests run in the crate directory, so `src` exists.
+            PathBuf::from("src/no-such-directory/relative"),
+            dir.path().join("gone.d/deleted-file"),
+            dir.path().join("gone0/deleted-file"),
+        ];
+        kept.iter().for_each(|path| row(path));
+        for gone in [
+            "gone/a",
+            "gone/deps/b",
+            "gone/deps/c",
+            "removed/d",
+            "removed/e",
+        ] {
+            row(&dir.path().join(gone));
+        }
+        // The limit ends inside the second gone directory.
+        assert_eq!(cache.prune_gone_directories(4).unwrap(), 4);
+        assert_eq!(cache.prune_file_hashes().unwrap(), 1);
+        // More rows below one directory than one delete takes.
+        for i in 0..1200 {
+            row(&dir.path().join(format!("removed/{i}")));
+        }
+        assert_eq!(cache.prune_gone_directories(700).unwrap(), 700);
+        assert_eq!(cache.prune_file_hashes().unwrap(), 500);
+        let left: std::collections::BTreeSet<PathBuf> = db
+            .prepare("SELECT path FROM file_hashes")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|path| path.unwrap().into())
+            .collect();
+        assert_eq!(left, kept.into());
+    }
+
+    #[test]
+    fn a_prune_yields_the_write_lock_after_holding_it_long_enough() {
+        let mut held = PRUNE_LOCK_HOLD / 2;
+        yield_write_lock(&mut held);
+        assert_eq!(held, PRUNE_LOCK_HOLD / 2);
+        held = PRUNE_LOCK_HOLD;
+        yield_write_lock(&mut held);
+        assert_eq!(held, Duration::ZERO);
     }
 
     fn stamp(path: &str, mtime_ns: i64, ctime_ns: i64) -> FileFingerprint {

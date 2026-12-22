@@ -9188,10 +9188,14 @@ fn reads_seed_store(looked: bool, explicit_donor: bool) -> bool {
 
 fn automatic_seeding_enabled(config: &Config, args: &RustcArgs) -> bool {
     config.seed_incremental
-        && args.inner_rustc.is_none()
-        && crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).is_some_and(
-            |version| crate::incremental_policy::compiler_supports_automatic_seed(&version),
+        && (args.inner_rustc.is_none() || args.is_clippy_chain())
+        && crate::cache_key::rustc_version_text_for(
+            args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+            args.invocation_env(),
         )
+        .is_some_and(|version| {
+            crate::incremental_policy::compiler_supports_automatic_seed(&version)
+        })
 }
 
 fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> {

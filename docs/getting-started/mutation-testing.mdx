@@ -46,6 +46,9 @@ With rustc 1.98 or later, Kache can start an edited crate from another checkout'
 finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
 dependencies and build scripts keep their existing compilation paths.
+`cargo clippy` units seed the same way, from a checkout linted by the same
+Clippy version with the same configuration file, lint arguments and package
+manifest. Other `RUSTC_WORKSPACE_WRAPPER` drivers do not import a seed.
 
 Kache searches up to 128 recently built target directories, newest first.
 It checks up to 256 units per directory and 2,048 units in total. A donor unit

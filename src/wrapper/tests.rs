@@ -3282,6 +3282,41 @@ fn adaptive_policy_guard_tracks_kache_semantic_inputs() {
     assert_ne!(adaptive_policy_guard(&config), baseline);
 }
 
+#[cfg(unix)]
+#[test]
+fn only_plain_rustc_and_clippy_look_for_a_seed() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let _cache =
+        crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(temp.path().as_os_str()));
+    let config = test_config(temp.path().join("cache"));
+    let program = |name: &str, version: &str| {
+        let path = temp.path().join(name);
+        let script = format!("#!/bin/sh\nprintf '{version}\\n'\n");
+        kache_fs::testutil::write_executable(&path, &script);
+        path.display().to_string()
+    };
+    let rustc = program("rustc", "rustc 1.98.0 (test)");
+    let old_rustc = program("rustc-old", "rustc 1.97.0 (test)");
+    let clippy = program("clippy-driver", "clippy 0.1.98 (test)");
+    let other = program("dylint-driver", "rustc 1.98.0 (test)");
+    let looks = |chain: &[&str]| {
+        let argv: Vec<String> = chain
+            .iter()
+            .chain(&["--crate-name", "sample", "src/lib.rs"])
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        automatic_seeding_enabled(&config, &RustcArgs::parse(&argv).unwrap())
+    };
+    assert!(looks(&[&rustc]));
+    assert!(looks(&[&clippy, &rustc]));
+    assert!(!looks(&[&clippy, &old_rustc]), "the inner rustc decides");
+    assert!(
+        !looks(&[&other, &rustc]),
+        "another driver's inputs are unknown"
+    );
+}
+
 #[test]
 fn automatic_donors_are_every_other_live_built_target_most_recent_first() {
     let temp = tempfile::tempdir().unwrap();

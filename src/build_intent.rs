@@ -339,6 +339,38 @@ fn run_cargo_metadata_for(
     deadline: Instant,
     env: &InvocationEnv,
 ) -> Result<WorkspaceDiscovery, DiscoveryFailure> {
+    let stdout = cargo_metadata(cargo, manifest_path, deadline, env)?;
+    parse_metadata_packages(&stdout).ok_or(DiscoveryFailure::Parse)
+}
+
+/// Have Cargo expand `template`, an absolute `build.build-dir`, for the
+/// workspace of `manifest_path`. `None` when Cargo cannot be run in time or,
+/// before 1.91, does not report a build directory.
+pub(crate) fn expand_build_dir(
+    template: &Path,
+    manifest_path: &Path,
+    env: &InvocationEnv,
+) -> Option<PathBuf> {
+    let frontend = crate::platform::frontend_executable().ok();
+    let cargo = crate::compiler::shim::real_tool_for("cargo", env, frontend.as_deref()).ok()??;
+    let mut env = env.clone();
+    env.set("CARGO_BUILD_BUILD_DIR", template);
+    let deadline = Instant::now() + METADATA_BUDGET;
+    let stdout = cargo_metadata(cargo.as_os_str(), Some(manifest_path), deadline, &env).ok()?;
+    parse_build_directory(&stdout)
+}
+
+fn parse_build_directory(metadata_json: &[u8]) -> Option<PathBuf> {
+    let metadata: serde_json::Value = serde_json::from_slice(metadata_json).ok()?;
+    metadata.get("build_directory")?.as_str().map(PathBuf::from)
+}
+
+fn cargo_metadata(
+    cargo: &OsStr,
+    manifest_path: Option<&Path>,
+    deadline: Instant,
+    env: &InvocationEnv,
+) -> Result<Vec<u8>, DiscoveryFailure> {
     let mut command = env.command(cargo).map_err(|_| DiscoveryFailure::Spawn)?;
     command
         .args(["metadata", "--format-version", "1", "--no-deps"])
@@ -352,8 +384,7 @@ fn run_cargo_metadata_for(
         command.arg("--manifest-path").arg(path);
     }
 
-    let stdout = run_bounded(command, deadline, METADATA_OUTPUT_CAP)?;
-    parse_metadata_packages(&stdout).ok_or(DiscoveryFailure::Parse)
+    run_bounded(command, deadline, METADATA_OUTPUT_CAP)
 }
 
 /// Whether `more` bytes still fit after `kept` under `cap`.
@@ -586,6 +617,19 @@ mod tests {
     #[test]
     fn parse_metadata_packages_rejects_invalid_json() {
         assert!(parse_metadata_packages(b"not json at all").is_none());
+    }
+
+    #[test]
+    fn parse_build_directory_needs_cargo_to_report_one() {
+        assert_eq!(
+            parse_build_directory(br#"{"build_directory":"/build/59/54e8"}"#),
+            Some(PathBuf::from("/build/59/54e8"))
+        );
+        assert_eq!(
+            parse_build_directory(br#"{"target_directory":"/target"}"#),
+            None
+        );
+        assert_eq!(parse_build_directory(b"not json"), None);
     }
 
     #[test]

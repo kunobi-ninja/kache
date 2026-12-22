@@ -8014,13 +8014,16 @@ fn cargo_output_dir_from(
             .as_deref()
             .or(env.build_target_dir.as_deref()),
         env.build_dir.as_deref(),
+        &crate::invocation::InvocationEnv::capture(),
     )?;
     closest_existing(output)
 }
 
 /// Where a Rust build's key inputs live: the workspace, Cargo's registry
 /// sources, and the output directory dependencies are read from.
-fn doctor_memo_roots() -> Vec<(&'static str, std::path::PathBuf)> {
+fn doctor_memo_roots(
+    output_dir: Option<std::path::PathBuf>,
+) -> Vec<(&'static str, std::path::PathBuf)> {
     let workspace = std::env::current_dir()
         .ok()
         .and_then(|cwd| cargo_workspace_root(&cwd));
@@ -8029,7 +8032,7 @@ fn doctor_memo_roots() -> Vec<(&'static str, std::path::PathBuf)> {
         .into_iter()
         .collect();
     roots.push(("Cargo home", cargo_home_dir()));
-    roots.extend(cargo_output_dir().map(|path| ("target directory", path)));
+    roots.extend(output_dir.map(|path| ("target directory", path)));
     roots
 }
 
@@ -8401,20 +8404,23 @@ pub fn doctor(
             }),
         }
 
+        let output_dir = cargo_output_dir();
         checks.extend(doctor_storage::checks(cfg));
         checks.extend(doctor_storage::disk_checks(
             cfg,
-            cargo_output_dir().as_deref(),
+            output_dir.as_deref(),
             &std::env::temp_dir(),
         ));
         checks.push(doctor_index_quarantines(cfg));
         checks.extend(doctor_storage::unit_pruning_check(
             cfg.auto_clean_unused_units_days,
             cfg.target_liveness,
-            cargo_output_dir().as_deref(),
+            output_dir.as_deref(),
         ));
         if cfg!(windows) {
-            checks.push(doctor_keys::memo_volume_check(&doctor_memo_roots()));
+            checks.push(doctor_keys::memo_volume_check(&doctor_memo_roots(
+                output_dir.clone(),
+            )));
         }
 
         if let Ok(view) = crate::store_view::read(cfg, false, "name") {
@@ -8435,7 +8441,7 @@ pub fn doctor(
             });
         }
         checks.extend(doctor_shards(cfg));
-        checks.push(match cargo_output_dir() {
+        checks.push(match output_dir {
             Some(build_dir) => doctor_link_layout(cfg, &build_dir),
             None => Check {
                 label: "Link layout",

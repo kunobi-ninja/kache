@@ -6034,6 +6034,8 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         &self,
         origin: SweepOrigin,
     ) -> Result<Vec<crate::eviction::EntryFeatures>> {
+        // A test executable is recorded without a crate type. C and C++
+        // objects have no profile either.
         let mut stmt = self.db.prepare(
             "SELECT cache_key, size, hit_count, content_hash, committed,
                     (julianday('now') - julianday(last_accessed)) * 24.0,
@@ -6046,7 +6048,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                             WHERE eb2.cache_key = entries.cache_key),
                     last_accessed >= datetime('now', ?1),
                     COALESCE(imported_at >= unixepoch() - ?2, 0),
-                    registry_package
+                    registry_package,
+                    profile <> '' AND crate_type IN ('', 'bin')
+                        AND substr(crate_name, 1, 13) <> 'build_script_'
              FROM entries",
         )?;
         let live = self.live_registry_packages();
@@ -6085,6 +6089,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                             (Some(live), Some(package)) => !live.contains(&package),
                             _ => false,
                         },
+                        executable: row.get(12)?,
                     })
                 },
             )?

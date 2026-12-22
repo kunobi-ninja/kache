@@ -110,7 +110,7 @@ pub(super) fn resolve(
             target = base.join(value.as_str().filter(|value| !value.is_empty())?);
         }
         if let Some(value) = settings.get("build-dir") {
-            build = Some(expand(base, value.as_str()?, workspace, cargo_home)?);
+            build = Some((base.to_path_buf(), value.as_str()?.to_owned()));
         }
     }
     if let Some(value) = target_env {
@@ -120,9 +120,14 @@ pub(super) fn resolve(
         target = cwd.join(value);
     }
     if let Some(value) = build_env {
-        build = Some(expand(cwd, value.to_str()?, workspace, cargo_home)?);
+        build = Some((cwd.to_path_buf(), value.to_str()?.to_owned()));
     }
-    Some(build.unwrap_or(target))
+    // Only the winning value is expanded, so an unsupported template that a
+    // higher-priority setting overrides does not matter.
+    match build {
+        Some((base, value)) => expand(&base, &value, workspace, cargo_home),
+        None => Some(target),
+    }
 }
 
 fn expand(base: &Path, value: &str, workspace: &Path, cargo_home: &Path) -> Option<PathBuf> {
@@ -223,6 +228,37 @@ mod tests {
             resolve(temp.path(), temp.path(), &home, None, Some(OsStr::new(""))),
             None
         );
+    }
+
+    #[test]
+    fn overridden_unsupported_build_dirs_are_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path().join("ws");
+        let home = temp.path().join("home/.cargo");
+        std::fs::create_dir_all(&ws).unwrap();
+        for unsupported in ["{unknown}", ""] {
+            write(
+                &home.join("config.toml"),
+                &format!("[build]\nbuild-dir='{unsupported}'"),
+            );
+            let resolve = |build_env| resolve(&ws, &ws, &home, None, build_env);
+            assert_eq!(resolve(None), None, "{unsupported:?}");
+            assert_eq!(
+                resolve(Some(OsStr::new("env"))),
+                Some(ws.join("env")),
+                "{unsupported:?}"
+            );
+            let local = ws.join(".cargo/config.toml");
+            write(&local, "[build]\nbuild-dir='local'");
+            assert_eq!(resolve(None), Some(ws.join("local")), "{unsupported:?}");
+            // An unsupported value that wins must not fall back to a lower one.
+            assert_eq!(
+                resolve(Some(OsStr::new("{unknown}"))),
+                None,
+                "{unsupported:?}"
+            );
+            std::fs::remove_file(local).unwrap();
+        }
     }
 
     #[test]

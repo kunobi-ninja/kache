@@ -124,8 +124,12 @@ pub(crate) fn preview(target_dir: &Path, workspace_root: &Path) -> Pruned {
 
 /// The `Cargo.lock` that decides `target_dir`: the one beside it, when it is
 /// the `target` directory of the workspace at `workspace_root` or one of its
-/// ancestors.
+/// ancestors. `None` when part of `target_dir` is linked elsewhere, where
+/// other lockfiles may build.
 fn own_lockfile(target_dir: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    if unit_prune::links_elsewhere(target_dir) {
+        return None;
+    }
     let target = std::path::absolute(target_dir).ok()?;
     let workspace = std::path::absolute(workspace_root).ok()?;
     if target.file_name()? != "target" {

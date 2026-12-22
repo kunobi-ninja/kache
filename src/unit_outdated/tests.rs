@@ -518,3 +518,31 @@ fn only_dep_info_files_name_a_unit_s_version() {
     );
     assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
 }
+
+/// A profile may link `build/`, `deps/` or `.fingerprint/` to a directory
+/// other targets build into. This target's locks do not cover it.
+#[cfg(unix)]
+#[test]
+fn a_profile_linked_to_a_shared_directory_keeps_every_unit() {
+    for (layout, linked) in [
+        (Layout::PerUnit, "build"),
+        (Layout::Shared, ".fingerprint"),
+        (Layout::Shared, "deps"),
+    ] {
+        let cache = tempfile::tempdir().unwrap();
+        let (dir, old, _) = bumped_workspace(layout);
+        let target = dir.path().join("target");
+        let shared = dir.path().join("shared");
+        std::fs::rename(target.join("debug").join(linked), &shared).unwrap();
+        std::os::unix::fs::symlink(&shared, target.join("debug").join(linked)).unwrap();
+        assert_eq!(preview(&target, dir.path()), Pruned::default(), "{linked}");
+        assert_eq!(
+            prune(cache.path(), &target, dir.path()),
+            Pruned::default(),
+            "{linked}"
+        );
+        for fingerprint in &old {
+            assert!(fingerprint.exists(), "{linked}: {}", fingerprint.display());
+        }
+    }
+}

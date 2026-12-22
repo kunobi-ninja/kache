@@ -29,7 +29,7 @@ const DIGEST: &str = "\0blake3:";
 /// alone keeps those crates' keys.
 fn set_by_cargo(name: &str) -> bool {
     // Named one by one: a job may well have a `CARGO_PKG_TOKEN`.
-    const NAMES: [&str; 22] = [
+    const NAMES: [&str; 23] = [
         "CARGO",
         "CARGO_BIN_NAME",
         "CARGO_CRATE_NAME",
@@ -51,6 +51,8 @@ fn set_by_cargo(name: &str) -> bool {
         "CARGO_PKG_VERSION_PATCH",
         "CARGO_PKG_VERSION_PRE",
         "CARGO_PRIMARY_PACKAGE",
+        // `cargo clippy`'s lint arguments, which every Clippy unit reports.
+        "CLIPPY_ARGS",
         "OUT_DIR",
     ];
     NAMES.contains(&name) || name.starts_with("CARGO_BIN_EXE_")
@@ -211,7 +213,7 @@ mod tests {
         for name in ["CARGO_REGISTRY_TOKEN", "CARGO_PKG_TOKEN", "GIT_HASH"] {
             assert!(!set_by_cargo(name), "{name}");
         }
-        for name in ["OUT_DIR", "CARGO_PKG_NAME", "CARGO_BIN_EXE_tool"] {
+        for name in ["OUT_DIR", "CLIPPY_ARGS", "CARGO_BIN_EXE_tool"] {
             assert!(set_by_cargo(name), "{name}");
         }
     }

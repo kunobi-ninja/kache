@@ -80,7 +80,7 @@ a pipe by an editor, agent or script computes the same key.
 
 A compile whose output is the same at every width is stored under that key and
 shared by all of them. This covers crates without warnings and dependencies
-whose lints are capped, including nightly Cargo's silent unused-dependency
+whose lints are capped, including Cargo's silent unused-dependency
 report. Only empty output and known JSON records without rendered text count.
 Compiler stdout, rendered warnings, a `future-incompat` report containing
 warnings, and unknown or truncated diagnostics do not.
@@ -108,10 +108,15 @@ builds share entries with other JSON builds that request the same artifact
 and future-incompatibility records. Within either group, the entry can also
 be reused with different lint levels, including `-D warnings`.
 
+Cargo 1.100 also passes `--force-warn=unused_crate_dependencies` with
+`--json=unused-externs-silent`. rustc then reports unused dependencies as a JSON
+record without rendered text, so these units share entries in the same way. Both
+flags stay in the key.
+
 Output without rendered text is stored under that key. Any other output, such
 as a `future-incompat` report, is stored under a second key derived from the
 first key and the flags it leaves out, and replays only for those flags. A
-repeated single-valued presentation option, an unknown option, `--force-warn`, a cap other than
+repeated single-valued presentation option, an unknown option, any other `--force-warn`, a cap other than
 `allow`, `-W help`, `--json` without `--error-format=json`, and `--json` with
 `--color` keep every flag in the key. After upgrading, capped dependencies
 miss once. Kache combines supported repeated `--json` options into the same

@@ -208,7 +208,8 @@ pub(crate) struct CappedPresentation<'a> {
     /// What rustc emits apart from rendered text; keyed in place of the
     /// diagnostic flags.
     pub emission: String,
-    /// `--check-cfg` tokens in argv order; still keyed.
+    /// `--check-cfg` tokens and the forced lint behind Cargo's silent
+    /// unused-dependency report, in argv order; still keyed.
     pub kept_outcome_flags: Vec<&'a str>,
     /// Lint level tokens the cap makes irrelevant, in argv order. With
     /// [`RustcArgs::diagnostic_flags`] they decide how emitted text renders.
@@ -790,7 +791,10 @@ impl RustcArgs {
     ///
     /// Under exactly one `--cap-lints allow` and no `--force-warn`, rustc caps
     /// every lint at `allow` (`--force-warn` alone escapes the cap) and emits
-    /// no warning. The lint levels then decide nothing: no lint can fail the
+    /// no warning. Cargo's `--force-warn=unused_crate_dependencies` is the one
+    /// exception: with `--json=unused-externs-silent`, rustc reports that lint
+    /// as a JSON record of dependency names instead of a rendered warning, and
+    /// it cannot fail the compile. The lint levels then decide nothing: no lint can fail the
     /// compile or print a warning, and rustc keeps lint levels out of the
     /// crate hash (`TRACKED_NO_CRATE_HASH`), so the artifacts are the same.
     /// How diagnostics are rendered (`--error-format` human, short or json,
@@ -819,9 +823,10 @@ impl RustcArgs {
     }
 
     /// Split the outcome flags of a unit with exactly one `--cap-lints allow`
-    /// and no `--force-warn` into those that stay keyed (`--check-cfg`, whose
-    /// malformed values are hard errors) and the lint levels the cap makes
-    /// irrelevant, both in argv order. `None` for any other unit.
+    /// into those that stay keyed (`--check-cfg`, whose malformed values are
+    /// hard errors, and a silently reported forced lint) and the lint levels
+    /// the cap makes irrelevant, both in argv order. `None` for any other unit,
+    /// including one whose `--force-warn` can render a warning.
     fn capped_lint_flags(&self) -> Option<(Vec<&str>, Vec<&str>)> {
         let mut caps = 0usize;
         let mut kept = Vec::new();
@@ -843,6 +848,7 @@ impl RustcArgs {
                 )
             };
             match name {
+                "--force-warn" if self.reports_forced_lint_silently(value) => kept.extend(tokens),
                 "--force-warn" => return None,
                 "--check-cfg" => kept.extend(tokens),
                 "--cap-lints" if value == "allow" => {
@@ -855,6 +861,18 @@ impl RustcArgs {
             }
         }
         (caps == 1).then_some((kept, dropped))
+    }
+
+    /// Whether rustc reports the forced `lint` only as an `unused_extern` JSON
+    /// record. Without `unused-externs-silent` it renders a warning.
+    fn reports_forced_lint_silently(&self, lint: &str) -> bool {
+        lint.replace('-', "_") == "unused_crate_dependencies"
+            && self
+                .diagnostic_flags
+                .iter()
+                .filter_map(|flag| flag.strip_prefix("--json="))
+                .flat_map(|options| options.split(','))
+                .any(|option| option == "unused-externs-silent")
     }
 
     /// What rustc emits apart from rendered diagnostic text, for a command line
@@ -870,6 +888,7 @@ impl RustcArgs {
         let mut json = false;
         let mut artifacts = false;
         let mut future_incompat = false;
+        let mut unused_externs = "";
         for flag in &self.diagnostic_flags {
             let (name, value) = flag.split_once('=')?;
             match name {
@@ -902,6 +921,9 @@ impl RustcArgs {
                             "diagnostic-short" | "diagnostic-rendered-ansi" => {}
                             "artifacts" => artifacts = true,
                             "future-incompat" => future_incompat = true,
+                            "unused-externs-silent" => {
+                                unused_externs = ";unused-externs=silent";
+                            }
                             _ => return None,
                         }
                     }
@@ -913,7 +935,7 @@ impl RustcArgs {
             return None;
         }
         Some(format!(
-            "json={json_format};artifacts={artifacts};future-incompat={future_incompat}"
+            "json={json_format};artifacts={artifacts};future-incompat={future_incompat}{unused_externs}"
         ))
     }
 
@@ -3480,6 +3502,32 @@ mod tests {
     }
 
     #[test]
+    fn capped_presentation_models_the_silent_unused_dependency_report() {
+        const SILENT: &str = "json=true;artifacts=true;future-incompat=false;unused-externs=silent";
+        let with = |extra: &[&str]| {
+            let mut flags = vec![
+                "--error-format=json",
+                "--json=artifacts,unused-externs-silent",
+                "--cap-lints=allow",
+            ];
+            flags.extend_from_slice(extra);
+            capped_presentation(&flags).unwrap()
+        };
+        let (emission, kept, _) = with(&[]);
+        assert_eq!(emission, SILENT);
+        assert!(kept.is_empty());
+        for forced in [
+            &["--force-warn=unused_crate_dependencies"][..],
+            &["--force-warn", "unused-crate-dependencies"][..],
+        ] {
+            let (emission, kept, dropped) = with(forced);
+            assert_eq!(emission, SILENT);
+            assert_eq!(kept, forced);
+            assert_eq!(dropped, ["--cap-lints=allow"]);
+        }
+    }
+
+    #[test]
     fn capped_presentation_keeps_check_cfg_and_drops_every_lint_level() {
         let (_, kept, dropped) = capped_presentation(&[
             "--check-cfg",
@@ -3536,9 +3584,22 @@ mod tests {
             &["--force-warn", "unused", "--cap-lints=allow"][..],
             &[
                 "--cap-lints=allow",
-                "--force-warn=unused_crate_dependencies",
+                "--force-warn=unused",
                 "--error-format=json",
                 "--json=unused-externs-silent",
+            ][..],
+            // Only the silent report keeps the forced lint from rendering.
+            &[
+                "--cap-lints=allow",
+                "--force-warn=unused_crate_dependencies",
+                "--error-format=json",
+                "--json=artifacts",
+            ][..],
+            &[
+                "--cap-lints=allow",
+                "--force-warn=unused_crate_dependencies",
+                "--error-format=json",
+                "--json=unused-externs",
             ][..],
             // `-W help` lists lints instead of compiling; a level without a value.
             &["--cap-lints=allow", "-W", "help"][..],
@@ -3572,11 +3633,6 @@ mod tests {
                 "--cap-lints=allow",
                 "--error-format=json",
                 "--json=unused-externs",
-            ][..],
-            &[
-                "--cap-lints=allow",
-                "--error-format=json",
-                "--json=unused-externs-silent",
             ][..],
             &[
                 "--cap-lints=allow",

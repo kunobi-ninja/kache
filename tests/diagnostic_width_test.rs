@@ -242,7 +242,11 @@ fn warm_nightly_cache_replays_silent_unused_externs_across_widths() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
     let extern_flag = format!("width_dep={}", dependency.display());
-    for cap in [vec!["--cap-lints=allow"], vec!["--cap-lints", "allow"]] {
+    for (cap, warm) in [
+        (vec!["--cap-lints=allow"], false),
+        // The spelling of the cap is not part of the key.
+        (vec!["--cap-lints", "allow"], true),
+    ] {
         for forced in [
             vec!["--force-warn=unused_crate_dependencies"],
             vec!["--force-warn", "unused_crate_dependencies"],
@@ -279,7 +283,11 @@ fn warm_nightly_cache_replays_silent_unused_externs_across_widths() {
             }
             let recorded = events(&cache, "width_fixture");
             let runs = &recorded[recorded.len() - 3..];
-            assert!(matches!(runs[0]["result"].as_str(), Some("miss" | "dup")));
+            if warm {
+                assert_eq!(runs[0]["result"], "local_hit");
+            } else {
+                assert!(matches!(runs[0]["result"].as_str(), Some("miss" | "dup")));
+            }
             for hit in &runs[1..] {
                 assert_eq!(hit["result"], "local_hit");
                 assert_eq!(hit["cache_key"], runs[0]["cache_key"]);

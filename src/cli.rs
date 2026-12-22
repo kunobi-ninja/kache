@@ -7970,16 +7970,7 @@ pub(crate) fn doctor_shards(config: &Config) -> Vec<Check> {
 /// working directory reports EXDEV for a project whose `build.target-dir` sits
 /// on the store's mount, and a pass for one whose artifacts get copied.
 fn cargo_output_dir() -> Option<std::path::PathBuf> {
-    cargo_output_dir_from(
-        &std::env::current_dir().ok()?,
-        &CargoEnvironment {
-            target_dir: std::env::var_os("CARGO_TARGET_DIR"),
-            build_target_dir: std::env::var_os("CARGO_BUILD_TARGET_DIR"),
-            build_dir: std::env::var_os("CARGO_BUILD_BUILD_DIR"),
-            cargo_home: std::env::var_os("CARGO_HOME"),
-            home: dirs::home_dir().unwrap_or_default(),
-        },
-    )
+    cargo_output_dir_from(&std::env::current_dir().ok()?, &CargoEnvironment::capture())
 }
 
 /// The environment Cargo resolves the output directory from, passed in so the
@@ -7996,6 +7987,18 @@ struct CargoEnvironment {
     cargo_home: Option<std::ffi::OsString>,
     /// The platform's home directory, empty when the platform has none.
     home: std::path::PathBuf,
+}
+
+impl CargoEnvironment {
+    fn capture() -> Self {
+        Self {
+            target_dir: std::env::var_os("CARGO_TARGET_DIR"),
+            build_target_dir: std::env::var_os("CARGO_BUILD_TARGET_DIR"),
+            build_dir: std::env::var_os("CARGO_BUILD_BUILD_DIR"),
+            cargo_home: std::env::var_os("CARGO_HOME"),
+            home: dirs::home_dir().unwrap_or_default(),
+        }
+    }
 }
 
 /// [`cargo_output_dir`] with the environment passed in, so the search can be
@@ -8022,16 +8025,15 @@ fn cargo_output_dir_from(
 /// Where a Rust build's key inputs live: the workspace, Cargo's registry
 /// sources, and the output directory dependencies are read from.
 fn doctor_memo_roots(
+    cwd: &std::path::Path,
+    env: &CargoEnvironment,
     output_dir: Option<std::path::PathBuf>,
 ) -> Vec<(&'static str, std::path::PathBuf)> {
-    let workspace = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| cargo_workspace_root(&cwd));
-    let mut roots: Vec<_> = workspace
+    let mut roots: Vec<_> = cargo_workspace_root(cwd)
         .map(|path| ("workspace", path))
         .into_iter()
         .collect();
-    roots.push(("Cargo home", cargo_home_dir()));
+    roots.push(("Cargo home", cargo_home_dir_from(env, cwd)));
     roots.extend(output_dir.map(|path| ("target directory", path)));
     roots
 }
@@ -8419,6 +8421,8 @@ pub fn doctor(
         ));
         if cfg!(windows) {
             checks.push(doctor_keys::memo_volume_check(&doctor_memo_roots(
+                &std::env::current_dir().unwrap_or_default(),
+                &CargoEnvironment::capture(),
                 output_dir.clone(),
             )));
         }

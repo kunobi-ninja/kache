@@ -64,6 +64,7 @@ fn cargo_test(project: &Path, cache_dir: &Path, target_dir: &Path) -> std::proce
     hermetic_command("cargo", cache_dir, Some(&isolated_config_path(cache_dir)))
         .args(["test", "--test", "harness", "--message-format=json"])
         .current_dir(project)
+        .env(common::CARGO_SEARCH_ROOT, common::scratch_dir())
         .env("RUSTC_WRAPPER", kache_binary())
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_BUILD_BUILD_DIR", target_dir)

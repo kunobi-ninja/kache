@@ -927,7 +927,7 @@ edition = "2021"
         "[build]\nrustc-wrapper = \"kache-test-missing-wrapper\"\n",
     )
     .unwrap();
-    let clean = Command::new("cargo")
+    let clean = common::plain_cargo()
         .args(["clean", "--package", "extra-input-warm-target"])
         .current_dir(bootstrap_project.path())
         .env("CARGO_TARGET_DIR", bootstrap_target.path())

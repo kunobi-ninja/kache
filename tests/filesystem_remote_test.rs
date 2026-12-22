@@ -116,7 +116,8 @@ impl Client {
 
     fn kache(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(kache_binary());
-        cmd.env("KACHE_CONFIG", &self.config_path)
+        common::isolate_cargo(&mut cmd)
+            .env("KACHE_CONFIG", &self.config_path)
             .env("KACHE_LOG", "off")
             // A BACKSTOP, not the cleanup mechanism: `Client`'s `Drop` stops
             // the daemon explicitly, which keeps it warm for the whole test

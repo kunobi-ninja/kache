@@ -1037,7 +1037,7 @@ fn cargo_config_candidates(cwd: &Path, cargo_home: &Path) -> Vec<(PathBuf, bool)
         candidates.push((path, true));
     }
 
-    let mut ancestors: Vec<&Path> = cwd.ancestors().collect();
+    let mut ancestors: Vec<&Path> = crate::cargo_layout::config_ancestors(cwd).collect();
     ancestors.reverse();
     for ancestor in ancestors {
         let Some(path) = selected_config(&ancestor.join(".cargo")) else {

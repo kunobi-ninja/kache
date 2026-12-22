@@ -638,6 +638,7 @@ fn cargo_dependency_hits_between_terminal_widths_and_pipes() {
         let mut command = hermetic_command("cargo", &cache, Some(&isolated_config_path(&cache)));
         command
             .args(["build", "--offline", "--color", "never"])
+            .env(common::CARGO_SEARCH_ROOT, common::scratch_dir())
             .env("RUSTC_WRAPPER", &wrapper)
             .env("KACHE_UNDER_TEST", kache_binary())
             .env("WIDTH_ARGV_LOG", &log)

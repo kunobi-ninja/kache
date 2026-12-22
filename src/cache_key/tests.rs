@@ -14354,6 +14354,28 @@ fn capped_units_key_only_their_emission_class_and_check_cfg() {
         checked,
         with(&CARGO, &["--cap-lints=allow", "--check-cfg=cfg(b)"])
     );
+    // Cargo's silent unused-dependency report is a class of its own, and the
+    // forced lint that prints it stays keyed.
+    const SILENT: [&str; 2] = [
+        "--error-format=json",
+        "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent",
+    ];
+    const FORCED: [&str; 2] = [
+        "--cap-lints=allow",
+        "--force-warn=unused_crate_dependencies",
+    ];
+    let reported = with(&SILENT, &FORCED);
+    for same in [
+        &["--json=diagnostic-short"][..],
+        &["-D", "warnings"][..],
+        &["--diagnostic-width=80"][..],
+    ] {
+        assert_eq!(
+            reported,
+            with(&SILENT, &[&FORCED[..], same].concat()),
+            "{same:?}"
+        );
+    }
     // Every emission class keys apart, and apart from uncapped units.
     let mut classes = vec![
         capped.clone(),
@@ -14371,13 +14393,16 @@ fn capped_units_key_only_their_emission_class_and_check_cfg() {
         ]),
         with(&CARGO, &[]),
         key(&[]),
+        reported,
+        with(&SILENT, &["--cap-lints=allow"]),
     ];
     classes.sort();
     classes.dedup();
-    assert_eq!(classes.len(), 7, "{classes:?}");
+    assert_eq!(classes.len(), 9, "{classes:?}");
     // A unit the cap does not fully model keeps every flag keyed.
     for keyed in [
         &["--cap-lints=allow", "--force-warn=unused"][..],
+        &FORCED[..],
         &["--cap-lints=allow", "--cap-lints=allow"][..],
         &["--cap-lints=warn"][..],
         &["--cap-lints=allow", "-W", "help"][..],

@@ -32,9 +32,12 @@ chmod +x "$wrap/rustc"
 mark() { echo "@@ $*" | tee -a "$log"; }
 label=$project-$edit-diag
 
-mark "A: cold (w1), first edit and next edit (w2), new worktree with the edits (w3), first edit there"
-python3 "$here/fe.py" --project "$project" --edit "$edit" --extended --label "$label-A" \
-  --kache "$kache" --env "RUSTC=$wrap/rustc"
+# Without debug info a leaf crate gets no .debug_gdb_scripts section. Does a
+# compile from another checkout's state then reuse its codegen units?
+mark "C without debug info: cold (w1), new worktree (w2), two edits (w2), new worktree with the edits (w3), an edit there"
+python3 "$here/fe.py" --project "$project" --edit "$edit" --extended --label "$label-C0" \
+  --kache "$kache" --env "RUSTC=$wrap/rustc" --env "KACHE_INCREMENTAL_CRATES=$crate" \
+  --env CARGO_PROFILE_DEV_DEBUG=0
 mark "C: cold (w1), new worktree (w2), two edits (w2), new worktree with the edits (w3), an edit there"
 python3 "$here/fe.py" --project "$project" --edit "$edit" --extended --keep --label "$label-C" \
   --kache "$kache" --env "RUSTC=$wrap/rustc" --env "KACHE_INCREMENTAL_CRATES=$crate"

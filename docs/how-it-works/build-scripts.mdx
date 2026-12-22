@@ -300,9 +300,9 @@ one the recording run wrote. A file that names a path in the checkout beside
 the roots, such as a vendored tree next to the package, is not a leftover, so
 such a path is never carried to another checkout.
 
-Kache checks generated files and Cargo directives for these paths. It ignores
-diagnostic lines such as a copy of `CFLAGS`. A run stays in its checkout when
-a file or a directive, such as
+Kache checks generated files and Cargo directives for these paths. Plain log
+lines and Cargo warnings can print `CFLAGS` without tying a run to its checkout.
+A run stays in its checkout when a file or a directive, such as
 `cargo:rustc-env=PROTO=<workspace>/proto`, names a path in the checkout outside
 the package and the target directory. A path counts whether it is written with
 `\`, with `\\` as a string literal escapes it, or with `/`.

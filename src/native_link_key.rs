@@ -2023,24 +2023,45 @@ fn validate_tool_banner(tool: WindowsTool, output: &str) -> Result<String> {
             // stray letters. `Microsoft`, `C/C++` and the version number
             // are left in ASCII, so the line is found by those alone.
             WindowsTool::Cl => {
-                line.contains("microsoft") && line.contains("c/c++") && holds_dotted_version(&line)
+                line.contains("microsoft")
+                    && line.contains("c/c++")
+                    && dotted_version(&line).is_some()
             }
         }
     });
     version_line
-        .map(str::to_owned)
+        .map(|line| match tool {
+            WindowsTool::Cl => cl_banner_in_english(line),
+            WindowsTool::Link | WindowsTool::LldLink => line.to_owned(),
+        })
         .with_context(|| format!("{} returned an unrecognized version banner", tool.name()))
 }
 
-/// Whether `line` holds a version number of at least three dotted parts,
-/// such as `19.43.34809` or `19.44.35207.1`. The class is ASCII `[0-9]`:
-/// the version prints in ASCII digits, and the lossy decode of a banner in
-/// another code page leaves ASCII bytes as they are.
-fn holds_dotted_version(line: &str) -> bool {
+/// The `cl.exe` banner `line` as an English Visual Studio prints it. One
+/// compiler must have one identity, and the bytes of a translated banner follow
+/// the install's language and the console's code page. An ASCII line reads the
+/// same in every code page and is left alone.
+fn cl_banner_in_english(line: &str) -> String {
+    let architecture = line
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .find(|word| architecture_alias(word).is_some());
+    match (dotted_version(line), architecture) {
+        (Some(version), Some(architecture)) if !line.is_ascii() => {
+            format!("Microsoft (R) C/C++ Optimizing Compiler Version {version} for {architecture}")
+        }
+        _ => line.to_owned(),
+    }
+}
+
+/// The first version number of at least three dotted parts in `line`, such as
+/// `19.43.34809` or `19.44.35207.1`. The class is ASCII `[0-9]`: the version
+/// prints in ASCII digits, and the lossy decode of a banner in another code
+/// page leaves ASCII bytes as they are.
+fn dotted_version(line: &str) -> Option<&str> {
     static DOTTED_VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"[0-9]+\.[0-9]+\.[0-9]+").expect("the version pattern compiles")
+        regex::Regex::new(r"[0-9]+(?:\.[0-9]+){2,}").expect("the version pattern compiles")
     });
-    DOTTED_VERSION.is_match(line)
+    DOTTED_VERSION.find(line).map(|version| version.as_str())
 }
 
 #[cfg(test)]
@@ -5772,7 +5793,8 @@ esac
     /// hands back. Production decodes them with `String::from_utf8_lossy`,
     /// so the ASCII parts survive (`x64`, `Microsoft (R) C/C++` and
     /// `19.43.34809`) and the rest turns into replacement characters and
-    /// stray letters. The same text from a UTF-8 console survives whole.
+    /// stray letters. The same text from a UTF-8 console survives whole. Both
+    /// are the compiler an English install names, and get its identity.
     /// `/Bv` also lists the compiler passes on stdout, which production
     /// reads before stderr. A pass line names Microsoft in its path and
     /// holds a version, so only the `C/C++` check keeps it out.
@@ -5782,9 +5804,8 @@ esac
             \xd3\xc5\xbb\xaf\xb1\xe0\xd2\xeb\xc6\xf7 19.43.34809 \xb0\xe6";
         const CP936_COPYRIGHT: &[u8] = b"\xb0\xe6\xc8\xa8\xcb\xf9\xd3\xd0(C) Microsoft Corporation\
             \xa1\xa3\xb1\xa3\xc1\xf4\xcb\xf9\xd3\xd0\xc8\xa8\xc0\xfb\xa1\xa3";
-        const CP936_LINE: &str = "\u{fffd}\u{fffd}\u{fffd}\u{fffd} x64 \u{fffd}\u{fffd} \
-            Microsoft (R) C/C++ \u{fffd}\u{17b}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\
-            \u{fffd} 19.43.34809 \u{fffd}\u{fffd}";
+        const ENGLISH_BANNER: &str =
+            "Microsoft (R) C/C++ Optimizing Compiler Version 19.43.34809 for x64";
         const UTF8_BANNER: &str = "用于 x64 的 Microsoft (R) C/C++ 优化编译器 19.43.34809 版";
         const UTF8_COPYRIGHT: &str = "版权所有(C) Microsoft Corporation。保留所有权利。";
         const PASS_PATH: &str = concat!(
@@ -5805,28 +5826,23 @@ esac
         };
 
         let directory = tempfile::tempdir().unwrap();
-        for (output, line) in [
-            (
-                decoded(
-                    &[cp936_pass.as_slice(), b""],
-                    &[CP936_BANNER, CP936_COPYRIGHT, b""],
-                ),
-                CP936_LINE,
+        for output in [
+            decoded(
+                &[cp936_pass.as_slice(), b""],
+                &[CP936_BANNER, CP936_COPYRIGHT, b""],
             ),
-            (
-                decoded(
-                    &[utf8_pass.as_bytes(), b""],
-                    &[UTF8_BANNER.as_bytes(), UTF8_COPYRIGHT.as_bytes(), b""],
-                ),
-                UTF8_BANNER,
+            decoded(
+                &[utf8_pass.as_bytes(), b""],
+                &[UTF8_BANNER.as_bytes(), UTF8_COPYRIGHT.as_bytes(), b""],
             ),
+            ENGLISH_BANNER.to_owned(),
         ] {
             assert_eq!(
                 validate_tool_banner(WindowsTool::Cl, &output).unwrap(),
-                line
+                ENGLISH_BANNER
             );
 
-            // The architecture check reads the same localized line.
+            // The architecture check reads the English line.
             let probe = |architecture: &str| {
                 probe_windows_msvc_identity_with(
                     None,
@@ -5843,12 +5859,36 @@ esac
                 )
             };
             let identity = probe("x64").unwrap();
-            assert_eq!(identity.compiler, line);
+            assert_eq!(identity.compiler, ENGLISH_BANNER);
             assert_eq!(identity.architecture, "x64");
             let error = probe("arm64").unwrap_err();
             assert!(
                 error.to_string().contains("selected arm64 architecture"),
                 "{error:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_translated_cl_banner_keeps_the_version_and_architecture() {
+        for (line, identity) in [
+            (
+                "用于 ARM64 的 Microsoft (R) C/C++ 优化编译器 19.44.35207.1 版",
+                "Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35207.1 for ARM64",
+            ),
+            // Nothing says what this one targets, and the caller refuses it.
+            (
+                "Microsoft (R) C/C++ 优化编译器 19.44.35207 版",
+                "Microsoft (R) C/C++ 优化编译器 19.44.35207 版",
+            ),
+            (
+                "Microsoft (R) 32-bit C/C++ Compiler Version 19.44.35207 for x86",
+                "Microsoft (R) 32-bit C/C++ Compiler Version 19.44.35207 for x86",
+            ),
+        ] {
+            assert_eq!(
+                validate_tool_banner(WindowsTool::Cl, line).unwrap(),
+                identity
             );
         }
     }

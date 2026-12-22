@@ -84,7 +84,7 @@ pub(super) fn resolve(
     let mut build = None;
     let mut directories = vec![cargo_home.to_path_buf()];
     directories.extend(
-        cwd.ancestors()
+        crate::cargo_layout::config_ancestors(cwd)
             .map(|path| path.join(".cargo"))
             .collect::<Vec<_>>()
             .into_iter()

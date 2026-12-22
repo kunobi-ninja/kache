@@ -204,7 +204,7 @@ fn optional_text(path: &Path) -> Option<Option<String>> {
 }
 
 fn config_dirs(cwd: &Path, home: &Path, roots: &mut Vec<PathBuf>) -> Option<()> {
-    let locals = cwd.ancestors().map(|dir| dir.join(".cargo"));
+    let locals = crate::cargo_layout::config_ancestors(cwd).map(|dir| dir.join(".cargo"));
     for config_dir in std::iter::once(home.to_owned()).chain(locals) {
         let mut config = None;
         for name in ["config", "config.toml"] {

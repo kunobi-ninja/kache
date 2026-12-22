@@ -21,6 +21,41 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
+/// The directories whose `.cargo` Cargo reads for a command in `cwd`, nearest
+/// first. Like Cargo's own search, this ends at `__CARGO_TEST_ROOT`, which
+/// lets a test keep both away from the config of the user running it.
+pub(crate) fn config_ancestors(cwd: &Path) -> impl Iterator<Item = &Path> {
+    ancestors_through(cwd, config_search_root(cwd))
+}
+
+#[cfg(not(test))]
+fn config_search_root(_cwd: &Path) -> Option<PathBuf> {
+    std::env::var_os("__CARGO_TEST_ROOT").map(PathBuf::from)
+}
+
+/// Unit tests build their projects in the temporary directory, which can be
+/// inside the home directory. Fixtures name it with or without its symlinks.
+#[cfg(test)]
+fn config_search_root(cwd: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    if cwd.starts_with(&temp) {
+        Some(temp)
+    } else {
+        temp.canonicalize().ok()
+    }
+}
+
+fn ancestors_through(path: &Path, last: Option<PathBuf>) -> impl Iterator<Item = &Path> {
+    let mut next = Some(path);
+    std::iter::from_fn(move || {
+        let current = next?;
+        next = current
+            .parent()
+            .filter(|_| last.as_deref() != Some(current));
+        Some(current)
+    })
+}
+
 /// One unit's `out` directory in the per-unit layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Unit<'a> {
@@ -209,6 +244,18 @@ mod tests {
 
     fn per_unit(tail: &str) -> PathBuf {
         PathBuf::from(format!("/t/debug/build/{tail}"))
+    }
+
+    #[test]
+    fn the_config_search_ends_at_its_root() {
+        let dirs = |last: Option<&str>| -> Vec<_> {
+            ancestors_through(Path::new("/home/me/project"), last.map(PathBuf::from)).collect()
+        };
+        let all = ["/home/me/project", "/home/me", "/home", "/"].map(Path::new);
+        assert_eq!(dirs(None), all);
+        assert_eq!(dirs(Some("/elsewhere")), all);
+        assert_eq!(dirs(Some("/home/me")), all[..2]);
+        assert_eq!(dirs(Some("/home/me/project")), all[..1]);
     }
 
     #[test]

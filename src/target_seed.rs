@@ -37,8 +37,8 @@
 //!   the other checkout keeps the unit out too, and so does an `out/` that
 //!   is not read in full within [`OUT_SCAN_BYTES`] and the deadline. A
 //!   checkout path with `\` separators also counts when written with `/`,
-//!   as CMake writes it on Windows, or with each `\` doubled, and its drive
-//!   letter matches in either case.
+//!   as CMake writes it on Windows, with the mix of both that Cargo records,
+//!   or with each `\` doubled, and its drive letter matches in either case.
 //! - The other checkout must have been built by the same `rustc`: the one
 //!   kache recorded while building into it, else the one Cargo's rustc info
 //!   cache names (Cargo does not write that cache when it cannot fingerprint
@@ -301,14 +301,21 @@ fn names_the_donor(profile: &Path, layout: Layout, unit: &Unit, donor: &Donor) -
         return false;
     };
     let output = String::from_utf8_lossy(&output);
-    let out_dir = std::fs::read_to_string(run.join("root-output")).unwrap_or_default();
-    let rest = match out_dir.trim() {
+    let out_dir = recorded_out_dir(&run);
+    let rest = match out_dir.as_str() {
         "" => output.into_owned(),
         out_dir => output.replace(out_dir, ""),
     };
-    donor_needles(donor)
+    donor_needles(donor, &out_dir)
         .iter()
         .any(|needle| contains_path(rest.as_bytes(), needle))
+}
+
+/// The `OUT_DIR` Cargo recorded beside a build script's output in `run`, or
+/// nothing when it left none.
+fn recorded_out_dir(run: &Path) -> String {
+    let recorded = std::fs::read_to_string(run.join("root-output")).unwrap_or_default();
+    recorded.trim().to_owned()
 }
 
 /// Whether a file under the build script's `out/` names the donor, or the
@@ -329,21 +336,26 @@ fn out_dir_names_the_donor(
     donor: &Donor,
     deadline: Instant,
 ) -> bool {
-    let stdout = match layout {
-        Layout::PerUnit => profile
-            .join("build")
-            .join(&unit.package)
-            .join(&unit.hash)
-            .join("run/stdout"),
-        Layout::Shared => profile
-            .join("build")
-            .join(format!("{}-{}", unit.package, unit.hash))
-            .join("output"),
+    let (run, stdout) = match layout {
+        Layout::PerUnit => (
+            profile
+                .join("build")
+                .join(&unit.package)
+                .join(&unit.hash)
+                .join("run"),
+            "stdout",
+        ),
+        Layout::Shared => (
+            profile
+                .join("build")
+                .join(format!("{}-{}", unit.package, unit.hash)),
+            "output",
+        ),
     };
-    if !stdout.is_file() {
+    if !run.join(stdout).is_file() {
         return false;
     }
-    let needles = donor_needles(donor);
+    let needles = donor_needles(donor, &recorded_out_dir(&run));
     OutScan::new(&needles, deadline).keeps_out(&build_script_out_dir(profile, layout, unit))
 }
 
@@ -366,8 +378,10 @@ fn build_script_out_dir(profile: &Path, layout: Layout, unit: &Unit) -> PathBuf 
 /// The donor's directories as a file may spell them: as the platform does
 /// and, for a path with `\` separators, with `/` instead, as CMake writes
 /// `C:/Users/me/ws/target` on Windows, and with each `\` doubled, as JSON,
-/// `{:?}` and string literals write it.
-fn donor_needles(donor: &Donor) -> Vec<String> {
+/// `{:?}` and string literals write it. `out_dir`, a path in the donor that
+/// Cargo recorded, adds the spelling Cargo gives it, which can mix `/` and
+/// `\`.
+fn donor_needles(donor: &Donor, out_dir: &str) -> Vec<String> {
     let mut needles = Vec::new();
     for path in [&donor.target_dir, &donor.workspace_root] {
         let native = path.to_string_lossy().into_owned();
@@ -377,6 +391,13 @@ fn donor_needles(donor: &Donor) -> Vec<String> {
         if native.contains('\\') {
             needles.push(native.replace('\\', "/"));
             needles.push(native.replace('\\', r"\\"));
+            if let Some(spelled) = kache_store::link::windows_path_spelling(out_dir, &native)
+                && spelled != native
+                && !needles.iter().any(|needle| needle == spelled)
+            {
+                needles.push(spelled.to_owned());
+                needles.push(spelled.replace('\\', r"\\"));
+            }
         }
         needles.push(native);
     }
@@ -2798,13 +2819,15 @@ source = "git+https://example.com/gitdep#abc"
 
     #[test]
     fn a_donor_path_with_backslashes_is_also_searched_with_slashes_and_doubled() {
-        let needles = |target: &str, workspace: &str| {
-            donor_needles(&Donor {
+        let spelled = |target: &str, workspace: &str, out_dir: &str| {
+            let donor = Donor {
                 target_dir: PathBuf::from(target),
                 workspace_root: PathBuf::from(workspace),
                 rustc: None,
-            })
+            };
+            donor_needles(&donor, out_dir)
         };
+        let needles = |target: &str, workspace: &str| spelled(target, workspace, "");
         assert_eq!(
             needles(r"C:\Users\me\ws-a\target", r"C:\Users\me\ws-a"),
             [
@@ -2818,6 +2841,24 @@ source = "git+https://example.com/gitdep#abc"
         );
         assert_eq!(needles("/ws-a/target", "/ws-a"), ["/ws-a/target", "/ws-a"]);
         assert!(needles("", "").is_empty());
+        assert_eq!(
+            spelled(r"D:\b\2e\774", "", r"D:/b/2e\774\debug\build\dep\out"),
+            [
+                "D:/b/2e/774",
+                r"D:\\b\\2e\\774",
+                r"D:/b/2e\774",
+                r"D:/b/2e\\774",
+                r"D:\b\2e\774",
+            ],
+            "Cargo's own mix of separators"
+        );
+        for uniform in [r"D:\b\2e\774\debug", "D:/b/2e/774/debug", r"D:\other"] {
+            assert_eq!(
+                spelled(r"D:\b\2e\774", "", uniform),
+                needles(r"D:\b\2e\774", ""),
+                "{uniform} adds nothing"
+            );
+        }
     }
 
     /// CMake on Windows writes the build directory into `CMakeCache.txt` as
@@ -2904,6 +2945,25 @@ source = "git+https://example.com/gitdep#abc"
                 r#"cargo:warning=using "c:\\Users\\me\\ws-a\\vendor""#,
             );
             assert!(names_the_donor(&from, layout, &dep, &windows), "{layout:?}");
+
+            // Cargo's recorded `OUT_DIR` shows how it spells the target.
+            let mixed = r"D:/target\ws-a\debug\build\other\out";
+            write(&stdout, &format!("cargo:include={mixed}\n"));
+            write(&cache, &format!("OTHER_DIR:PATH={mixed}\n"));
+            let own = r"D:/target\ws-a\debug\build\dep\out";
+            for (recorded, named) in [("", false), (own, true)] {
+                write(&stdout.with_file_name("root-output"), recorded);
+                assert_eq!(
+                    names_the_donor(&from, layout, &dep, &windows),
+                    named,
+                    "{layout:?}: {recorded}"
+                );
+                assert_eq!(
+                    out_dir_names_the_donor(&from, layout, &dep, &windows, later()),
+                    named,
+                    "{layout:?}: {recorded}"
+                );
+            }
         }
     }
 

@@ -12492,7 +12492,7 @@ fn compact_stats_label_scheduler_evidence_as_recorded_history() {
 #[test]
 fn doctor_memo_roots_name_this_workspace_and_cargo_home() {
     // Unit tests run from the package root, which is the workspace root.
-    let roots = doctor_memo_roots();
+    let roots = doctor_memo_roots(cargo_output_dir());
     let names: Vec<_> = roots.iter().map(|(name, _)| *name).collect();
     assert_eq!(names, ["workspace", "Cargo home", "target directory"]);
     assert_eq!(

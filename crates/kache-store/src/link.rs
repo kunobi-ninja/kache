@@ -1888,17 +1888,39 @@ pub fn rewrite_depinfo_content(content: &str, project_dir: &Path, mode: DepInfoM
     rewrite_depinfo_content_with_sentinel(content, project_dir, DEPINFO_ROOT_SENTINEL, mode)
 }
 
+/// `path` as `text` starts with it, when the two differ only in ASCII case
+/// and in which of `/` and `\` separates each part. Cargo joins a
+/// `build.build-dir` written with `/` to its own `\` layout, so what it
+/// records can mix both.
+pub fn windows_path_spelling<'a>(text: &'a str, path: &str) -> Option<&'a str> {
+    let is_separator = |byte: u8| matches!(byte, b'/' | b'\\');
+    let spelled = text.get(..path.len())?;
+    spelled
+        .bytes()
+        .zip(path.bytes())
+        .all(|(a, b)| a.eq_ignore_ascii_case(&b) || (is_separator(a) && is_separator(b)))
+        .then_some(spelled)
+}
+
 /// Move dep-info's Make rule paths between target roots. Keep recorded env
 /// values: an artifact may embed one, so changing it must still rebuild.
 /// Existing cache sentinels are refused rather than interpreted as paths.
 /// The primary rule must name outputs under the donor, including its aliases.
+/// On Windows the donor also matches in the spelling that rule gives it.
 pub fn rebase_depinfo_content(content: &str, from: &Path, to: &Path) -> Option<String> {
     if content.contains(DEPINFO_ROOT_SENTINEL) {
         return None;
     }
-    let from_prefixes = depinfo_prefixes_for_path(from, DepInfoMode::Relativize, cfg!(windows));
+    let mut from_prefixes = depinfo_prefixes_for_path(from, DepInfoMode::Relativize, cfg!(windows));
     let to_prefixes = depinfo_prefixes_for_path(to, DepInfoMode::Expand, cfg!(windows));
     let (outputs, _) = content.lines().next()?.split_once(": ")?;
+    if cfg!(windows) {
+        let spelled = from_prefixes
+            .iter()
+            .find_map(|prefix| windows_path_spelling(outputs, &escape_depinfo_make_path(prefix)))
+            .map(str::to_owned);
+        from_prefixes.extend(spelled);
+    }
     let outputs = rewrite_depinfo_content_with_prefixes_and_sentinel(
         outputs,
         &from_prefixes,
@@ -4221,6 +4243,54 @@ mod tests {
                 to.join("generated.rs").display()
             ))
         );
+    }
+
+    #[test]
+    fn a_windows_path_is_spelled_with_either_separator_and_case() {
+        let path = r"D:\build\2e\774";
+        for text in [
+            r"D:\build\2e\774",
+            "D:/build/2e/774",
+            r"D:/build/2e\774",
+            r"d:/Build/2E\774",
+        ] {
+            assert_eq!(windows_path_spelling(text, path), Some(text));
+            let longer = format!(r"{text}\debug");
+            assert_eq!(windows_path_spelling(&longer, path), Some(text));
+        }
+        for text in [
+            "",
+            r"D:\build\2e",
+            r"E:\build\2e\774",
+            "D:/build/2ex774",
+            r"D:\build\2e\7\4",
+            r"at D:\build\2e\774",
+        ] {
+            assert_eq!(windows_path_spelling(text, path), None, "{text}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rebasing_depinfo_accepts_the_separators_cargo_mixes() {
+        let from = Path::new(r"D:\my build\2e\774\debug");
+        let to = Path::new(r"D:\my build\e5\469\debug");
+        let input = concat!(
+            r"D:/my\ build/2e\774\debug\build\dep/0123\out\libdep.rlib: ",
+            r"C:\registry\lib.rs D:/my\ build/2e\774\debug\build\dep/4567\out/gen.rs",
+            "\n",
+        );
+        let expected = concat!(
+            r"D:\my\ build\e5\469\debug\build\dep\0123\out\libdep.rlib: ",
+            r"C:\registry\lib.rs D:\my\ build\e5\469\debug\build\dep\4567\out\gen.rs",
+            "\n",
+        );
+        assert_eq!(
+            rebase_depinfo_content(input, from, to).as_deref(),
+            Some(expected)
+        );
+        let other = Path::new(r"D:\my build\2e\775\debug");
+        assert_eq!(rebase_depinfo_content(input, other, to), None);
     }
 
     #[test]

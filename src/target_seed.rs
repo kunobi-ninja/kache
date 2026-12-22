@@ -150,8 +150,11 @@ pub(crate) fn configured_output_dir(
     cargo_home: &Path,
     target_env: Option<&std::ffi::OsStr>,
     build_env: Option<&std::ffi::OsStr>,
+    env: &crate::invocation::InvocationEnv,
 ) -> Option<PathBuf> {
-    placement::resolve(cwd, workspace, cargo_home, target_env, build_env)
+    placement::resolve(cwd, workspace, cargo_home, target_env, build_env, |path| {
+        crate::build_intent::expand_build_dir(path, &workspace.join("Cargo.toml"), env)
+    })
 }
 
 fn workspace_root(cwd: &Path) -> Option<&Path> {
@@ -1052,12 +1055,13 @@ fn probe_seed(
         .map(PathBuf::from)
         .or_else(|| env.home_dir().map(|home| home.join(".cargo")))
         .and_then(|path| env.resolve(&path))?;
-    let directory = placement::resolve(
+    let directory = configured_output_dir(
         cwd,
         workspace,
         &cargo_home,
         target_env.as_deref(),
         build_env.as_deref(),
+        env,
     )?;
     let target = new_target(cwd, Some(directory.as_os_str()), false)?;
     let version = rustc_version_for(args.first().map(String::as_str), env)?;

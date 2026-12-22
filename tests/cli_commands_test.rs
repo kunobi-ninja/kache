@@ -5792,6 +5792,34 @@ fn the_target_info_probe_seeds_a_new_checkout() {
             "{name} seeded the default target"
         );
     }
+    // Cargo alone knows where `{workspace-path-hash}` puts this checkout.
+    let hashed = root.path().join("hashed");
+    std::fs::create_dir_all(hashed.join(".cargo")).unwrap();
+    std::fs::create_dir_all(hashed.join("src")).unwrap();
+    std::fs::write(hashed.join("src/lib.rs"), "").unwrap();
+    std::fs::write(hashed.join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(
+        hashed.join(".cargo/config.toml"),
+        "[build]\nbuild-dir='../builds/{workspace-path-hash}'\n",
+    )
+    .unwrap();
+    let metadata = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(&hashed)
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .output()
+        .unwrap();
+    assert!(metadata.status.success(), "{metadata:?}");
+    let metadata: serde_json::Value = serde_json::from_slice(&metadata.stdout).unwrap();
+    // Cargo reports the build directory since 1.91.
+    if let Some(intermediate) = metadata["build_directory"].as_str() {
+        probe(&hashed, "1");
+        assert!(
+            marker(Path::new(intermediate)).is_dir(),
+            "{intermediate} was not seeded"
+        );
+        assert!(!hashed.join("target").exists());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{PermissionsExt, symlink};

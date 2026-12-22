@@ -496,6 +496,18 @@ mod tests {
         );
     }
 
+    /// The weight is `sqrt(1 + seconds)`: three seconds double the score.
+    #[test]
+    fn rebuild_cost_is_weighed_in_seconds() {
+        let unknown = feat("unknown", 8 << 20, 0, 6.0);
+        let mut measured = unknown.clone();
+        measured.compile_time_ms = 3000;
+        assert_eq!(
+            size_pressure_score(&measured),
+            2.0 * size_pressure_score(&unknown)
+        );
+    }
+
     #[test]
     fn size_pressure_takes_outdated_entries_first_then_by_score() {
         let hot_outdated = EntryFeatures {

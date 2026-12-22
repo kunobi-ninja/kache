@@ -239,38 +239,20 @@ fn verify_durability_file(
     Ok(file)
 }
 
-/// What durability promotion keeps of a verified blob of a large entry, whose
-/// handles it cannot all keep open: the inode (or file id), the size, the
-/// modification time and, on Unix, the change time, taken before the blob's
-/// bytes are read. Under the writer lock a blob whose fingerprint moved is
-/// verified again; one that still matches is taken as the file verified. A
-/// blob replaced since is another inode or, when a freed inode number is
-/// reused, one changed later; one rewritten in place has a later modification
-/// time. Both only to the timestamp resolution: a write within the same tick
-/// as the fingerprint is not seen.
-#[derive(Debug, PartialEq, Eq)]
-struct BlobFingerprint {
-    identity: kache_fs::InodeId,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    changed: (i64, i64),
-}
-
-impl BlobFingerprint {
-    fn of_path(path: &Path) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let identity = kache_fs::file_identity(path)?;
-        let metadata = fs::metadata(path)?;
-        Ok(Self {
-            identity,
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
-        })
-    }
+/// What durability promotion keeps of a blob of a large entry, whose handles
+/// it cannot all keep open. Take it once `file` is open, since opening a blob
+/// on Windows moves its change time, and before its bytes are read, so a later
+/// write moves it. `None` when `path` no longer names `file`, or the
+/// filesystem gives no identity to trust: that blob is verified under the
+/// writer lock. A write within the same timestamp tick is not seen.
+fn open_blob_fingerprint(
+    path: &Path,
+    file: &fs::File,
+) -> Option<crate::file_hash::FileFingerprint> {
+    let fingerprint = crate::file_hash::FileFingerprint::from_path(path).ok()?;
+    let strong = fingerprint.inode != 0 || fingerprint.refs_id.is_some();
+    let same = kache_fs::file_identity(path).ok()? == kache_fs::handle_identity(file).ok()?;
+    (strong && same).then_some(fingerprint)
 }
 
 #[cfg(unix)]
@@ -5453,18 +5435,26 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 let fingerprint = if checking {
                     // Compared again under the lock, so a write while the
                     // bytes are read or flushed moves it.
-                    let before = BlobFingerprint::of_path(&blob).ok();
+                    let mut opened = None;
                     checking = self
-                        .verify_pending_blob(cache_key, cached, &mut sync_file, None)
+                        .verify_pending_blob(
+                            cache_key,
+                            cached,
+                            &mut sync_file,
+                            None,
+                            |path, file| {
+                                opened = open_blob_fingerprint(path, file);
+                            },
+                        )
                         .is_some();
-                    before.filter(|_| checking)
+                    opened.filter(|_| checking)
                 } else {
                     None
                 };
                 fingerprinted.push((cached, blob, fingerprint));
             } else {
                 let Some(flushed) =
-                    self.verify_pending_blob(cache_key, cached, &mut sync_file, None)
+                    self.verify_pending_blob(cache_key, cached, &mut sync_file, None, |_, _| {})
                 else {
                     return Ok(false);
                 };
@@ -5507,7 +5497,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         }
         for (cached, blob, fingerprint) in &fingerprinted {
             if let Some(fingerprint) = fingerprint
-                && BlobFingerprint::of_path(blob).ok().as_ref() == Some(fingerprint)
+                && crate::file_hash::FileFingerprint::from_path(blob)
+                    .ok()
+                    .as_ref()
+                    == Some(fingerprint)
             {
                 continue;
             }
@@ -5515,7 +5508,7 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
             // its check before the lock failed: verify and flush it under the
             // lock, as the path names it now.
             let Some((blob, file)) =
-                self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx))
+                self.verify_pending_blob(cache_key, cached, &mut sync_file, Some(&tx), |_, _| {})
             else {
                 return Ok(false);
             };
@@ -5538,17 +5531,21 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
 
     /// A crash can preserve size and timestamps while damaging bytes. Bypass
     /// the hash memo and sync the same open file whose content was verified.
+    /// `opened` sees that file before its bytes are read.
     fn verify_pending_blob(
         &self,
         cache_key: &str,
         cached: &CachedFile,
         sync_file: &mut impl FnMut(&fs::File) -> std::io::Result<()>,
         writer_guard: Option<&rusqlite::Transaction<'_>>,
+        opened: impl FnOnce(&Path, &fs::File),
     ) -> Option<(PathBuf, fs::File)> {
         let blob = self.blob_path(&cached.hash);
         let checked = (|| -> Result<fs::File> {
             let file = verify_durability_file(&blob, cached, sync_file, |path| {
-                self.open_pending_blob(path, writer_guard)
+                let file = self.open_pending_blob(path, writer_guard)?;
+                opened(path, &file);
+                Ok(file)
             })?;
             crate::atomic::fsync_dir(blob.parent().expect("blob path has a parent"))?;
             Ok(file)

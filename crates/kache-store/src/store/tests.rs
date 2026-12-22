@@ -3875,6 +3875,23 @@ fn durability_flush_rechecks_the_verified_cas_inode() {
     assert!(store.flush_entry_durability("same-generation").unwrap());
 }
 
+/// Another file at the blob's path is not the one that was verified, even
+/// with the same bytes.
+#[test]
+fn an_opened_blob_is_fingerprinted_only_while_its_path_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let blob = dir.path().join("blob");
+    let other = dir.path().join("other");
+    fs::write(&blob, "bytes").unwrap();
+    fs::write(&other, "bytes").unwrap();
+    let opened = fs::File::open(&blob).unwrap();
+    assert_eq!(
+        open_blob_fingerprint(&blob, &opened),
+        crate::file_hash::FileFingerprint::from_path(&blob).ok()
+    );
+    assert_eq!(open_blob_fingerprint(&other, &opened), None);
+}
+
 /// An entry flushes its blobs, metadata and directory before the writer lock:
 /// on macOS each flush is an F_FULLFSYNC, and lookups and stores wait on that
 /// lock.

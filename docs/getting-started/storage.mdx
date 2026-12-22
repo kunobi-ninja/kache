@@ -65,7 +65,9 @@ evicts stale, rarely hit entries that free the most space, and prefers to keep
 the ones that took longer to compile. A large dev build of your own crate that
 was never reused goes sooner once two newer builds of it exist. An entry stored
 or hit in the last two hours goes after every entry idle longer than that,
-however large it is. Fresh
+however large it is. An executable, such as a test binary, gets this protection
+only after its first hit, so a build that writes many of them does not push out
+older entries that other builds reuse. Fresh
 entries can still be evicted when the older ones do not free enough space.
 Below the budget nothing is evicted. Entries stored by an earlier release,
 imported from a remote, or built from path and git packages never count as

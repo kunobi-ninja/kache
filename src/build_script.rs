@@ -2479,10 +2479,18 @@ impl Run {
         // reach another checkout as it is.
         let normalized_stdout = self.environment.normalize(stdout);
         let scan = self.environment.root_scan();
-        let mut named = scan.spelled(&normalized_stdout);
+        // Cargo ignores diagnostics such as cc's echo of CFLAGS. A prefix
+        // map in that echo names the checkout even for a portable build.
+        let directives = stdout_text
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("cargo:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut named = scan.spelled(&self.environment.normalize(directives.as_bytes()));
         // Before the replacement, which can put a placeholder in the middle
         // of the checkout's path.
-        if scan.names_checkout_beside_roots(stdout) {
+        if scan.names_checkout_beside_roots(directives.as_bytes()) {
             named.insert(CHECKOUT_PLACEHOLDER);
         }
         embedded.extend(named.into_iter().map(str::to_string));
@@ -4176,6 +4184,8 @@ mod tests {
         let _lock = crate::test_support::process_state_test_lock();
         for (what, shared) in [
             ("portable", true),
+            ("cc diagnostic", true),
+            ("padded directive", false),
             ("file", false),
             ("stdout", false),
             ("stdout, hidden by a shorter root", false),
@@ -4204,6 +4214,15 @@ mod tests {
             let mut stdout = "cargo:rerun-if-env-changed=KACHE_TEST_UNSET\n".to_string();
             let mut file = "pub const X: u8 = 1;".to_string();
             match what {
+                "cc diagnostic" => {
+                    let ws = base.join("a");
+                    a.environment.base_dirs.push(ws.clone());
+                    b.environment.base_dirs.push(base.join("b"));
+                    stdout += &format!("CFLAGS = Some(-ffile-prefix-map={}=.)\n", ws.display());
+                }
+                "padded directive" => {
+                    stdout += &format!("  cargo::rustc-env=SHARED={}\n", named.display());
+                }
                 "file" => file = format!("include!({named:?});"),
                 "stdout, hidden by a shorter root" => {
                     for run in [&mut a, &mut b] {
@@ -4225,7 +4244,7 @@ mod tests {
             a.record(stdout.as_bytes(), b"", 5, after).unwrap();
             let prediction = a.prediction().unwrap().unwrap();
             let expected: &[&str] = match what {
-                "portable" => &[],
+                "portable" | "cc diagnostic" => &[],
                 "both, and a root in the file" => &["${KACHE_CARGO_HOME}", CHECKOUT_PLACEHOLDER],
                 _ => &[CHECKOUT_PLACEHOLDER],
             };

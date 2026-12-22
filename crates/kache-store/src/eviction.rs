@@ -496,10 +496,12 @@ mod tests {
         );
     }
 
-    /// The weight is `sqrt(1 + seconds)`: three seconds double the score.
+    /// Idle hours times MiB divide the score, and `sqrt(1 + seconds)`
+    /// multiplies it: three seconds of compile time double it.
     #[test]
-    fn rebuild_cost_is_weighed_in_seconds() {
+    fn size_pressure_score_uses_mebibytes_and_seconds() {
         let unknown = feat("unknown", 8 << 20, 0, 6.0);
+        assert_eq!(size_pressure_score(&unknown), 1.0 / 48.0);
         let mut measured = unknown.clone();
         measured.compile_time_ms = 3000;
         assert_eq!(

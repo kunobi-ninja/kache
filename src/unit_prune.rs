@@ -298,6 +298,17 @@ pub(crate) fn profiles(target_dir: &Path) -> Vec<PathBuf> {
     profiles
 }
 
+/// Whether a profile of `target_dir` links part of its layout to another
+/// directory. Other targets may build there, and this target's locks do not
+/// cover them, so nothing in it may be removed.
+pub(crate) fn links_elsewhere(target_dir: &Path) -> bool {
+    profiles(target_dir).iter().any(|profile| {
+        [".fingerprint", "build", "deps", "examples"]
+            .iter()
+            .any(|dir| profile.join(dir).is_symlink())
+    })
+}
+
 /// Since when no build has used `target_dir`, as kache has watched it: the
 /// moment [`watch`] or [`prune`] last armed it, when no unit's fingerprint has
 /// been read or written since. Cargo reads the fingerprint of every unit a
@@ -477,15 +488,21 @@ fn prune_with(
 }
 
 /// Whether this pass may arm `target_dir`, by `shows_reads`. Where reads do
-/// not show, an arming would no longer vouch for anything, so its `record`
-/// is forgotten. A probe that could not run, as on a full volume, says
+/// not show, or arming would hide them from another target that shares its
+/// units, an arming would not vouch for anything, so its `record` is
+/// forgotten. A probe that could not run, as on a full volume, says
 /// nothing about reads: the target waits for the next pass with its record.
 fn can_arm(
     record: &Path,
     target_dir: &Path,
     shows_reads: impl FnOnce(&Path) -> std::io::Result<bool>,
 ) -> bool {
-    match shows_reads(target_dir) {
+    let shows = if links_elsewhere(target_dir) {
+        Ok(false)
+    } else {
+        shows_reads(target_dir)
+    };
+    match shows {
         Ok(true) => true,
         Ok(false) => {
             let _ = std::fs::remove_file(record);
@@ -605,7 +622,9 @@ pub(crate) fn preview(
     window: Duration,
     now: SystemTime,
 ) -> Pruned {
-    if crate::target_processes::ActivePrograms::default().uses(target_dir) {
+    if crate::target_processes::ActivePrograms::default().uses(target_dir)
+        || links_elsewhere(target_dir)
+    {
         return Pruned::default();
     }
     let Step::Judge(armed) = step(
@@ -769,10 +788,12 @@ fn superseded(mut builds: Vec<(String, SystemTime, Unit)>, keep: usize) -> Vec<U
 }
 
 /// Whether superseded executables may be removed from `target_dir`: a
-/// directory Cargo tagged as its own, where no program built there runs.
+/// directory Cargo tagged as its own, with no part linked elsewhere, where no
+/// program built there runs.
 fn may_remove_superseded(target_dir: &Path, keep: usize) -> bool {
     keep > 0
         && crate::tree_stamp::holds_cargo_build_tag(target_dir)
+        && !links_elsewhere(target_dir)
         && !crate::target_processes::ActivePrograms::default().uses(target_dir)
 }
 
@@ -1019,6 +1040,60 @@ mod tests {
                 "read since armed"
             );
         }
+    }
+
+    /// Move `<profile>/<dir>` to a directory outside the target and link it.
+    #[cfg(unix)]
+    fn link_out(profile: &Path, dir: &str, shared: &Path) {
+        std::fs::rename(profile.join(dir), shared).unwrap();
+        std::os::unix::fs::symlink(shared, profile.join(dir)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unused_units_stay_when_part_of_the_profile_is_linked_elsewhere() {
+        for (layout, linked) in [
+            (per_unit_profile as fn(&Path), "build"),
+            (shared_profile, ".fingerprint"),
+            (shared_profile, "deps"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (cache, target) = (dir.path().join("cache"), dir.path().join("target"));
+            let profile = target.join("debug");
+            layout(&profile);
+            set_times(&profile, ago(60));
+            link_out(&profile, linked, &dir.path().join("shared"));
+            let record = armed_record(&cache, &target);
+            write_armed(&record, ago(40)).unwrap();
+            let (window, now) = (Duration::from_secs(30 * DAY), SystemTime::now());
+
+            assert_eq!(preview(&cache, &target, window, now), Pruned::default());
+            assert_eq!(
+                prune_with(&cache, &target, window, now, |_| Ok(true)),
+                Pruned::default(),
+                "{linked}"
+            );
+            assert_eq!(units(&profile).len(), 2, "{linked}");
+            assert!(!record.exists(), "{linked}: the target is not watched");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_builds_stay_when_part_of_the_profile_is_linked_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = tagged_target(dir.path());
+        let profile = target.join("debug");
+        assert!(preview_superseded(&target, 1).units > 0);
+        let before = remaining(&profile);
+        link_out(&profile, "deps", &dir.path().join("shared"));
+
+        assert_eq!(preview_superseded(&target, 1), Pruned::default());
+        assert_eq!(
+            prune_superseded(&dir.path().join("cache"), &target, 1),
+            Pruned::default()
+        );
+        assert_eq!(remaining(&profile), before);
     }
 
     #[test]

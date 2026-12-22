@@ -496,6 +496,7 @@ Nothing is removed:
 - while the directory holds units of a package `Cargo.lock` does not name, such as a crate with its own lockfile built into it, or a workspace member you deleted. Unused-unit cleanup removes those in time.
 - until a build has succeeded since `Cargo.lock` last changed, so checking out another branch for a moment removes nothing, or while `Cargo.lock` changes during the check.
 - from a target directory that builds the standard library with `-Zbuild-std`, or one on a network filesystem.
+- from a target directory where a profile's `build`, `deps`, `examples` or `.fingerprint` is a symbolic link. Other projects may build into the directory it points to. Unused-unit and superseded-executable cleanup skip these target directories too.
 - while a command through Kache uses the target directory, or from any profile while a build holds one of them.
 
 Switching to a branch with an older lockfile, building, and switching back removes the units only the other lockfile uses. The next build on the first branch restores them from the cache, or compiles what the cache no longer holds. Give a long-lived branch its own worktree to keep both. `kache clean --units --dry-run` lists outdated units now, and `kache clean --units --yes` removes them. Set `cache.auto_clean_outdated_units = false` or `KACHE_AUTO_CLEAN_OUTDATED_UNITS=0` to turn this off.

@@ -278,7 +278,7 @@ fn link_search_inputs(
             values.push(text_from_os_key_bytes(&identity));
             continue;
         }
-        let normalized = path_normalizer.normalize(path);
+        let normalized = cache_key::link_search_spelling(args, path, path_normalizer);
         values.push(match kind {
             Some(kind) => format!("{kind}={normalized}"),
             None => normalized,

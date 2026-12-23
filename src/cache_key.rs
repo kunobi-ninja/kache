@@ -2670,6 +2670,67 @@ pub(crate) fn out_dir_native_search_identity(
     Some(env_os_key_bytes(rest.as_os_str()))
 }
 
+/// The key spelling of a `-L` path.
+///
+/// A linker copies a shared library's SONAME and symbol versions into its
+/// output, and the key reads no shared library but Apple's. A linked output
+/// whose dir may hold one is keyed by the path alone, so two target dirs in
+/// one workspace stay apart. The dir is read only when that changes the
+/// spelling.
+pub(crate) fn link_search_spelling(
+    args: &RustcArgs,
+    path: &str,
+    path_normalizer: &PathNormalizer,
+) -> String {
+    let normalized = path_normalizer.normalize(path);
+    if !args.invokes_linker() && !args.is_test {
+        return normalized;
+    }
+    let path_only = path_normalizer.normalize_path_only(path);
+    if path_only != normalized
+        && args
+            .resolve_invocation_path(Path::new(path))
+            .is_none_or(|dir| may_hold_shared_library(&dir))
+    {
+        path_only
+    } else {
+        normalized
+    }
+}
+
+/// Whether `dir` holds a file a Unix linker could take as a shared library:
+/// one named `*.so` or `*.so.*`, which can be a linker script or a dangling
+/// link, or an ELF shared object under any name. What cannot be read counts.
+fn may_hold_shared_library(dir: &Path) -> bool {
+    let Ok(entries) = native_dir_entries(dir) else {
+        return true;
+    };
+    entries.iter().any(|path| has_shared_library_name(path))
+        || entries
+            .iter()
+            .any(|path| path.is_file() && is_elf_shared_object(path).unwrap_or(true))
+}
+
+fn has_shared_library_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.ends_with(".so") || name.contains(".so.")
+    })
+}
+
+/// Whether the file at `path` is an ELF file of type `ET_DYN`, in either byte
+/// order.
+fn is_elf_shared_object(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+
+    let mut header = [0_u8; 18];
+    match std::fs::File::open(path)?.read_exact(&mut header) {
+        Ok(()) => Ok(header.starts_with(b"\x7fELF") && matches!(header[16..], [3, 0] | [0, 3])),
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The prediction identity of one rustc invocation, or `None` when there is
 /// nothing to predict.
 ///
@@ -4913,7 +4974,7 @@ fn compute_key_into(
             );
             continue;
         }
-        let normalized = path_normalizer.normalize(path);
+        let normalized = link_search_spelling(args, path, path_normalizer);
         hasher.update(b"link_search:");
         if let Some(k) = kind {
             hasher.update(k.as_bytes());

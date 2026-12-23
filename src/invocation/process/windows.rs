@@ -19,6 +19,13 @@ pub(super) fn wait_for_exit(handle: RawHandle) -> io::Result<()> {
     Ok(())
 }
 
+/// Peak memory of a compiler that exited. The job also covers the linker it
+/// started; a compiler spawned without a job has only its own process to ask.
+pub(super) fn peak_memory(job: Option<&Job>, child: &Child) -> Option<u64> {
+    job.and_then(Job::peak_process_memory)
+        .or_else(|| kache_ipc::windows_process::peak_process_memory(child))
+}
+
 enum Process {
     Local(std::process::Child),
     Remote {

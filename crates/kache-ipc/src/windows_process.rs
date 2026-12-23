@@ -11,6 +11,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED};
 
 pub struct Job(OwnedHandle);
@@ -97,6 +99,51 @@ impl Job {
             Ok(())
         }
     }
+}
+
+impl Job {
+    /// The most memory any one process of this job has committed, exited
+    /// ones included.
+    pub fn peak_process_memory(&self) -> Option<u64> {
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `limits` is writable and its size is passed with it.
+        let queried = unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (queried != 0 && limits.PeakProcessMemoryUsed > 0)
+            .then_some(limits.PeakProcessMemoryUsed as u64)
+    }
+}
+
+/// The most memory `process` has committed. Still answers after it has
+/// exited, while the handle is open.
+pub fn peak_process_memory(process: &impl AsRawHandle) -> Option<u64> {
+    let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { zeroed() };
+    // SAFETY: `process` owns the handle for the whole call, and `counters` is
+    // writable with its size passed alongside.
+    let read = unsafe {
+        K32GetProcessMemoryInfo(
+            process.as_raw_handle(),
+            &mut counters,
+            size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        )
+    };
+    (read != 0 && counters.PeakPagefileUsage > 0).then_some(counters.PeakPagefileUsage as u64)
+}
+
+/// Physical memory of the machine.
+pub fn total_physical_memory() -> Option<u64> {
+    let mut status: MEMORYSTATUSEX = unsafe { zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `status` is a writable MEMORYSTATUSEX with its length set.
+    let read = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (read != 0 && status.ullTotalPhys > 0).then_some(status.ullTotalPhys)
 }
 
 pub fn spawn(command: &mut Command) -> io::Result<(Child, Job)> {

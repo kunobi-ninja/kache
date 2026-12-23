@@ -1230,7 +1230,7 @@ fn admit_scheduler_miss_with<T>(
     config: &Config,
     cache_key: &str,
     identity: FlightIdentity,
-    crate_name: &str,
+    weight_key: &str,
     is_link: bool,
     mut recheck: impl FnMut() -> Option<T>,
 ) -> (MissGuard, Option<T>) {
@@ -1243,7 +1243,7 @@ fn admit_scheduler_miss_with<T>(
             &config.cache_dir,
             true,
             &identity,
-            crate_name,
+            weight_key,
             is_link,
             config.test_lease.as_deref(),
         ) {
@@ -4941,12 +4941,13 @@ fn run_parsed_rustc(
     // claim the key and re-check under the build lock.
     // The flight and build lock are the shared key's: one compile serves every
     // terminal width when its output does not depend on the width.
+    let weight_key = scheduler::weight_key(crate_name, args);
     let (miss_guard, scheduled_hit) = if precompiled.is_none() {
         admit_scheduler_miss_with(
             config,
             &cache_key,
             FlightIdentity::rustc(crate_name, &args.crate_types, args.emits_link()),
-            crate_name,
+            &weight_key,
             args.invokes_linker(),
             || {
                 rustc_diagnostics::usable_entry(
@@ -5057,7 +5058,7 @@ fn run_parsed_rustc(
             }
         },
     };
-    miss_guard.record_compile_rss(crate_name);
+    miss_guard.record_compile_rss(&weight_key);
     let compile_time_ms =
         precompiled_time.unwrap_or_else(|| compile_start.elapsed().as_millis() as u64);
 
@@ -6969,10 +6970,11 @@ fn adaptive_compile_before_key(
     mut key_hash_stats: FileHashStats,
 ) -> Result<i32> {
     crate::out_dir_alias::register_before_compile();
+    let weight_key = scheduler::weight_key(ctx.crate_name, ctx.args);
     let permit = scheduler::begin_keyless_compile(
         &ctx.config.cache_dir,
         ctx.config.scheduler,
-        ctx.crate_name,
+        &weight_key,
         ctx.args.invokes_linker(),
         ctx.config.test_lease.as_deref(),
     );
@@ -7098,7 +7100,7 @@ fn adaptive_compile_before_key(
         let _ = lease.qualify_deferred_seed(cache_key, fields);
     }
     if hit_closure.is_none() && executed.is_ok() {
-        permit.record_compile_rss(ctx.crate_name);
+        permit.record_compile_rss(&weight_key);
     }
     drop(permit);
     if let Some((dep_info, tree)) = hit_closure {
@@ -7227,10 +7229,11 @@ fn compile_before_key(
     crate::out_dir_alias::register_before_compile();
     // No key yet, but the compile still takes a slot in the scheduler's
     // pool, as every other compile does.
+    let weight_key = scheduler::weight_key(crate_name, args);
     let miss_guard = scheduler::begin_keyless_compile(
         &config.cache_dir,
         config.scheduler,
-        crate_name,
+        &weight_key,
         args.invokes_linker(),
         config.test_lease.as_deref(),
     );
@@ -7271,7 +7274,7 @@ fn compile_before_key(
         compiler.execute_streaming(args)
     };
     if hit_closure.is_none() {
-        miss_guard.record_compile_rss(crate_name);
+        miss_guard.record_compile_rss(&weight_key);
     }
     drop(miss_guard);
     if let Some(exit) = stopped {
@@ -9275,11 +9278,12 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     let kind = lease.kind();
     let (mut compiler_args, seed_attempt) =
         prepare_worktree_compiler_args(config, args, &mut lease);
+    let weight_key = scheduler::weight_key(crate_name, args);
     let permit = adaptive_lane_takes_permit(kind).then(|| {
         scheduler::begin_keyless_compile(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            &weight_key,
             args.invokes_linker(),
             config.test_lease.as_deref(),
         )
@@ -9349,7 +9353,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     if kind == crate::incremental_policy::LeaseKind::Seed
         && let (Some(permit), Ok(_)) = (&permit, &compile)
     {
-        permit.record_compile_rss(crate_name);
+        permit.record_compile_rss(&weight_key);
     }
     drop(permit);
     let result = match compile {
@@ -9594,21 +9598,23 @@ fn passthrough_with_event<R: Into<String>>(
     }
     let reason = reason.into();
     let permit = (reason == "native runtime warmup").then(|| {
-        scheduler::begin_keyless_compile(
+        let weight_key = scheduler::weight_key(crate_name, args);
+        let permit = scheduler::begin_keyless_compile(
             &config.cache_dir,
             config.scheduler,
-            crate_name,
+            &weight_key,
             args.invokes_linker(),
             config.test_lease.as_deref(),
-        )
+        );
+        (permit, weight_key)
     });
     let output = passthrough(
         args,
         config.fallback.as_deref(),
         config.preserve_incremental,
     )?;
-    if let Some(permit) = &permit {
-        permit.record_compile_rss(crate_name);
+    if let Some((permit, weight_key)) = &permit {
+        permit.record_compile_rss(weight_key);
     }
     drop(permit);
     let elapsed = start.elapsed().as_millis() as u64;

@@ -7244,17 +7244,19 @@ done
     assert!(unit.observe_build(&key("first"), &fields("source-a")));
     let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
     assert_eq!(compile(seed), 0);
-    assert_eq!(recorded_weights(), 1, "the seed took no slot");
+    assert_eq!(recorded_weights(), 2, "the seed records its unit and crate");
 
-    let weight = std::fs::read_dir(&weights)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    std::fs::write(&weight, "1073741824").unwrap();
+    let samples = || {
+        std::fs::read_dir(&weights)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for entry in std::fs::read_dir(&weights).unwrap() {
+        std::fs::write(entry.unwrap().path(), "1073741824").unwrap();
+    }
     assert_eq!(compile(unit.try_active().unwrap()), 0);
-    assert_eq!(std::fs::read_to_string(&weight).unwrap(), "1073741824");
+    assert_eq!(samples(), ["1073741824", "1073741824"]);
 
     let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
     std::fs::remove_dir_all(&permits).unwrap();

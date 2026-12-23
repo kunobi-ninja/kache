@@ -905,8 +905,12 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
 }
 
 /// The key groups whose digests differ between two compiles of one unit,
-/// sorted, or `None` when every recorded group matches.
+/// sorted, or `None` when every recorded group matches or either compile
+/// recorded none.
 fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> {
+    if before.key_fields.is_empty() || now.key_fields.is_empty() {
+        return None;
+    }
     let groups: std::collections::BTreeSet<&String> = before
         .key_fields
         .keys()
@@ -1639,6 +1643,10 @@ mod tests {
             Some(vec!["link".to_string(), "sources".to_string()])
         );
         assert_eq!(changed_groups(&before, &before), None);
+        // `explain_miss` was off for one of them: nothing to compare.
+        let unrecorded = event("c", EventResult::Miss, 0, "/w", "a");
+        assert_eq!(changed_groups(&unrecorded, &now), None);
+        assert_eq!(changed_groups(&before, &unrecorded), None);
     }
 
     fn with_externs(mut e: BuildEvent, externs: &[(&str, &str)]) -> BuildEvent {

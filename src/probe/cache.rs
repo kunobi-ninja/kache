@@ -48,6 +48,52 @@ pub(crate) fn probe_key_for(
         &resolved,
         env.vars_os().map(fingerprint_env_pair),
         Some(env.cwd()?),
+        apple_shim_target(&resolved, env, Path::new(XCODE_SELECT_LINK)).as_deref(),
+    )
+}
+
+/// Where `xcode-select` records the active developer directory.
+const XCODE_SELECT_LINK: &str = "/var/db/xcode_select_link";
+
+/// What an Apple `/usr/bin` compiler would launch, or `None` for any other
+/// program.
+///
+/// Those files only start the tool of the active developer directory. The
+/// file stays the same when `xcode-select` picks another one, or when Xcode
+/// is updated in place, and a record from before would name the old compiler.
+fn apple_shim_target(program: &Path, env: &InvocationEnv, link: &Path) -> Option<String> {
+    if !cfg!(any(test, target_os = "macos")) || program.parent() != Some(Path::new("/usr/bin")) {
+        return None;
+    }
+    // `DEVELOPER_DIR` wins over the selection and may name the app bundle.
+    // With neither, the default locations are searched.
+    let named = env
+        .var_os("DEVELOPER_DIR")
+        .filter(|dir| !dir.is_empty())
+        .and_then(|dir| env.resolve(Path::new(&dir)));
+    let roots = match (named, std::fs::read_link(link)) {
+        (Some(dir), _) => vec![dir.join("Contents/Developer"), dir],
+        (None, Ok(dir)) => vec![dir],
+        (None, Err(_)) => vec![
+            PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
+            PathBuf::from("/Library/Developer/CommandLineTools"),
+        ],
+    };
+    // Xcode keeps clang in its default toolchain, Command Line Tools do not.
+    let clangs = roots.iter().flat_map(|root| {
+        [
+            "Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+            "usr/bin/clang",
+        ]
+        .map(|clang| root.join(clang))
+    });
+    Some(
+        clangs
+            .map(|clang| {
+                let stamp = std::fs::metadata(&clang).map(|meta| compiler_fingerprint(&meta));
+                format!("{}\t{}\n", clang.display(), stamp.unwrap_or_default())
+            })
+            .collect(),
     )
 }
 
@@ -188,7 +234,7 @@ pub(crate) fn probe_key_with_env(
     env_vars: impl Iterator<Item = (String, String)>,
 ) -> Option<String> {
     let resolved = resolve_program(req.compiler)?;
-    probe_key_from_parts(prober_id, req, &resolved, env_vars, None)
+    probe_key_from_parts(prober_id, req, &resolved, env_vars, None, None)
 }
 
 fn probe_key_from_parts(
@@ -197,6 +243,7 @@ fn probe_key_from_parts(
     resolved: &Path,
     env_vars: impl Iterator<Item = (String, String)>,
     cwd: Option<&Path>,
+    launches: Option<&str>,
 ) -> Option<String> {
     let meta = std::fs::metadata(resolved).ok()?;
     let fingerprint = compiler_fingerprint(&meta);
@@ -225,6 +272,10 @@ fn probe_key_from_parts(
     if let Some(cwd) = cwd {
         h.update(b"\ncwd:\n");
         h.update(fingerprint_text(cwd.as_os_str().to_owned()).as_bytes());
+    }
+    if let Some(launches) = launches {
+        h.update(b"\nlaunches:\n");
+        h.update(launches.as_bytes());
     }
     Some(h.finalize().to_hex().to_string())
 }
@@ -504,6 +555,76 @@ mod tests {
         assert_eq!(probe_key_for("cc", &request, &first), Some(key.clone()));
         assert_ne!(probe_key_for("cc", &request, &other_cwd), Some(key.clone()));
         assert_ne!(probe_key_for("cc", &request, &other_env), Some(key));
+    }
+
+    /// The `/usr/bin` file is the same before and after, so the key has to
+    /// follow the compiler it launches.
+    #[cfg(unix)]
+    #[test]
+    fn an_apple_shim_is_known_by_the_compiler_it_launches() {
+        let root = TempDir::new().unwrap();
+        let clang = |developer: &str, bytes: &str| {
+            let clang = root
+                .path()
+                .join(developer)
+                .join("Toolchains/XcodeDefault.xctoolchain/usr/bin/clang");
+            std::fs::create_dir_all(clang.parent().unwrap()).unwrap();
+            std::fs::write(clang, bytes).unwrap();
+        };
+        clang("one", "17");
+        clang("two", "17");
+        clang("App.app/Contents/Developer", "17");
+        let link = root.path().join("link");
+        let select = |developer: &str| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(root.path().join(developer), &link).unwrap();
+        };
+        let plain = env_in(&root, &[], "one");
+        let target =
+            |env: &InvocationEnv| apple_shim_target(Path::new("/usr/bin/cc"), env, &link).unwrap();
+
+        select("one");
+        let one = target(&plain);
+        assert_eq!(target(&plain), one);
+        select("two");
+        assert_ne!(target(&plain), one, "another selection");
+        select("one");
+        clang("one", "17.0.1");
+        assert_ne!(target(&plain), one, "an update in place");
+
+        // `DEVELOPER_DIR` wins over the selection, bundle or not.
+        let app = root.path().join("App.app");
+        let named = env_in(&root, &[("DEVELOPER_DIR", app.to_str().unwrap())], "one");
+        let before = target(&named);
+        select("two");
+        assert_eq!(target(&named), before);
+        clang("App.app/Contents/Developer", "17.0.1");
+        assert_ne!(target(&named), before);
+        let empty = env_in(&root, &[("DEVELOPER_DIR", "")], "one");
+        assert_eq!(target(&empty), target(&plain));
+
+        let other = Path::new("/opt/llvm/bin/clang");
+        assert_eq!(apple_shim_target(other, &plain, &link), None);
+    }
+
+    #[test]
+    fn probe_key_changes_with_what_the_program_launches() {
+        let compiler = NamedTempFile::new().unwrap();
+        let request = req(compiler.path().to_str().unwrap());
+        let key = |launches| {
+            probe_key_from_parts(
+                "cc",
+                &request,
+                compiler.path(),
+                std::iter::empty(),
+                None,
+                launches,
+            )
+            .unwrap()
+        };
+        assert_eq!(key(Some("one")), key(Some("one")));
+        assert_ne!(key(Some("one")), key(Some("two")));
+        assert_ne!(key(Some("one")), key(None));
     }
 
     fn env_in(root: &TempDir, vars: &[(&str, &str)], cwd: &str) -> InvocationEnv {

@@ -1744,6 +1744,18 @@ pub(crate) fn is_rust_lld(path: &Path) -> bool {
     windows_tool_stem(path).is_some_and(|stem| stem == "rust-lld")
 }
 
+/// Whether `path` is the `rust-lld` in a sysroot's [`rustc_tool_dir`]. The
+/// toolchain places the linker itself there, so its bytes determine its
+/// banner. One found anywhere else may be a launcher.
+fn is_bundled_rust_lld(path: &Path) -> bool {
+    let bundled = || {
+        let directory = path.parent()?;
+        let host = directory.parent()?.file_name()?.to_str()?;
+        Some(directory == rustc_tool_dir(directory.ancestors().nth(4)?, host))
+    };
+    is_rust_lld(path) && bundled().unwrap_or_default()
+}
+
 /// `<sysroot>/lib/rustlib/<host>/bin`, where rustc keeps the tools it
 /// ships, `rust-lld` among them. rustc puts this directory before `PATH`
 /// when it runs a linker.
@@ -2074,6 +2086,17 @@ fn windows_tool_command(
         .expect("test tool command has a working directory")
 }
 
+/// The directory a tool prints its banner in: its own, whatever directory the
+/// compiler was started in. Cargo starts rustc for each registry package in
+/// that package's directory. Windows also searches the current directory for
+/// DLLs, after the tool's own, so running there adds no place a DLL can come
+/// from.
+fn banner_probe_dir(path: &Path, env: &InvocationEnv) -> Option<PathBuf> {
+    env.resolve(path)
+        .and_then(|tool| tool.parent().map(Path::to_path_buf))
+        .or_else(|| env.cwd().map(Path::to_path_buf))
+}
+
 fn windows_tool_command_for(
     tool: WindowsTool,
     path: &Path,
@@ -2089,6 +2112,9 @@ fn windows_tool_command_for(
         WindowsTool::Cl => &["/Bv"],
     };
     let mut command = env.command(path)?;
+    if let Some(directory) = banner_probe_dir(path, env) {
+        command.current_dir(directory);
+    }
     command
         .args(arguments)
         .envs(environment.iter().cloned())
@@ -2114,11 +2140,14 @@ fn windows_tool_command_for(
 /// identity. It must check that identity on each call, including after a probe.
 ///
 /// The contract is "the banner is a function of the bytes and the command
-/// environment". That holds for Microsoft's `link.exe` and `cl.exe`, which
-/// the Visual Studio installer places as plain binaries. It does not hold
+/// environment", which includes the directory the tool runs in (see
+/// [`banner_probe_dir`]). That holds for Microsoft's `link.exe` and `cl.exe`,
+/// which the Visual Studio installer places as plain binaries, and for the
+/// `rust-lld` in rustc's own tool directory. It does not hold
 /// for a launcher whose target lives in a sidecar file: package managers
 /// install `lld-link.exe` exactly that way (a scoop shim keeps its bytes
-/// across `scoop update llvm`), so `lld-link` is always probed fresh.
+/// across `scoop update llvm`), so `lld-link`, and a `rust-lld` found
+/// anywhere else, is always probed fresh.
 fn run_windows_tool_for(
     tool: WindowsTool,
     path: &Path,
@@ -2162,7 +2191,7 @@ fn run_windows_tool_in_for(
         let _trace = crate::phase_trace::phase("native_msvc_banner_hash");
         hash_tool(path).ok()
     };
-    let before = (memo_dir.is_some() && memoises_banner(tool))
+    let before = (memo_dir.is_some() && (memoises_banner(tool) || is_bundled_rust_lld(path)))
         .then(digest)
         .flatten();
     let memo = memo_dir
@@ -2195,8 +2224,8 @@ fn run_windows_tool_in_for(
     Ok(banner)
 }
 
-/// Whether a tool's banner may be served from the memo; see
-/// [`run_windows_tool_for`].
+/// Whether a tool's banner may be served from the memo wherever the tool is
+/// installed; see [`run_windows_tool_for`].
 fn memoises_banner(tool: WindowsTool) -> bool {
     matches!(tool, WindowsTool::Link | WindowsTool::Cl)
 }
@@ -2237,9 +2266,9 @@ fn banner_memo_for(
 }
 
 /// The banner's inputs: which tool, the exact bytes it runs, where they
-/// live, the environment the tool runs under, and the two inherited
-/// variables that change a banner: `PATH` (which DLLs load) and `VSLANG`
-/// (which language the banner prints in).
+/// live, the environment and directory the tool runs under, and the two
+/// inherited variables that change a banner: `PATH` (which DLLs load) and
+/// `VSLANG` (which language the banner prints in).
 #[cfg(test)]
 fn banner_memo_key(
     tool: WindowsTool,
@@ -2263,7 +2292,7 @@ fn banner_memo_key_for(
     environment: &[(OsString, OsString)],
     env: &InvocationEnv,
 ) -> String {
-    let mut material = Material::new("msvc-banner.v1");
+    let mut material = Material::new("msvc-banner.v2");
     material
         .push(tool.name().as_bytes())
         .push(file_digest.as_bytes())
@@ -2277,9 +2306,9 @@ fn banner_memo_key_for(
         material.push(env.var_os(inherited).unwrap_or_default().as_encoded_bytes());
     }
     material.push(
-        env.cwd()
-            .map(Path::as_os_str)
+        banner_probe_dir(path, env)
             .unwrap_or_default()
+            .as_os_str()
             .as_encoded_bytes(),
     );
     material.digest()
@@ -4115,9 +4144,10 @@ esac
                 identity.libraries["libcmt.lib"],
                 hash_file(&cwd.join("libs/libcmt.lib")).unwrap()
             );
-            let expected = format!("{}\n{}\n", env.var("CLIENT_NAME").unwrap(), cwd.display());
+            let tools = cwd.join("tools");
+            let expected = format!("{}\n{}\n", env.var("CLIENT_NAME").unwrap(), tools.display());
             for file in ["link.exe.context", "cl.exe.context"] {
-                assert_eq!(std::fs::read_to_string(cwd.join(file)).unwrap(), expected);
+                assert_eq!(std::fs::read_to_string(tools.join(file)).unwrap(), expected);
             }
             identity.encode()
         };
@@ -4133,7 +4163,7 @@ esac
     }
 
     #[test]
-    fn windows_banner_memo_uses_snapshot_path_language_and_cwd() {
+    fn windows_banner_memo_uses_snapshot_path_language_and_tool_directory() {
         let snapshot = |path: &str, language: &str, cwd: &str| {
             InvocationEnv::from_parts(
                 [("PATH", path), ("VSLANG", language)],
@@ -4142,14 +4172,105 @@ esac
                 cwd.into(),
             )
         };
-        let key = |env: &InvocationEnv| {
-            banner_memo_key_for(WindowsTool::Link, Path::new("link.exe"), "bytes", &[], env)
+        let absolute = if cfg!(windows) {
+            "C:\\msvc\\link.exe"
+        } else {
+            "/msvc/link.exe"
         };
-        let baseline = key(&snapshot("tools", "1033", "/first"));
-        assert_eq!(baseline, key(&snapshot("tools", "1033", "/first")));
-        assert_ne!(baseline, key(&snapshot("other-tools", "1033", "/first")));
-        assert_ne!(baseline, key(&snapshot("tools", "1031", "/first")));
-        assert_ne!(baseline, key(&snapshot("tools", "1033", "/second")));
+        for tool in ["link.exe", absolute] {
+            let key = |env: &InvocationEnv| {
+                banner_memo_key_for(WindowsTool::Link, Path::new(tool), "bytes", &[], env)
+            };
+            let baseline = key(&snapshot("tools", "1033", "/first"));
+            assert_eq!(baseline, key(&snapshot("tools", "1033", "/first")));
+            assert_ne!(baseline, key(&snapshot("other-tools", "1033", "/first")));
+            assert_ne!(baseline, key(&snapshot("tools", "1031", "/first")));
+            // Only a relative tool moves with the invocation's directory,
+            // also when that directory cannot resolve it.
+            for (first, second) in [("/first", "/second"), ("first", "second")] {
+                assert_eq!(
+                    key(&snapshot("tools", "1033", first))
+                        == key(&snapshot("tools", "1033", second)),
+                    tool == absolute,
+                    "{tool} from {first} and {second}"
+                );
+            }
+        }
+    }
+
+    /// Cargo runs rustc for each registry package in that package's own
+    /// directory. The banner probe runs in the tool's directory, so one memo
+    /// serves every package. An LLD outside rustc's tool directory may be a
+    /// launcher and runs each time, as does any `lld-link`.
+    #[cfg(unix)]
+    #[test]
+    fn windows_banner_probes_run_once_for_all_package_directories() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let msvc = root.join("msvc");
+        let bundled = rustc_tool_dir(&root, "x86_64-pc-windows-msvc");
+        let packages = ["first", "second", "third"].map(|name| root.join(name));
+        for path in packages.iter().chain([&msvc, &bundled]) {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let cl_banner = compiler_banner("x64");
+        for (tool, path, banner, runs) in [
+            (WindowsTool::Link, msvc.join("link.exe"), LINK_BANNER, 1),
+            (WindowsTool::Cl, msvc.join("cl.exe"), &cl_banner, 1),
+            (
+                WindowsTool::LldLink,
+                bundled.join("rust-lld.exe"),
+                LLD_LINK_BANNER,
+                1,
+            ),
+            (
+                WindowsTool::LldLink,
+                msvc.join("rust-lld.exe"),
+                LLD_LINK_BANNER,
+                3,
+            ),
+            (
+                WindowsTool::LldLink,
+                bundled.join("lld-link.exe"),
+                LLD_LINK_BANNER,
+                3,
+            ),
+        ] {
+            let log = path.with_extension("log");
+            kache_fs::testutil::write_executable(
+                &path,
+                format!(
+                    "#!/bin/sh\npwd -P >> '{}'\nprintf '%s\\n' '{banner}'\n",
+                    log.display()
+                ),
+            );
+            for cwd in &packages {
+                let env = InvocationEnv::from_parts(
+                    [("PATH", "/usr/bin:/bin")],
+                    Some(cwd.clone()),
+                    None,
+                    cwd.clone(),
+                );
+                assert_eq!(
+                    run_windows_tool_in_for(
+                        Some(&root.join("memo")),
+                        tool,
+                        &path,
+                        &[],
+                        &env,
+                        &hash_file,
+                    )
+                    .unwrap(),
+                    banner
+                );
+            }
+            assert_eq!(
+                std::fs::read_to_string(&log).unwrap(),
+                format!("{}\n", path.parent().unwrap().display()).repeat(runs),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     const LINK_BANNER: &str = "Microsoft (R) Incremental Linker Version 14.44.35207.0";
@@ -4943,7 +5064,15 @@ esac
             .expect("installed MSVC compiler");
         let db = directory.path().join("index.db");
         let memo = directory.path().join("banners");
-        let run = |hasher: &crate::cache_key::FileHasher<'_>| {
+        let run = |hasher: &crate::cache_key::FileHasher<'_>, package: &str| {
+            let cwd = directory.path().join(package);
+            std::fs::create_dir(&cwd).unwrap();
+            let env = InvocationEnv::from_parts(
+                env.vars_os(),
+                Some(cwd),
+                None,
+                env.temp_dir().to_path_buf(),
+            );
             run_windows_tool_in_for(
                 Some(&memo),
                 WindowsTool::Cl,
@@ -4955,13 +5084,18 @@ esac
             .unwrap()
         };
         let cold = crate::cache_key::FileHasher::persistent(&db);
-        let banner = run(&cold);
+        let banner = run(&cold, "first");
         assert!(cold.stats().bytes_hashed > 0);
         cold.flush_memo_as_if_settled();
         let warm = crate::cache_key::FileHasher::persistent(&db);
-        assert_eq!(run(&warm), banner);
+        assert_eq!(run(&warm, "second"), banner);
         assert_eq!(warm.stats().bytes_hashed, 0);
         assert_eq!(warm.stats().cache_hits, 1);
+        assert_eq!(
+            std::fs::read_dir(&memo).unwrap().count(),
+            1,
+            "both packages use one banner"
+        );
     }
 
     #[cfg(windows)]
@@ -5008,7 +5142,8 @@ esac
 
     /// The toolchain running these tests ships `rust-lld` in its tool
     /// directory. `-C linker=rust-lld.exe` resolves there, as for rustc,
-    /// and the identity carries that binary's lld-link banner.
+    /// and the identity carries that binary's lld-link banner, which is
+    /// memoised.
     #[cfg(windows)]
     #[test]
     fn windows_installed_msvc_probe_finds_the_toolchains_rust_lld() {
@@ -5028,10 +5163,17 @@ esac
             .find_map(|line| line.strip_prefix("host: "))
             .unwrap();
         let tools = rustc_tool_dir(&sysroot, host);
-        let banner =
-            run_windows_tool_in(None, WindowsTool::LldLink, &tools.join("rust-lld.exe"), &[])
-                .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let memo = directory.path().join("banners");
+        let banner = run_windows_tool_in(
+            Some(&memo),
+            WindowsTool::LldLink,
+            &tools.join("rust-lld.exe"),
+            &[],
+        )
+        .unwrap();
         assert!(banner.starts_with("LLD "), "{banner}");
+        assert_eq!(std::fs::read_dir(&memo).unwrap().count(), 1);
 
         let identity = probe_windows_msvc_identity_with_library_dirs(
             Some(Path::new("rust-lld.exe")),
@@ -8092,8 +8234,14 @@ esac
         for (tool, name, banner) in [
             (WindowsTool::Link, "link.exe", LINK_BANNER.to_string()),
             (WindowsTool::Cl, "cl.exe", compiler_banner("x64")),
+            (
+                WindowsTool::LldLink,
+                "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe",
+                "LLD 19.1.35207".to_string(),
+            ),
         ] {
             let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let script = |banner: &str| {
                 // Exceed the persistent-hash threshold without starting a
                 // real MSVC tool. A warm banner must not reread these bytes.

@@ -6657,8 +6657,7 @@ fn cc_prefix_maps_cfg_isysroot_wins_over_sdkroot_env() {
     );
 }
 
-/// No `-isysroot` and no `SDKROOT` → no `<SDKROOT>` map (the bare
-/// `cc -c` / non-Apple case is left untouched; issue #78 follow-up).
+/// No `-isysroot`, no `SDKROOT` and no probed SDK → no `<SDKROOT>` map.
 #[test]
 fn cc_prefix_maps_cfg_no_sdk_adds_no_sdkroot_map() {
     let parsed =
@@ -13895,12 +13894,12 @@ fn cc_prefix_maps_probed_isysroot_fallback_normalizes_identically_across_sdks() 
 }
 
 #[test]
-fn cc_prefix_maps_probed_resource_dir_normalizes_identically_across_toolchains() {
+fn cc_prefix_maps_probed_resource_dir_normalizes_identically_across_installs() {
     let cwd = Path::new("/work/checkout");
     let parsed =
         CcArgs::parse(&s(&["cc", "-c", "/work/checkout/src/foo.c", "-o", "foo.o"])).unwrap();
     let res_a = "/Library/Developer/CommandLineTools/usr/lib/clang/21";
-    let res_b = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/17";
+    let res_b = "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang/21";
 
     let maps_a = cc_prefix_maps_cfg_with_probed(
         &parsed,
@@ -14146,18 +14145,159 @@ fn remembered_prefix_maps_follow_probed_paths() {
     assert!(!without.iter().any(|m| m.to == CC_RESOURCE_DIR_SENTINEL));
 
     let probed = CcProbedPaths {
-        isysroot: Some(PathBuf::from("/opt/SDKs/MacOSX.sdk")),
-        resource_dir: Some(PathBuf::from("/opt/clang/21")),
+        isysroot: Some(dir.path().join("MacOSX.sdk")),
+        resource_dir: Some(dir.path().join("clang-21")),
     };
     let with = cc_prefix_maps_with_probed(&parsed, &[], &probed);
+    assert!(with.iter().any(
+        |m| Path::new(&m.from) == dir.path().join("MacOSX.sdk") && m.to == CC_SDKROOT_SENTINEL
+    ));
     assert!(
         with.iter()
-            .any(|m| m.from == "/opt/SDKs/MacOSX.sdk" && m.to == CC_SDKROOT_SENTINEL)
+            .any(|m| Path::new(&m.from) == dir.path().join("clang-21")
+                && m.to == CC_RESOURCE_DIR_SENTINEL)
     );
-    assert!(
-        with.iter()
-            .any(|m| m.from == "/opt/clang/21" && m.to == CC_RESOURCE_DIR_SENTINEL)
+}
+
+/// Keys `work/unit.c` from a captured read set with a fixture clang that
+/// prints `version` and resolves an SDK and a resource directory under
+/// `install`. `read` is relative to `root`.
+#[cfg(unix)]
+fn key_under_clang_install(root: &Path, install: &str, version: &str, read: &[&str]) -> String {
+    let work = root.join("work");
+    let install = root.join(install);
+    let program = install.join("cc");
+    fs::create_dir_all(&install).unwrap();
+    kache_fs::testutil::write_executable(
+        &program,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+    --version) echo '{version}'; exit 0 ;;
+    -###) echo ' "/bin/clang" "-cc1" "-resource-dir" "{install}/clang" "-isysroot" "{install}/sdk" "unit.c"' >&2; exit 0 ;;
+esac
+exit 1
+"#,
+            install = install.display()
+        ),
     );
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(work.clone()),
+        None,
+        root.to_path_buf(),
+    );
+    let argv = [program.to_str().unwrap(), "-c", "unit.c", "-o", "unit.o"];
+    let parsed = CcArgs::parse_for(&s(&argv), &env).unwrap();
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    let ctx = KeyCtx {
+        invocation_env: &env,
+        file_hasher: &hasher,
+        path_normalizer: &normalizer,
+        cache_dir: cache.path(),
+        key_salt: None,
+        key_env_vars: &[],
+        extra_inputs_digest: None,
+        build_script_inputs_digest: None,
+    };
+    let captured = |maps: &[CcPrefixMap]| {
+        let read = read
+            .iter()
+            .map(|path| {
+                let path = root.join(path);
+                (cc_mapped_path(&path, maps), path)
+            })
+            .collect::<Vec<_>>();
+        CcKeyDiscovery::Captured(CcCapturedInputs {
+            fingerprints: hasher
+                .cc_preprocess_fingerprints(&read, &cc_prefix_maps_key(maps), &|path| {
+                    cc_mapped_content_hash(path, maps)
+                })
+                .unwrap(),
+            path_bound: false,
+            inputs_changed: false,
+        })
+    };
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    // The first key only teaches the compiler its probed paths, which name
+    // the read set as a real compile would.
+    let mut key = String::new();
+    for _ in 0..2 {
+        let maps = compiler.prefix_maps(&parsed);
+        key = match compiler
+            .cache_key_with(&parsed, &ctx, captured(&maps))
+            .unwrap()
+        {
+            CcKeyOutcome::Key(key) => key,
+            CcKeyOutcome::Deferred(_) => panic!("a captured read set must produce a key"),
+        };
+    }
+    key
+}
+
+/// Two installs of one Apple toolchain share a key. Any other clang keeps
+/// its install path in the key: the version line does not name the build.
+#[cfg(unix)]
+#[test]
+fn only_apple_clang_shares_a_key_across_install_paths() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for (path, content) in [
+        ("work/unit.c", "#include <x.h>\n"),
+        ("one/clang/include/x.h", "int x;\n"),
+        ("two/clang/include/x.h", "int x;\n"),
+        ("one/sdk/usr/include/x.h", "int x;\n"),
+        ("two/sdk/usr/include/x.h", "int x;\n"),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+    for header in ["clang/include/x.h", "sdk/usr/include/x.h"] {
+        let key = |install: &str, version: &str| {
+            let header = format!("{install}/{header}");
+            key_under_clang_install(&root, install, version, &["work/unit.c", &header])
+        };
+        let apple = "Apple clang version 17.0.0 (clang-1700.0.13.5)";
+        assert_eq!(key("one", apple), key("two", apple), "{header}");
+        let other = "clang version 17.0.0";
+        assert_ne!(key("one", other), key("two", other), "{header}");
+    }
+}
+
+/// The unit reads nothing from the SDK, so only the probe's answer shows that
+/// the SDK changed.
+#[cfg(unix)]
+#[test]
+fn a_header_probe_the_probed_sdk_answers_is_keyed() {
+    let _lock = crate::test_support::process_state_test_lock();
+    for header in ["sdk/usr/include/opt.h", "sdk/opt.h"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        fs::create_dir(root.join("work")).unwrap();
+        fs::write(
+            root.join("work/unit.c"),
+            "#if __has_include(<opt.h>)\nint opt;\n#endif\n",
+        )
+        .unwrap();
+        let key = || {
+            key_under_clang_install(
+                &root,
+                "one",
+                "Apple clang version 17.0.0 (clang-1700.0.13.5)",
+                &["work/unit.c"],
+            )
+        };
+        let without = key();
+        assert_eq!(key(), without, "{header}: unstable key");
+        let header_path = root.join("one").join(header);
+        fs::create_dir_all(header_path.parent().unwrap()).unwrap();
+        fs::write(&header_path, "").unwrap();
+        assert_ne!(key(), without, "{header}");
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -14219,6 +14359,10 @@ fn macos_bare_cc_maps_probed_sdk_and_resource_dir_end_to_end() {
         .expect("bare macOS cc compile succeeds");
     assert_eq!(result.exit_code, 0, "stderr: {}", result.stderr);
     let captured = captured.expect("captured inputs present");
+    assert!(
+        !captured.path_bound,
+        "a `-g` object must not spell a mapped SDK or toolchain path"
+    );
     assert!(
         captured
             .fingerprints

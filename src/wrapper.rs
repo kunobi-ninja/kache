@@ -4675,7 +4675,11 @@ fn run_parsed_rustc(
         && let Err(e) = store.remember_target_root_built_by(
             &target_dir,
             workspace_root,
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).as_deref(),
+            crate::cache_key::rustc_version_text_for(
+                args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+                args.invocation_env(),
+            )
+            .as_deref(),
         )
     {
         tracing::warn!(
@@ -9225,7 +9229,11 @@ fn automatic_worktree_donors(config: &Config, args: &RustcArgs) -> Vec<PathBuf> 
         let _ = store.remember_target_root_built_by(
             &target,
             workspace,
-            crate::cache_key::rustc_version_text_for(&args.rustc, args.invocation_env()).as_deref(),
+            crate::cache_key::rustc_version_text_for(
+                args.inner_rustc.as_deref().unwrap_or(&args.rustc),
+                args.invocation_env(),
+            )
+            .as_deref(),
         );
     }
     let Ok(targets) = store.tracked_target_roots(0) else {

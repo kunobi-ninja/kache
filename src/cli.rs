@@ -2280,6 +2280,9 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
         diagnosis.hints =
             miss_diagnosis::env_hints(&crate::miss_chain::changed_env_inputs(&all_events, index));
     }
+    diagnosis
+        .hints
+        .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));
     let mut link_crates = std::collections::BTreeSet::new();
     if miss
         .key_diff

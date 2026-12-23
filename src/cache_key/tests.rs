@@ -27123,3 +27123,116 @@ fn relocated_cc_units_share_header_hashes_when_a_name_has_several_candidates() {
             .is_none()
     );
 }
+
+/// A checkout path that reaches the key unmapped names its field and root.
+/// The same path in a flag the normalizer maps does not.
+#[test]
+fn a_checkout_path_left_in_the_key_names_its_field_and_root() {
+    let checkout = tempfile::TempDir::new().unwrap();
+    let invocation = client_invocation(checkout.path(), &[]);
+    let normalizer = PathNormalizer::from_invocation(None, &invocation);
+    let generated = checkout.path().join("gen").display().to_string();
+    let tainted = |flag: &str, value: &str| {
+        let argv = [
+            "rustc",
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "lib",
+            flag,
+            value,
+        ]
+        .map(str::to_string);
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &parsed,
+            &FileHasher::new(),
+            &normalizer,
+            &KeyEnv::default(),
+        );
+        key.unwrap();
+        outputs.path_tainted_fields
+    };
+    assert_eq!(
+        tainted("--cfg", &format!("generated=\"{generated}\"")),
+        std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])])
+    );
+    assert!(tainted("-L", &format!("native={generated}")).is_empty());
+    // A coverage build folds its unremapped roots into `remap` on purpose.
+    assert!(tainted("-C", "instrument-coverage").is_empty());
+}
+
+/// Env values kept literal on purpose are not reported; a `CARGO_CFG_*` value
+/// folded after them is.
+#[test]
+fn env_deps_kept_literal_are_not_reported_as_checkout_paths() {
+    let _lock = key_test_lock();
+    if !rustc_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let lib = workspace.join("lib.rs");
+    std::fs::write(
+        &lib,
+        r#"pub fn dirs() -> [&'static str; 2] {
+    [env!("CARGO_MANIFEST_DIR"), env!("KACHE_TEST_GEN_DIR")]
+}
+"#,
+    )
+    .unwrap();
+    let generated = workspace.join("gen");
+    let env = client_invocation(
+        &workspace,
+        &[
+            ("CARGO_MANIFEST_DIR", Some(workspace.as_os_str())),
+            ("KACHE_TEST_GEN_DIR", Some(generated.as_os_str())),
+            ("CARGO_CFG_KACHE_TEST_GEN", Some(generated.as_os_str())),
+            ("OUT_DIR", None),
+        ],
+    );
+    let parsed = RustcArgs::parse_for(&base_args(&lib), &env).unwrap();
+    let (key, outputs) = compute_cache_key_with_outputs(
+        &parsed,
+        &FileHasher::new().with_invocation_env(&env),
+        &PathNormalizer::from_invocation(Some(&workspace), &env),
+        &KeyEnv::from_invocation(&env),
+    );
+    key.unwrap();
+    assert_eq!(outputs.env_deps.unwrap().len(), 2);
+    assert_eq!(
+        outputs.path_tainted_fields,
+        std::collections::BTreeMap::from([("env_cfg".to_string(), vec!["cwd".to_string()])])
+    );
+}
+
+/// The scan reads what the hasher folds, archive variants included, and
+/// changes neither the key nor the group digests.
+#[test]
+fn the_checkout_path_scan_leaves_every_digest_unchanged() {
+    let digests = |scan: bool| {
+        let mut key = GroupedHasher::new("env_deps");
+        if scan {
+            key.path_taint = Some(crate::path_taint::TaintScan::new(vec![(
+                "/w/a".to_string(),
+                "cwd",
+            )]));
+        }
+        key.pause_path_scan(true);
+        key.fold_unproven_path("<OUT>/a", "/w/a");
+        key.pause_path_scan(false);
+        key.set_group("link");
+        key.update_variants(b"/w/a/raw", b"/w/a/loose");
+        let tainted = key.path_taint.take().map(|scan| scan.into_fields());
+        let loose = key.loose_coff.take().unwrap().finalize();
+        let literal = key.literal_paths.take().unwrap().finalize();
+        (key.finalize_with_fields(), loose, literal, tainted)
+    };
+    let (key, loose, literal, tainted) = digests(true);
+    assert_eq!((key, loose, literal, None), digests(false));
+    assert_eq!(
+        tainted.unwrap(),
+        std::collections::BTreeMap::from([("link".to_string(), vec!["cwd".to_string()])])
+    );
+}

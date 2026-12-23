@@ -77,6 +77,22 @@ pub(super) fn env_hints(names: &[String]) -> Vec<String> {
     }).collect()
 }
 
+/// The key fields of a miss that hold a path into its checkout, if any.
+pub(super) fn path_taint_hint(
+    fields: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Option<String> {
+    let named: Vec<String> = fields
+        .iter()
+        .map(|(field, roots)| format!("{field} ({})", roots.join(", ")))
+        .collect();
+    (!named.is_empty()).then(|| {
+        format!(
+            "This checkout's path is in these key fields, so another checkout will miss: {}. Kache already maps these directories, so `KACHE_BASE_DIR` does not help. Use a relative path in the flag or build-script output that sets it",
+            named.join(", ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +104,23 @@ mod tests {
             "cache_key": "same-key", "schema": 14
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn a_key_with_checkout_paths_names_its_fields_and_roots() {
+        assert_eq!(path_taint_hint(&Default::default()), None);
+        let fields = std::collections::BTreeMap::from([
+            (
+                "args".to_string(),
+                vec!["cwd".to_string(), "workspace".to_string()],
+            ),
+            ("env_cfg".to_string(), vec!["out_dir".to_string()]),
+        ]);
+        let hint = path_taint_hint(&fields).unwrap();
+        assert!(
+            hint.contains("will miss: args (cwd, workspace), env_cfg (out_dir). "),
+            "{hint}"
+        );
     }
 
     #[test]

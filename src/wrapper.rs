@@ -10299,6 +10299,7 @@ pub(crate) fn write_event(config: &Config, event: &BuildEvent) {
 #[derive(Clone, Default)]
 pub(crate) struct KeyEventRecord {
     fields: Option<std::collections::BTreeMap<String, String>>,
+    path_tainted_fields: std::collections::BTreeMap<String, Vec<String>>,
     env_deps: Option<std::collections::BTreeMap<String, String>>,
     externs: Option<std::collections::BTreeMap<String, String>>,
     extern_units: Option<std::collections::BTreeMap<String, String>>,
@@ -10317,6 +10318,7 @@ impl KeyEventRecord {
     fn absorb(&mut self, outputs: &crate::cache_key::KeyOutputs) {
         if let Some(fields) = &outputs.fields {
             self.fields = Some(fields.clone());
+            self.path_tainted_fields = outputs.path_tainted_fields.clone();
             self.env_deps = outputs.env_deps.clone();
         }
         self.externs = outputs.externs.clone();
@@ -10442,7 +10444,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
             .then(|| cache_key.to_string()),
         rebuilt_path: rebuilt.primary,
         rebuilt_paths: rebuilt.paths,
-        schema: 30,
+        schema: 31,
         cargo_command: INVOCATION_SETTINGS
             .with_borrow(|settings| settings.as_ref().and_then(|s| s.cargo_command.clone())),
         demands: crate::demand::take(),
@@ -10518,6 +10520,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         exit_code,
         key_fields,
         key_env_deps,
+        path_tainted_fields: recorded.path_tainted_fields,
         key_diff,
         key_externs,
         key_externs_recorded,

@@ -931,6 +931,48 @@ impl PathNormalizer {
         roots.sort_by_key(|(rank, longest, _)| std::cmp::Reverse((*rank, *longest)));
         roots.into_iter().map(|(_, _, root)| root).collect()
     }
+
+    /// This invocation's checkout roots in every spelling the rules match,
+    /// each with a fixed name for [`crate::path_taint`]. Roots inside
+    /// `CARGO_HOME` are left out: every checkout shares a registry package's
+    /// directory. `out_dir` counts only inside another root, since one
+    /// elsewhere may be shared too.
+    pub(crate) fn checkout_roots(&self, out_dir: Option<&Path>) -> Vec<(String, &'static str)> {
+        let shared = |prefix: &str| {
+            self.rules.iter().any(|rule| {
+                rule.key_sentinel == "<CARGO_HOME>" && Path::new(prefix).starts_with(&rule.prefix)
+            })
+        };
+        let mut roots: Vec<(String, &'static str)> = self
+            .rules
+            .iter()
+            .filter_map(|rule| {
+                let name = checkout_root_name(&rule.source_sentinel)?;
+                (!shared(&rule.prefix)).then(|| (rule.prefix.clone(), name))
+            })
+            .collect();
+        if let Some(out_dir) = out_dir.and_then(Path::to_str)
+            && roots
+                .iter()
+                .any(|(root, _)| Path::new(out_dir).starts_with(root))
+        {
+            roots.push((out_dir.to_string(), "out_dir"));
+        }
+        roots
+    }
+}
+
+/// The name [`PathNormalizer::checkout_roots`] gives a rule's root, or `None`
+/// for a root every checkout on the machine shares.
+fn checkout_root_name(source_sentinel: &str) -> Option<&'static str> {
+    match source_sentinel {
+        "<CWD>" => Some("cwd"),
+        "<WORKSPACE>" => Some("workspace"),
+        "<TARGET>" => Some("target_dir"),
+        PROFILE_SENTINEL => Some("profile_dir"),
+        "<BASE_DIR>" => Some("base_dir"),
+        other => configured_base_dir_index(other).map(|_| "base_dir"),
+    }
 }
 
 /// A remap target and one real root it stands for in this invocation.
@@ -2736,6 +2778,42 @@ mod tests {
     //   - Idempotency (sentinels themselves don't get re-replaced)
     //   - The known limitation: substring vs. path-component matching
     //   - Realistic OUT_DIR / RUSTFLAGS-shape inputs end-to-end
+
+    #[test]
+    fn checkout_roots_name_each_checkout_rule_and_leave_out_shared_ones() {
+        let n = pn_with_rules(vec![
+            ("/w/base", "<BASE_DIR>"),
+            ("/w/base/app", "<CWD>"),
+            ("/w", "<WORKSPACE>"),
+            ("/w/target", "<TARGET>"),
+            ("/w/target/debug", PROFILE_SENTINEL),
+            ("/srv/shared", "<BASE_DIR_0>"),
+            ("/home/u/.cargo", "<CARGO_HOME>"),
+            ("/home/u/.cargo/registry/src/index/dep-1.0", "<CWD>"),
+            ("/home/u", "<HOME>"),
+            ("/tmp", "<TMPDIR>"),
+        ]);
+        let mut expected: Vec<(String, &str)> = [
+            ("/w/base", "base_dir"),
+            ("/w/base/app", "cwd"),
+            ("/w", "workspace"),
+            ("/w/target", "target_dir"),
+            ("/w/target/debug", "profile_dir"),
+            ("/srv/shared", "base_dir"),
+        ]
+        .into_iter()
+        .map(|(root, name)| (root.to_string(), name))
+        .collect();
+        assert_eq!(n.checkout_roots(None), expected);
+
+        // An OUT_DIR outside every checkout root may be shared.
+        for shared in ["/wide/out", "/home/u/.cargo/registry/src/index/dep-1.0/out"] {
+            assert_eq!(n.checkout_roots(Some(Path::new(shared))), expected);
+        }
+        let out_dir = "/w/target/debug/build/x-1/out";
+        expected.push((out_dir.to_string(), "out_dir"));
+        assert_eq!(n.checkout_roots(Some(Path::new(out_dir))), expected);
+    }
 
     fn pn_with_rules(rules: Vec<(&str, &'static str)>) -> PathNormalizer {
         // Test helper: build a normalizer with explicit rules,

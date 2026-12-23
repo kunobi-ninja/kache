@@ -24330,6 +24330,30 @@ mod build_script_target_paths {
         );
     }
 
+    /// The key holds a sysroot's path and none of its files, so two target
+    /// dirs in one workspace keep their sysroots apart. The same goes for a
+    /// path in a flag kache does not model.
+    #[test]
+    fn path_only_inputs_in_nested_target_dirs_stay_apart() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let keys = |flag: Option<&str>| {
+            ["target-a", "target-b"].map(|name| {
+                let target = unit.workspace.join(name);
+                let extra = flag.map(|flag| format!("{flag}={}", target.join("sysroot").display()));
+                let extra: Vec<&str> = extra.as_deref().into_iter().collect();
+                unit.key(Some(&target), None, &[], "rlib", &extra, None)
+            })
+        };
+        let [a, b] = keys(None);
+        assert_eq!(a.0, b.0, "the target dir's name alone keys nothing");
+        let [a, b] = keys(Some("--sysroot"));
+        assert_distinct_link(a, b, "--sysroot");
+        let [a, b] = keys(Some("--kache-unmodeled"));
+        assert_ne!(a.0, b.0, "an unmodeled flag");
+    }
+
     /// The key trace shows the profile-relative OUT_DIR an rlib's own native
     /// search path folds as, in place of its `link_search:` line.
     #[cfg(unix)]

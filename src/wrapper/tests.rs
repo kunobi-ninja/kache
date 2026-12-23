@@ -10422,6 +10422,7 @@ fn names(items: &[&str]) -> Vec<String> {
 
 #[test]
 fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
+    const OWN: Option<&str> = Some("mylib-0123");
     let rustc_own = [
         "/",
         "//",
@@ -10435,7 +10436,7 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
     let mut candidates = names(&rustc_own);
     candidates.extend(names(&["util.o", "libfoo.a"]));
     assert_eq!(
-        unaudited_bundled_member(&names(&rustc_own), &[], &candidates),
+        unaudited_bundled_member(&names(&rustc_own), &[], &candidates, OWN),
         None,
         "rustc's own members are never foreign"
     );
@@ -10446,12 +10447,12 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
         members
     };
     assert_eq!(
-        unaudited_bundled_member(&with(&["util.o"]), &names(&["util.o"]), &candidates),
+        unaudited_bundled_member(&with(&["util.o"]), &names(&["util.o"]), &candidates, OWN),
         None,
         "a keyed archive covers its member"
     );
     assert_eq!(
-        unaudited_bundled_member(&with(&["libfoo.a"]), &[], &candidates),
+        unaudited_bundled_member(&with(&["libfoo.a"]), &[], &candidates, OWN),
         Some("libfoo.a".to_string()),
         "a packed +whole-archive library matches its file name"
     );
@@ -10459,16 +10460,37 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
         unaudited_bundled_member(
             &with(&["util.o", "util.o"]),
             &names(&["util.o"]),
-            &candidates
+            &candidates,
+            OWN
         ),
         Some("util.o".to_string()),
         "one keyed name covers one member"
     );
     assert_eq!(
-        unaudited_bundled_member(&with(&["other.o"]), &[], &candidates),
+        unaudited_bundled_member(&with(&["other.o"]), &[], &candidates, OWN),
         None,
         "a member no candidate holds came from elsewhere"
     );
+}
+
+/// A Rust staticlib's objects are named like rustc's own codegen units. Only
+/// the unit's output stem tells them apart.
+#[test]
+fn a_bundled_rust_staticlibs_codegen_units_are_not_the_units_own() {
+    let own = "mylib-0123.mylib.a1b2-cgu.0.rcgu.o";
+    assert!(is_rustc_rlib_member(own, Some("mylib-0123")));
+    assert!(is_rustc_rlib_member(own, None));
+    for foreign in [
+        "native-4567.native.c3d4-cgu.0.rcgu.o",
+        "native-4567.native.c3d4-cgu.0.rcgu.dwo",
+        "mylib-01234.native.c3d4-cgu.0.rcgu.o",
+    ] {
+        assert!(
+            !is_rustc_rlib_member(foreign, Some("mylib-0123")),
+            "{foreign}"
+        );
+    }
+    assert!(is_rustc_rlib_member("lib.rmeta", Some("mylib-0123")));
 }
 
 /// A GNU `ar` archive of short-named members, each holding `data` (of
@@ -10586,6 +10608,59 @@ fn unaudited_native_bundle_reads_the_rlib_and_its_native_dirs() {
         None,
         "candidates are read only for an uncovered member"
     );
+}
+
+/// Two archives the audit once missed: a `+verbatim` library with a name of
+/// its own, and a Rust staticlib, whose objects look like rustc's.
+#[test]
+fn bundle_audit_sees_verbatim_names_and_rust_staticlibs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let args = rustc_args(&[
+        "rustc",
+        "--crate-name=m",
+        "src/lib.rs",
+        "--crate-type=lib",
+        "-Cextra-filename=-1",
+    ]);
+    // `ar_archive` writes member names of at most 15 bytes.
+    for (file, member) in [("value.blob", "value.o"), ("libr.a", "r-9.0.rcgu.o")] {
+        let archive = out.join(file);
+        std::fs::write(&archive, ar_archive(&[member])).unwrap();
+        let artifacts = rlib_artifacts(
+            dir.path(),
+            &[
+                ("lib.rmeta", b"xx"),
+                ("m-1.0.rcgu.o", b"xx"),
+                (member, b"xx"),
+            ],
+        );
+        let unkeyed = keyed_native(vec![], vec![], vec![out.clone()]);
+        assert_eq!(
+            unaudited_native_bundle(&args, &artifacts, &unkeyed).unwrap(),
+            Some(member.to_string()),
+            "{file}"
+        );
+        let keyed = keyed_native(
+            vec![archive.clone()],
+            vec![(archive.clone(), false)],
+            vec![out.clone()],
+        );
+        assert_eq!(
+            unaudited_native_bundle(&args, &artifacts, &keyed).unwrap(),
+            None,
+            "{file}"
+        );
+        // The scan hashed it with no `-l` naming it.
+        let scanned = keyed_native(vec![archive.clone()], vec![], vec![out.clone()]);
+        assert_eq!(
+            unaudited_native_bundle(&args, &artifacts, &scanned).unwrap(),
+            None,
+            "{file}"
+        );
+        std::fs::remove_file(&archive).unwrap();
+    }
 }
 
 /// A keyed archive accounts only for the members the rlib takes from it.

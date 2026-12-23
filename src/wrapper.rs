@@ -6644,15 +6644,16 @@ fn missing_requested_emit(args: &RustcArgs, artifacts: &ArtifactSet) -> Option<S
 }
 
 /// The first member of this compile's rlib that rustc bundled from an archive
-/// in the unit's scanned `-L` dirs the key did not hash, if any.
+/// in the unit's native `-L` dirs the key did not hash, if any.
 ///
 /// A `#[link(kind = "static")]` attribute bundles an archive that no `-l` on
 /// argv names, so the key holds the attribute text but not the archive bytes.
 /// Storing that rlib would restore it after the archive is rebuilt in place.
-/// Only rlibs with a scanned native dir are audited, the units whose key
-/// carries the `native_bundle_audit` marker; a system library dir outside the
-/// build tree is never read. A file in those dirs that is no `ar` archive (a
-/// linker script) cannot be bundled, so it is no candidate.
+/// Only rlibs with a native dir outside Cargo's packages are audited, the units
+/// whose key carries the `native_bundle_audit` marker. The dirs are read only
+/// when the rlib holds a member that neither rustc nor a keyed archive accounts
+/// for. A file there that is no `ar` archive (a linker script) cannot be
+/// bundled, so it is no candidate.
 #[cfg(test)]
 fn unaudited_native_bundle(
     args: &RustcArgs,
@@ -6681,6 +6682,8 @@ fn audit_native_bundle(
     let rlib_members = crate::native_archive::members(&rlib.path)?;
     let members = without_import_members(&rlib_members);
     let keyed = bundle_credits(&native.bundled)?;
+    let stem = args.output_stem();
+    let stem = stem.as_deref();
     if let Some(proof) = loose_coff {
         *proof = !rlib_members
             .iter()
@@ -6690,25 +6693,28 @@ fn audit_native_bundle(
                 // hide other members with the same name.
                 rlib_members
                     .iter()
-                    .all(|member| is_rustc_rlib_member(&member.name))
+                    .all(|member| is_rustc_rlib_member(&member.name, stem))
             } else {
                 certifies_loose_coff(&members, &keyed)
             };
     }
-    if unkeyed_rlib_members(&members, &keyed).is_empty() {
+    if unkeyed_rlib_members(&members, &keyed, stem).is_empty() {
         return Ok(None);
     }
     let mut candidates = Vec::new();
     for dir in &native.dirs {
-        for archive in crate::cache_key::native_dir_archives(dir)? {
-            if !native.archives.contains(&archive)
-                && crate::native_archive::has_archive_magic(&archive)?
-            {
+        for archive in crate::cache_key::native_dir_ar_files(dir)? {
+            if !native.archives.contains(&archive) {
                 candidates.extend(archive_names(&archive)?);
             }
         }
     }
-    Ok(unaudited_bundled_member(&members, &keyed, &candidates))
+    Ok(unaudited_bundled_member(
+        &members,
+        &keyed,
+        &candidates,
+        stem,
+    ))
 }
 
 /// Rustc also packs cfg-dependent source-level #[link] libraries, which need
@@ -6795,18 +6801,30 @@ fn archive_names(archive: &Path) -> Result<Vec<String>> {
 
 /// Members rustc writes into every rlib: the symbol and name tables, the
 /// crate metadata and the codegen units, with their split DWARF objects.
-fn is_rustc_rlib_member(name: &str) -> bool {
+///
+/// rustc names the unit's own codegen units `<stem>.<unit>.rcgu.o`, with the
+/// unit's output `stem`. Another stem marks objects of a bundled Rust
+/// staticlib. Without a crate name on argv there is no stem to compare.
+fn is_rustc_rlib_member(name: &str, stem: Option<&str>) -> bool {
+    if name.ends_with(".rcgu.o") || name.ends_with(".rcgu.dwo") {
+        return stem.is_none_or(|stem| {
+            name.strip_prefix(stem)
+                .is_some_and(|rest| rest.starts_with('.'))
+        });
+    }
     matches!(name, "/" | "//" | "/SYM64/")
         || name.starts_with("__.SYMDEF")
         || name.starts_with("lib.rmeta")
-        || name.ends_with(".rcgu.o")
-        || name.ends_with(".rcgu.dwo")
 }
 
 /// The rlib members that are neither rustc's own nor accounted for by a
 /// `keyed` name. Each keyed name covers one member, so a name bundled twice
 /// needs two keyed sources.
-fn unkeyed_rlib_members<'a>(rlib_members: &'a [String], keyed: &[String]) -> Vec<&'a str> {
+fn unkeyed_rlib_members<'a>(
+    rlib_members: &'a [String],
+    keyed: &[String],
+    stem: Option<&str>,
+) -> Vec<&'a str> {
     let mut remaining: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for name in keyed {
         *remaining.entry(name).or_default() += 1;
@@ -6814,7 +6832,7 @@ fn unkeyed_rlib_members<'a>(rlib_members: &'a [String], keyed: &[String]) -> Vec
     rlib_members
         .iter()
         .map(String::as_str)
-        .filter(|member| !is_rustc_rlib_member(member))
+        .filter(|member| !is_rustc_rlib_member(member, stem))
         .filter(|member| match remaining.get_mut(member) {
             Some(count) if *count > 0 => {
                 *count -= 1;
@@ -6833,8 +6851,9 @@ fn unaudited_bundled_member(
     rlib_members: &[String],
     keyed: &[String],
     candidates: &[String],
+    stem: Option<&str>,
 ) -> Option<String> {
-    unkeyed_rlib_members(rlib_members, keyed)
+    unkeyed_rlib_members(rlib_members, keyed, stem)
         .into_iter()
         .find(|member| candidates.iter().any(|candidate| candidate == member))
         .map(str::to_string)

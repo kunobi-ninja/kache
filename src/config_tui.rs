@@ -364,6 +364,20 @@ fn build_fields(file_config: &FileConfig, env: &EnvOverrides) -> Vec<FormField> 
             env_locked: !filesystem_remote && env.s3_profile,
         },
         FormField {
+            key: "s3_anonymous",
+            label: "Unsigned reads",
+            kind: FieldKind::Bool,
+            value: remote
+                .and_then(|r| r.anonymous)
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            env_var: "",
+            env_value: None,
+            default_hint: "false",
+            validation_error: None,
+            env_locked: false,
+        },
+        FormField {
             key: "s3_user_agent",
             label: "User-Agent",
             kind: FieldKind::Text,
@@ -466,11 +480,11 @@ fn build_sections() -> Vec<Section> {
         },
         Section {
             label: "Remote",
-            fields: 10..21,
+            fields: 10..22,
         },
         Section {
             label: "Advanced",
-            fields: 21..23,
+            fields: 22..24,
         },
     ]
 }
@@ -528,6 +542,7 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
     let is_configured = |key: &str| configured_value(key).is_some();
 
     let remote_type = value("remote_type").map(str::to_ascii_lowercase);
+    let anonymous = value("s3_anonymous") == Some("true");
     let has_s3_fields = [
         "s3_bucket",
         "s3_endpoint",
@@ -536,7 +551,8 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
         "s3_user_agent",
     ]
     .iter()
-    .any(|key| is_set(key));
+    .any(|key| is_set(key))
+        || anonymous;
     let has_filesystem_fields = ["fs_path", "fs_atomic_write_dir"]
         .iter()
         .any(|key| is_set(key));
@@ -546,6 +562,7 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
         "s3_endpoint",
         "s3_region",
         "s3_profile",
+        "s3_anonymous",
         "s3_user_agent",
         "fs_path",
         "fs_atomic_write_dir",
@@ -681,6 +698,14 @@ fn validate_cross_field(fields: &[FormField]) -> Vec<(usize, String)> {
         None => {}
     }
 
+    if anonymous && let Some(idx) = index("s3_anonymous") {
+        if effective_type != Some("s3") {
+            errors.push((idx, "Unsigned reads require S3 backend".to_string()));
+        } else if is_set("s3_profile") {
+            errors.push((idx, "Unsigned reads conflict with AWS Profile".to_string()));
+        }
+    }
+
     if effective_type != Some("oci") {
         for key in ["oci_repository", "oci_insecure"] {
             if is_configured(key)
@@ -785,6 +810,7 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
     let region = get("s3_region");
     let prefix = get("remote_prefix");
     let profile = get("s3_profile");
+    let anonymous = get_bool("s3_anonymous");
     let user_agent = get("s3_user_agent");
     let path = get("fs_path");
     let atomic_write_dir = get("fs_atomic_write_dir");
@@ -797,6 +823,7 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
         || region.is_some()
         || prefix.is_some()
         || profile.is_some()
+        || anonymous.is_some()
         || user_agent.is_some()
         || path.is_some()
         || atomic_write_dir.is_some();
@@ -822,6 +849,7 @@ fn fields_to_file_config(fields: &[FormField], original: &FileConfig) -> FileCon
             region,
             prefix,
             profile,
+            anonymous,
             user_agent,
             path,
             atomic_write_dir,
@@ -1422,13 +1450,13 @@ mod tests {
     fn test_build_fields_count() {
         let config = FileConfig::default();
         let fields = build_fields(&config, &empty_env());
-        assert_eq!(fields.len(), 23);
+        assert_eq!(fields.len(), 24);
 
         let sections = build_sections();
         assert_eq!(sections[0].fields, 0..3);
         assert_eq!(sections[1].fields, 3..10);
-        assert_eq!(sections[2].fields, 10..21);
-        assert_eq!(sections[3].fields, 21..23);
+        assert_eq!(sections[2].fields, 10..22);
+        assert_eq!(sections[3].fields, 22..24);
     }
 
     #[test]
@@ -2302,6 +2330,7 @@ mod tests {
                     region: Some("eu-west-1".to_string()),
                     prefix: Some("my-project".to_string()),
                     profile: Some("build-account".to_string()),
+                    anonymous: Some(false),
                     user_agent: Some("custom-ua/1.0".to_string()),
                     path: None,
                     atomic_write_dir: None,
@@ -2490,6 +2519,47 @@ mod tests {
         assert!(remote.endpoint.is_none());
         assert!(remote.region.is_none());
         assert!(remote.profile.is_none());
+    }
+
+    #[test]
+    fn unsigned_reads_persist_and_conflict_with_a_profile_or_another_backend() {
+        let config = FileConfig::default();
+        let mut fields = build_fields(&config, &empty_env());
+        let set = |fields: &mut [FormField], key: &str, value: &str| {
+            fields
+                .iter_mut()
+                .find(|field| field.key == key)
+                .unwrap()
+                .value = value.to_string();
+        };
+        let errors = |fields: &[FormField], key: &str| {
+            validate_cross_field(fields)
+                .into_iter()
+                .filter(|(idx, _)| fields[*idx].key == key)
+                .map(|(_, message)| message)
+                .collect::<Vec<_>>()
+        };
+        set(&mut fields, "s3_anonymous", "true");
+        let saved = fields_to_file_config(&fields, &config);
+        let remote = saved.cache.as_ref().unwrap().remote.as_ref().unwrap();
+        assert_eq!(remote.anonymous, Some(true));
+        assert_eq!(errors(&fields, "s3_bucket").len(), 1);
+        assert_eq!(errors(&fields, "remote_type").len(), 1);
+
+        set(&mut fields, "remote_type", "s3");
+        set(&mut fields, "s3_bucket", "public-cache");
+        assert!(validate_cross_field(&fields).is_empty());
+
+        set(&mut fields, "s3_profile", "team");
+        assert!(errors(&fields, "s3_anonymous")[0].contains("AWS Profile"));
+        set(&mut fields, "s3_anonymous", "false");
+        assert!(validate_cross_field(&fields).is_empty());
+
+        set(&mut fields, "s3_anonymous", "true");
+        for backend in ["filesystem", "oci"] {
+            set(&mut fields, "remote_type", backend);
+            assert!(errors(&fields, "s3_anonymous")[0].contains("S3 backend"));
+        }
     }
 
     #[test]

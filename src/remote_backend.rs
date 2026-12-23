@@ -1956,6 +1956,7 @@ mod tests {
                 endpoint: Some(endpoint),
                 region: "us-east-1".into(),
                 profile: None,
+                anonymous: false,
                 user_agent: None,
             }),
         };
@@ -2475,6 +2476,7 @@ mod tests {
             endpoint: Some("http://127.0.0.1:9000".to_string()),
             region: "us-east-1".to_string(),
             profile: Some("team".to_string()),
+            anonymous: false,
             user_agent: Some("custom-ua/1.0".to_string()),
         };
         s3_backend(&config, 30, None).expect("S3 backend builds without network I/O");
@@ -3453,6 +3455,7 @@ mod tests {
             endpoint: Some(endpoint),
             region: "us-east-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: user_agent.map(str::to_string),
         };
         let _lock = crate::test_support::process_state_test_lock();
@@ -3547,6 +3550,7 @@ mod tests {
             endpoint: Some(endpoint),
             region: "us-east-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: None,
         };
         let status = Arc::new(CredentialStatus::default());
@@ -3650,6 +3654,7 @@ mod tests {
             endpoint: Some(endpoint),
             region: "us-east-1".into(),
             profile: None,
+            anonymous: false,
             user_agent: Some("kache-upload-timeout-test".into()),
         };
         let mut backend = s3_backend_with_upload_timeout(
@@ -3788,6 +3793,7 @@ mod tests {
             endpoint: None,
             region: "eu-west-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: None,
         };
         let error = s3_backend(&config, 30, None)
@@ -3889,6 +3895,7 @@ mod tests {
             endpoint: None,
             region: "us-east-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: None,
         };
         let static_creds = || {

@@ -90,13 +90,18 @@ fn github_forced_readonly(
     Some(ForcedReadonly { reason })
 }
 
+/// An event `cache.github_writes` can name.
+pub(crate) fn is_github_write_event(event: &str) -> bool {
+    matches!(event, "schedule" | "merge_group")
+}
+
 fn github_event_enabled<'a>(
     events: impl Iterator<Item = &'a str>,
     current: &str,
 ) -> Result<bool, String> {
     let mut enabled = false;
     for event in events {
-        if !matches!(event, "schedule" | "merge_group") {
+        if !is_github_write_event(event) {
             return Err(format!(
                 "unknown GitHub write event {event:?}; expected schedule or merge_group"
             ));

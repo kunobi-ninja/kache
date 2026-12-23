@@ -221,6 +221,23 @@ fn doctor_names_the_user_config_that_overrides_a_host_key_under_a_project() {
     );
     assert!(!detail.contains("cache.record_sessions ("), "{detail}");
 
+    // A user limit on the inherited remote beats the project and the host.
+    std::fs::write(
+        dir.path().join("xdg/kache/config.toml"),
+        "[cache]\nlocal_only = true\n[cache.remote]\ntype = \"filesystem\"\npath = \"/mnt/kache\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join(".kache.toml"),
+        "inherit = true\n[cache]\nlocal_only = false\n",
+    )
+    .unwrap();
+    let detail = host_config_detail(command()).replace('\\', "/");
+    assert!(
+        detail.contains(&format!("cache.local_only (overridden by {user})")),
+        "{detail}"
+    );
+
     // Without `inherit`, the user config plays no part.
     std::fs::write(project.join(".kache.toml"), "[cache]\nlocal_only = true\n").unwrap();
     assert_eq!(check_detail(command(), "User config"), None);

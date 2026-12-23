@@ -113,7 +113,8 @@ local_max_size = "10GiB"
 This project gets its own size limit and keeps your store, remote and other settings. `kache config set --project inherit true` adds the key; when you edit the file yourself, put it above the first table. A key resolves from the environment, then the `.kache.toml`, then the user config, then the host config, then the default.
 
 - Inheriting includes your remote, unless the project declares its own `[cache.remote]` or sets `local_only = true`.
-- `local_only = true` in your user config also applies, even when the project declares a remote. The project can set `local_only = false`.
+- `local_only = true` in your user config also applies, even when the project declares a remote.
+- A project that uses your remote cannot loosen your limits on it: `local_only = true` and `remote_readonly = true` hold even if the project sets them to `false`, and it cannot add events to your `github_writes` list. It can tighten them. A project with its own `[cache.remote]` can override all three, but turning off `local_only` then leaves out your planner.
 - `[cache.remote]`, `[cache.planner]` and `[cache.volumes]` are replaced whole. If the project declares one, none of your user config's keys for it apply, so your planner token is never sent to a project's planner.
 - `[workspace]` and `ignore_env` are not inherited. Kache ignores them in the user config with a warning. A project that sets `ignore_env` itself pins the inherited values too.
 - `inherit` works only in a `.kache.toml` that Kache finds by walking up. In the user config, the host config or a file `KACHE_CONFIG` names, Kache ignores it with a warning.

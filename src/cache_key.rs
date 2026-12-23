@@ -4860,10 +4860,11 @@ fn compute_key_into(
     // libs rustc links against, so two builds of the same rustc binary
     // with different sysroots (custom-built std, `-Zbuild-std`) must not
     // collide. Normalized so a standard rustup layout still shares
-    // across machines while a genuinely different path diverges.
+    // across machines while a genuinely different path diverges. Only the
+    // path is keyed, so one inside a target dir keeps that dir's name.
     hasher.set_group("link");
     if let Some(sysroot) = &args.sysroot {
-        let normalized = path_normalizer.normalize(sysroot.to_string_lossy());
+        let normalized = path_normalizer.normalize_path_only(sysroot.to_string_lossy());
         hasher.update(b"sysroot:");
         hasher.update(normalized.as_bytes());
         hasher.update(b"\n");
@@ -5098,7 +5099,8 @@ fn compute_key_into(
     // under a versioned tag so an unmodeled codegen-affecting flag changes the
     // key. Modeled diagnostics / lint / query / path flags are stripped
     // during arg parsing, so they never reach here. Normalize via PathNormalizer
-    // (a residual token can embed a machine-local path) and sort so argv order /
+    // (a residual token can embed a machine-local path, keyed by that path
+    // alone) and sort so argv order /
     // host paths don't perturb the key. Folded only when non-empty, so the
     // common case (no residual) is byte-identical and needs no
     // CACHE_KEY_VERSION bump (same precedent as RUSTC_BOOTSTRAP above).
@@ -5106,7 +5108,7 @@ fn compute_key_into(
         let mut residual: Vec<String> = args
             .residual_args
             .iter()
-            .map(|tok| path_normalizer.normalize(tok))
+            .map(|tok| path_normalizer.normalize_path_only(tok))
             .collect();
         residual.sort();
         for tok in &residual {

@@ -741,6 +741,24 @@ impl PathNormalizer {
         }
     }
 
+    /// [`Self::normalize`] for an input keyed by its path alone, such as
+    /// `--sysroot`. The rules apply in list order, so a target directory
+    /// inside the workspace keeps its name: `<WORKSPACE>/target-a/sysroot`
+    /// and `<WORKSPACE>/target-b/sysroot` can hold different files, and
+    /// nothing else in the key would tell them apart.
+    pub(crate) fn normalize_path_only<S: AsRef<str>>(&self, s: S) -> String {
+        let mut out = s.as_ref().to_string();
+        for rule in &self.rules {
+            if rule.prefix.is_empty() || rule.key_sentinel == PROFILE_SENTINEL {
+                continue;
+            }
+            let configured = configured_base_dir_index(&rule.key_sentinel).is_some();
+            out = replace_rule_prefix(out, rule, configured);
+        }
+        warn_if_path_leaked(&out);
+        out
+    }
+
     /// Replace every known prefix in `s` with its sentinel.
     ///
     /// Operates on raw strings (not [`Path`]) because cache-key
@@ -896,6 +914,20 @@ pub(crate) struct DiagnosticRoot {
     /// The root depends on the crate being compiled (its cwd or workspace),
     /// so another crate's file can carry the same target.
     pub per_crate: bool,
+}
+
+/// `input` with every spelling of `rule`'s prefix replaced by its sentinel,
+/// only at path boundaries when `boundary_checked`.
+fn replace_rule_prefix(input: String, rule: &Rule, boundary_checked: bool) -> String {
+    let mut out = input;
+    for prefix in unicode_spellings(&rule.prefix) {
+        out = if boundary_checked {
+            replace_configured_path_prefix(&out, &prefix, &rule.key_sentinel)
+        } else {
+            out.replace(prefix.as_ref(), &rule.key_sentinel)
+        };
+    }
+    out
 }
 
 /// `prefix`, then its NFC and NFD forms where they differ. ASCII has one form.

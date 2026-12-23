@@ -157,7 +157,7 @@ pub(crate) fn key_inputs_for(
         sysroot: args
             .sysroot
             .as_ref()
-            .map(|path| path_normalizer.normalize(path.to_string_lossy())),
+            .map(|path| path_normalizer.normalize_path_only(path.to_string_lossy())),
         unstable_flags: unstable_key_flags(args),
         frontend_jobs: args.frontend_jobs.clone(),
         residual_args: residual_inputs(args, path_normalizer),
@@ -317,7 +317,7 @@ fn residual_inputs(args: &RustcArgs, path_normalizer: &PathNormalizer) -> Vec<St
     let mut residual: Vec<String> = args
         .residual_args
         .iter()
-        .map(|token| path_normalizer.normalize(token))
+        .map(|token| path_normalizer.normalize_path_only(token))
         .collect();
     residual.sort();
     residual
@@ -375,6 +375,30 @@ mod tests {
 
     fn value(inputs: &KeyInputs) -> Value {
         serde_json::to_value(inputs).unwrap()
+    }
+
+    #[test]
+    fn path_only_inputs_keep_a_nested_target_dirs_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace =
+            std::path::PathBuf::from(crate::path_normalizer::canonical_string(dir.path()).unwrap());
+        let target = workspace.join("target-a");
+        std::fs::create_dir_all(&target).unwrap();
+        let env = fixture_env(&workspace, &[]);
+        let normalizer =
+            PathNormalizer::from_invocation(Some(&workspace), &env).with_target_dir(Some(&target));
+        let file = target.join("file");
+        let file = file.to_str().unwrap();
+        let sysroot = format!("--sysroot={file}");
+        let unmodeled = format!("--kache-unmodeled={file}");
+        let inputs = sample(&env, &normalizer, &["rustc", &sysroot, &unmodeled], None);
+        let separator = std::path::MAIN_SEPARATOR;
+        let expected = format!("<WORKSPACE>{separator}target-a{separator}file");
+        assert_eq!(inputs.sysroot.as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            inputs.residual_args,
+            [format!("--kache-unmodeled={expected}")]
+        );
     }
 
     #[test]

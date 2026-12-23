@@ -8184,6 +8184,8 @@ mod tests {
 
     #[test]
     fn a_new_reader_does_not_change_an_in_progress_lookup() {
+        // The key folds Cargo's variables, which other tests change.
+        let _lock = crate::test_support::process_state_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let config = crate::test_support::test_config(dir.path().join("cache"));
         let run = leftover_run(dir.path(), &config, "target");

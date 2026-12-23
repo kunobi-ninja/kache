@@ -175,6 +175,12 @@ fn print_values(prefix: &str, value: &toml::Value) {
 
 fn edit(path: &Path, key: &str, value: Option<&str>) -> Result<()> {
     let keys = key_parts(key)?;
+    if keys == ["inherit"]
+        && value.is_some()
+        && path.file_name() != Some(std::ffi::OsStr::new(".kache.toml"))
+    {
+        bail!("inherit only applies in a project's .kache.toml; use --project");
+    }
     // Resolve existing symlinks before choosing a stable lock or replacing the file.
     let path = if fs::symlink_metadata(path).is_ok() {
         path.canonicalize()
@@ -621,6 +627,31 @@ mod tests {
         edit(&path, "cache.local_only", None).unwrap();
         let values: toml::Value = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         assert!(lookup(&values, &["cache", "local_only"]).is_none());
+    }
+
+    #[test]
+    fn inherit_is_set_only_in_a_project_file() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join(".kache.toml");
+        fs::write(&project, "# Ours\n[cache]\nlocal_only = true\n").unwrap();
+        edit(&project, "inherit", Some("true")).unwrap();
+        let text = fs::read_to_string(&project).unwrap();
+        assert!(text.contains("# Ours"), "{text}");
+        let values: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(values["inherit"].as_bool(), Some(true));
+        assert_eq!(values["cache"]["local_only"].as_bool(), Some(true));
+        assert!(edit(&project, "inherit", Some("sometimes")).is_err());
+        edit(&project, "inherit", None).unwrap();
+        assert!(!fs::read_to_string(&project).unwrap().contains("inherit"));
+
+        // Elsewhere it has no effect, so it can only be removed.
+        let user = root.path().join("config.toml");
+        fs::write(&user, "inherit = true\n").unwrap();
+        let error = edit(&user, "inherit", Some("true")).unwrap_err();
+        assert!(error.to_string().contains("--project"), "{error}");
+        edit(&user, "cache.local_only", Some("true")).unwrap();
+        edit(&user, "inherit", None).unwrap();
+        assert!(!fs::read_to_string(&user).unwrap().contains("inherit"));
     }
 
     #[test]

@@ -2706,14 +2706,14 @@ fn project_under_user(
     )
 }
 
-/// A repository that adds a `.kache.toml` for its workspace keeps the
-/// machine's store and size limits: the project file sets only what it names.
+/// With `inherit = true`, a repository that adds a `.kache.toml` for its
+/// workspace keeps the machine's store and size limits.
 #[test]
-fn a_project_file_is_laid_over_the_user_config() {
+fn a_project_that_inherits_is_laid_over_the_user_config() {
     let root = tempfile::tempdir().unwrap();
     let env = project_under_user(
         root.path(),
-        "[cache]\nlocal_max_size = \"10GiB\"\n\n[workspace]\nguard_exclude = [\"node_modules\"]\n",
+        "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n\n[workspace]\nguard_exclude = [\"node_modules\"]\n",
         Some(
             "[cache]\nlocal_store = \"~/machine-store\"\nlocal_max_size = \"50GiB\"\ninput_predictions = true\n",
         ),
@@ -2744,6 +2744,216 @@ fn a_project_file_is_laid_over_the_user_config() {
     assert_eq!(config.max_size, 10 << 30);
 }
 
+/// Without `inherit = true`, a project file replaces the user config, down to
+/// the fingerprint.
+#[test]
+fn a_project_file_replaces_the_user_config_by_default() {
+    for project in ["", "inherit = false\n"] {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            project,
+            Some(
+                "[cache]\nlocal_only = true\nkey_salt = \"user\"\n\n\
+                 [cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n",
+            ),
+            &[],
+        );
+        let (config, provenance) = Config::load_with_provenance_for(&env).unwrap();
+        assert!(!config.local_only, "{project:?}");
+        assert_eq!(config.key_salt, None, "{project:?}");
+        assert!(config.remote.is_none(), "{project:?}");
+        assert_eq!(
+            provenance,
+            ConfigFileProvenance::from_snapshot(
+                resolve_config_path_for(&env).unwrap(),
+                ConfigFileState::Present,
+                project.as_bytes(),
+                None,
+                None,
+            ),
+            "{project:?}"
+        );
+        assert_eq!(inherited_config_status_for(&env), None, "{project:?}");
+    }
+}
+
+/// `inherit` is a project's key. In the user config, the host file or a file
+/// `KACHE_CONFIG` names it does nothing.
+#[test]
+fn inherit_has_no_effect_outside_a_discovered_project_file() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("home/.config/kache/config.toml");
+    let host = root.path().join("host.toml");
+    std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+    std::fs::write(&user, "inherit = true\n[cache]\nkey_salt = \"user\"\n").unwrap();
+    std::fs::write(&host, "inherit = true\n[cache]\nrecord_sessions = true\n").unwrap();
+    let env = |host: &std::path::Path| {
+        InvocationEnv::from_parts(
+            [("KACHE_HOST_CONFIG", host.as_os_str())],
+            Some(root.path().join("elsewhere")),
+            Some(root.path().join("home")),
+            root.path().join("tmp"),
+        )
+    };
+    for host in [root.path().join("absent.toml"), host.clone()] {
+        let env = env(&host);
+        assert_eq!(resolve_config_path_for(&env).unwrap(), user);
+        let file = Config::load_file_config_for(&env).unwrap();
+        assert_eq!(file.inherit, None);
+        assert_eq!(file.cache.unwrap().key_salt.as_deref(), Some("user"));
+    }
+
+    // A host `inherit` does not opt a project in.
+    let env = project_under_user(
+        root.path(),
+        "",
+        None,
+        &[("KACHE_HOST_CONFIG", host.to_str().unwrap())],
+    );
+    let file = Config::load_file_config_for(&env).unwrap();
+    assert_eq!(file.inherit, None);
+    let cache = file.cache.unwrap();
+    assert_eq!(cache.record_sessions, Some(true));
+    assert_eq!(cache.key_salt, None);
+}
+
+/// The environment wins over inherited keys, and a user `ignore_env` does not
+/// change that. A project's own `ignore_env` pins inherited keys too.
+#[test]
+fn the_environment_wins_over_an_inherited_key_unless_the_project_pins_it() {
+    let user = "[cache]\nignore_env = true\nkey_salt = \"user\"\n";
+    for (project, expected) in [
+        ("inherit = true\n", "environment"),
+        ("inherit = true\n[cache]\nignore_env = true\n", "user"),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            project,
+            Some(user),
+            &[("KACHE_KEY_SALT", "environment")],
+        );
+        assert_eq!(
+            Config::load_for(&env).unwrap().key_salt.as_deref(),
+            Some(expected),
+            "{project:?}"
+        );
+    }
+}
+
+/// A user's `local_only` reaches a project that inherits, even one with its
+/// own remote, and the project can decide either way for itself.
+#[test]
+fn local_only_applies_from_the_user_and_from_the_project() {
+    let remote = "[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n";
+    let on = "[cache]\nlocal_only = true\n";
+    let off = "[cache]\nlocal_only = false\n";
+    for (project, user, local_only) in [
+        (String::new(), remote.to_string(), false),
+        (on.to_string(), remote.to_string(), true),
+        (remote.to_string(), on.to_string(), true),
+        (off.to_string(), format!("{on}{remote}"), false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            &format!("inherit = true\n{project}"),
+            Some(&user),
+            &[],
+        );
+        let config = Config::load_for(&env).unwrap();
+        assert_eq!(config.local_only, local_only, "{project:?} over {user:?}");
+        assert_eq!(
+            config.remote.is_none(),
+            local_only,
+            "{project:?} over {user:?}"
+        );
+    }
+}
+
+/// A project's planner endpoint never receives the user's planner token, and
+/// a project's volume set is exactly the one it lists.
+#[test]
+fn a_project_planner_and_volumes_replace_the_users_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let user = "[cache.planner]\nendpoint = \"http://user-planner\"\ntoken = \"user-secret\"\n\n\
+                [cache.volumes]\n\"/mnt/user\" = \"/mnt/user/kache\"\n";
+    let env = project_under_user(root.path(), "inherit = true\n", Some(user), &[]);
+    let planner = Config::load_planner_config_for(&env).unwrap();
+    assert_eq!(planner.token.as_deref(), Some("user-secret"));
+
+    let env = project_under_user(
+        root.path(),
+        "inherit = true\n[cache.planner]\nendpoint = \"http://project-planner\"\n\n\
+         [cache.volumes]\n\"/mnt/project\" = \"/mnt/project/kache\"\n",
+        Some(user),
+        &[],
+    );
+    let planner = Config::load_planner_config_for(&env).unwrap();
+    assert_eq!(planner.endpoint, "http://project-planner");
+    assert_eq!(planner.token, None);
+    let volumes = Config::load_file_config_for(&env)
+        .unwrap()
+        .cache
+        .unwrap()
+        .volumes
+        .unwrap();
+    assert_eq!(volumes.keys().collect::<Vec<_>>(), ["/mnt/project"]);
+}
+
+/// Doctor lists what a project inherits and which file or variable wins.
+#[test]
+fn inherited_status_names_what_overrides_each_key() {
+    let _lock = config_path_lock();
+    let _unset: Vec<_> = ENV_FILE_KEYS
+        .iter()
+        .map(|(var, _)| set_env_for_test(var, None))
+        .collect();
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("home/.config/kache/config.toml");
+    let project = "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n";
+    let env = project_under_user(root.path(), project, None, &[]);
+    assert_eq!(
+        inherited_config_status_for(&env),
+        Some(HostConfigStatus::Absent { path: user.clone() })
+    );
+
+    std::fs::write(&user, "malformed = [").unwrap();
+    assert!(matches!(
+        inherited_config_status_for(&env),
+        Some(HostConfigStatus::Invalid { .. })
+    ));
+
+    std::fs::write(
+        &user,
+        "[cache]\nignore_env = true\nlocal_max_size = \"50GiB\"\nrecord_sessions = true\n\n\
+         [cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n",
+    )
+    .unwrap();
+    let Some(HostConfigStatus::Present { path, keys }) = inherited_config_status_for(&env) else {
+        panic!("the project inherits a readable user config");
+    };
+    assert_eq!(path, user);
+    let project_path = resolve_config_path_for(&env).unwrap();
+    let mut found: Vec<_> = keys
+        .into_iter()
+        .map(|entry| (entry.key, entry.source))
+        .collect();
+    found.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        found,
+        [
+            (
+                "cache.local_max_size".to_string(),
+                HostKeySource::ChosenFile(project_path)
+            ),
+            ("cache.record_sessions".to_string(), HostKeySource::Host),
+            ("cache.remote".to_string(), HostKeySource::Host),
+        ]
+    );
+}
+
 #[test]
 fn the_user_config_sits_between_the_project_file_and_the_host() {
     let root = tempfile::tempdir().unwrap();
@@ -2755,7 +2965,7 @@ fn the_user_config_sits_between_the_project_file_and_the_host() {
     .unwrap();
     let env = project_under_user(
         root.path(),
-        "[cache]\ninput_predictions = false\n",
+        "inherit = true\n[cache]\ninput_predictions = false\n",
         Some("[cache]\nlocal_max_size = \"50GiB\"\ninput_predictions = true\n"),
         &[("KACHE_HOST_CONFIG", host.to_str().unwrap())],
     );
@@ -2774,7 +2984,7 @@ fn the_user_config_sits_between_the_project_file_and_the_host() {
 fn a_project_remote_replaces_the_user_remote_whole() {
     let root = tempfile::tempdir().unwrap();
     let user = "[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\nregion = \"eu-west-1\"\n";
-    let env = project_under_user(root.path(), "", Some(user), &[]);
+    let env = project_under_user(root.path(), "inherit = true\n", Some(user), &[]);
     let remote = Config::load_file_config_for(&env)
         .unwrap()
         .cache
@@ -2785,7 +2995,7 @@ fn a_project_remote_replaces_the_user_remote_whole() {
 
     let env = project_under_user(
         root.path(),
-        "[cache.remote]\ntype = \"filesystem\"\npath = \"/mnt/kache\"\n",
+        "inherit = true\n[cache.remote]\ntype = \"filesystem\"\npath = \"/mnt/kache\"\n",
         Some(user),
         &[],
     );
@@ -2804,19 +3014,20 @@ fn a_project_remote_replaces_the_user_remote_whole() {
 }
 
 /// A file `KACHE_CONFIG` names is read on its own over the host layer, even
-/// a `.kache.toml`. That keeps CI jobs exact, and it is how a project file is
-/// used without the user config.
+/// a `.kache.toml` that sets `inherit`. That keeps CI jobs exact.
 #[test]
 fn a_kache_config_file_is_read_without_the_user_config() {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project/.kache.toml");
     let env = project_under_user(
         root.path(),
-        "[cache]\nlocal_max_size = \"10GiB\"\n",
+        "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n",
         Some("[cache]\nlocal_store = \"~/machine-store\"\n"),
         &[("KACHE_CONFIG", project.to_str().unwrap())],
     );
-    let cache = Config::load_file_config_for(&env).unwrap().cache.unwrap();
+    let file = Config::load_file_config_for(&env).unwrap();
+    assert_eq!(file.inherit, None, "the key has no effect here");
+    let cache = file.cache.unwrap();
     assert_eq!(cache.local_max_size.as_deref(), Some("10GiB"));
     assert_eq!(cache.local_store, None);
 }
@@ -2826,7 +3037,7 @@ fn the_user_config_lends_a_project_no_workspace_keys() {
     let root = tempfile::tempdir().unwrap();
     let env = project_under_user(
         root.path(),
-        "[cache]\nlocal_max_size = \"10GiB\"\n",
+        "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n",
         Some("[cache]\nlocal_store = \"/store\"\n\n[workspace]\nguard_exclude = [\"docs\"]\n"),
         &[],
     );
@@ -2843,7 +3054,7 @@ fn a_broken_user_config_is_skipped_under_a_project() {
         let root = tempfile::tempdir().unwrap();
         let env = project_under_user(
             root.path(),
-            "[cache]\nlocal_max_size = \"10GiB\"\n",
+            "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n",
             Some(user),
             &[],
         );
@@ -2853,7 +3064,7 @@ fn a_broken_user_config_is_skipped_under_a_project() {
     }
 }
 
-/// The daemon restarts when the user config under its project file changes,
+/// The daemon restarts when the user config its project file inherits changes,
 /// as it does for the project file and the host file. Other chosen files
 /// fingerprint exactly as before.
 #[test]
@@ -2861,7 +3072,7 @@ fn editing_the_user_config_under_a_project_changes_the_fingerprint() {
     let _lock = config_path_lock();
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project/.kache.toml");
-    let content = "[cache]\nlocal_max_size = \"10GiB\"\n";
+    let content = "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n";
     project_under_user(root.path(), content, None, &[]);
     let xdg = root.path().join("home/.config");
     let user = xdg.join("kache/config.toml");
@@ -3967,6 +4178,7 @@ fn process_probe_memo_dir_respects_config_and_trust_domain() {
 #[test]
 fn test_file_config_roundtrip() {
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -4128,6 +4340,7 @@ fn test_file_config_roundtrip() {
 #[test]
 fn test_file_config_empty_remote_omitted() {
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5760,6 +5973,7 @@ fn test_load_and_save_raw_file_config_use_resolved_path() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -5891,6 +6105,7 @@ fn test_save_and_load_file_config() {
     let config_path = dir.path().join("kache/config.toml");
 
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6190,6 +6405,7 @@ fn local_only_via_file_suppresses_remote_and_planner() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6480,6 +6696,7 @@ fn local_only_env_wins_over_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6525,6 +6742,7 @@ fn storage_layout_advice_defaults_on_and_file_false_disables() {
     );
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6553,6 +6771,7 @@ fn storage_layout_advice_env_wins_over_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6601,6 +6820,7 @@ fn scheduler_defaults_on_and_file_false_disables() {
     );
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6764,6 +6984,7 @@ fn scheduler_env_wins_over_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6782,6 +7003,7 @@ fn scheduler_env_wins_over_file() {
     drop(_on);
 
     let file_on = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6838,6 +7060,7 @@ fn test_lease_comes_from_the_environment_even_with_ignore_env() {
 #[test]
 fn test_remote_file_config_with_profile() {
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6888,6 +7111,7 @@ fn test_load_remote_config_from_file_fields() {
     }
 
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6920,6 +7144,7 @@ fn test_load_remote_config_from_file_fields() {
 
     // No bucket anywhere -> None.
     let empty = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6941,6 +7166,7 @@ fn filesystem_remote_loads_without_a_bucket_and_defaults_atomic_dir() {
     let _guard = config_path_lock();
     let root = tempfile::tempdir().unwrap();
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -6973,6 +7199,7 @@ fn filesystem_remote_ignores_legacy_s3_environment_overrides() {
     let _prefix = set_env_var_for_test("KACHE_S3_PREFIX", "ambient-prefix");
     let root = tempfile::tempdir().unwrap();
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -7024,6 +7251,7 @@ fn filesystem_remote_rejects_a_windows_drive_prefix() {
 fn legacy_remote_without_type_still_infers_s3() {
     let _guard = config_path_lock();
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -7191,6 +7419,7 @@ fn filesystem_remote_with_an_empty_prefix_resolves() {
     let _isolated = isolate_s3_env();
     let dir = tempfile::tempdir().unwrap();
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -7214,6 +7443,7 @@ fn filesystem_remote_with_an_empty_prefix_resolves() {
 #[test]
 fn filesystem_remote_rejects_mixed_s3_fields() {
     let file = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -7243,6 +7473,7 @@ fn test_load_planner_config_from_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -7273,6 +7504,7 @@ fn test_load_planner_config_env_overrides_file() {
     let _env_guard = set_kache_config_for_test(&config_path);
 
     let config = FileConfig {
+        inherit: None,
         cc: None,
         paths: None,
         workspace: None,
@@ -8250,4 +8482,58 @@ fn the_watcher_reads_the_host_file_the_load_resolved() {
         changed(),
         "creating the host file the load looked for is a change"
     );
+}
+
+/// The watcher follows the user config the load resolved, with a relative
+/// `XDG_CONFIG_HOME` and after the daemon changed directory, but only while
+/// the project inherits it.
+#[test]
+fn the_watcher_reads_the_user_config_the_load_resolved() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join(".kache.toml");
+    let user = root.path().join("xdg/kache/config.toml");
+    std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+    std::fs::write(&user, "[cache]\nkey_salt = \"one\"\n").unwrap();
+    // This test process has another working directory, as the daemon has
+    // after it moved.
+    let invocation = InvocationEnv::from_parts(
+        [("XDG_CONFIG_HOME", "xdg")],
+        Some(root.path().to_owned()),
+        Some(root.path().to_owned()),
+        root.path().to_owned(),
+    );
+    let watch = || {
+        let (config, provenance) = Config::load_with_provenance_for(&invocation).unwrap();
+        (
+            config.key_salt,
+            config_file_watcher_for(&provenance, &invocation),
+        )
+    };
+
+    std::fs::write(&project, "[cache]\n").unwrap();
+    let (salt, changed) = watch();
+    assert_eq!(salt, None);
+    std::fs::write(&user, "[cache]\nkey_salt = \"two\"\n").unwrap();
+    assert!(!changed(), "a user config the project does not inherit");
+    std::fs::write(&project, "inherit = true\n[cache]\n").unwrap();
+    assert!(changed(), "inherit added");
+
+    let (salt, changed) = watch();
+    assert_eq!(salt.as_deref(), Some("two"));
+    assert!(!changed(), "nothing changed since the load");
+    std::fs::write(&user, "[cache]\nkey_salt = \"three\"\n").unwrap();
+    assert!(changed(), "inherited config edited");
+
+    let (_, changed) = watch();
+    std::fs::remove_file(&user).unwrap();
+    assert!(changed(), "inherited config removed");
+
+    let (_, changed) = watch();
+    assert!(!changed());
+    std::fs::write(&user, "[cache]\nkey_salt = \"four\"\n").unwrap();
+    assert!(changed(), "inherited config created");
+
+    let (_, changed) = watch();
+    std::fs::write(&project, "[cache]\n").unwrap();
+    assert!(changed(), "inherit removed");
 }

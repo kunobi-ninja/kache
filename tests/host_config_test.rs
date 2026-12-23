@@ -59,7 +59,12 @@ fn write_host_file(dir: &Path) -> PathBuf {
 }
 
 /// The detail line of `kache doctor`'s "Host config" check.
-fn host_config_detail(mut command: Command) -> String {
+fn host_config_detail(command: Command) -> String {
+    check_detail(command, "Host config").expect("doctor has a Host config check")
+}
+
+/// The detail line of the `kache doctor` check named `label`, if it ran.
+fn check_detail(mut command: Command, label: &str) -> Option<String> {
     let output = command
         .args(["--json", "doctor"])
         .output()
@@ -77,13 +82,9 @@ fn host_config_detail(mut command: Command) -> String {
     let checks = doc["checks"]
         .as_array()
         .unwrap_or_else(|| panic!("doctor lists no checks: {doc}"));
-    checks
-        .iter()
-        .find(|check| check["label"] == "Host config")
-        .unwrap_or_else(|| panic!("doctor has no Host config check: {doc}"))["detail"]
-        .as_str()
-        .expect("the check has a detail line")
-        .to_string()
+    let check = checks.iter().find(|check| check["label"] == label)?;
+    let detail = check["detail"].as_str().expect("the check has a detail");
+    Some(detail.to_string())
 }
 
 /// A machine-wide `KACHE_HOST_CONFIG` naming a real file stands in for the
@@ -148,7 +149,7 @@ fn a_test_can_opt_into_a_host_file() {
     assert!(detail.contains("cache.input_predictions"), "{detail}");
 }
 
-/// Under a project's `.kache.toml`, the user config sits between the project
+/// Under a project that inherits it, the user config sits between the project
 /// file and the host file, and doctor names whichever file overrides each
 /// host key.
 #[test]
@@ -171,18 +172,26 @@ fn doctor_names_the_user_config_that_overrides_a_host_key_under_a_project() {
     .unwrap();
     let project = dir.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join(".kache.toml"), "[cache]\nlocal_only = true\n").unwrap();
+    std::fs::write(
+        project.join(".kache.toml"),
+        "inherit = true\n[cache]\nlocal_only = true\n",
+    )
+    .unwrap();
 
-    let mut command = hermetic_command(kache_binary(), &cache, None);
-    command
-        .current_dir(&project)
-        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
-        .env("KACHE_HOST_CONFIG", &host)
-        .env_remove("KACHE_INPUT_PREDICTIONS")
-        .env_remove("KACHE_RECORD_SESSIONS");
+    let command = || {
+        let mut command = hermetic_command(kache_binary(), &cache, None);
+        command
+            .current_dir(&project)
+            .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+            .env("KACHE_HOST_CONFIG", &host)
+            .env_remove("KACHE_INPUT_PREDICTIONS")
+            .env_remove("KACHE_RECORD_SESSIONS")
+            .env_remove("KACHE_LOCAL_ONLY");
+        command
+    };
     // Compare with one separator: the user config path kache prints joins
     // `kache/config.toml` with a forward slash on Windows too.
-    let detail = host_config_detail(command).replace('\\', "/");
+    let detail = host_config_detail(command()).replace('\\', "/");
     let user = user.display().to_string().replace('\\', "/");
 
     assert!(
@@ -201,4 +210,20 @@ fn doctor_names_the_user_config_that_overrides_a_host_key_under_a_project() {
         !detail.contains(&format!("cache.local_only (overridden by {user})")),
         "the project file wins over the user config: {detail}"
     );
+
+    let detail = check_detail(command(), "User config")
+        .expect("the project inherits")
+        .replace('\\', "/");
+    assert!(detail.starts_with(&user), "{detail}");
+    assert!(
+        detail.contains("cache.local_only (overridden by "),
+        "{detail}"
+    );
+    assert!(!detail.contains("cache.record_sessions ("), "{detail}");
+
+    // Without `inherit`, the user config plays no part.
+    std::fs::write(project.join(".kache.toml"), "[cache]\nlocal_only = true\n").unwrap();
+    assert_eq!(check_detail(command(), "User config"), None);
+    let detail = host_config_detail(command()).replace('\\', "/");
+    assert!(!detail.contains(&user), "{detail}");
 }

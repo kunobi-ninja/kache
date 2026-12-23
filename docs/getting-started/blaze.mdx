@@ -16,9 +16,9 @@ cargo check
 ```
 
 Or use `KACHE_BLAZE=1 cargo check` for one command with your current config.
-A `.kache.toml` is laid over your user config, so the project file only needs
-the keys it changes. See
-[Configuration](/docs/getting-started/configuration#config-file) for the order.
+Creating a `.kache.toml` selects that file instead of the user config. To keep
+your user settings, also run `kache config set --project inherit true`. See
+[Inherit the user config](/docs/getting-started/configuration#inherit-the-user-config).
 
 ## What the shim routes
 

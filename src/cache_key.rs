@@ -6317,11 +6317,15 @@ fn native_dir_archives(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Every `ar` archive directly in `dir`, sorted, whatever its file name: a
-/// `+verbatim` library needs no `.a` or `.lib`.
+/// `+verbatim` library needs no `.a` or `.lib`. An `.rlib` is rustc's own
+/// output, and a dir can hold the audited one or an older build of it.
 pub(crate) fn native_dir_ar_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut archives = Vec::new();
     for path in native_dir_entries(dir)? {
-        if path.is_file() && crate::native_archive::has_archive_magic(&path)? {
+        if path.extension().is_none_or(|extension| extension != "rlib")
+            && path.is_file()
+            && crate::native_archive::has_archive_magic(&path)?
+        {
             archives.push(path);
         }
     }

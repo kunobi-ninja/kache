@@ -180,7 +180,7 @@ struct Running {
     child: windows::Child,
     controlled: bool,
     status: Option<ExitStatus>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     rss: Option<crate::opcounts::ChildRss>,
     #[cfg(windows)]
     tree: Option<windows::Job>,
@@ -266,6 +266,12 @@ impl Running {
             } else {
                 self.child.try_wait()?
             };
+            #[cfg(windows)]
+            if let (Some(_), Some(rss)) = (self.status, &self.rss)
+                && let Some(bytes) = windows::peak_memory(self.tree.as_ref(), &self.child)
+            {
+                rss.record(bytes);
+            }
             Ok(self.status)
         }
     }
@@ -606,7 +612,7 @@ fn spawn(command: &mut Command, force_group: bool, io: Option<ChildIo>) -> io::R
         child,
         controlled,
         status: None,
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         rss: crate::opcounts::child_rss_recorder(),
         #[cfg(windows)]
         tree,
@@ -724,6 +730,44 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]).env("PATH", env!("PATH"));
         command
+    }
+
+    #[cfg(windows)]
+    const COMMITTED: usize = 200 << 20;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "subprocess fixture for the Windows memory sample"]
+    fn commit_memory_fixture() {
+        std::hint::black_box(vec![1u8; COMMITTED]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reaped_windows_compiler_leaves_its_peak_memory() {
+        let fixture = std::env::current_exe().unwrap();
+        let fixture_args = [
+            "--ignored",
+            "--exact",
+            "invocation::process::tests::commit_memory_fixture",
+        ];
+        // Without a request the child has no job, and its own process is read.
+        // Under one, the job also counts what the child started, as a linker.
+        let mut alone = Command::new(&fixture);
+        alone.args(fixture_args);
+        let mut through_a_parent = Command::new("cmd");
+        through_a_parent.arg("/C").arg(&fixture).args(fixture_args);
+        for (request, mut command) in [
+            (None, alone),
+            (Some(Cancellation::default()), through_a_parent),
+        ] {
+            let _counts = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
+            let _scope = CancellationScope::enter(request);
+            let mut child = command.stdout(Stdio::null()).invocation_spawn().unwrap();
+            assert!(child.wait().unwrap().success());
+            let peak = crate::opcounts::invocation_child_rss().unwrap().unwrap();
+            assert!(peak >= COMMITTED as u64, "peak {peak}");
+        }
     }
 
     #[cfg(unix)]

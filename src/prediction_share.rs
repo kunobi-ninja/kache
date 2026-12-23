@@ -35,9 +35,10 @@ use std::path::Path;
 /// Version of [`SharedRow`] on the remote.
 pub(crate) const SHARED_ROW_SCHEMA: u32 = 1;
 
-/// Largest row object read from the remote. A row lists a unit's inputs; even
-/// a crate with thousands of modules stays far below this.
-pub(crate) const SHARED_ROW_MAX_BYTES: u64 = 256 * 1024;
+/// Largest row object written to or read from the remote. A row costs each
+/// source's path plus about 17 bytes, so about 7,000 sources with 130-byte
+/// paths fit.
+pub(crate) const SHARED_ROW_MAX_BYTES: u64 = 1024 * 1024;
 
 /// A row that may travel, in the shape its identity calls for.
 pub(crate) use kache_protocol::SharedPrediction;
@@ -201,7 +202,14 @@ pub(crate) fn encode(identity: &str, row: &SharedPrediction) -> Option<Vec<u8>> 
         row: row.clone(),
     })
     .ok()?;
-    (bytes.len() as u64 <= SHARED_ROW_MAX_BYTES).then_some(bytes)
+    let size = bytes.len() as u64;
+    if size > SHARED_ROW_MAX_BYTES {
+        tracing::debug!(
+            "prediction row for {identity} not published: {size} bytes (max {SHARED_ROW_MAX_BYTES})"
+        );
+        return None;
+    }
+    Some(bytes)
 }
 
 /// The row in `bytes`, when it is the current format, answers `identity` and
@@ -476,8 +484,27 @@ mod tests {
     }
 
     #[test]
-    fn the_row_cap_is_a_quarter_mebibyte() {
-        assert_eq!(SHARED_ROW_MAX_BYTES, 262_144);
+    fn the_row_cap_is_one_mebibyte() {
+        assert_eq!(SHARED_ROW_MAX_BYTES, 1_048_576);
+    }
+
+    /// The larger unit of kunobi-ninja/kache#2336: 2,188 sources in a row of
+    /// about 320 KB.
+    #[test]
+    fn the_row_of_a_crate_with_thousands_of_sources_travels() {
+        let directory = "module_directory/".repeat(6);
+        let mut large = portable();
+        large.sources = (0..2_188)
+            .map(|i| Portable::Workspace(format!("/generated/src/{directory}module_{i:04}.rs")))
+            .collect();
+        let large = SharedPrediction::Portable(large);
+        let bytes = encode(IDENTITY, &large).expect("the row is published");
+        assert!(
+            (262_144..400_000).contains(&bytes.len()),
+            "{} bytes",
+            bytes.len()
+        );
+        assert_eq!(decode(&bytes, IDENTITY), Some(large));
     }
 
     #[test]

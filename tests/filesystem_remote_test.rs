@@ -1898,6 +1898,29 @@ fn a_fresh_client_uses_the_remote_prediction_row_instead_of_the_pre_pass() {
     assert_eq!(event["dep_info_runs"], 0, "{event}");
 }
 
+/// Grow the row object at `row` to `size` bytes with JSON whitespace, which
+/// leaves the row it holds unchanged.
+fn pad_prediction_row(row: &Path, size: usize) {
+    let mut bytes = std::fs::read(row).unwrap();
+    assert!(bytes.len() < size, "the row already has {size} bytes");
+    bytes.resize(size, b' ');
+    std::fs::write(row, bytes).unwrap();
+}
+
+/// A crate with thousands of sources has a row of several hundred kilobytes
+/// (kunobi-ninja/kache#2336).
+#[test]
+fn a_fresh_client_uses_a_large_remote_prediction_row() {
+    let event = fresh_client_builds_after_a_published_row(|row| pad_prediction_row(row, 400_000));
+    assert_eq!(event["dep_info_runs"], 0, "{event}");
+}
+
+#[test]
+fn a_prediction_row_past_the_cap_costs_one_pre_pass() {
+    let event = fresh_client_builds_after_a_published_row(|row| pad_prediction_row(row, 1_048_577));
+    assert_eq!(event["dep_info_runs"], 1, "the pre-pass runs: {event}");
+}
+
 #[test]
 fn a_tampered_prediction_row_is_ignored() {
     for tamper in [

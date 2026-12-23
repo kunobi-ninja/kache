@@ -9,7 +9,11 @@ and checkouts:
   edit1     first edit in w2
   edit2     next edit in w2
   (--extended) new_wt_edited: w3 holding w2's edited sources, empty target
-               edit3: first edit in w3
+               edit3, edit4: first and next edit in w3
+               wt_same: w4 holding the sources w3 was first built from
+               wt_same_noop: w4 again, nothing changed
+               edit5: first edit in w4
+               wt_other: w5 holding an edit no checkout has compiled
 
 Every kache command gets its own cache, runtime directory, socket and config.
 """
@@ -24,7 +28,7 @@ import sys
 import time
 from pathlib import Path
 
-SCRATCH = Path(os.environ["FE_ROOT"])
+SCRATCH = Path(os.environ["FE_ROOT"]).resolve()
 SHORT = Path(os.environ.get("FE_SHORT", str(SCRATCH / "rt")))  # keeps socket paths short
 TOOLCHAIN = Path(os.environ["FE_TOOLCHAIN_BIN"])
 FLOOR_GIB = float(os.environ.get("FE_FLOOR_GIB", "4"))
@@ -44,6 +48,15 @@ PROJECTS = {
         },
     },
 }
+# A local three-crate workspace, for trying the script out.
+if (SCRATCH / "src" / "toy").is_dir():
+    PROJECTS["toy"] = {
+        "ref": "HEAD",
+        "edits": {
+            "low": ("core_lib/src/lib.rs", "pub fn base() -> u64 {"),
+            "top": ("app/src/main.rs", "fn helper() -> u64 {"),
+        },
+    }
 
 
 def sh(*cmd, cwd=None, env=None, check=True):
@@ -169,7 +182,12 @@ def run(args):
     rt.mkdir(parents=True)
     (SCRATCH / "home").mkdir(exist_ok=True)
     (root / "kache.toml").write_text("[cache]\nlocal_only = true\n")
-    w1, w2, w3 = root / "w1", root / "w2", root / "w3"
+    w1, w2, w3, w4, w5 = (root / name for name in ("w1", "w2", "w3", "w4", "w5"))
+
+    def worktree(path, *edits):
+        git("worktree", "add", "--quiet", "--detach", str(path), "HEAD", cwd=w1)
+        for n in edits:
+            apply_edit(path, spec, n)
     git("clone", "--quiet", "--shared", "--no-checkout", str(SCRATCH / "src" / args.project), str(w1))
     git("checkout", "--quiet", "--detach", project["ref"], cwd=w1)
 
@@ -197,12 +215,22 @@ def run(args):
         timed_build(args, root, rt, w2, "edit2", result)
         if args.extended:
             shutil.rmtree(w1 / "target")
-            git("worktree", "add", "--quiet", "--detach", str(w3), "HEAD", cwd=w1)
-            apply_edit(w3, spec, 1)
-            apply_edit(w3, spec, 2)
+            worktree(w3, 1, 2)
             timed_build(args, root, rt, w3, "new_wt_edited", result)
             apply_edit(w3, spec, 3)
             timed_build(args, root, rt, w3, "edit3", result)
+            apply_edit(w3, spec, 4)
+            timed_build(args, root, rt, w3, "edit4", result)
+            # From here on w3 is the checkout with incremental state.
+            shutil.rmtree(w2 / "target")
+            worktree(w4, 1, 2)
+            timed_build(args, root, rt, w4, "wt_same", result)
+            timed_build(args, root, rt, w4, "wt_same_noop", result)
+            apply_edit(w4, spec, 5)
+            timed_build(args, root, rt, w4, "edit5", result)
+            shutil.rmtree(w4 / "target")
+            worktree(w5, 1, 2, 6)
+            timed_build(args, root, rt, w5, "wt_other", result)
         if daemon.poll() is not None:
             raise RuntimeError("the isolated daemon exited during the run")
     finally:

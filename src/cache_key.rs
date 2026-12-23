@@ -4830,6 +4830,16 @@ fn compute_key_into(
         );
     }
 
+    // The scope decides which outputs path remaps apply to, Kache's own remaps
+    // included, so it decides whether metadata, debug info or diagnostics keep
+    // the checkout path. Fold every occurrence as passed: rustc refuses a
+    // repeated flag. Only builds that pass the flag fold anything, so there is
+    // no CACHE_KEY_VERSION bump.
+    for scope in &args.remap_path_scopes {
+        fold_field(&mut hasher, b"argv_remap_path_scope.v1:", scope.as_bytes());
+        tracing::trace!("[key:{}] argv --remap-path-scope={}", crate_name, scope);
+    }
+
     // RUSTC_BOOTSTRAP changes what rustc accepts — nightly-only
     // `#![feature(...)]` and unstable `-Z` flags on a stable/beta toolchain —
     // so byte-identical source can compile differently (or succeed vs fail)

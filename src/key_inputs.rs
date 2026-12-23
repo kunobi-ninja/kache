@@ -41,6 +41,8 @@ pub(crate) struct KeyInputs {
     pub link_search: Vec<String>,
     pub link_libs: Vec<String>,
     pub remap_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remap_scopes: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rustflags: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -148,6 +150,7 @@ pub(crate) fn key_inputs_for(
             .iter()
             .map(|value| cache_key::normalize_direct_remap_value(value, path_normalizer))
             .collect(),
+        remap_scopes: args.remap_path_scopes.clone(),
         rustflags: normalized_rustflags(env, path_normalizer),
         cargo_encoded_rustflags: normalized_encoded_rustflags(env, path_normalizer),
         rustc_bootstrap: env.var("RUSTC_BOOTSTRAP").filter(|value| !value.is_empty()),
@@ -466,6 +469,27 @@ mod tests {
         );
     }
 
+    /// A report without the flag has no `remap_scopes`, like one from a version
+    /// that did not know the field, so `kache key diff` finds them equal.
+    #[test]
+    fn remap_scope_difference_is_named() {
+        let root = tempfile::tempdir().unwrap();
+        let env = fixture_env(root.path(), &[]);
+        let document = |extra: &[&str]| {
+            let mut argv = vec!["rustc", "--crate-name=demo", "--crate-type=lib"];
+            argv.extend(extra);
+            value(&sample(&env, &PathNormalizer::empty(), &argv, None))
+        };
+        let plain = document(&[]);
+        let scoped = document(&["--remap-path-scope=object"]);
+        assert!(plain.get("remap_scopes").is_none());
+        assert_eq!(scoped["remap_scopes"], json!(["object"]));
+        assert_eq!(
+            diff_key_input_documents(&plain, &scoped),
+            vec!["remap_scopes".to_string()]
+        );
+    }
+
     #[test]
     fn manifest_fields_show_as_the_key_holds_them() {
         let root = tempfile::tempdir().unwrap();
@@ -635,6 +659,7 @@ mod tests {
                 "-Zcodegen-backend=cranelift",
                 "-Zcodegen-backend=plugin.so",
                 "--jobs-frontend=8",
+                "--remap-path-scope=object",
                 "--cap-lints=allow",
                 "--diagnostic-width=80",
                 "--color=never",
@@ -688,6 +713,7 @@ mod tests {
             ["sanitizer=address", "codegen-backend=cranelift"]
         );
         assert_eq!(inputs.frontend_jobs, ["8"]);
+        assert_eq!(inputs.remap_scopes, ["object"]);
         assert_eq!(inputs.residual_args, ["--aaa", "--zzz"]);
         assert_eq!(inputs.diagnostic_flags, ["--color=never"]);
         assert_eq!(inputs.outcome_lint_flags, ["--cap-lints=allow"]);

@@ -19,6 +19,7 @@ The exact set depends on the invocation. It can include:
 - the host CPU when `target-cpu=native` is in effect (from `-C target-cpu`, the `cpu` of a custom target spec, including one found through `RUST_TARGET_PATH`, or `-Z tune-cpu`), because `native` compiles for the machine that runs rustc. On x86 that is every cpuid leaf except per-core topology, cache, power and performance-monitoring leaves; on Apple silicon the chip and macOS release; on Arm Linux the cores in `/proc/cpuinfo`, in order. Elsewhere, and in an x86 kache under Rosetta, Kache cannot identify the CPU and compiles these units without the cache
 - lint levels and `--check-cfg` values (`-A`, `-W`, `-D`, `-F`, `--force-warn`, `--cap-lints`), in order, because they decide whether a compile succeeds
 - diagnostic presentation flags (`--error-format`, `--json`, `--color`), in order, because a hit replays the stored diagnostics. A terminal width and the flags of dependencies whose lints are capped are handled separately, as described below
+- `--remap-path-prefix` and `--remap-path-scope` values, in order, because they decide which paths the output contains. Known local prefixes are normalized
 - `-Z` flags, `RUSTC_BOOTSTRAP` when set, `--sysroot`, and the `CARGO_CFG_*` variables
 - the library of a codegen backend selected by name, or a backend dylib passed as a path when `cache.trust_codegen_backends` allows it, by content
 - other rustc flags Kache does not model, with paths normalized (`KACHE_LOG=warn` names them)

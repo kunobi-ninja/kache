@@ -22501,6 +22501,59 @@ fn key_matrix_direct_remap_path_prefix_is_keyed_portably_and_in_order() {
     );
 }
 
+#[test]
+fn key_matrix_remap_path_scope_keys_every_occurrence_in_order() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    let key = |extra: &[&str]| key_of_flags(&flag_base(&source, extra));
+
+    let none = key(&[]);
+    let all = key(&["--remap-path-scope=all"]);
+    let object = key(&["--remap-path-scope=object"]);
+    assert_ne!(none, all, "adding a scope must change the key");
+    assert_ne!(none, object, "adding a scope must change the key");
+    assert_ne!(all, object, "the scope decides which outputs keep a path");
+    assert_eq!(
+        object,
+        key(&["--remap-path-scope", "object"]),
+        "both rustc spellings are equivalent"
+    );
+
+    // Rustc refuses the flag twice. A hit on the key of one of the values would
+    // hide that error.
+    let all_object = key(&["--remap-path-scope=all", "--remap-path-scope=object"]);
+    let object_all = key(&["--remap-path-scope=object", "--remap-path-scope=all"]);
+    assert_ne!(all_object, object, "a repeat is not its last value");
+    assert_ne!(all_object, all, "a repeat is not its first value");
+    assert_ne!(all_object, object_all, "a repeat keeps its order");
+}
+
+/// kunobi-ninja/kache#2307: Cargo's `trim-paths` passes `--remap-path-scope` to
+/// every crate, and each one logged the unknown-flag warning.
+#[test]
+fn remap_path_scope_is_not_reported_as_an_unmodeled_flag() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, b"pub fn hello() {}").unwrap();
+    let log = |flag: &str| with_key_trace(|| key_of_flags(&flag_base(&source, &[flag]))).1;
+
+    let known = log("--remap-path-scope=all");
+    assert!(
+        known.contains("[key:mylib] argv --remap-path-scope=all"),
+        "{known}"
+    );
+    assert!(!known.contains("unmodeled rustc flag"), "{known}");
+    let unknown = log("--future-kache-flag=all");
+    assert!(
+        unknown.contains("1 unmodeled rustc flag(s)")
+            && unknown.contains("--future-kache-flag=all"),
+        "{unknown}"
+    );
+}
+
 /// The cross-checkout fix (v14): a build system's own `--remap-path-prefix`
 /// (Firefox `--enable-path-remapping`) carries the checkout path on its
 /// `from` side, so two clones at different paths must still hash identically

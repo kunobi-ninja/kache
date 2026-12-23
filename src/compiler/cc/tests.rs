@@ -14186,7 +14186,7 @@ fn key_under_clang_install(root: &Path, install: &str, version: &str, read: &[&s
     fs::create_dir_all(&install).unwrap();
     kache_fs::testutil::write_executable(
         &program,
-        &format!(
+        format!(
             r#"#!/bin/sh
 case "$1" in
     --version) echo '{version}'; exit 0 ;;

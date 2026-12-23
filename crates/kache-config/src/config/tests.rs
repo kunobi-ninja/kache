@@ -3262,6 +3262,11 @@ fn editing_the_user_config_under_a_project_changes_the_fingerprint() {
 /// project file and the user config can both sit above the host layer.
 #[test]
 fn host_keys_name_the_highest_file_that_overrides_them() {
+    let _lock = config_path_lock();
+    let _unset: Vec<_> = ENV_FILE_KEYS
+        .iter()
+        .map(|(var, _)| set_env_for_test(var, None))
+        .collect();
     let host: toml::Table = toml::from_str(
         "[cache]\ninput_predictions = true\nlocal_max_size = \"1GiB\"\nlocal_only = true\n\n\
          [cache.remote]\ntype = \"s3\"\nbucket = \"host\"\n",

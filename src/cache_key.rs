@@ -2699,9 +2699,10 @@ pub(crate) fn link_search_spelling(
     }
 }
 
-/// Whether `dir` holds a file a Unix linker could take as a shared library:
-/// one named `*.so` or `*.so.*`, which can be a linker script or a dangling
-/// link, or an ELF shared object under any name. What cannot be read counts.
+/// Whether `dir` holds a file a linker could take as a shared library: one
+/// named `*.so` or `*.so.*`, which can be a linker script or a dangling link,
+/// an ELF shared object under any name, or a `*.dll`, which MinGW linkers
+/// accept without an import library. What cannot be read counts.
 fn may_hold_shared_library(dir: &Path) -> bool {
     let Ok(entries) = native_dir_entries(dir) else {
         return true;
@@ -2715,7 +2716,9 @@ fn may_hold_shared_library(dir: &Path) -> bool {
 fn has_shared_library_name(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         let name = name.to_string_lossy();
-        name.ends_with(".so") || name.contains(".so.")
+        name.ends_with(".so")
+            || name.contains(".so.")
+            || name.to_ascii_lowercase().ends_with(".dll")
     })
 }
 

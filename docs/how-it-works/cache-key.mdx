@@ -272,7 +272,7 @@ Kache maps known roots to stable sentinels before hashing and asks the compiler 
 
 Common mappings include the workspace, Cargo home, Rustup home, temporary directory, target directory, and configured base directories. Add a missing root with `KACHE_BASE_DIR` or `paths.base_dirs`.
 
-A target directory inside the workspace, such as the default `target/`, maps like one outside it, so a native search path below it is keyed without the target directory's name. The archives there are keyed by content or checked before the result is stored. A linked output keeps the name when that search path holds a `.so`, because the key does not cover its contents. `--sysroot` and flags Kache does not model are keyed by path alone, so there a target directory inside the workspace keeps its name.
+A target directory inside the workspace, such as the default `target/`, maps like one outside it, so a native search path below it is keyed without the target directory's name. The archives there are keyed by content or checked before the result is stored. A linked output keeps the name when that search path holds a `.so` or `.dll`, because the key does not cover its contents. `--sysroot` and flags Kache does not model are keyed by path alone, so there a target directory inside the workspace keeps its name.
 
 Source files under Cargo's profile directory, such as the code a build script generates in `OUT_DIR`, appear as `/kache/profile/...` in compiled output, and their key identity leaves out the profile name. A custom profile that inherits `dev` and changes nothing compiles the same crates as `dev`, so it reuses their entries, including crates that `include!` generated code.
 

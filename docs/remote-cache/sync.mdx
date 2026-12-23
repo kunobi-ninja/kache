@@ -25,6 +25,7 @@ Pull and push use different scopes:
 - For a smaller download, use `kache sync --pull --prefer-manifest`. It looks for a build manifest for this lockfile, host target and profile (`KACHE_PROFILE` or `PROFILE`), then tries up to three earlier committed lockfiles. It downloads matching entries from that manifest and lists image-scoped build-script runs separately. A manifest can omit variants you need offline. Use plain `--pull` to fetch all variants for the selected dependencies. If the profile is missing or no usable manifest matches, Kache falls back to the usual listing.
 - `--workspace` pulls only workspace members' targets. It conflicts with `--all`.
 - Push uploads only workspace members' targets. Outside a Cargo project it uploads every local entry. Build-script runs stay local unless you configure a shared build image. With remote writes off (`remote_readonly` or the [CI write policy](/docs/remote-cache/ci#who-may-write)), push uploads nothing.
+- Before it uploads, `kache sync --push` lists the remote to skip what is already there. Inside a Cargo project it lists only the crates that have local entries it may push, with at least one request per crate and up to `cache.s3_concurrency` at once. Outside a project, or on an [OCI registry](/docs/remote-cache/oci-setup), it lists the full remote once. When the local store has no entry it may push, it does not list the remote.
 - `--manifest-path` selects the project for both pull and push. Without it, Kache finds the nearest ancestor `Cargo.toml`. A manifest that Cargo cannot read fails project-scoped operations before connecting to the remote. `--pull --all` skips Cargo metadata and can run without a valid Cargo project.
 
 Resolving dependency targets can fetch Cargo dependency sources on a fresh machine. It respects Cargo's offline configuration and does not change `Cargo.lock`. Push-only, `--workspace`, and combined `sync --all` operations use `cargo metadata --no-deps` and do not fetch dependency sources. `sync --pull --all` skips Cargo entirely.
@@ -72,7 +73,7 @@ The daemon uploads new entries in the background, dependencies included. `kache 
 
 ## Failure behavior
 
-All scheduled operations drain before the command exits. Any transfer or import failure makes the command nonzero unless `--allow-partial` is set. `--allow-partial` covers transfers and imports only. A remote Kache cannot connect to, or a listing that fails, still fails the command.
+All scheduled operations drain before the command exits. Any transfer or import failure makes the command nonzero unless `--allow-partial` is set. `--allow-partial` covers transfers and imports only. A remote Kache cannot connect to, or a listing that fails, still fails the command. When the local store has no entry to push, `kache sync --push` sends no request to an S3 or GCS remote, so it succeeds even with wrong credentials or an endpoint that is down. `kache doctor` sends a read and reports rejected credentials, an unreachable endpoint and a missing S3 bucket.
 
 `cache.s3_concurrency` / `KACHE_S3_CONCURRENCY` (default 16) controls parallel operations for all remote backends.
 

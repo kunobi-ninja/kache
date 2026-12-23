@@ -7031,6 +7031,323 @@ async fn sync_with_client_push_uploads_local_only_entry() {
     assert!(puts.contains(&"prefix/v3/manifests/foo/pushkey123.json".to_string()));
 }
 
+/// A store and a remote for the `kache sync --push` listing tests.
+struct PushFixture {
+    dir: tempfile::TempDir,
+    config: Config,
+    store: Store,
+    backend: Arc<TestBackend>,
+}
+
+impl PushFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = save_manifest_config(dir.path().join("cache"), Some(test_remote_cfg()));
+        let store = Store::open(&config).unwrap();
+        Self {
+            dir,
+            config,
+            store,
+            backend: TestBackend::memory(),
+        }
+    }
+
+    /// Store an entry of crate `name` locally and return its key.
+    fn local(&self, name: &str, variant: &str) -> String {
+        let key = sync_test_cache_key(&format!("{name}-{variant}"));
+        self.local_key(name, &key);
+        key
+    }
+
+    fn local_key(&self, name: &str, key: &str) {
+        // One source path per key: on Linux the store hardlinks the source
+        // and makes it read-only, so a second write to it would fail.
+        let artifact = self.dir.path().join(format!("{key}.rlib"));
+        std::fs::write(&artifact, key).unwrap();
+        let files = [(artifact, "libfoo.rlib".to_string())];
+        self.store
+            .put(key, name, &[], &[], "target", "debug", &files, "", "")
+            .unwrap();
+    }
+
+    /// Put the manifest of crate `name`'s entry `key` on the remote.
+    async fn remote(&self, name: &str, key: &str) {
+        self.backend
+            .seed(&push_manifest(name, key), b"{}".to_vec())
+            .await;
+    }
+
+    async fn sync(
+        &self,
+        push_only: bool,
+        dry_run: bool,
+        workspace: Option<&[&str]>,
+        packages: Option<&[&str]>,
+    ) -> Result<()> {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        sync_with_client(
+            &as_cache_remote(as_remote_backend(&self.backend), &test_remote_cfg()),
+            &self.config,
+            &self.store,
+            workspace.map(names).as_ref(),
+            false,
+            push_only,
+            dry_run,
+            false,
+            packages.map(names).as_ref(),
+            false,
+            false,
+        )
+        .await
+    }
+
+    async fn push(&self, workspace: Option<&[&str]>) -> Result<()> {
+        self.sync(true, false, workspace, None).await
+    }
+
+    fn lists(&self) -> Vec<String> {
+        let mut lists = self.backend.list_calls();
+        lists.sort();
+        lists
+    }
+
+    /// The manifests uploaded so far. An upload writes its manifest last.
+    fn uploads(&self) -> Vec<String> {
+        let mut puts = self.backend.put_calls();
+        puts.retain(|path| path.starts_with("prefix/v3/manifests/"));
+        puts.sort();
+        puts
+    }
+}
+
+fn push_manifest(name: &str, key: &str) -> String {
+    format!("prefix/v3/manifests/{name}/{key}.json")
+}
+
+#[tokio::test]
+async fn a_workspace_push_lists_only_the_crates_it_could_upload() {
+    let fixture = PushFixture::new();
+    let present = fixture.local("alpha", "present");
+    let missing = fixture.local("alpha", "missing");
+    let beta = fixture.local("beta", "missing");
+    fixture.local("dependency", "missing");
+    fixture.remote("alpha", &present).await;
+    // `idle` is a member with nothing in the local store.
+    for name in ["idle", "dependency", "other_a", "other_b", "other_c"] {
+        for index in 0..20 {
+            let key = sync_test_cache_key(&format!("{name}-remote-{index}"));
+            fixture.remote(name, &key).await;
+        }
+    }
+    let workspace = ["alpha", "beta", "idle"];
+    let lists = ["prefix/v3/manifests/alpha/", "prefix/v3/manifests/beta/"];
+
+    fixture
+        .sync(true, true, Some(&workspace), None)
+        .await
+        .unwrap();
+    assert_eq!(fixture.lists(), lists, "dry run");
+    assert!(fixture.backend.put_calls().is_empty(), "dry run uploaded");
+
+    fixture.backend.calls.lock().unwrap().lists.clear();
+    fixture.push(Some(&workspace)).await.unwrap();
+    assert_eq!(fixture.lists(), lists);
+    // One of alpha's two keys is on the remote: the crate name alone does not decide.
+    let mut expected = [
+        push_manifest("alpha", &missing),
+        push_manifest("beta", &beta),
+    ];
+    expected.sort();
+    assert_eq!(fixture.uploads(), expected);
+
+    // The remote now holds every candidate, so a second push uploads nothing.
+    fixture.push(Some(&workspace)).await.unwrap();
+    assert_eq!(fixture.uploads(), expected);
+}
+
+#[tokio::test]
+async fn a_push_without_local_candidates_sends_no_request() {
+    let empty = PushFixture::new();
+    empty.push(Some(&["alpha"])).await.unwrap();
+    empty.push(None).await.unwrap();
+
+    let outside = PushFixture::new();
+    outside.local("dependency", "missing");
+    outside.push(Some(&["alpha"])).await.unwrap();
+
+    let checkout_bound = PushFixture::new();
+    checkout_bound.local_key("alpha", &format!("checkout-{}", "c".repeat(64)));
+    checkout_bound.push(Some(&["alpha"])).await.unwrap();
+
+    let evicted = PushFixture::new();
+    let key = evicted.local("alpha", "missing");
+    std::fs::remove_dir_all(evicted.store.entry_dir(&key)).unwrap();
+    evicted.push(Some(&["alpha"])).await.unwrap();
+
+    let mut readonly = PushFixture::new();
+    readonly.local("alpha", "missing");
+    readonly.config.remote_readonly = true;
+    readonly.push(Some(&["alpha"])).await.unwrap();
+
+    for (case, fixture) in [
+        ("empty store", empty),
+        ("only entries outside the workspace", outside),
+        ("only checkout-bound entries", checkout_bound),
+        ("only an entry without its directory", evicted),
+        ("read-only remote", readonly),
+    ] {
+        let calls = fixture.backend.calls.lock().unwrap();
+        assert!(calls.lists.is_empty(), "{case}: {:?}", calls.lists);
+        assert!(calls.heads.is_empty(), "{case}: {:?}", calls.heads);
+        assert!(calls.gets.is_empty(), "{case}: {:?}", calls.gets);
+        assert!(calls.puts.is_empty(), "{case}: {:?}", calls.puts);
+    }
+}
+
+#[tokio::test]
+async fn a_push_that_cannot_list_by_crate_lists_the_remote_once() {
+    let oci = crate::config::RemoteBackendConfig::Oci(crate::config::OciRemoteConfig {
+        repository: "registry.example/team/cache".to_string(),
+        insecure: false,
+    });
+    for (case, workspace, backend) in [
+        ("outside a project", None, None),
+        ("OCI workspace", Some(&["alpha", "beta"][..]), Some(oci)),
+    ] {
+        let mut fixture = PushFixture::new();
+        if let Some(backend) = backend {
+            fixture.config.remote.as_mut().unwrap().backend = backend;
+        }
+        let present = fixture.local("alpha", "present");
+        let missing = fixture.local("beta", "missing");
+        fixture.remote("alpha", &present).await;
+        fixture.push(workspace).await.unwrap();
+        assert_eq!(fixture.lists(), ["prefix/v3/manifests/"], "{case}");
+        assert_eq!(
+            fixture.uploads(),
+            [push_manifest("beta", &missing)],
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn only_an_oci_remote_cannot_list_by_prefix() {
+    use crate::config::{
+        FilesystemRemoteConfig, GcsRemoteConfig, OciRemoteConfig, RemoteBackendConfig,
+    };
+    assert!(lists_by_prefix(&test_remote_cfg().backend));
+    assert!(lists_by_prefix(&RemoteBackendConfig::Gcs(
+        GcsRemoteConfig {
+            bucket: "bucket".to_string(),
+            endpoint: None,
+        }
+    )));
+    assert!(lists_by_prefix(&RemoteBackendConfig::Filesystem(
+        FilesystemRemoteConfig {
+            root: "root".into(),
+            atomic_write_dir: "staging".into(),
+        }
+    )));
+    assert!(!lists_by_prefix(&RemoteBackendConfig::Oci(
+        OciRemoteConfig {
+            repository: "registry.example/team/cache".to_string(),
+            insecure: false,
+        }
+    )));
+}
+
+#[tokio::test]
+async fn a_push_lists_image_scoped_runs_under_their_own_names() {
+    let mut fixture = PushFixture::new();
+    let image = format!("sha256:{}", "a".repeat(64));
+    let run = |package| crate::build_script::image::package_namespace(&image, package);
+    let (published, dependency, unrelated) = (run("alpha"), run("dependency"), run("unrelated"));
+    fixture.config.build_script_image = Some(image);
+    fixture.local("dependency", "missing");
+    fixture.local(&unrelated, "missing");
+    let present = fixture.local(&published, "present");
+    let missing = fixture.local(&dependency, "missing");
+    fixture.remote(&published, &present).await;
+    fixture
+        .sync(
+            true,
+            false,
+            Some(&["alpha", &published]),
+            Some(&["alpha", "dependency", &published, &dependency]),
+        )
+        .await
+        .unwrap();
+    let mut lists = [&published, &dependency].map(|name| format!("prefix/v3/manifests/{name}/"));
+    lists.sort();
+    assert_eq!(fixture.lists(), lists);
+    assert_eq!(fixture.uploads(), [push_manifest(&dependency, &missing)]);
+}
+
+#[tokio::test]
+async fn a_two_way_sync_lists_what_it_pulls_whatever_it_could_push() {
+    let packages: &[&str] = &["alpha", "dependency"];
+    for (packages, lists) in [
+        (
+            Some(packages),
+            vec![
+                "prefix/v3/manifests/alpha/",
+                "prefix/v3/manifests/dependency/",
+            ],
+        ),
+        (None, vec!["prefix/v3/manifests/"]),
+    ] {
+        let fixture = PushFixture::new();
+        let present = fixture.local("alpha", "present");
+        let missing = fixture.local("alpha", "missing");
+        fixture.remote("alpha", &present).await;
+        fixture
+            .sync(false, false, Some(&["alpha", "idle"]), packages)
+            .await
+            .unwrap();
+        assert_eq!(fixture.lists(), lists);
+        assert_eq!(fixture.uploads(), [push_manifest("alpha", &missing)]);
+    }
+}
+
+#[tokio::test]
+async fn a_push_skips_an_entry_evicted_during_the_listing() {
+    let mut fixture = PushFixture::new();
+    let (backend, listing) = controlled_listing(false);
+    fixture.backend = backend;
+    let kept = fixture.local("alpha", "kept");
+    let evicted = fixture.local("alpha", "evicted");
+    let push = fixture.push(Some(&["alpha"]));
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(push, async {
+            listing.started.acquire().await.unwrap().forget();
+            std::fs::remove_dir_all(fixture.store.entry_dir(&evicted)).unwrap();
+            listing.release.add_permits(1);
+        })
+    })
+    .await
+    .expect("the push must list the remote once");
+    result.expect("an entry evicted during the listing is not a failed upload");
+    assert_eq!(fixture.uploads(), [push_manifest("alpha", &kept)]);
+}
+
+#[tokio::test]
+async fn a_push_fails_when_its_listing_fails() {
+    for workspace in [None, Some(&["alpha"][..])] {
+        let mut fixture = PushFixture::new();
+        let (backend, listing) = controlled_listing(true);
+        fixture.backend = backend;
+        fixture.local("alpha", "missing");
+        listing.release.add_permits(1);
+        let error = fixture.push(workspace).await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("injected LIST failure"),
+            "{error:#}"
+        );
+        assert!(fixture.backend.put_calls().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn sync_push_scopes_image_runs_to_the_selected_packages() {
     let dir = tempfile::tempdir().unwrap();
@@ -9647,8 +9964,8 @@ async fn sync_with_client_push_skipped_when_remote_readonly() {
         .unwrap();
 
     let remote = test_remote_cfg();
-    // Since remote_readonly is true, the plan lists the remote keys but
-    // does not push.
+    // Since remote_readonly is true, the entry is no push candidate, so the
+    // sync has nothing to look up and uploads nothing.
     let backend = TestBackend::memory();
 
     sync_with_client(
@@ -9667,6 +9984,7 @@ async fn sync_with_client_push_skipped_when_remote_readonly() {
     .await
     .expect("push sync should succeed (by skipping pushes)");
     assert!(backend.put_calls().is_empty());
+    assert!(backend.list_calls().is_empty());
 }
 
 #[tokio::test]

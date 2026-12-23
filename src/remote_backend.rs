@@ -1225,6 +1225,10 @@ fn create_s3_operator(
         // while AWS S3 Express One Zone directory buckets reject Content-MD5
         // and require a supported checksum header such as CRC32C.
         .checksum_algorithm(s3_checksum_algorithm(&config.bucket, endpoint.as_deref()));
+    if config.anonymous {
+        // Reads go out unsigned, and the credential chain is never asked.
+        builder = builder.skip_signature();
+    }
     if let Some(endpoint) = endpoint {
         if plain_http_remote_endpoint(&endpoint) {
             tracing::warn!("{endpoint}: {PLAIN_HTTP_ENDPOINT}");
@@ -1363,7 +1367,7 @@ async fn create_backend_with_upload_timeout(
         RemoteBackendConfig::S3(config) => s3_backend_with_upload_timeout(
             config,
             pool_idle_secs,
-            kache_s3_keys(),
+            (!config.anonymous).then(kache_s3_keys).flatten(),
             upload_timeout_secs,
         )?,
         RemoteBackendConfig::Gcs(config) => {
@@ -3510,6 +3514,59 @@ mod tests {
     fn a_backend_without_a_credential_chain_names_no_source() {
         assert_eq!(GetOnly.credential_source(), None);
         assert_eq!(memory_backend().credential_source(), None);
+    }
+
+    /// Keys in the environment must not reach a bucket configured as anonymous.
+    #[test]
+    fn anonymous_s3_reads_go_out_unsigned() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let _env = [
+            ScopedEnvVar::set("KACHE_S3_ACCESS_KEY", "mock-access-key"),
+            ScopedEnvVar::set("KACHE_S3_SECRET_KEY", "mock-secret-key"),
+            ScopedEnvVar::set("AWS_ACCESS_KEY_ID", "mock-access-key"),
+            ScopedEnvVar::set("AWS_SECRET_ACCESS_KEY", "mock-secret-key"),
+            ScopedEnvVar::set("AWS_SESSION_TOKEN", "mock-token"),
+        ];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (endpoint, requests) =
+                mock_http_server(vec![http_response("200 OK", "hello")]).await;
+            let remote = RemoteConfig {
+                restore_max_size: 1024,
+                prefix: String::new(),
+                backend: RemoteBackendConfig::S3(S3RemoteConfig {
+                    pull_request_bucket: None,
+                    bucket: "bucket".to_string(),
+                    endpoint: Some(endpoint),
+                    region: "us-east-1".to_string(),
+                    profile: None,
+                    anonymous: true,
+                    user_agent: None,
+                }),
+            };
+            let backend = create_backend(&remote, 30).await.unwrap();
+            let object = backend
+                .get("key", Some(1024))
+                .await
+                .unwrap()
+                .expect("the unsigned GET must hit");
+            assert_eq!(&object.body[..], b"hello");
+            assert_eq!(backend.credential_source(), None, "nothing is signed");
+
+            let requests = requests.await.unwrap();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            let request = requests[0].to_ascii_lowercase();
+            assert!(
+                request.starts_with("get /bucket/key http/1.1\r\n"),
+                "{request}"
+            );
+            for header in ["authorization:", "x-amz-security-token:"] {
+                assert!(!request.contains(header), "{request}");
+            }
+        });
     }
 
     fn partial_keys() -> CredentialFailure {

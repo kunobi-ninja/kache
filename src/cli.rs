@@ -9388,6 +9388,58 @@ async fn list_remote_crates(
     .await
 }
 
+/// Whether the remote can list one crate without reading every key. An OCI
+/// registry walks its whole tag list for each prefix.
+fn lists_by_prefix(backend: &crate::config::RemoteBackendConfig) -> bool {
+    use crate::config::RemoteBackendConfig as Backend;
+    match backend {
+        Backend::S3(_) | Backend::Gcs(_) | Backend::Filesystem(_) => true,
+        Backend::Oci(_) => false,
+    }
+}
+
+/// The `candidates` of a push-only sync that the remote lacks. With no
+/// candidates it sends no request.
+///
+/// A push `scoped` to a workspace lists only its candidates' crates, on a
+/// remote that can. Any other push lists every key once.
+async fn missing_from_remote(
+    remote_cache: &dyn crate::cache_remote::CacheRemote,
+    config: &Config,
+    store: &Store,
+    scoped: bool,
+    mut candidates: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let by_prefix = config
+        .remote
+        .as_ref()
+        .is_some_and(|remote| lists_by_prefix(&remote.backend));
+    let keys = if scoped && by_prefix {
+        let crates: std::collections::HashSet<String> =
+            candidates.iter().map(|(_, name)| name.clone()).collect();
+        eprint!(
+            "Listing remote keys for {}...",
+            term::counted(crates.len() as u64, "crate", "crates")
+        );
+        list_remote_crates(remote_cache, &crates, config.s3_concurrency)
+            .await
+            .context("listing remote keys for crates to push")?
+    } else {
+        eprint!("Listing remote keys...");
+        remote_cache
+            .list_keys()
+            .await
+            .context("listing remote keys")?
+    };
+    eprintln!(" {}", term::counted(keys.len() as u64, "key", "keys"));
+    // The listing can take a while. An entry evicted meanwhile is not a failed upload.
+    candidates.retain(|(key, _)| !keys.contains_key(key) && store.entry_dir(key).exists());
+    Ok(candidates)
+}
+
 fn flush_standalone_sync(config: &Config, store: &Store) {
     if crate::transport::is_reachable(&config.socket_path()) {
         return;
@@ -9441,7 +9493,8 @@ async fn sync_with_client(
 /// then (unless `dry_run`) pulls missing artifacts and pushes local-only ones.
 ///
 /// A pull-only sync scoped to `Cargo.lock` follows `manifest`, the build
-/// manifest found for it, instead of listing each crate.
+/// manifest found for it, instead of listing each crate. A push-only sync
+/// reads the local store first and lists through [`missing_from_remote`].
 #[allow(clippy::too_many_arguments)]
 async fn sync_with_client_planned(
     remote_cache: &dyn crate::cache_remote::CacheRemote,
@@ -9558,14 +9611,8 @@ async fn sync_with_client_planned(
             keys
         }
     } else {
-        // Push-only mode still lists remote keys to find what's already uploaded.
-        eprint!("Listing remote keys...");
-        let keys = remote_cache
-            .list_keys()
-            .await
-            .context("listing remote keys")?;
-        eprintln!(" {}", term::counted(keys.len() as u64, "key", "keys"));
-        keys
+        // A push-only sync lists below, once it knows what it could upload.
+        std::collections::HashMap::new()
     };
 
     let local_entries = store.list_entries("name")?;
@@ -9606,6 +9653,12 @@ async fn sync_with_client_planned(
             .collect()
     } else {
         Vec::new()
+    };
+    let to_push = if push_only {
+        let scoped = workspace_crates.is_some();
+        missing_from_remote(remote_cache, config, store, scoped, to_push).await?
+    } else {
+        to_push
     };
 
     if to_pull.is_empty() && to_push.is_empty() {

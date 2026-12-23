@@ -9889,7 +9889,7 @@ fn local_hit_demand_reaches_event_without_remote_wait() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].schema, 30);
+    assert_eq!(events[0].schema, 31);
     let demands = &events[0].demands;
     assert_eq!(demands.len(), 1);
     assert_eq!(demands[0].cache_key, "local-demand-key");
@@ -9939,7 +9939,7 @@ fn log_event_with_store_stats_persists_timing_hash_and_store_fields() {
     assert_eq!(event.compile_time_ms, 20);
     assert_eq!(event.size, 30);
     assert_eq!(event.cache_key, "cache-key");
-    assert_eq!(event.schema, 30);
+    assert_eq!(event.schema, 31);
     assert_eq!(event.key_ms, 40);
     assert_eq!(event.key_hash_hits, 4);
     assert_eq!(event.key_hash_misses, 5);
@@ -9982,8 +9982,10 @@ fn an_event_carries_its_invocations_key_record() {
             EventInputs::new("/repo", "foo", EventResult::Passthrough, 1).key_record(key_record),
         )
     };
+    let tainted = std::collections::BTreeMap::from([("args".to_string(), vec!["cwd".to_string()])]);
     let key = crate::cache_key::KeyOutputs {
         fields: Some(map("args", "aaaa")),
+        path_tainted_fields: tainted.clone(),
         env_deps: Some(map("MODE", "eeee")),
         externs: Some(map("dep", "dddd")),
         extern_units: Some(map("dep", "uuuu")),
@@ -10009,6 +10011,11 @@ fn an_event_carries_its_invocations_key_record() {
     assert_eq!(events[1].key_env_deps, None);
     assert_eq!(events[2].key_env_deps, Some(map("MODE", "eeee")));
     assert_eq!(events[3].key_env_deps, None);
+    // Recorded with the group digests, `explain_miss` or not.
+    assert_eq!(events[0].path_tainted_fields, tainted);
+    assert!(events[1].path_tainted_fields.is_empty());
+    assert_eq!(events[2].path_tainted_fields, tainted);
+    assert_eq!(events[3].path_tainted_fields, tainted);
     assert_eq!(events[0].key_fields, map("args", "aaaa"));
     assert!(events[0].key_externs_recorded);
     assert_eq!(events[0].key_externs, map("dep", "dddd"));
@@ -10057,7 +10064,7 @@ fn log_event_records_the_wrapper_phase_accumulators() {
 
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     let event = &events[0];
-    assert_eq!(event.schema, 30);
+    assert_eq!(event.schema, 31);
     // Whatever other tests add is real time, far under the next band.
     for (name, value, floor, fed) in [
         ("startup_ms", event.startup_ms, before[0], STARTUP_MS),
@@ -10194,7 +10201,7 @@ fn log_event_persists_same_key_lookup_rejection() {
     let event = &events[0];
     assert_eq!(event.result, EventResult::Miss);
     assert_eq!(event.cache_key, "same-key");
-    assert_eq!(event.schema, 30);
+    assert_eq!(event.schema, 31);
     assert_eq!(
         event.lookup_rejection,
         "matching entry lacks dep-info required by this invocation"
@@ -10275,7 +10282,7 @@ fn store_events_carry_the_store_parts_and_the_time_around_the_store() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     let event = &events[0];
-    assert_eq!(event.schema, 30);
+    assert_eq!(event.schema, 31);
     assert_eq!(
         [
             event.store_prepare_ms,
@@ -10308,7 +10315,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
             .keyed("hit-key", 0, FileHashStats::default()),
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
-    assert_eq!(events[0].schema, 30);
+    assert_eq!(events[0].schema, 31);
     assert_eq!(events[0].result, EventResult::LocalHit);
     assert!(
         events[0].verify_compare.is_empty(),
@@ -10326,7 +10333,7 @@ fn log_event_persists_verify_compare_class_on_hit() {
     );
     let events = crate::events::read_events(&config.event_log_path()).unwrap();
     assert_eq!(events.len(), 2);
-    assert_eq!(events[1].schema, 30);
+    assert_eq!(events[1].schema, 31);
     assert_eq!(
         events[1].verify_compare,
         "content: libfoo.rlib (byte mismatch)"
@@ -13469,7 +13476,7 @@ fn a_passthrough_reason_is_classified_on_the_event() {
         EventInputs::new("/repo", "foo.c", EventResult::Passthrough, 10)
             .passthrough_reason("unsupported|cc link mode".to_string()),
     );
-    assert_eq!(event.schema, 30);
+    assert_eq!(event.schema, 31);
     assert_eq!(event.miss_reason, crate::events::MissReason::Unsupported);
     let hit = super::build_event_details(
         &config,
@@ -13796,7 +13803,7 @@ fn rebuilt_event_uses_actual_outputs_for_success_even_without_store() {
                 .store_error("cannot store".into())
                 .rebuilt(true, &artifacts, Some("cargo-package-name".into())),
         );
-        assert_eq!(event.schema, 30);
+        assert_eq!(event.schema, 31);
         assert_eq!(event.rebuilt_package.as_deref(), Some("cargo-package-name"));
         assert_eq!(
             event.rebuilt_fingerprint.as_deref(),
@@ -15100,7 +15107,7 @@ fn cancelled_scheduler_waits_reach_error_events_without_spawning_compilers() {
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.result, EventResult::Error);
-        assert_eq!(event.schema, 30);
+        assert_eq!(event.schema, 31);
         assert_eq!(event.exit_code, None, "there was no compiler exit");
         assert!(event.passthrough_reason.is_empty());
         assert!(

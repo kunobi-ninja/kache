@@ -1731,6 +1731,7 @@ mod tests {
             key_diff: Vec::new(),
             key_externs: Default::default(),
             key_env_deps: None,
+            path_tainted_fields: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
             extern_units: Default::default(),
@@ -2126,6 +2127,29 @@ mod tests {
         for (field, value) in fields.into_iter().zip(1..) {
             assert_eq!(measured[field], value, "{field}: {measured}");
         }
+    }
+
+    /// Schema 31: the checkout-path fields read back, and stay off the line
+    /// of a key that holds none. Older lines do not have them.
+    #[test]
+    fn path_tainted_fields_are_optional_on_the_wire() {
+        let older = r#"{"ts":"2026-07-01T00:00:00Z","crate_name":"a",
+            "result":"miss","elapsed_ms":1,"size":2,"cache_key":"k","schema":30}"#;
+        let mut event: BuildEvent = serde_json::from_str(older).unwrap();
+        assert!(event.path_tainted_fields.is_empty());
+        let written = serde_json::to_value(&event).unwrap();
+        assert!(written.get("path_tainted_fields").is_none(), "{written}");
+
+        event
+            .path_tainted_fields
+            .insert("args".to_string(), vec!["cwd".to_string()]);
+        let written = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            written["path_tainted_fields"],
+            serde_json::json!({"args": ["cwd"]})
+        );
+        let read: BuildEvent = serde_json::from_value(written).unwrap();
+        assert_eq!(read.path_tainted_fields, event.path_tainted_fields);
     }
 
     /// #609: `key_externs` is additive. A schema-11 line written before it

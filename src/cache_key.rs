@@ -792,6 +792,7 @@ impl KeyFold for GroupedHasher {
         }
         self.main.update(raw);
         self.groups.entry(self.current).or_default().update(raw);
+        self.scan_paths(raw);
     }
 }
 
@@ -820,6 +821,8 @@ struct GroupedHasher {
     main: blake3::Hasher,
     groups: std::collections::BTreeMap<&'static str, blake3::Hasher>,
     current: &'static str,
+    /// Looks for this checkout's paths in what each group hashes.
+    path_taint: Option<crate::path_taint::TaintScan>,
 }
 
 impl GroupedHasher {
@@ -830,6 +833,7 @@ impl GroupedHasher {
             main: blake3::Hasher::new(),
             groups: std::collections::BTreeMap::new(),
             current: initial_group,
+            path_taint: None,
         }
     }
 
@@ -846,6 +850,21 @@ impl GroupedHasher {
             alternate.update(bytes);
         }
         self.groups.entry(self.current).or_default().update(bytes);
+        self.scan_paths(bytes);
+    }
+
+    fn scan_paths(&mut self, bytes: &[u8]) {
+        if let Some(scan) = &mut self.path_taint {
+            scan.scan(self.current, bytes);
+        }
+    }
+
+    /// Stop or resume the checkout-path scan, around values whose path the
+    /// key holds on purpose.
+    fn pause_path_scan(&mut self, paused: bool) {
+        if let Some(scan) = &mut self.path_taint {
+            scan.pause(paused);
+        }
     }
 
     /// Fold an env value whose path the outputs may or may not embed:
@@ -897,6 +916,9 @@ pub struct KeyOutputs {
     /// Per-group digests of the key, for the event log and `explain_miss`
     /// (kunobi-ninja/kache#131). Set only once the whole key was hashed.
     pub fields: Option<BTreeMap<String, String>>,
+    /// The groups in `fields` that hold one of this checkout's paths, each
+    /// with the names of its roots ([`crate::path_taint`]). Set with `fields`.
+    pub path_tainted_fields: BTreeMap<String, Vec<String>>,
     /// Hashes of normalized compiler-reported environment values, keyed by
     /// variable name. Values are never written to the event log.
     pub env_deps: Option<BTreeMap<String, String>>,
@@ -4286,6 +4308,9 @@ fn compute_key_into(
     // The unit's OUT_DIR, read here once and passed to everything below that
     // needs it.
     let out_dir = env.var_os("OUT_DIR");
+    hasher.path_taint = Some(crate::path_taint::TaintScan::new(
+        path_normalizer.checkout_roots(out_dir.as_deref().map(Path::new)),
+    ));
 
     // key version — bump CACHE_KEY_VERSION to invalidate all prior entries
     hasher.update(b"key_version:");
@@ -4671,6 +4696,8 @@ fn compute_key_into(
                 blake3::hash(normalized_env_dep.value.as_bytes()).to_hex()[..KEY_FIELD_HEX]
                     .to_string(),
             );
+            // A path kache leaves in the value on purpose is no leak.
+            hasher.pause_path_scan(normalized_env_dep.decision.keeps_literal_value());
             if normalized_env_dep.decision == EnvDepNormalizationDecision::SharedUnlessEmbedded {
                 hasher.fold_unproven_path(&normalized_env_dep.value, val);
                 out.unproven_paths.push(PathBuf::from(val));
@@ -4681,6 +4708,7 @@ fn compute_key_into(
                     normalized_env_dep.value.as_bytes(),
                 );
             }
+            hasher.pause_path_scan(false);
             // Earlier entries hold this value in their dep-info, and earlier
             // releases cannot write it back.
             if crate::env_values::withheld(var, val, args.invocation_env()) {
@@ -5358,6 +5386,8 @@ fn compute_key_into(
         let sources = dep_info
             .as_ref()
             .map_or(&[][..], |dep_info| &dep_info.source_files[..]);
+        // These paths make the key path-local on purpose.
+        hasher.pause_path_scan(true);
         fold_unremapped_path_identity(
             &mut hasher,
             args,
@@ -5366,6 +5396,7 @@ fn compute_key_into(
             sources,
             out.bakes_out_dir,
         );
+        hasher.pause_path_scan(false);
         "none".to_string()
     } else {
         hasher.update(b"remap:multi-prefix\n");
@@ -5404,6 +5435,11 @@ fn compute_key_into(
         .literal_paths
         .as_ref()
         .map(|alternate| alternate.finalize().to_hex().to_string());
+    out.path_tainted_fields = hasher
+        .path_taint
+        .take()
+        .map(crate::path_taint::TaintScan::into_fields)
+        .unwrap_or_default();
     let (hash, fields) = hasher.finalize_with_fields();
     out.fields = Some(fields);
     let key = hash.to_hex().to_string();

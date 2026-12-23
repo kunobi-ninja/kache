@@ -24330,6 +24330,74 @@ mod build_script_target_paths {
         );
     }
 
+    /// The key does not read an ELF shared library, so a linked output keeps
+    /// the name of a nested target dir that holds one.
+    #[test]
+    fn shared_libraries_keep_linked_outputs_of_nested_target_dirs_apart() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let elf = |e_type: [u8; 2], tail: &[u8]| {
+            let mut bytes = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0".to_vec();
+            bytes.extend_from_slice(&e_type);
+            bytes.extend_from_slice(tail);
+            bytes
+        };
+        for (file, first, second) in [
+            ("libx.so", elf([3, 0], b"one"), elf([3, 0], b"two")),
+            ("libx.so.1", elf([3, 0], b"one"), elf([3, 0], b"two")),
+            // `-l dylib:+verbatim=plugin`.
+            ("plugin", elf([0, 3], b"one"), elf([0, 3], b"two")),
+            // A linker script.
+            (
+                "libs.so",
+                b"INPUT(libx.so.1)".to_vec(),
+                b"INPUT(libx.so.2)".to_vec(),
+            ),
+        ] {
+            for (crate_type, extra) in [("bin", &[][..]), ("lib", &["--test"][..])] {
+                // Only a Linux host links for ELF by default.
+                if crate_type == "bin" && !cfg!(target_os = "linux") {
+                    continue;
+                }
+                let [a, b] = [("target-a", &first), ("target-b", &second)].map(|(name, bytes)| {
+                    let target = unit.workspace.join(name);
+                    let out = target.join("debug/build/x-sys-0123456789abcdef/out");
+                    let _ = std::fs::remove_dir_all(&out);
+                    std::fs::create_dir_all(&out).unwrap();
+                    std::fs::write(out.join(file), bytes).unwrap();
+                    unit.key(
+                        Some(&target),
+                        None,
+                        &[native(&out)],
+                        crate_type,
+                        extra,
+                        None,
+                    )
+                });
+                assert_distinct_link(a, b, &format!("{file} {crate_type}"));
+            }
+        }
+
+        let out = unit.workspace.join("shapes");
+        std::fs::create_dir(&out).unwrap();
+        assert!(!may_hold_shared_library(&out));
+        assert!(!may_hold_shared_library(&unit.workspace.join("absent")));
+        std::fs::write(out.join("x.o"), elf([1, 0], b"object")).unwrap();
+        std::fs::write(out.join("libx.a"), b"!<arch>\n").unwrap();
+        std::fs::write(out.join("notes.solution"), b"\x7fELF").unwrap();
+        std::fs::write(out.join("raw"), b"not an elf file\0\x03\0").unwrap();
+        assert!(!may_hold_shared_library(&out));
+        #[cfg(unix)]
+        {
+            let link = out.join("libx.so");
+            std::os::unix::fs::symlink(out.join("gone"), &link).unwrap();
+            assert!(may_hold_shared_library(&out), "a dangling link");
+            std::fs::remove_file(&link).unwrap();
+            assert!(may_hold_shared_library(&out.join("x.o")), "unreadable");
+        }
+    }
+
     /// The key holds a sysroot's path and none of its files, so two target
     /// dirs in one workspace keep their sysroots apart. The same goes for a
     /// path in a flag kache does not model.

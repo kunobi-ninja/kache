@@ -87,7 +87,7 @@ pub(super) fn path_taint_hint(
         .collect();
     (!named.is_empty()).then(|| {
         format!(
-            "This checkout's path is in these key fields, so another checkout will miss: {}. Kache already maps these directories, so `KACHE_BASE_DIR` does not help. Use a relative path in the flag or build-script output that sets it",
+            "This checkout's path is in these key fields, so another checkout can miss: {}. Kache already maps these directories, so `KACHE_BASE_DIR` does not help. Use a relative path in the flag or build-script output that sets it",
             named.join(", ")
         )
     })
@@ -118,7 +118,7 @@ mod tests {
         ]);
         let hint = path_taint_hint(&fields).unwrap();
         assert!(
-            hint.contains("will miss: args (cwd, workspace), env_cfg (out_dir). "),
+            hint.contains("can miss: args (cwd, workspace), env_cfg (out_dir). "),
             "{hint}"
         );
     }

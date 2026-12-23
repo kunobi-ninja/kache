@@ -85,7 +85,8 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
 ///
 /// A group says only that something in it differs. The exact input, which
 /// `kache explain <crate>` names, decides the fix: a path into the checkout
-/// that kache did not map wants `KACHE_BASE_DIR`; a C or C++ library a build
+/// that kache has no mapping for wants `KACHE_BASE_DIR`, which adds nothing for
+/// the workspace and target directory kache already maps; a C or C++ library a build
 /// script generated with the checkout's path or a timestamp in it wants prefix
 /// maps and reproducible timestamps; a flag, variable or file that really
 /// differs wants nothing from kache. So the advice leads with that command and
@@ -98,7 +99,7 @@ fn checkout_fix(groups: &[String]) -> String {
         .any(|g| has(g))
     {
         advice.push(
-            "a path into this checkout that kache did not map: set `KACHE_BASE_DIR` to the checkout root"
+            "a path into this checkout but outside the workspace and the target directory, which kache already maps: set `KACHE_BASE_DIR` to the checkout root"
                 .to_string(),
         );
     }
@@ -721,6 +722,10 @@ mod tests {
         );
         assert!(env.contains("if it is a path into this checkout"), "{env}");
         assert!(env.contains("KACHE_BASE_DIR"), "{env}");
+        assert!(
+            env.contains("outside the workspace and the target directory"),
+            "{env}"
+        );
         assert!(!env.contains("-ffile-prefix-map"), "{env}");
         for group in ["sources", "link"] {
             let text = checkout(&[group]);

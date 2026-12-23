@@ -12609,6 +12609,28 @@ fn reordered_include_dirs_share_a_key_only_when_order_cannot_matter() {
             true,
         ),
         (
+            "a nested #include_next only its own run directory provides",
+            &[
+                ("unit.c", "#include <sys/x.h>\n"),
+                ("a/sys/x.h", "#include_next <sys/x.h>\n"),
+                ("c/sys/y.h", "int c;\n"),
+            ],
+            &["unit.c", "a/sys/x.h"],
+            &[],
+            false,
+        ),
+        (
+            "a nested #include_next another run directory provides too",
+            &[
+                ("unit.c", "#include <sys/x.h>\n"),
+                ("a/sys/x.h", "#include_next <sys/x.h>\n"),
+                ("c/sys/x.h", "int c;\n"),
+            ],
+            &["unit.c", "a/sys/x.h"],
+            &[],
+            true,
+        ),
+        (
             "a computed #include_next in a run directory",
             &[
                 ("unit.c", "#include <m.h>\n"),
@@ -12798,6 +12820,62 @@ fn include_order_keys_track_the_search_path_itself() {
     assert!(compiler.include_dir_names_still_match(&parsed));
     fs::write(root.join("b/a.h"), "int shadow;\n").unwrap();
     assert!(!compiler.include_dir_names_still_match(&parsed));
+}
+
+/// `c` is searched last in both orders, so only the order check notices that
+/// it now provides the name `a/m.h` continues to.
+#[cfg(unix)]
+#[test]
+fn a_run_directory_gaining_an_include_next_target_changes_the_key() {
+    let _lock = crate::test_support::process_state_test_lock();
+    for name in ["m.h", "sys/m.h"] {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let home = format!("a/{name}");
+        for (path, content) in [
+            ("unit.c", format!("#include <{name}>\n")),
+            (home.as_str(), format!("#include_next <{name}>\n")),
+            ("b/b.h", "int b;\n".to_string()),
+            ("c/c.h", "int c;\n".to_string()),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+        let read = ["unit.c", home.as_str()];
+        let key = |dirs: &[&str]| key_with_include_order(&root, dirs, &[], &read).0;
+        let before = key(&["a", "b", "c"]);
+        assert_eq!(key(&["b", "a", "c"]), before, "{name}");
+
+        let gained = root.join("c").join(name);
+        fs::create_dir_all(gained.parent().unwrap()).unwrap();
+        fs::write(&gained, "int gained;\n").unwrap();
+        let after = key(&["a", "b", "c"]);
+        assert_ne!(after, before, "{name}");
+        assert_ne!(key(&["b", "a", "c"]), after, "{name}");
+    }
+}
+
+/// The skipped home directory still takes its slot in the nested listings.
+#[test]
+fn a_skipped_run_directory_keeps_its_nested_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let dirs = ["home", "other", "last"].map(|dir| directory.path().join(dir));
+    for dir in [&dirs[0], &dirs[2]] {
+        fs::create_dir_all(dir.join("sys")).unwrap();
+        fs::write(dir.join("sys/x.h"), "").unwrap();
+    }
+    fs::create_dir_all(&dirs[1]).unwrap();
+    let mut listings = CcDirectoryListings::default();
+    let mut providers = |except, name: &str| {
+        cc_run_providers(&dirs, except, Path::new(name), &mut listings).unwrap()
+    };
+    assert_eq!(providers(Some(0), "sys/x.h"), 1);
+    // The same listings again, now counting every directory.
+    assert_eq!(providers(None, "sys/x.h"), 2);
+    assert_eq!(providers(Some(1), "sys/x.h"), 2);
+    assert_eq!(providers(Some(2), "sys/x.h"), 1);
+    assert_eq!(providers(Some(0), "sys/y.h"), 0);
 }
 
 #[test]

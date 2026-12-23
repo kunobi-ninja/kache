@@ -4618,6 +4618,31 @@ fn run_parsed_rustc(
                 key_record,
                 key_ms,
                 key_hash_stats,
+                BeforeKeySeed::Deferred,
+            );
+        }
+        // A build directory with no state for this unit may start from
+        // another checkout's.
+        if adaptive_policy_for_invocation
+            && precompiled.is_none()
+            && let Some(unit) = adaptive_unit.as_ref()
+            && let Some((lease, compiler_args, sources)) =
+                new_target_seed_lease(config, args, unit, false)
+        {
+            drop(discovery_flight);
+            return adaptive_compile_before_key(
+                &compile_first,
+                lease,
+                key_outputs.tree_guard,
+                guard_inputs,
+                key_record,
+                key_ms,
+                key_hash_stats,
+                BeforeKeySeed::NewTarget {
+                    stop_on_hit,
+                    compiler_args,
+                    sources,
+                },
             );
         }
         // No record and nowhere else the entry could be: compile now, then
@@ -4855,8 +4880,35 @@ fn run_parsed_rustc(
             );
         }
 
-        // Every incremental lane has declined by now.
+        // A build directory with no state for this unit may start from
+        // another checkout's. A predicted key needs a compile that can stop
+        // on the entry its own closure finds; one that cannot is re-derived
+        // below and comes back here.
         let owes = owes_rederivation(predicted, rederived);
+        if (!owes || (may_defer && stop_on_hit_allowed(args)))
+            && adaptive_key_fields.is_some()
+            && let Some(unit) = adaptive_unit.as_ref()
+            && let Some((lease, compiler_args, sources)) =
+                new_target_seed_lease(config, args, unit, true)
+        {
+            drop(discovery_flight);
+            return adaptive_compile_before_key(
+                &compile_first,
+                lease,
+                key_outputs.tree_guard,
+                guard_inputs,
+                key_record,
+                key_ms,
+                key_hash_stats,
+                BeforeKeySeed::NewTarget {
+                    stop_on_hit: owes,
+                    compiler_args,
+                    sources,
+                },
+            );
+        }
+
+        // Every incremental lane has declined by now.
         compile_then_key =
             compile_before_key_after_miss(may_defer, stop_on_hit_allowed(args), owes, keyed_first);
         if compile_then_key.is_some() || !owes {
@@ -5031,7 +5083,11 @@ fn run_parsed_rustc(
     let precompiled_time = precompiled.as_ref().map(|pre| pre.compile_time_ms);
     // A managed incremental compile stored through this flow keeps the
     // policy state its lane left; observing it as a plain build would reset it.
-    let precompiled_incremental = precompiled.as_ref().is_some_and(|pre| pre.incremental);
+    let precompiled_lane = precompiled
+        .as_ref()
+        .map_or(PrecompiledLane::Cache, |pre| pre.lane.clone());
+    let precompiled_check = precompiled_lane == PrecompiledLane::IncrementalCheck;
+    let seeded = matches!(precompiled_lane, PrecompiledLane::Seeded { .. });
     let mut result = match precompiled.take() {
         // Compiled before keying (deferred discovery); its output was
         // already replayed.
@@ -5270,7 +5326,7 @@ fn run_parsed_rustc(
     };
     // A source literal may still contain a build path after remapping.
     let names_build_dir = || {
-        precompiled_incremental
+        precompiled_check
             .then(|| {
                 crate::embedded_checkout::incremental_output_names_build_dir(
                     args,
@@ -5345,10 +5401,16 @@ fn run_parsed_rustc(
         return Ok(result.exit_code);
     }
 
-    if !precompiled_incremental
-        && let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref())
-    {
-        let _ = unit.observe_build(&cache_key, fields);
+    if let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref()) {
+        match &precompiled_lane {
+            PrecompiledLane::Cache => {
+                let _ = unit.observe_build(&cache_key, fields);
+            }
+            PrecompiledLane::IncrementalCheck => {}
+            PrecompiledLane::Seeded { .. } => {
+                let _ = unit.observe_seeded_build(&cache_key, fields);
+            }
+        }
     }
 
     // 5. Store the output files
@@ -5554,6 +5616,9 @@ fn run_parsed_rustc(
                 remember_prestaged_executables(config, compiler, args, &output_dir, shared, &meta);
             }
             flush_or_hand_off_durability(config, &store, &entry_key.key, &mut store_put);
+            if let PrecompiledLane::Seeded { sources, .. } = &precompiled_lane {
+                note_seeded_sources(config, args, sources);
+            }
         }
         // Name the crate, as the cc path already does: a failed store leaves that
         // unit re-compiling on every build while the aggregate hit rate barely
@@ -5580,7 +5645,7 @@ fn run_parsed_rustc(
         &store,
         &entry_key.key,
         crate_name,
-        bound_checkout.is_none(),
+        bound_checkout.is_none() && !seeded,
     );
 
     record_input_prediction(config, Some(&store), args, record_closure, &key_outputs);
@@ -5607,6 +5672,14 @@ fn run_parsed_rustc(
             .debug_bundle_ms(debug_bundle.as_millis() as u64)
             .post_store_ms(post_store_ms)
             .store_error(store_error)
+            .incremental_seed(match &precompiled_lane {
+                PrecompiledLane::Seeded { donor, .. } => donor.as_deref(),
+                _ => None,
+            })
+            .incremental_seed_attempt(match &precompiled_lane {
+                PrecompiledLane::Seeded { donor: Some(_), .. } => SeedAttempt::Imported,
+                _ => SeedAttempt::NotTried,
+            })
             .key_record(key_record),
     );
     print_progress(crate_name, event_result, elapsed, size);
@@ -6886,9 +6959,25 @@ struct Precompiled {
     /// What the deferred key recorded for the event. The keyed flow the
     /// compile re-enters continues this record.
     key_record: KeyEventRecord,
-    /// The compile ran in a managed incremental lane.
-    /// Storing it must leave that unit's policy state as the lane left it.
-    incremental: bool,
+    lane: PrecompiledLane,
+}
+
+/// The lane a compile handed back as [`Precompiled`] ran in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PrecompiledLane {
+    /// The ordinary remapped compile.
+    Cache,
+    /// A managed incremental check. Storing it must leave that unit's policy
+    /// state as the lane left it.
+    IncrementalCheck,
+    /// A portable compile from incremental state the checkout that owns the
+    /// `donor` profile built, from `sources` ([`shared_sources`]). Its paths
+    /// are remapped as that state requires, so the entry stays on this
+    /// machine.
+    Seeded {
+        donor: Option<PathBuf>,
+        sources: String,
+    },
 }
 
 /// What a compile that starts before its key needs from the invocation.
@@ -6955,6 +7044,23 @@ fn can_publish_seed(portable: bool, skip_remap: bool, emit: &[String]) -> bool {
             .all(|kind| matches!(kind.as_str(), "metadata" | "dep-info"))
 }
 
+/// The lease [`adaptive_compile_before_key`] compiles under.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BeforeKeySeed {
+    /// A learning unit's cold attempt.
+    Deferred,
+    /// Another checkout's state, imported for a miss in a build directory
+    /// that held none ([`new_target_seed_lease`]). The output is stored.
+    NewTarget {
+        /// No lookup has missed under the compile's own closure yet, so the
+        /// key it emits may still find an entry.
+        stop_on_hit: bool,
+        compiler_args: Vec<String>,
+        /// What [`note_seeded_sources`] records once the output is stored.
+        sources: String,
+    },
+}
+
 /// Discover the exact key during a cold incremental compile. A local hit
 /// stops rustc before Cargo sees outputs. A miss
 /// can publish the metadata of a target-local check.
@@ -6967,7 +7073,17 @@ fn adaptive_compile_before_key(
     mut key_record: KeyEventRecord,
     mut key_ms: u64,
     mut key_hash_stats: FileHashStats,
+    seed: BeforeKeySeed,
 ) -> Result<i32> {
+    // A compile that links cannot be stopped everywhere
+    // ([`stop_on_hit_allowed`]), and a key both lookups missed needs no stop.
+    let may_stop = !matches!(
+        seed,
+        BeforeKeySeed::NewTarget {
+            stop_on_hit: false,
+            ..
+        }
+    );
     crate::out_dir_alias::register_before_compile();
     let permit = scheduler::begin_keyless_compile(
         &ctx.config.cache_dir,
@@ -6976,8 +7092,12 @@ fn adaptive_compile_before_key(
         ctx.args.invokes_linker(),
         ctx.config.test_lease.as_deref(),
     );
-    let (mut compiler_args, seed_attempt) =
-        prepare_worktree_compiler_args(ctx.config, ctx.args, &mut lease);
+    let (mut compiler_args, seed_attempt) = match &seed {
+        BeforeKeySeed::Deferred => prepare_worktree_compiler_args(ctx.config, ctx.args, &mut lease),
+        BeforeKeySeed::NewTarget { compiler_args, .. } => {
+            (compiler_args.clone(), SeedAttempt::Imported)
+        }
+    };
     let bootstrap = std::cell::Cell::new(lease.worktree_bootstrap());
     let bootstrap_observed = std::cell::Cell::new(false);
     let ready = !bootstrap.get()
@@ -6996,6 +7116,9 @@ fn adaptive_compile_before_key(
     let mut lookup_ms = 0_u64;
     let compile_start = std::time::Instant::now();
     let mut on_dep_info = || {
+        if !may_stop {
+            return true;
+        }
         let Some(dep_info) = emitted_dep_info(ctx.args) else {
             return true;
         };
@@ -7052,7 +7175,25 @@ fn adaptive_compile_before_key(
     let mut executed = if !ready {
         Err(anyhow::anyhow!("cannot prepare private bootstrap dep-info"))
     } else if lease.worktree_portable() {
-        portable.execute_portable_incremental(ctx.args, &compiler_args, Some(&mut on_dep_info))
+        match &seed {
+            BeforeKeySeed::Deferred => portable.execute_portable_incremental(
+                ctx.args,
+                &compiler_args,
+                Some(&mut on_dep_info),
+            ),
+            BeforeKeySeed::NewTarget { stop_on_hit, .. } => {
+                let on_dep_info: Option<&mut dyn FnMut() -> bool> = if *stop_on_hit {
+                    Some(&mut on_dep_info)
+                } else {
+                    None
+                };
+                portable.execute_portable_incremental_for_store(
+                    ctx.args,
+                    &compiler_args,
+                    on_dep_info,
+                )
+            }
+        }
     } else {
         ctx.compiler.execute_preserving_incremental_until_dep_info(
             ctx.args,
@@ -7148,15 +7289,28 @@ fn adaptive_compile_before_key(
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     // A portable lease uses different path remapping from the cache lane.
     // Only a target-local check has the same remaps and no linked artifacts.
-    let publish = can_publish_seed(
-        lease.worktree_portable(),
-        ctx.args.skip_path_remap(),
-        &ctx.args.emit,
-    );
+    // A new build directory's seed is stored as it is, on this machine only;
+    // a declined bootstrap discarded that seed and is not.
+    let publish = match seed {
+        BeforeKeySeed::Deferred => can_publish_seed(
+            lease.worktree_portable(),
+            ctx.args.skip_path_remap(),
+            &ctx.args.emit,
+        )
+        .then_some(PrecompiledLane::IncrementalCheck),
+        BeforeKeySeed::NewTarget { sources, .. } => {
+            lease.worktree_portable().then(|| PrecompiledLane::Seeded {
+                donor: seeded_from.clone(),
+                sources,
+            })
+        }
+    };
     let _ = lease.finish(outcome);
-    if publish && outcome == CompileOutcome::Success {
+    if let Some(lane) = publish
+        && outcome == CompileOutcome::Success
+    {
         tracing::debug!(
-            "{}: storing what its deferred adaptive seed produced",
+            "{}: storing what its adaptive seed produced ({lane:?})",
             ctx.crate_name
         );
         return store_compiled_before_key(
@@ -7167,7 +7321,7 @@ fn adaptive_compile_before_key(
             guard_inputs,
             key_record,
             (key_ms, key_hash_stats),
-            true,
+            lane,
         );
     }
     let cache_key = observed.as_ref().map_or("", |(key, _)| key.as_str());
@@ -7343,14 +7497,13 @@ fn compile_before_key(
         guard_inputs,
         key_record,
         (key_ms, key_hash_stats),
-        false,
+        PrecompiledLane::Cache,
     )
 }
 
 /// Key a successful compile that ran before its key from the dep-info it
 /// emitted, and store it through the keyed flow ([`run_parsed_rustc`] with
-/// the result as [`Precompiled`]). `incremental`: the compile ran in a
-/// managed incremental lane, whose policy state the store must not touch.
+/// the result as [`Precompiled`]). `lane` is the one the compile ran in.
 #[allow(clippy::too_many_arguments)]
 fn store_compiled_before_key(
     ctx: &CompileFirst<'_>,
@@ -7360,7 +7513,7 @@ fn store_compiled_before_key(
     guard_inputs: crate::cache_key::GuardedInputs,
     key_record: KeyEventRecord,
     (key_ms, key_hash_stats): (u64, FileHashStats),
-    incremental: bool,
+    lane: PrecompiledLane,
 ) -> Result<i32> {
     let CompileFirst {
         config,
@@ -7426,7 +7579,7 @@ fn store_compiled_before_key(
             dep_info: Some(dep_info),
             tree_guard,
             key_record,
-            incremental,
+            lane,
         }),
     );
     PRECOMPILED_EXIT.with(|cell| cell.set(None));
@@ -9178,6 +9331,203 @@ fn prepare_worktree_compiler_args(
         lease.worktree_seed_donor().is_some(),
     );
     (compiler_args, attempt)
+}
+
+/// Prototype switch: a miss in a build directory with no incremental state
+/// for the unit compiles from another checkout's and stores the result.
+const SEED_NEW_TARGETS_ENV: &str = "KACHE_SEED_NEW_TARGETS";
+
+/// A lease holding another checkout's incremental state, for a miss in a
+/// build directory that has none for `unit`, with the compiler arguments
+/// that state needs and the digest of the sources both checkouts hold.
+/// `None` leaves the unit as it was, having read at most one dep-info per
+/// tracked build directory.
+///
+/// Only a checkout that last compiled this unit from the same sources
+/// donates ([`shared_sources`]). Its state then leaves little to redo. The
+/// store rarely holds the entry in that case, so an import seldom precedes a hit.
+fn new_target_seed_lease(
+    config: &Config,
+    args: &RustcArgs,
+    unit: &AdaptiveUnit,
+    keyed: bool,
+) -> Option<(Lease, Vec<String>, String)> {
+    if args
+        .invocation_env()
+        .var(SEED_NEW_TARGETS_ENV)
+        .ok()
+        .as_deref()
+        != Some("1")
+        || unit.has_policy_state()
+        || config.incremental_seed_from.is_some()
+        || !automatic_seeding_enabled(config, args)
+    {
+        return None;
+    }
+    // A portable compile remaps only its working directory, so a build
+    // directory outside it would keep its real path in the stored output.
+    let cwd = args.invocation_env().cwd()?;
+    if !args.target_dir()?.starts_with(cwd) {
+        return None;
+    }
+    // A key that missed says the entry is absent. Without one, an earlier
+    // seeded compile of the same sources says it is probably there to
+    // restore, and the compile about to start stops on it.
+    let stored = if keyed {
+        None
+    } else {
+        seeded_sources(config, args)
+    };
+    let mut sources = None;
+    let donors: Vec<PathBuf> = automatic_worktree_donors(config, args)
+        .into_iter()
+        .filter(|donor| {
+            let Some(shared) = shared_sources(args, cwd, donor) else {
+                return false;
+            };
+            if stored.as_deref() == Some(shared.as_str()) {
+                return false;
+            }
+            sources = Some(shared);
+            true
+        })
+        .collect();
+    let sources = sources?;
+    let mut lease = unit.try_new_target_seed()?;
+    let compiler_args =
+        lease.worktree_compiler_args_from(args, &donors, true, config.incremental_seed_max_size);
+    if lease.worktree_portable() && !lease.needs_worktree_donor() && lease.flush_in_flight() {
+        return Some((lease, compiler_args, sources));
+    }
+    // No donor holds state for these arguments: compile and store as usual.
+    let _ = lease.finish(CompileOutcome::CompileError);
+    None
+}
+
+/// Source bytes [`shared_sources`] compares for one unit.
+const MAX_SHARED_SOURCE_BYTES: u64 = 64 << 20;
+
+/// The digest of this unit's sources, when the checkout that owns
+/// `donor_profile` last compiled the unit from the same ones. The donor's
+/// dep-info for the unit names them. A file it changed after writing that
+/// dep-info does not count as compiled.
+///
+/// Sizes are compared before any content is read: most checkouts that differ
+/// are told apart by a file's length.
+fn shared_sources(args: &RustcArgs, cwd: &Path, donor_profile: &Path) -> Option<String> {
+    let profile = args.incremental.as_deref()?.parent()?;
+    // The donor's checkout holds its profile where this one does.
+    let below = profile.strip_prefix(cwd).ok()?;
+    let mut donor_cwd = donor_profile;
+    for _ in below.components() {
+        donor_cwd = donor_cwd.parent()?;
+    }
+    if donor_cwd.join(below) != donor_profile {
+        return None;
+    }
+    let dep_info = donor_profile.join(args.dep_info_path()?.strip_prefix(profile).ok()?);
+    let written = std::fs::metadata(&dep_info).ok()?;
+    if written.len() > MAX_SHARED_SOURCE_BYTES {
+        return None;
+    }
+    let compiled_at = written.modified().ok()?;
+    let text = std::fs::read_to_string(&dep_info).ok()?;
+    // Such a source declines the seed's bootstrap and compiles twice.
+    if text
+        .lines()
+        .any(|line| line.starts_with("# env-dep:RUSTC_BOOTSTRAP"))
+    {
+        return None;
+    }
+    let listed = crate::cache_key::parse_dep_info(&text);
+    let sources = sources_below(&listed, donor_cwd);
+    if sources.is_empty() {
+        return None;
+    }
+    let mut budget = MAX_SHARED_SOURCE_BYTES;
+    for source in &sources {
+        let theirs = std::fs::metadata(donor_cwd.join(source)).ok()?;
+        let ours = std::fs::metadata(cwd.join(source)).ok()?;
+        if !theirs.is_file()
+            || !ours.is_file()
+            || theirs.len() != ours.len()
+            || theirs.modified().ok()? > compiled_at
+        {
+            return None;
+        }
+        budget = budget.checked_sub(theirs.len())?;
+    }
+    let mut hash = blake3::Hasher::new();
+    for source in &sources {
+        let content = std::fs::read(cwd.join(source)).ok()?;
+        if std::fs::read(donor_cwd.join(source)).ok()? != content {
+            return None;
+        }
+        let name = source.as_os_str().as_encoded_bytes();
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(&(content.len() as u64).to_le_bytes());
+        hash.update(&content);
+    }
+    Some(hash.finalize().to_hex().to_string())
+}
+
+/// The files of `listed`, a dep-info's sources, that sit below `root`, by
+/// their paths below it. Any other is a registry or toolchain source: one
+/// file, whichever checkout names it.
+fn sources_below(listed: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    let mut below: Vec<PathBuf> = listed
+        .iter()
+        .filter_map(|source| {
+            if source.is_relative() {
+                Some(source.clone())
+            } else {
+                source.strip_prefix(root).ok().map(Path::to_path_buf)
+            }
+        })
+        .collect();
+    below.sort_unstable();
+    below.dedup();
+    below
+}
+
+/// Where the sources digest of this unit's last stored seeded compile is
+/// kept: one small file per Cargo unit, beside the cache directory's seeds.
+fn seeded_sources_path(config: &Config, args: &RustcArgs) -> Option<PathBuf> {
+    let unit = args.get_codegen_opt("metadata")?;
+    let name = args.crate_name.as_deref()?;
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    (plain(unit) && plain(name)).then(|| {
+        crate::incremental_policy::seed_store_profile(&config.cache_dir)
+            .map(|store| store.join("stored").join(format!("{name}-{unit}")))
+    })?
+}
+
+fn seeded_sources(config: &Config, args: &RustcArgs) -> Option<String> {
+    std::fs::read_to_string(seeded_sources_path(config, args)?).ok()
+}
+
+/// Record that the store holds this unit's output for `sources`
+/// ([`shared_sources`]): a later build directory restores it, and imports
+/// no state to find that out.
+fn note_seeded_sources(config: &Config, args: &RustcArgs, sources: &str) {
+    let Some(path) = seeded_sources_path(config, args) else {
+        return;
+    };
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && let Ok(mut file) = tempfile::NamedTempFile::new_in(dir)
+    {
+        use std::io::Write;
+        if file.write_all(sources.as_bytes()).is_ok() {
+            let _ = file.persist(path);
+        }
+    }
 }
 
 /// Only an automatic donor search falls back to the cache directory's seeds.

@@ -254,6 +254,27 @@ impl RustcCompiler {
         isolated_args: &[String],
         on_dep_info: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<CompileResult> {
+        self.execute_portable(parsed, isolated_args, LinkLane::Passthrough, on_dep_info)
+    }
+
+    /// [`Self::execute_portable_incremental`] for an output Kache stores:
+    /// it links as [`LinkLane::Cache`] describes.
+    pub(crate) fn execute_portable_incremental_for_store(
+        &self,
+        parsed: &RustcArgs,
+        isolated_args: &[String],
+        on_dep_info: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<CompileResult> {
+        self.execute_portable(parsed, isolated_args, LinkLane::Cache, on_dep_info)
+    }
+
+    fn execute_portable(
+        &self,
+        parsed: &RustcArgs,
+        isolated_args: &[String],
+        lane: LinkLane,
+        on_dep_info: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<CompileResult> {
         let mut stderr = crate::invocation::io::stderr();
         self.execute_with_args(
             parsed,
@@ -262,7 +283,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             Some(true),
-            LinkLane::Passthrough,
+            lane,
             Some(&mut stderr),
             on_dep_info,
         )

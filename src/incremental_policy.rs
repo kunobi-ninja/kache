@@ -245,6 +245,11 @@ struct DiskState {
     /// not move since then (a dependency-only rebuild) keep the fast path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_sources: Option<String>,
+    /// The unit's graph produced the build this learning state records
+    /// ([`AdaptiveUnit::observe_seeded_build`]): the next seed continues
+    /// from it. Any other learning state has no graph a seed may trust.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    seeded_graph: bool,
 }
 
 enum LoadedState {
@@ -354,12 +359,14 @@ impl AdaptiveUnit {
         observation.primary_source = Some(current);
         let now = now_secs();
         observation.at_secs = now;
+        // The graph of a stored seeded build needs no donor.
         if !ensure_real_directory(&self.rustc_dir)
-            || !worktree_seed::empty_directory(&self.rustc_dir)
+            || !(previous.seeded_graph || worktree_seed::empty_directory(&self.rustc_dir))
         {
             return None;
         }
         let busy = DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Seed,
@@ -388,6 +395,73 @@ impl AdaptiveUnit {
             deferred_graph: None,
             _lock: lock,
         })
+    }
+
+    /// A lease for a miss in a build directory that holds no policy state
+    /// for this unit. The caller must import a compatible donor or cancel
+    /// this lease with CompileError before running any compiler.
+    pub(crate) fn try_new_target_seed(&self) -> Option<Lease> {
+        if !definitely_missing(&self.state_path) {
+            return None;
+        }
+        let lock = self.lock()?;
+        // Without a state file nothing vouches for what a graph here holds.
+        // The marker is flushed only once a donor is imported
+        // ([`Lease::flush_in_flight`]), so a search that finds none stays cheap.
+        if !matches!(self.load_state(), LoadedState::Missing)
+            || !remove_path_safely(&self.rustc_dir)
+            || !ensure_real_directory(&self.rustc_dir)
+            || !self.store_state(&self.in_flight_marker(), false)
+        {
+            return None;
+        }
+        Some(Lease {
+            unit: self.clone(),
+            kind: LeaseKind::Seed,
+            completion: Completion::Immediate { restore: None },
+            worktree_seed_key: None,
+            worktree_seed_donor: None,
+            worktree_bootstrap: false,
+            seed_store: None,
+            deferred_graph: None,
+            _lock: lock,
+        })
+    }
+
+    /// Record a build stored from this unit's own private state, which
+    /// stays: the next edit continues from it.
+    pub(crate) fn observe_seeded_build(
+        &self,
+        cache_key: &str,
+        fields: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(fingerprint) = key_fingerprint(cache_key, fields) else {
+            return false;
+        };
+        let Some(lock) = self.lock() else {
+            return false;
+        };
+        if !matches!(self.load_state(), LoadedState::Missing) {
+            return false;
+        }
+        let now = now_secs();
+        let observation = self.observation(&fingerprint, now);
+        let learning = DiskState {
+            seeded_graph: true,
+            schema: STATE_SCHEMA,
+            unit_key: self.unit_key.clone(),
+            phase: Phase::Learning,
+            cached_primary: observation.primary_source.clone(),
+            observation: Some(observation),
+            active_leases: 0,
+            last_used_secs: now,
+            in_flight: false,
+            cached_sources: self.source_set_digest(),
+            last_sources: None,
+        };
+        let stored = self.store_state(&learning, false);
+        drop(lock);
+        stored
     }
 
     fn primary_source_fingerprint(&self) -> Option<String> {
@@ -523,7 +597,12 @@ impl AdaptiveUnit {
             return None;
         };
         let unit = unit;
-        if !remove_path_safely(&unit.rustc_dir) {
+        // The graph of a stored seeded build is this unit's own and stays.
+        // Scratch never does.
+        let keeps_graph = deferred_graph.is_none()
+            && previous.seeded_graph
+            && nonempty_real_directory(&unit.rustc_dir);
+        if !keeps_graph && !remove_path_safely(&unit.rustc_dir) {
             // Leave the marker beside any partial removal so a later caller
             // resets it rather than borrowing an incomplete graph.
             return None;
@@ -668,6 +747,7 @@ impl AdaptiveUnit {
         }
 
         let mut busy = restore.clone().unwrap_or_else(|| DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Learning,
@@ -727,6 +807,7 @@ impl AdaptiveUnit {
 
         let observation = self.observation(&fingerprint, now);
         let busy = DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Seed,
@@ -779,6 +860,7 @@ impl AdaptiveUnit {
         }
         let observation = self.observation(&fingerprint, now);
         let learning = DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Learning,
@@ -981,6 +1063,7 @@ impl AdaptiveUnit {
     /// removed (see [`reset_locked`]).
     fn in_flight_marker(&self) -> DiskState {
         DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: self.unit_key.clone(),
             phase: Phase::Learning,
@@ -998,6 +1081,12 @@ impl AdaptiveUnit {
 impl Lease {
     pub(crate) fn kind(&self) -> LeaseKind {
         self.kind
+    }
+
+    /// Make the in-flight marker durable before a compiler writes to a graph
+    /// imported under [`AdaptiveUnit::try_new_target_seed`].
+    pub(crate) fn flush_in_flight(&self) -> bool {
+        self.unit.store_state(&self.unit.in_flight_marker(), true)
     }
 
     /// Qualify a cold compile using its exact emitted-dep-info key, after the
@@ -1031,6 +1120,7 @@ impl Lease {
 
         let observation = self.unit.observation(&fingerprint, now);
         let busy = DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: self.unit.unit_key.clone(),
             phase: Phase::Seed,
@@ -1126,6 +1216,7 @@ impl Lease {
                 },
                 CompileOutcome::Success,
             ) => Some(DiskState {
+                seeded_graph: false,
                 schema: STATE_SCHEMA,
                 unit_key: self.unit.unit_key.clone(),
                 phase: Phase::Active,
@@ -3367,6 +3458,7 @@ mod tests {
             primary_source: None,
         };
         let mut state = DiskState {
+            seeded_graph: false,
             schema: STATE_SCHEMA,
             unit_key: cache_key("unit"),
             phase: Phase::Active,
@@ -3777,6 +3869,7 @@ mod tests {
             fs::write(unit.rustc_dir.join("partial"), b"bad").unwrap();
             if interrupted {
                 let state = DiskState {
+                    seeded_graph: false,
                     schema: STATE_SCHEMA,
                     unit_key: unit.unit_key.clone(),
                     phase: Phase::Learning,

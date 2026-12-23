@@ -863,6 +863,9 @@ pub struct S3RemoteConfig {
     pub region: String,
     /// AWS profile name for credential lookup (e.g. "ceph").
     pub profile: Option<String>,
+    /// Send requests unsigned and load no credentials. Makes the remote
+    /// read-only.
+    pub anonymous: bool,
     /// Custom User-Agent header for S3 HTTP requests.
     pub user_agent: Option<String>,
 }
@@ -923,6 +926,11 @@ impl RemoteConfig {
         }
     }
 
+    /// Whether requests go out unsigned (`anonymous = true` on an S3 remote).
+    pub fn is_anonymous(&self) -> bool {
+        matches!(&self.backend, RemoteBackendConfig::S3(s3) if s3.anonymous)
+    }
+
     /// Human-readable root used by status, doctor, and logs.
     pub fn describe(&self) -> String {
         let base = match &self.backend {
@@ -949,6 +957,7 @@ impl RemoteConfig {
                 endpoint: None,
                 region: "us-east-1".to_string(),
                 profile: None,
+                anonymous: false,
                 user_agent: None,
             }),
         }
@@ -1288,6 +1297,8 @@ pub struct RemoteFileConfig {
     pub prefix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anonymous: Option<bool>,
     #[serde(alias = "user-agent", skip_serializing_if = "Option::is_none")]
     pub user_agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2806,6 +2817,8 @@ impl Config {
         };
         if let Some(remote) = remote.as_mut() {
             remote.restore_max_size = restore_max_size;
+            // Unsigned requests are for reading only, so no upload starts.
+            remote_readonly |= remote.is_anonymous();
         }
         let remote_key_listing = explicit_remote_key_listing
             .unwrap_or_else(|| default_remote_key_listing(remote.as_ref()));
@@ -2831,6 +2844,12 @@ impl Config {
                                     .and_then(|cache| cache.remote.as_ref())
                                     .and_then(|remote| remote.pull_request_prefix.clone())
                             })?;
+                    if remote.is_anonymous() {
+                        tracing::warn!(
+                            "an anonymous remote is read-only, so pull_request_prefix does not apply"
+                        );
+                        return None;
+                    }
                     let separate_bucket = matches!(&remote.backend, RemoteBackendConfig::S3(s3) if s3.pull_request_bucket.is_some());
                     match scoped_prefix(&remote.prefix, &configured, separate_bucket) {
                         Ok(prefix) => prefix,
@@ -3274,7 +3293,12 @@ impl Config {
         {
             anyhow::bail!("pull_request_bucket requires an S3 remote");
         }
+        let anonymous = file_remote.and_then(|r| r.anonymous).unwrap_or(false);
+        if anonymous && configured_type.as_deref().is_some_and(|kind| kind != "s3") {
+            anyhow::bail!("[cache.remote] anonymous = true requires an S3 remote");
+        }
         let file_has_s3_fields = pull_request_bucket.is_some()
+            || anonymous
             || file_remote.is_some_and(|r| {
                 [&r.bucket, &r.endpoint, &r.region, &r.profile, &r.user_agent]
                     .into_iter()
@@ -3445,6 +3469,12 @@ impl Config {
             .or_else(|| file_remote.and_then(|r| r.profile.clone()))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        if anonymous && profile.is_some() {
+            anyhow::bail!(
+                "[cache.remote] anonymous = true sends unsigned requests and cannot be combined \
+                 with a profile; remove anonymous, or remove profile and KACHE_S3_PROFILE"
+            );
+        }
 
         let user_agent = env_or_ignored_for(invocation, "KACHE_S3_USER_AGENT", ignore_env)
             .ok()
@@ -3467,6 +3497,7 @@ impl Config {
                 endpoint,
                 region,
                 profile,
+                anonymous,
                 user_agent,
             }),
         }))

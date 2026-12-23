@@ -612,6 +612,25 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_remote_is_a_typed_editable_boolean() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let dotted = "cache.remote.anonymous";
+        edit(&path, dotted, Some("true")).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        let values: toml::Value = toml::from_str(&before).unwrap();
+        assert_eq!(
+            lookup(&values, &key_parts(dotted).unwrap()),
+            Some(&toml::Value::Boolean(true))
+        );
+        assert!(edit(&path, dotted, Some("yes")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        edit(&path, dotted, None).unwrap();
+        let values: toml::Value = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(lookup(&values, &key_parts(dotted).unwrap()).is_none());
+    }
+
+    #[test]
     fn set_creates_a_config_and_unset_restores_absence() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("nested/config.toml");

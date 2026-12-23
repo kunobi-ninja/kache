@@ -1326,6 +1326,7 @@ fn remote_key_listing_defaults_to_on_only_for_a_filesystem_remote() {
             endpoint: None,
             region: "us-east-1".to_string(),
             profile: None,
+            anonymous: false,
             user_agent: None,
         }),
     };
@@ -3797,6 +3798,7 @@ fn test_file_config_roundtrip() {
                 region: Some("eu-west-1".to_string()),
                 prefix: Some("my-prefix".to_string()),
                 profile: None,
+                anonymous: None,
                 user_agent: None,
                 path: None,
                 atomic_write_dir: None,
@@ -7201,6 +7203,56 @@ fn s3_user_agent_loaded_from_file_and_env() {
         err.to_string()
             .contains("cannot include S3 bucket, endpoint, region, profile, or user_agent")
     );
+}
+
+#[test]
+fn an_anonymous_remote_is_s3_only_and_takes_no_profile() {
+    let _guard = config_path_lock();
+    let _env = isolate_s3_env();
+    let load = |toml: &str| Config::load_remote_config(&Ok(toml::from_str(toml).unwrap()));
+    let anonymous = |toml: &str| load(toml).unwrap().unwrap().is_anonymous();
+
+    assert!(anonymous("[cache.remote]\nbucket = 'b'\nanonymous = true"));
+    assert!(!anonymous("[cache.remote]\nbucket = 'b'"));
+    assert!(!anonymous("[cache.remote]\nbucket = 'b'\nprofile = 'p'"));
+    assert!(!anonymous(
+        "[cache.remote]\nbucket = 'b'\nprofile = 'p'\nanonymous = false"
+    ));
+
+    for (toml, reason) in [
+        ("type = 'gcs'\nbucket = 'b'", "requires an S3 remote"),
+        (
+            "type = 'oci'\nrepository = 'ghcr.io/team/cache'",
+            "requires an S3 remote",
+        ),
+        (
+            "type = 'filesystem'\npath = '/cache'",
+            "requires an S3 remote",
+        ),
+        ("path = '/cache'", "mixes S3 and filesystem fields"),
+        ("bucket = 'b'\nprofile = 'p'", "cannot be combined"),
+    ] {
+        let error = load(&format!("[cache.remote]\nanonymous = true\n{toml}")).unwrap_err();
+        assert!(error.to_string().contains(reason), "{toml}: {error:#}");
+    }
+
+    let _profile = set_env_var_for_test("KACHE_S3_PROFILE", "p");
+    let error = load("[cache.remote]\nbucket = 'b'\nanonymous = true").unwrap_err();
+    assert!(error.to_string().contains("KACHE_S3_PROFILE"), "{error:#}");
+}
+
+#[test]
+fn an_anonymous_remote_is_read_only_even_in_jobs_that_may_write() {
+    let signed = "[cache.remote]\ntype = \"s3\"\nbucket = \"b\"\nprefix = \"artifacts\"\n\
+                  pull_request_prefix = \"artifacts-pr\"\n";
+    let anonymous = format!("{signed}anonymous = true\n");
+    for (event, protected) in [("push", "true"), ("pull_request", "false")] {
+        assert!(!load_in_ci(event, protected, signed).remote_readonly);
+        let config = load_in_ci(event, protected, &anonymous);
+        assert!(config.require_remote().unwrap().is_anonymous(), "{event}");
+        assert!(config.remote_readonly, "{event}");
+        assert_eq!(config.pull_request_prefix, None, "{event}");
+    }
 }
 
 fn gcs_remote(remote: RemoteFileConfig) -> Result<Option<RemoteConfig>> {

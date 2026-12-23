@@ -2727,6 +2727,7 @@ pub(crate) mod tests {
                 endpoint: None,
                 region: "us-east-1".to_string(),
                 profile: None,
+                anonymous: false,
                 user_agent: None,
             }),
         };

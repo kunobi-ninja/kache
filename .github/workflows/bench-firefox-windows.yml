@@ -33,23 +33,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # N repeats the defaults: the difference between A and N is the
+        # runner's own noise.
+        os: [macos-latest]
         case:
           - name: hk
             project: hk
             edit: main
-            reps: 4
-            variants: "A=- D=KACHE_SEED_NEW_TARGETS=1"
+            reps: 6
+            variants: "A=- N=- D=KACHE_SEED_NEW_TARGETS=1"
           - name: aube-top
             project: aube
             edit: top
             reps: 3
-            variants: "A=- D=KACHE_SEED_NEW_TARGETS=1"
-          - name: aube-low
-            project: aube
-            edit: low
-            reps: 3
-            variants: "A=- D=KACHE_SEED_NEW_TARGETS=1"
+            variants: "A=- N=- D=KACHE_SEED_NEW_TARGETS=1"
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         timeout-minutes: 10

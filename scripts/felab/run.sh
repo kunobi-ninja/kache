@@ -34,11 +34,11 @@ git -C "$FE_ROOT/src/$project" -c core.hooksPath=/dev/null checkout --quiet --de
 
 variants=("$@")
 for rep in $(seq 1 "$reps"); do
-  order=("${variants[@]}")
-  if [ $((rep % 2)) -eq 0 ]; then
-    order=()
-    for ((i = ${#variants[@]} - 1; i >= 0; i--)); do order+=("${variants[i]}"); done
-  fi
+  # Rotate the order so each variant takes each position in turn.
+  order=()
+  for ((i = 0; i < ${#variants[@]}; i++)); do
+    order+=("${variants[(i + rep - 1) % ${#variants[@]}]}")
+  done
   for variant in "${order[@]}"; do
     name=${variant%%=*} envs=${variant#*=}
     args=()

@@ -3636,6 +3636,28 @@ mod tests {
         );
     }
 
+    /// An anonymous operator never asks the chain, which here would stop it.
+    #[tokio::test]
+    async fn an_anonymous_operator_does_not_ask_the_credential_chain() {
+        let (endpoint, requests) = mock_http_server(vec![http_response("200 OK", "hello")]).await;
+        let config = S3RemoteConfig {
+            pull_request_bucket: None,
+            bucket: "bucket".to_string(),
+            endpoint: Some(endpoint),
+            region: "us-east-1".to_string(),
+            profile: None,
+            anonymous: true,
+            user_agent: None,
+        };
+        let status = Arc::new(CredentialStatus::default());
+        let operator = create_s3_operator(&config, 30, StoppedChain(Arc::clone(&status))).unwrap();
+        let backend = OpenDalBackend::new(operator, "s3://bucket".to_string());
+
+        assert!(backend.get("key", Some(1024)).await.unwrap().is_some());
+        assert_eq!(status.failure(), None);
+        assert_eq!(requests.await.unwrap().len(), 1);
+    }
+
     /// A failure the chain recorded is not blamed for an error that did not
     /// come from signing.
     #[test]

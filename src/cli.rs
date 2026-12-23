@@ -7874,6 +7874,15 @@ pub(crate) struct Check {
     fix: Option<String>,
 }
 
+/// Why this process cannot upload, when more than a read-only setting says so.
+/// An anonymous remote comes first: no CI event makes it writable.
+fn readonly_reason(remote: &crate::config::RemoteConfig, forced: Option<String>) -> Option<String> {
+    if remote.is_anonymous() {
+        return Some("cache.remote.anonymous = true sends unsigned requests".to_string());
+    }
+    forced
+}
+
 /// Doctor's "Remote writes" check. A daemon keeps the write mode it started
 /// with, so it can skip the uploads of a writable process; the daemon is asked
 /// only when this process could upload.
@@ -8485,7 +8494,10 @@ pub fn doctor(
             fix: None,
         });
         checks.push(remote_writes_check(
-            crate::policy::forced_remote_readonly().map(|forced| forced.reason),
+            readonly_reason(
+                remote,
+                crate::policy::forced_remote_readonly().map(|forced| forced.reason),
+            ),
             cfg.remote_readonly,
             || crate::daemon::daemon_remote_readonly(cfg),
         ));
@@ -8962,7 +8974,12 @@ fn remote_access_check(remote: &crate::config::RemoteConfig, pool_idle_secs: u64
                 probe
             })
         });
-    remote_access_from(result, region.as_deref(), credentials.as_deref())
+    remote_access_from(
+        result,
+        region.as_deref(),
+        credentials.as_deref(),
+        remote.is_anonymous(),
+    )
 }
 
 async fn probe_remote(
@@ -8977,16 +8994,21 @@ async fn probe_remote(
 }
 
 /// `credentials` names where the probe's credentials came from, when the
-/// backend knows.
+/// backend knows. An `anonymous` probe carried none.
 fn remote_access_from(
     result: Result<()>,
     region: Option<&str>,
     credentials: Option<&str>,
+    anonymous: bool,
 ) -> RemoteAccess {
     match result {
         Ok(()) => RemoteAccess {
             pass: true,
             detail: match credentials {
+                _ if anonymous => {
+                    "reachable; requests are unsigned, and a refused read counts as a miss"
+                        .to_string()
+                }
                 Some(source) => format!("reachable; credentials from {source} accepted"),
                 None => "reachable; credentials accepted".to_string(),
             },
@@ -9002,7 +9024,13 @@ fn remote_access_from(
             },
             fix: Some(
                 crate::remote_backend::explain_remote_failure(&error, region).unwrap_or_else(
-                    || "check the endpoint, bucket, region and credentials".to_string(),
+                    || {
+                        if anonymous {
+                            "check the endpoint, bucket and region".to_string()
+                        } else {
+                            "check the endpoint, bucket, region and credentials".to_string()
+                        }
+                    },
                 ),
             ),
         },

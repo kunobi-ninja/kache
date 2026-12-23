@@ -783,6 +783,7 @@ Use a positive integer. Invalid values leave the limit at 20,000. A larger limit
 | `KACHE_S3_REGION` | `cache.remote.region` | `us-east-1` | Region |
 | `KACHE_S3_PREFIX` | `cache.remote.prefix` | `artifacts` | Object prefix |
 | `KACHE_S3_PROFILE` | `cache.remote.profile` | credential-chain default | AWS profile |
+| none | `cache.remote.anonymous` | `false` | Read a public S3 bucket unsigned, without credentials or uploads. See [Read a public bucket](/docs/remote-cache/s3-setup#read-a-public-bucket). |
 | `KACHE_S3_USER_AGENT` | `cache.remote.user_agent` | none | Custom HTTP User-Agent |
 | none | `cache.remote.path` | none | Filesystem remote root |
 | none | `cache.remote.atomic_write_dir` | `<path>/.kache-tmp` | Same-filesystem staging directory |

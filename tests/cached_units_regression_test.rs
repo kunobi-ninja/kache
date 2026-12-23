@@ -1843,6 +1843,96 @@ fn single_static_spec_does_not_hide_an_unkeyed_bundle() {
     repeated_link_specs_cannot_hide_an_unkeyed_archive(&["static=foo"]);
 }
 
+/// Two target directories inside the workspace give an rlib one key, though
+/// each holds its own archive in a dependency's OUT_DIR or behind a symlink
+/// out of the unit's own. The rlib bundles that archive through an attribute,
+/// so neither build may store it for the other to restore.
+#[test]
+fn nested_target_directories_do_not_share_an_unkeyed_bundle() {
+    let fx = fixture_from(|_| {});
+    let source = fx.workspace.join("lib.rs");
+    std::fs::write(
+        &source,
+        "#[link(name = \"bar\", kind = \"static\")]\nextern \"C\" {\n\
+         fn bar_value() -> u32;\n}\n\
+         pub fn value() -> u32 { unsafe { bar_value() } }\n",
+    )
+    .unwrap();
+    let app_source = fx.workspace.join("app.rs");
+    std::fs::write(
+        &app_source,
+        "fn main() { println!(\"{}\", nested::value()); }\n",
+    )
+    .unwrap();
+    let config = write_config(&fx.cache);
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("scheduler = true", "scheduler = false"),
+    )
+    .unwrap();
+
+    let build = |target: &Path, through_link: bool, value: u32| {
+        let profile = target.join("debug");
+        let deps = profile.join("deps");
+        let own = profile.join("build/nested-0123456789abcdef/out");
+        let sibling = profile.join("build/bar-sys-0123456789abcdef/out");
+        for dir in [&deps, &own, &sibling] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_overlapping_native_archive(&sibling, "bar", value);
+        let search = if through_link {
+            let link = own.join("linked");
+            std::os::unix::fs::symlink(&sibling, &link).unwrap();
+            link
+        } else {
+            sibling
+        };
+        let mark = event_count(&fx.cache);
+        run(hermetic_command(kache_binary(), &fx.cache, Some(&config))
+            .arg("rustc")
+            .arg(&source)
+            .args(["--crate-name=nested", "--crate-type=rlib", "--edition=2021"])
+            .arg("--out-dir")
+            .arg(&deps)
+            .arg("-L")
+            .arg(format!("native={}", search.display()))
+            .current_dir(&fx.workspace)
+            .env("HOME", &fx.home)
+            .env("CARGO_TARGET_DIR", target)
+            .env("OUT_DIR", &own));
+        let events = events_since(&fx.cache, mark);
+        let app = deps.join("app");
+        run(Command::new("rustc")
+            .arg(&app_source)
+            .arg("--extern")
+            .arg(format!("nested={}", deps.join("libnested.rlib").display()))
+            .arg("-L")
+            .arg(format!("native={}", search.display()))
+            .arg("-o")
+            .arg(&app));
+        let output = run(&mut Command::new(app));
+        (
+            results_for(&events, "nested")
+                .into_iter()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+            String::from_utf8(output.stdout).unwrap().trim().to_string(),
+        )
+    };
+
+    for (shape, through_link) in [("sibling", false), ("symlink", true)] {
+        for (name, value) in [("target-a", 1), ("target-b", 2)] {
+            let target = fx.workspace.join(format!("{shape}-{name}"));
+            assert_eq!(
+                build(&target, through_link, value),
+                (vec!["skipped".to_string()], value.to_string()),
+                "{shape} {name}"
+            );
+        }
+    }
+}
+
 /// `stamped`'s build script reports the `ZERO_AR_DATE` it runs with.
 #[cfg(target_os = "macos")]
 fn write_stamped_workspace(root: &Path) {

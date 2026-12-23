@@ -3371,12 +3371,15 @@ fn fake_systemd_path(dir: &Path, script: &str) -> std::ffi::OsString {
 
 /// The read-only systemd responses are independent of the build's XDG and
 /// KACHE routing overrides. Remaining calls reach each test's manager script.
+/// Like systemctl, they quote a value with a space as `$'...'` and print no
+/// line for an empty `EnvironmentFiles`.
 #[cfg(target_os = "linux")]
 fn systemd_probe_script() -> &'static str {
     r#"if [ "$1" = --user ] && [ "$2" = --no-pager ]; then
   case "$3" in
     show-environment)
       printf 'HOME=%s\nKACHE_HOST_CONFIG=\n' "$HOME"
+      printf '%s\n' "NIX_PROFILES=\$'/run/current-system/sw /nix/var/nix/profiles/default'"
       if [ "${KACHE_TEST_MANAGER_XDG_CACHE_HOME+x}" = x ]; then
         printf 'XDG_CACHE_HOME=%s\n' "$KACHE_TEST_MANAGER_XDG_CACHE_HOME"
       fi
@@ -3388,7 +3391,7 @@ fn systemd_probe_script() -> &'static str {
       unit="$HOME/.config/systemd/user/kache.service"
       exe=$(sed -n 's/^ExecStart=//p' "$unit" | sed 's/ daemon run$//')
       environment=$(sed -n 's/^Environment=//p' "$unit" | tr '\n' ' ' | sed 's/ $//')
-      printf 'FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=%s\nEnvironmentFiles=\nUnsetEnvironment=\n' "$unit" "$environment"
+      printf 'FragmentPath=%s\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=%s\nUnsetEnvironment=\n' "$unit" "$environment"
       printf 'WorkingDirectory=!%s\n' "$HOME"
       printf 'ExecStart={ path=%s ; argv[]=%s daemon run ; ignore_errors=no ; }\n' "$exe" "$exe"
       exit 0 ;;

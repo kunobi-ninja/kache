@@ -154,10 +154,14 @@ fn loaded_unit_environment(
     home: &Path,
 ) -> Option<BTreeMap<String, String>> {
     let properties = assignments(text)?;
-    let empty = ["DropInPaths", "EnvironmentFiles", "UnsetEnvironment"];
+    let empty = ["DropInPaths", "UnsetEnvironment"];
     if !empty
         .iter()
         .all(|key| properties.get(*key).is_some_and(String::is_empty))
+        // systemctl prints a line per environment file and none for an empty list.
+        || properties
+            .get("EnvironmentFiles")
+            .is_some_and(|files| !files.is_empty())
         || !properties
             .get("WorkingDirectory")
             .is_some_and(|v| v.is_empty() || v.strip_prefix('!').map(Path::new) == Some(home))
@@ -298,6 +302,11 @@ fn socket_for(
 // Decode one shell-quoted assignment without evaluating substitutions. Unknown
 // shell syntax makes ownership unproven instead of selecting a guessed path.
 fn shell_word(text: &str) -> Option<String> {
+    if let Some((name, value)) = text.split_once('=')
+        && let Some(quoted) = value.strip_prefix("$'")
+    {
+        return Some(format!("{name}={}", dollar_quoted(quoted)?));
+    }
     let mut result = String::new();
     let mut quote = None;
     let mut characters = text.chars();
@@ -315,11 +324,43 @@ fn shell_word(text: &str) -> Option<String> {
             (None, '\\') => result.push(characters.next()?),
             (None, '\'' | '"') => quote = Some(character),
             (_, '$' | '`') => return None,
-            (None, c) if c.is_whitespace() || ";&|<>()".contains(c) => return None,
+            (None, c) if c.is_ascii_whitespace() || ";&|<>()".contains(c) => return None,
             (_, c) => result.push(c),
         }
     }
     quote.is_none().then_some(result)
+}
+
+/// The value systemctl prints as `$'...'`, given the text after the opening
+/// quote. The closing quote must end the text. systemd escapes only `\`, `'`
+/// and control characters, so an octal escape is ASCII and starts with 0 or 1.
+fn dollar_quoted(text: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut characters = text.chars();
+    loop {
+        value.push(match characters.next()? {
+            '\'' => return characters.as_str().is_empty().then_some(value),
+            '\\' => match characters.next()? {
+                'a' => '\x07',
+                'b' => '\x08',
+                'f' => '\x0c',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'v' => '\x0b',
+                escaped @ ('\\' | '\'') => escaped,
+                first @ ('0' | '1') => {
+                    let mut code = first.to_digit(8)?;
+                    for _ in 0..2 {
+                        code = code * 8 + characters.next()?.to_digit(8)?;
+                    }
+                    char::from_u32(code)?
+                }
+                _ => return None,
+            },
+            other => other,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -433,15 +474,80 @@ mod tests {
         assert_eq!(shell_word(r#"X="a\\b\"c""#), Some("X=a\\b\"c".into()));
         assert_eq!(shell_word(r#"X="a\q""#), Some(r"X=a\q".into()));
         assert_eq!(shell_word(r"X=a\ b"), Some("X=a b".into()));
+        // Recent systemd prints a value with non-ASCII whitespace unquoted.
+        assert_eq!(shell_word("X=a\u{a0}b"), Some("X=a\u{a0}b".into()));
         for text in [
             "X=a b",
             "X=a;command",
             "X=`command`",
-            "X=$'ansi'",
+            "X=a$'ansi'",
             "X=trailing\\",
         ] {
             assert!(shell_word(text).is_none(), "{text}");
         }
+    }
+
+    #[test]
+    fn a_value_systemd_quotes_is_decoded() {
+        for (text, expected) in [
+            (
+                "NIX_PROFILES=$'/run/current-system/sw /nix/var/nix/profiles/default'",
+                "NIX_PROFILES=/run/current-system/sw /nix/var/nix/profiles/default",
+            ),
+            (r"X=$'\a\b\f\n\r\t\v'", "X=\x07\x08\x0c\n\r\t\x0b"),
+            (r"X=$'a\\b it\'s'", r"X=a\b it's"),
+            (r"X=$'\033[1m\177'", "X=\x1b[1m\x7f"),
+            (
+                "X=$'say \"x\" for $5 `now` à 日本'",
+                "X=say \"x\" for $5 `now` à 日本",
+            ),
+            ("X=$'A=1 B=2'", "X=A=1 B=2"),
+        ] {
+            assert_eq!(shell_word(text).as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_value_systemd_would_not_print_is_refused() {
+        for text in [
+            "X=$'",
+            "X=$'unclosed",
+            "X=$'a'b",
+            "X=$'a' ",
+            "X=$'a'$'b'",
+            r"X=$'a\",
+            r"X=$'a\'",
+            r"X=$'\q'",
+            r#"X=$'\"'"#,
+            r"X=$'\x41'",
+            r"X=$'\200'",
+            r"X=$'\8'",
+            r"X=$'\08'",
+            r"X=$'\080'",
+            r"X=$'\008'",
+            r"X=$'\1'",
+            r"X=$'\01'",
+            "X=$\"a\"",
+            "X=$(command)",
+            "X=a$'b'",
+        ] {
+            assert_eq!(shell_word(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_quoted_manager_variable_does_not_hide_the_socket() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path();
+        let plain = configured_socket(&manager(home, "")).unwrap();
+        let unrelated = "NIX_PROFILES=$'/run/current-system/sw /nix/var/nix/profiles/default'\n";
+        assert_eq!(configured_socket(&manager(home, unrelated)), Some(plain));
+        let cache = home.join("manager cache");
+        let quoted = format!("XDG_CACHE_HOME=$'{}'\n", cache.display());
+        assert_eq!(
+            configured_socket(&manager(home, &quoted)),
+            Some(cache.join("kache/ipc/d.sock"))
+        );
     }
 
     #[test]
@@ -476,7 +582,7 @@ mod tests {
 
     fn properties(unit: &Path, exe: &Path) -> String {
         format!(
-            "FragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=KACHE_LOG=kache=info\nEnvironmentFiles=\nUnsetEnvironment=\nWorkingDirectory=\nExecStart={{ path={} ; argv[]={} daemon run ; ignore_errors=no ; }}\n",
+            "FragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\nEnvironment=KACHE_LOG=kache=info\nUnsetEnvironment=\nWorkingDirectory=\nExecStart={{ path={} ; argv[]={} daemon run ; ignore_errors=no ; }}\n",
             unit.display(),
             exe.display(),
             exe.display()
@@ -531,7 +637,6 @@ mod tests {
                 "Environment=KACHE_LOG=kache=info",
                 r#"Environment="A=line\nbreak""#,
             ),
-            ("EnvironmentFiles=\n", "EnvironmentFiles=/other\n"),
             ("UnsetEnvironment=\n", "UnsetEnvironment=HOME\n"),
             ("WorkingDirectory=\n", "WorkingDirectory=/other\n"),
             ("WorkingDirectory=\n", "WorkingDirectory=!/home/other\n"),
@@ -542,6 +647,36 @@ mod tests {
         assert!(!loaded(&root.path().join("other"), exe, &valid, home));
         assert!(!loaded(&unit, exe, "", home));
         assert!(assignments("X=a\nX=b\n").is_none());
+    }
+
+    #[test]
+    fn a_loaded_unit_may_report_no_environment_file() {
+        let root = tempfile::tempdir().unwrap();
+        let unit = root.path().join("kache.service");
+        let exe = Path::new("/opt/kache");
+        let reported = |lines: &str| {
+            let text = properties(&unit, exe) + lines;
+            loaded(&unit, exe, &text, root.path())
+        };
+        assert!(!properties(&unit, exe).contains("EnvironmentFiles"));
+        assert!(reported(""));
+        assert!(reported("EnvironmentFiles=\n"));
+        let file = "EnvironmentFiles=/other (ignore_errors=no)\n";
+        assert!(!reported(file));
+        assert!(!reported(&file.repeat(2)));
+    }
+
+    #[test]
+    fn a_loaded_unit_must_report_drop_ins_and_unset_variables() {
+        let root = tempfile::tempdir().unwrap();
+        let unit = root.path().join("kache.service");
+        let exe = Path::new("/opt/kache");
+        let valid = properties(&unit, exe);
+        assert!(loaded(&unit, exe, &valid, root.path()));
+        for line in ["DropInPaths=\n", "UnsetEnvironment=\n"] {
+            let missing = valid.replace(line, "");
+            assert!(!loaded(&unit, exe, &missing, root.path()), "{line}");
+        }
     }
 
     #[test]

@@ -1454,6 +1454,24 @@ fn endpoint_files_report_a_deleted_or_replaced_file() {
     assert_eq!(files.lost(), Some(endpoint.as_path()));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_watched_link_is_lost_once_its_target_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let link = dir.path().join("cache");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let files = EndpointFiles::capture([link.clone()]);
+    assert_eq!(files.lost(), None);
+
+    // Keep the old directory so the new one cannot reuse its inode.
+    fs::rename(&target, dir.path().join("old")).unwrap();
+    assert_eq!(files.lost(), Some(link.as_path()), "the target is gone");
+    fs::create_dir(&target).unwrap();
+    assert_eq!(files.lost(), Some(link.as_path()), "another directory");
+}
+
 #[tokio::test]
 async fn endpoint_loss_restarts_only_after_running_requests_finish() {
     let lifecycle = Arc::new(Lifecycle::default());

@@ -6104,6 +6104,29 @@ fn same_release_copy_keeps_the_running_daemon() {
     assert_eq!(before, after, "same release must retain the daemon PID");
 }
 
+/// With a runtime directory of its own, a daemon whose cache directory is
+/// removed can still be reached. It must exit all the same, even if one of its
+/// background writes creates the directory again first.
+#[cfg(unix)]
+#[test]
+fn a_daemon_whose_cache_dir_is_removed_exits() {
+    let e = env();
+    let runtime = TempDir::new().unwrap();
+    let _daemon = common::DaemonGuard::new(KACHE_BIN, runtime.path());
+    e.cmd()
+        .env("KACHE_RUNTIME_DIR", runtime.path())
+        .args(["daemon", "start"])
+        .assert()
+        .success();
+    assert!(common::daemon_is_running(runtime.path()));
+
+    // The daemon can add a file between the walk and the last rmdir.
+    let removed = (0..3).any(|_| std::fs::remove_dir_all(&e.cache).is_ok());
+    assert!(removed, "could not remove {}", e.cache.display());
+
+    common::wait_for_daemon_exit(runtime.path(), std::time::Duration::from_secs(30)).unwrap();
+}
+
 #[test]
 fn doctor_probe_restores_a_rust_library_without_touching_the_configured_store() {
     let e = env();

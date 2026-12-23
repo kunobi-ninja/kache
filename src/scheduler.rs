@@ -3862,7 +3862,14 @@ mod tests {
                 "--emit=metadata",
                 "src/lib.rs",
             ]),
-            key(&["rustc", "--crate-type", "lib", "--test", "--emit=link", "src/lib.rs"]),
+            key(&[
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--test",
+                "--emit=link",
+                "src/lib.rs",
+            ]),
             key(&[
                 "/toolchain/bin/clippy-driver",
                 "/toolchain/bin/rustc",

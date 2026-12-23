@@ -13832,6 +13832,20 @@ fn capture_reuses_the_assembler_verdict_from_the_unmapped_bytes() {
     );
 }
 
+/// The deterministic maps with `probed` added, as a key computes them.
+fn cc_prefix_maps_cfg_with_probed(
+    parsed: &CcArgs,
+    cwd: &Path,
+    base_dir: Option<&Path>,
+    sdk_root: Option<&Path>,
+    configured_base_dirs: &[String],
+    probed: &CcProbedPaths,
+) -> Vec<CcPrefixMap> {
+    let mut maps = cc_prefix_maps_cfg(parsed, cwd, base_dir, sdk_root, configured_base_dirs);
+    push_probed_path_maps(&mut maps, parsed, cwd, probed);
+    maps
+}
+
 #[test]
 fn cc_prefix_maps_probed_isysroot_fallback_normalizes_identically_across_sdks() {
     let cwd = Path::new("/work/checkout");
@@ -14131,7 +14145,7 @@ fn cc_prefix_maps_canonicalizes_symlinked_sdk_and_resource_dir() {
 }
 
 #[test]
-fn remembered_prefix_maps_follow_probed_paths() {
+fn probed_paths_are_added_to_the_remembered_prefix_maps() {
     let dir = tempfile::TempDir::new().unwrap();
     let env = InvocationEnv::from_parts(
         Vec::<(String, String)>::new(),
@@ -14157,6 +14171,8 @@ fn remembered_prefix_maps_follow_probed_paths() {
             .any(|m| Path::new(&m.from) == dir.path().join("clang-21")
                 && m.to == CC_RESOURCE_DIR_SENTINEL)
     );
+    // What was remembered is the maps without them.
+    assert_eq!(cc_prefix_maps(&parsed, &[]), without);
 }
 
 /// Keys `work/unit.c` from a captured read set with a fixture clang that

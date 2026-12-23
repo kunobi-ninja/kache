@@ -4726,7 +4726,6 @@ thread_local! {
 struct PrefixMapsMemo {
     identity: Vec<String>,
     base_dirs: Vec<String>,
-    probed: CcProbedPaths,
     maps: Vec<CcPrefixMap>,
 }
 
@@ -4776,16 +4775,7 @@ impl CcProbedPaths {
 /// The fallback split roots handle out-of-tree builds where source and
 /// object directories do not share a useful project root. Distinct
 /// sentinels avoid collapsing unrelated paths to the same spelling.
-#[cfg(test)]
 fn cc_prefix_maps(parsed: &CcArgs, configured_base_dirs: &[String]) -> Vec<CcPrefixMap> {
-    cc_prefix_maps_with_probed(parsed, configured_base_dirs, &CcProbedPaths::default())
-}
-
-fn cc_prefix_maps_with_probed(
-    parsed: &CcArgs,
-    configured_base_dirs: &[String],
-    probed: &CcProbedPaths,
-) -> Vec<CcPrefixMap> {
     // Everything the uncached computation reads besides its arguments.
     let env = |name: &str| {
         parsed
@@ -4821,37 +4811,41 @@ fn cc_prefix_maps_with_probed(
     }
     let memoized = PREFIX_MAPS_MEMO.with(|memo| {
         memo.borrow().as_ref().and_then(|last| {
-            (last.identity == identity
-                && last.base_dirs == configured_base_dirs
-                && last.probed == *probed)
+            (last.identity == identity && last.base_dirs == configured_base_dirs)
                 .then(|| last.maps.clone())
         })
     });
     if let Some(maps) = memoized {
         return maps;
     }
-    let maps = cc_prefix_maps_uncached_with_probed(parsed, configured_base_dirs, probed);
+    let maps = cc_prefix_maps_uncached(parsed, configured_base_dirs);
     PREFIX_MAPS_MEMO.with(|memo| {
         *memo.borrow_mut() = Some(PrefixMapsMemo {
             identity,
             base_dirs: configured_base_dirs.to_vec(),
-            probed: probed.clone(),
             maps: maps.clone(),
         });
     });
     maps
 }
 
-#[cfg(test)]
-fn cc_prefix_maps_uncached(parsed: &CcArgs, configured_base_dirs: &[String]) -> Vec<CcPrefixMap> {
-    cc_prefix_maps_uncached_with_probed(parsed, configured_base_dirs, &CcProbedPaths::default())
-}
-
-fn cc_prefix_maps_uncached_with_probed(
+/// [`cc_prefix_maps`] plus the paths only the probe knows. They are added to
+/// the remembered maps, so knowing them does not compute the rest again.
+fn cc_prefix_maps_with_probed(
     parsed: &CcArgs,
     configured_base_dirs: &[String],
     probed: &CcProbedPaths,
 ) -> Vec<CcPrefixMap> {
+    let mut maps = cc_prefix_maps(parsed, configured_base_dirs);
+    if cc_path_normalize_enabled_for(&parsed.invocation_env)
+        && let Some(cwd) = parsed.invocation_env.cwd()
+    {
+        push_probed_path_maps(&mut maps, parsed, cwd, probed);
+    }
+    maps
+}
+
+fn cc_prefix_maps_uncached(parsed: &CcArgs, configured_base_dirs: &[String]) -> Vec<CcPrefixMap> {
     // `KACHE_CC_PATH_NORMALIZE=0` disables cc path normalization entirely:
     // no maps → the key hashes raw paths AND `execute` injects no
     // `-ffile-prefix-map`. The conservative escape hatch — cc keys become
@@ -4874,13 +4868,12 @@ fn cc_prefix_maps_uncached_with_probed(
         .invocation_env
         .var_os("SDKROOT")
         .filter(|v| !v.is_empty());
-    let mut maps = cc_prefix_maps_cfg_with_probed(
+    let mut maps = cc_prefix_maps_cfg(
         parsed,
         cwd,
         base.as_deref().map(Path::new),
         sdkroot.as_deref().map(Path::new),
         configured_base_dirs,
-        probed,
     );
     if !maps.is_empty()
         && let Some(out_dir) = parsed
@@ -4976,13 +4969,9 @@ fn push_cargo_out_dir_maps(maps: &mut Vec<CcPrefixMap>, cwd: &Path, out_dir: &Pa
 ///
 /// Prefers an explicit `-isysroot <path>` (cargo's `cc` crate passes it on
 /// Apple targets via `apple_sdk_root()`; mozbuild and CMake toolchains do
-/// too), falling back to the `SDKROOT` env value, then the `-isysroot` path
-/// Apple clang resolved in the cached `cc -###` probe (issue #78).
-fn cc_sdk_root(
-    parsed: &CcArgs,
-    sdkroot_env: Option<&Path>,
-    probed_isysroot: Option<&Path>,
-) -> Option<PathBuf> {
+/// too), falling back to the `SDKROOT` env value. When neither names one,
+/// [`push_probed_path_maps`] takes the SDK the driver picked (issue #78).
+fn cc_sdk_root(parsed: &CcArgs, sdkroot_env: Option<&Path>) -> Option<PathBuf> {
     let mut iter = parsed.rest.iter();
     while let Some(arg) = iter.next() {
         if arg == "-isysroot"
@@ -4994,39 +4983,18 @@ fn cc_sdk_root(
     }
     sdkroot_env
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| probed_isysroot.filter(|p| !p.as_os_str().is_empty()))
         .map(Path::to_path_buf)
 }
 
 /// Deterministic core of [`cc_prefix_maps`] (reads no env) — the derived
 /// roots plus an optional user `base_dir` (`KACHE_BASE_DIR`) and the
-/// Apple SDK root (explicit `-isysroot`, else `SDKROOT`, else probed)
-/// plus Apple clang's probed `-resource-dir`.
-#[cfg(test)]
+/// Apple SDK root (explicit `-isysroot`, else `sdk_root` from `SDKROOT`).
 fn cc_prefix_maps_cfg(
     parsed: &CcArgs,
     cwd: &Path,
     base_dir: Option<&Path>,
     sdk_root: Option<&Path>,
     configured_base_dirs: &[String],
-) -> Vec<CcPrefixMap> {
-    cc_prefix_maps_cfg_with_probed(
-        parsed,
-        cwd,
-        base_dir,
-        sdk_root,
-        configured_base_dirs,
-        &CcProbedPaths::default(),
-    )
-}
-
-fn cc_prefix_maps_cfg_with_probed(
-    parsed: &CcArgs,
-    cwd: &Path,
-    base_dir: Option<&Path>,
-    sdk_root: Option<&Path>,
-    configured_base_dirs: &[String],
-    probed: &CcProbedPaths,
 ) -> Vec<CcPrefixMap> {
     // clang-cl ignores `-ffile-prefix-map`, so prefix-mapping the key over
     // an object that still embeds raw paths would miscache. Until Layer 3
@@ -5079,9 +5047,9 @@ fn cc_prefix_maps_cfg_with_probed(
     // resolved `cc -###` tokens; map it to `<SDKROOT>` so the same SDK at
     // a different install path (Xcode vs Command Line Tools, a teammate's
     // machine, a CI runner) keys identically. An explicit `-isysroot`
-    // wins over `SDKROOT`, which wins over the probed `-isysroot`
-    // (`cc_sdk_root`). Distinct sentinel — never a project root.
-    if let Some(sdk) = cc_sdk_root(parsed, sdk_root, probed.isysroot.as_deref()) {
+    // wins over the `SDKROOT` env value (`cc_sdk_root`). Distinct sentinel
+    // — never a project root.
+    if let Some(sdk) = cc_sdk_root(parsed, sdk_root) {
         let sdk_abs = absolutize_path(cwd, &sdk);
         for root in [sdk_abs.clone(), canonicalize_or_self(&sdk_abs)] {
             let from = root.to_string_lossy().to_string();
@@ -5094,30 +5062,53 @@ fn cc_prefix_maps_cfg_with_probed(
         }
     }
 
-    // Apple clang `-resource-dir` (builtin headers like `<stddef.h>`). Command
-    // Line Tools and Xcode place it at different machine-local paths; map both
-    // lexical and canonical spellings to a distinct sentinel.
-    if let Some(resource_dir) = probed
-        .resource_dir
-        .as_deref()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        let resource_abs = absolutize_path(cwd, resource_dir);
-        for root in [resource_abs.clone(), canonicalize_or_self(&resource_abs)] {
-            let from = root.to_string_lossy().to_string();
-            if !from.is_empty() && !maps.iter().any(|m| m.from == from) {
-                maps.push(CcPrefixMap {
-                    from,
-                    to: CC_RESOURCE_DIR_SENTINEL.to_string(),
-                });
-            }
-        }
-    }
-
     // Longest `from` first so the most specific prefix wins in the byte
     // normalizer (covers the derived roots, the base dir, and the SDK).
     maps.sort_by_key(|m| std::cmp::Reverse(m.from.len()));
     maps
+}
+
+/// Add the maps for `probed`, keeping the longest `from` first.
+///
+/// An SDK the invocation names (`-isysroot`, then `SDKROOT`) already has its
+/// map and wins over the probed one. Command Line Tools and Xcode place
+/// clang's builtin headers (`<stddef.h>`) at different machine-local paths, so
+/// the resource directory gets a sentinel of its own. Both are mapped in
+/// lexical and canonical spelling. No clang-cl path is mapped, see
+/// [`cc_prefix_maps_cfg`].
+fn push_probed_path_maps(
+    maps: &mut Vec<CcPrefixMap>,
+    parsed: &CcArgs,
+    cwd: &Path,
+    probed: &CcProbedPaths,
+) {
+    if parsed.family.dialect() == Dialect::Cl {
+        return;
+    }
+    let sdk = probed
+        .isysroot
+        .as_deref()
+        .filter(|_| !maps.iter().any(|map| map.to == CC_SDKROOT_SENTINEL));
+    let resource_dir = probed.resource_dir.as_deref();
+    for (path, to) in [
+        (sdk, CC_SDKROOT_SENTINEL),
+        (resource_dir, CC_RESOURCE_DIR_SENTINEL),
+    ] {
+        let Some(path) = path.filter(|path| !path.as_os_str().is_empty()) else {
+            continue;
+        };
+        let absolute = absolutize_path(cwd, path);
+        for root in [absolute.clone(), canonicalize_or_self(&absolute)] {
+            let from = root.to_string_lossy().to_string();
+            if !maps.iter().any(|map| map.from == from) {
+                maps.push(CcPrefixMap {
+                    from,
+                    to: to.to_string(),
+                });
+            }
+        }
+    }
+    maps.sort_by_key(|map| std::cmp::Reverse(map.from.len()));
 }
 
 /// Whether cc path normalization is active. `KACHE_CC_PATH_NORMALIZE` set

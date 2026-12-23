@@ -1518,10 +1518,11 @@ const CC_BASE_SENTINEL: &str = "/kache/base-dir";
 /// merges keys that would otherwise miss, never miscaches. A distinct
 /// sentinel so the SDK can't collide with a project root.
 const CC_SDKROOT_SENTINEL: &str = "/kache/sdkroot";
-/// Sentinel for clang's `-resource-dir` (builtin headers like `<stddef.h>`
-/// and `<ptrcheck.h>`). Command Line Tools and Xcode place the resource dir
-/// at different machine-local paths; mapping it to a distinct sentinel keeps
+/// Sentinel for Apple clang's `-resource-dir` (builtin headers like
+/// `<stddef.h>` and `<ptrcheck.h>`). Command Line Tools and Xcode place it at
+/// different machine-local paths; mapping it to a distinct sentinel keeps
 /// cache keys, direct-mode memos, and `-ffile-prefix-map` objects portable.
+/// See [`CcProbedPaths::from_probe`] for why other clangs keep the raw path.
 const CC_RESOURCE_DIR_SENTINEL: &str = "/kache/resource-dir";
 /// A build script's `OUT_DIR` and the Cargo target directory above it. Every
 /// build directory spells these differently, and a `cc`-crate compile names
@@ -4731,10 +4732,36 @@ struct PrefixMapsMemo {
 
 /// Host-local SDK and toolchain paths discovered from the cached `cc -###`
 /// probe, threaded into prefix-map computation without extra subprocesses.
+/// Empty for every compiler but Apple clang.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct CcProbedPaths {
     isysroot: Option<PathBuf>,
     resource_dir: Option<PathBuf>,
+}
+
+impl CcProbedPaths {
+    /// Apple clang's version line names its build (`clang-1700.0.13.5`), so
+    /// one line means one toolchain wherever it is installed. Other clangs
+    /// can print the same line for different builds, and the raw path of a
+    /// builtin header may be all that tells their keys apart.
+    fn from_probe(probe: &crate::probe::ResolvedConfig) -> Self {
+        if !probe.version_line.starts_with("Apple clang") {
+            return Self::default();
+        }
+        Self {
+            isysroot: probe.resolved_isysroot.as_deref().map(PathBuf::from),
+            resource_dir: probe.resolved_resource_dir.as_deref().map(PathBuf::from),
+        }
+    }
+
+    /// Where the SDK can answer a header probe, as for an SDK named by
+    /// `-isysroot` or `SDKROOT` (see [`cc_system_include_dirs`]).
+    fn sdk_include_dirs(&self) -> Vec<PathBuf> {
+        self.isysroot
+            .iter()
+            .flat_map(|sdk| [sdk.clone(), sdk.join("usr/include")])
+            .collect()
+    }
 }
 
 /// Prefix maps that make C/C++ objects path-stable across worktrees.
@@ -4950,7 +4977,7 @@ fn push_cargo_out_dir_maps(maps: &mut Vec<CcPrefixMap>, cwd: &Path, out_dir: &Pa
 /// Prefers an explicit `-isysroot <path>` (cargo's `cc` crate passes it on
 /// Apple targets via `apple_sdk_root()`; mozbuild and CMake toolchains do
 /// too), falling back to the `SDKROOT` env value, then the `-isysroot` path
-/// resolved by the cached `cc -###` probe (issue #78).
+/// Apple clang resolved in the cached `cc -###` probe (issue #78).
 fn cc_sdk_root(
     parsed: &CcArgs,
     sdkroot_env: Option<&Path>,
@@ -4974,7 +5001,7 @@ fn cc_sdk_root(
 /// Deterministic core of [`cc_prefix_maps`] (reads no env) — the derived
 /// roots plus an optional user `base_dir` (`KACHE_BASE_DIR`) and the
 /// Apple SDK root (explicit `-isysroot`, else `SDKROOT`, else probed)
-/// plus clang's probed `-resource-dir`.
+/// plus Apple clang's probed `-resource-dir`.
 #[cfg(test)]
 fn cc_prefix_maps_cfg(
     parsed: &CcArgs,
@@ -5067,8 +5094,8 @@ fn cc_prefix_maps_cfg_with_probed(
         }
     }
 
-    // Clang `-resource-dir` (builtin headers like `<stddef.h>`). Command Line
-    // Tools and Xcode place it at different machine-local paths; map both
+    // Apple clang `-resource-dir` (builtin headers like `<stddef.h>`). Command
+    // Line Tools and Xcode place it at different machine-local paths; map both
     // lexical and canonical spellings to a distinct sentinel.
     if let Some(resource_dir) = probed
         .resource_dir
@@ -9196,7 +9223,7 @@ pub struct CcCompiler {
     key_path_bound: Cell<bool>,
     /// What the driver answered for a toolchain root, and the question.
     keyed_toolchain: RefCell<Option<KeyedToolchain>>,
-    /// SDK and resource-dir paths discovered by the cached `cc -###` probe
+    /// Apple SDK and resource-dir paths found by the cached `cc -###` probe
     /// during key computation, reused by `execute` and `captured_inputs`.
     probed_paths: RefCell<CcProbedPaths>,
 }
@@ -9848,12 +9875,16 @@ impl CcCompiler {
         self.pending_preprocess_memo.borrow_mut().take();
         self.key_path_bound.set(false);
         self.keyed_toolchain.take();
-        *self.probed_paths.borrow_mut() = CcProbedPaths::default();
+        self.probed_paths.take();
         let _trace = crate::phase_trace::phase("key");
         let mut hasher = blake3::Hasher::new();
         let trace_name = cc_trace_name(parsed);
-        let base_prefix_maps =
-            cc_prefix_maps_with_probed(parsed, &self.base_dirs, &CcProbedPaths::default());
+        // The probe names paths that need maps of their own, so its argv is
+        // put in order under the maps known before it.
+        let base_prefix_maps = {
+            let _trace = crate::phase_trace::phase("cc_prefix_maps");
+            self.prefix_maps(parsed)
+        };
         let initial_order = cc_include_order(parsed, &base_prefix_maps);
         let probe_parsed = initial_order
             .as_ref()
@@ -9892,10 +9923,7 @@ impl CcCompiler {
                 &request,
                 &parsed.invocation_env,
             )?;
-            let probed_paths = CcProbedPaths {
-                isysroot: resolved.resolved_isysroot.map(PathBuf::from),
-                resource_dir: resolved.resolved_resource_dir.map(PathBuf::from),
-            };
+            let probed_paths = CcProbedPaths::from_probe(&resolved);
             if cc_names_toolchain_root(parsed) {
                 // The record keeps the compiler's version. Its resolved
                 // invocation can predate what is installed under the root.
@@ -9931,18 +9959,27 @@ impl CcCompiler {
             }
         };
         drop(trace_probe);
-        *self.probed_paths.borrow_mut() = probed_paths;
+        // The SDK's path is not in the key, so a `__has_include` it answers
+        // has to be, even when nothing under it was read.
         let driver_dirs: Vec<PathBuf> = driver_answer
             .iter()
             .flat_map(|answer| answer.include_dirs.iter().map(PathBuf::from))
+            .chain(probed_paths.sdk_include_dirs())
             .collect();
         if !native_msvc && resolved_tokens.is_none() && cc_flags_need_resolved_invocation(parsed) {
             anyhow::bail!("cc: resolved invocation unavailable for probe-captured flags");
         }
 
-        let prefix_maps = {
+        // Keyed in a canonical `-I` order; the resolution digest below folds
+        // the argv order back in whenever it can change what an include finds.
+        let (prefix_maps, order) = if probed_paths == CcProbedPaths::default() {
+            (base_prefix_maps, initial_order)
+        } else {
+            self.probed_paths.replace(probed_paths);
             let _trace = crate::phase_trace::phase("cc_prefix_maps");
-            self.prefix_maps(parsed)
+            let prefix_maps = self.prefix_maps(parsed);
+            let order = cc_include_order(parsed, &prefix_maps);
+            (prefix_maps, order)
         };
         for map in &prefix_maps {
             tracing::trace!(
@@ -9954,9 +9991,6 @@ impl CcCompiler {
             );
         }
 
-        // Keyed in a canonical `-I` order; the resolution digest below folds
-        // the argv order back in whenever it can change what an include finds.
-        let order = cc_include_order(parsed, &prefix_maps);
         let key_parsed = order.as_ref().map_or(parsed, |order| &order.canonical);
 
         hasher.update(b"cc_key_version:");

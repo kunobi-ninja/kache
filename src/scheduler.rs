@@ -16,8 +16,9 @@
 //! `std::thread::available_parallelism()`, with a floor of 1. Unmeasured
 //! compiles occupy [`UNMEASURED_COMPILE_WEIGHT`] slots; unmeasured
 //! invocations that run the system linker occupy [`UNMEASURED_LINK_WEIGHT`]. After a real compile, Unix
-//! wrappers record the child's peak RSS by crate name; later invocations of
-//! that crate occupy `ceil(rss / 512 MiB)` slots, clamped to the pool.
+//! and Windows wrappers record the child's peak memory, for rustc by unit (see [`weight_key`]); later
+//! invocations of that unit occupy `ceil(memory / slot)` slots, clamped to the pool, where a slot is the
+//! machine's memory divided by the pool and at least 512 MiB.
 //!
 //! Under memory pressure (see [`pressure`]) ordinary admission keeps the
 //! slots compiles hold within a shared ceiling that falls while pressure
@@ -491,19 +492,40 @@ impl MissGuard {
         self._permit.is_none() && self._flight.is_none()
     }
 
-    /// Record the waited-for compiler child's peak RSS under `crate_name`.
+    /// Record the waited-for compiler child's peak memory under `weight_key`,
+    /// and as its crate's latest sample when the key names a unit.
     ///
-    /// No-op when the scheduler did not admit this compile, on non-Unix, or
-    /// when the child never ran.
-    pub fn record_compile_rss(&self, crate_name: &str) {
+    /// No-op when the scheduler did not admit this compile, on platforms
+    /// without a memory sample, or when the child never ran.
+    pub fn record_compile_rss(&self, weight_key: &str) {
         let Some(dir) = self.weights_dir.as_ref() else {
             return;
         };
         let Some(rss) = peak_child_rss_bytes() else {
             return;
         };
-        let _ = write_weight(dir, crate_name, rss);
+        let _ = write_weight(dir, weight_key, rss);
+        if let Some((crate_name, _)) = weight_key.split_once(UNIT_SEPARATOR) {
+            let _ = write_weight(dir, crate_name, rss);
+        }
     }
+}
+
+/// Ends the crate name in a [`weight_key`]. No crate or file name holds it.
+const UNIT_SEPARATOR: char = '\n';
+
+/// The key a rustc unit's peak memory is recorded under: its crate name, then
+/// what about the unit changes how much it takes. One crate's library, test
+/// harness, `check` and Clippy run can differ by gigabytes, and under one name
+/// each would be weighed by whichever finished last.
+pub(crate) fn weight_key(crate_name: &str, args: &crate::args::RustcArgs) -> String {
+    format!(
+        "{crate_name}{UNIT_SEPARATOR}{} test={} link={} clippy={}",
+        args.crate_types.join(","),
+        args.is_test,
+        args.emits_link(),
+        args.is_clippy_chain(),
+    )
 }
 
 /// Consult the scheduler after a local+remote miss.
@@ -516,7 +538,7 @@ pub fn begin_miss(
     cache_dir: &Path,
     enabled: bool,
     identity: &FlightIdentity,
-    crate_name: &str,
+    weight_key: &str,
     is_link: bool,
     lease: Option<&Path>,
 ) -> BeginMiss {
@@ -535,7 +557,7 @@ pub fn begin_miss(
             return BeginMiss::Compile(MissGuard::empty());
         }
     };
-    scheduler.begin_miss(identity, crate_name, is_link, lease)
+    scheduler.begin_miss(identity, weight_key, is_link, lease)
 }
 
 /// A permit for a compile that runs before it has a key: the compile-first C
@@ -547,7 +569,7 @@ pub fn begin_miss(
 pub fn begin_keyless_compile(
     cache_dir: &Path,
     enabled: bool,
-    crate_name: &str,
+    weight_key: &str,
     is_link: bool,
     lease: Option<&Path>,
 ) -> MissGuard {
@@ -555,7 +577,7 @@ pub fn begin_keyless_compile(
         return MissGuard::empty();
     }
     match Scheduler::open(cache_dir) {
-        Ok(scheduler) => scheduler.keyless_compile(crate_name, is_link, lease),
+        Ok(scheduler) => scheduler.keyless_compile(weight_key, is_link, lease),
         Err(error) => {
             tracing::debug!("scheduler unusable ({error:#}); compiling without a permit");
             record_decision(
@@ -628,7 +650,7 @@ impl Scheduler {
     fn begin_miss(
         &self,
         identity: &FlightIdentity,
-        crate_name: &str,
+        weight_key: &str,
         is_link: bool,
         lease: Option<&Path>,
     ) -> BeginMiss {
@@ -642,18 +664,18 @@ impl Scheduler {
                     );
                     None
                 } else {
-                    self.acquire_permit(self.weight_for(crate_name, is_link))
+                    self.acquire_permit(self.weight_for(weight_key, is_link))
                 };
                 BeginMiss::Compile(MissGuard::compiling(permit, flight, self.weights_dir()))
             }
             FlightJoin::Waited => BeginMiss::Recheck,
             FlightJoin::FailOpen => {
-                BeginMiss::Compile(self.keyless_compile(crate_name, is_link, lease))
+                BeginMiss::Compile(self.keyless_compile(weight_key, is_link, lease))
             }
         }
     }
 
-    fn keyless_compile(&self, crate_name: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
+    fn keyless_compile(&self, weight_key: &str, is_link: bool, lease: Option<&Path>) -> MissGuard {
         let permit = if lease_covers(lease, &self.root) {
             record_decision(
                 SchedulerPhase::Capacity,
@@ -662,7 +684,7 @@ impl Scheduler {
             );
             None
         } else {
-            self.acquire_permit(self.weight_for(crate_name, is_link))
+            self.acquire_permit(self.weight_for(weight_key, is_link))
         };
         MissGuard {
             _permit: permit,
@@ -702,8 +724,15 @@ impl Scheduler {
         joined
     }
 
-    fn weight_for(&self, crate_name: &str, is_link: bool) -> u32 {
-        match read_weight(&self.weights_dir(), crate_name) {
+    /// Slots for the unit `weight_key` names: from its own sample, else from
+    /// its crate's latest, else the unmeasured weight.
+    fn weight_for(&self, weight_key: &str, is_link: bool) -> u32 {
+        let dir = self.weights_dir();
+        let measured = read_weight(&dir, weight_key).or_else(|| {
+            let (crate_name, _) = weight_key.split_once(UNIT_SEPARATOR)?;
+            read_weight(&dir, crate_name)
+        });
+        match measured {
             Some(rss) => weight_from_rss(rss, self.pool_size),
             None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
             None => UNMEASURED_COMPILE_WEIGHT.min(self.pool_size),
@@ -1994,7 +2023,11 @@ fn detected_memory() -> Option<u64> {
         {
             macos_memsize()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            kache_ipc::windows_process::total_physical_memory()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             None
         }
@@ -3810,6 +3843,73 @@ mod tests {
         assert_eq!(scheduler.weight_for("serde", false), 4);
         assert_eq!(scheduler.weight_for("serde", true), 4);
         assert_eq!(scheduler.weight_for("other", false), 1);
+    }
+
+    #[test]
+    fn each_unit_of_a_crate_has_its_own_weight_key() {
+        let key = |argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+            weight_key("app", &crate::args::RustcArgs::parse(&argv).unwrap())
+        };
+        let lib = ["rustc", "--crate-type", "lib", "--emit=link", "src/lib.rs"];
+        let keys = [
+            key(&lib),
+            key(&["rustc", "--crate-type", "bin", "--emit=link", "src/main.rs"]),
+            key(&[
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "src/lib.rs",
+            ]),
+            key(&["rustc", "--crate-type", "lib", "--test", "--emit=link", "src/lib.rs"]),
+            key(&[
+                "/toolchain/bin/clippy-driver",
+                "/toolchain/bin/rustc",
+                "--crate-type",
+                "lib",
+                "--emit=metadata",
+                "src/lib.rs",
+            ]),
+        ];
+        assert_eq!(
+            keys.iter().collect::<std::collections::HashSet<_>>().len(),
+            keys.len(),
+            "{keys:?}"
+        );
+        for unit in &keys {
+            assert_eq!(unit.split_once(UNIT_SEPARATOR).unwrap().0, "app");
+        }
+        assert_eq!(key(&lib), keys[0], "the same unit keeps its sample");
+    }
+
+    #[test]
+    fn a_unit_without_a_sample_is_weighed_by_its_crates_latest() {
+        const MIB: u64 = 1024 * 1024;
+        let dir = temp_cache();
+        let _counts = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
+        let scheduler = test_scheduler(dir.path(), 8);
+        let guard = scheduler.keyless_compile("app\nbuild", false, None);
+        crate::opcounts::child_rss_recorder()
+            .unwrap()
+            .record(1536 * MIB);
+        guard.record_compile_rss("app\nbuild");
+        drop(guard);
+
+        assert_eq!(scheduler.weight_for("app\nbuild", false), 3);
+        assert_eq!(scheduler.weight_for("app\nclippy", false), 3);
+        assert_eq!(scheduler.weight_for("app", false), 3);
+        assert_eq!(scheduler.weight_for("other\nbuild", false), 1);
+
+        write_weight(&scheduler.weights_dir(), "app\nclippy", 2560 * MIB).unwrap();
+        assert_eq!(scheduler.weight_for("app\nclippy", false), 5);
+        assert_eq!(scheduler.weight_for("app\nbuild", false), 3);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_machines_memory_is_detected() {
+        assert!(detected_memory().expect("physical memory") >= 1 << 29);
     }
 
     #[test]

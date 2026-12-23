@@ -766,12 +766,14 @@ impl PathNormalizer {
     /// that may contain paths embedded in larger strings (e.g.
     /// `-L /home/x/lib -L /home/x/build/deps`). Automatic rules keep their
     /// historical literal-substring behavior. Explicit `[paths].base_dirs`
-    /// rules require path-token and path-component boundaries, matching
-    /// rustc's remap behavior. Rules apply in declaration order, so the first
-    /// match for a given byte range wins, except `<TARGET>` rules nested under
+    /// rules and `<TARGET>` require path-token and path-component boundaries,
+    /// matching rustc's remap behavior. Rules apply in declaration order, so
+    /// the first match for a given byte range wins, except `<TARGET>` rules nested under
     /// `<WORKSPACE>` are applied before that `<WORKSPACE>` rule so paths under
     /// Cargo's target directory normalize to `<TARGET>` whether the target dir
-    /// lives inside the workspace or outside it.
+    /// lives inside the workspace or outside it. The key must then cover what
+    /// a path under the target directory holds; an input keyed by its path
+    /// alone uses [`Self::normalize_path_only`].
     ///
     /// **Pure substring replace, modulo Unicode normalization.**
     /// Earlier drafts canonicalized the input to handle Windows
@@ -795,13 +797,7 @@ impl PathNormalizer {
         for rule in self.key_normalization_rules() {
             let boundary_checked = configured_base_dir_index(&rule.key_sentinel).is_some()
                 || rule.key_sentinel == "<TARGET>";
-            for prefix in unicode_spellings(&rule.prefix) {
-                out = if boundary_checked {
-                    replace_configured_path_prefix(&out, &prefix, &rule.key_sentinel)
-                } else {
-                    out.replace(prefix.as_ref(), &rule.key_sentinel)
-                };
-            }
+            out = replace_rule_prefix(out, rule, boundary_checked);
         }
         warn_if_path_leaked(&out);
         out

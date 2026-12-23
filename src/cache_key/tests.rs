@@ -24398,6 +24398,146 @@ mod build_script_target_paths {
         }
     }
 
+    /// Target dirs inside the workspace share a search path's spelling, so
+    /// only the archive bytes keep their keys apart.
+    #[test]
+    fn nested_target_dirs_share_a_key_only_for_the_same_archive_bytes() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let targets = ["target-a", "target-b"].map(|name| unit.workspace.join(name));
+        let outs = targets.each_ref().map(|target| Unit::out_dir(target));
+        let set_second = |bytes: &[u8]| {
+            std::fs::write(
+                outs[1].join("libfoo.a"),
+                gnu_ar_named_object("foo.o", bytes),
+            )
+            .unwrap();
+        };
+        let keys = |kind: &str, crate_type: &str| {
+            [0, 1].map(|i| {
+                let search = format!("{kind}{}", outs[i].display());
+                unit.key(
+                    Some(&targets[i]),
+                    Some(&outs[i]),
+                    &[search],
+                    crate_type,
+                    &[],
+                    None,
+                )
+            })
+        };
+        for kind in ["native=", "all=", ""] {
+            set_second(b"object");
+            let [a, b] = keys(kind, "rlib");
+            assert_eq!(a.0, b.0, "{kind}: same bytes");
+            set_second(b"another object");
+            for crate_type in ["rlib", "staticlib"] {
+                let [a, b] = keys(kind, crate_type);
+                assert_distinct_link(a, b, &format!("{kind} {crate_type}: other bytes"));
+            }
+        }
+    }
+
+    /// Only a unit that links, reading a dir that may hold a shared library,
+    /// keeps the target dir's name in the path.
+    #[test]
+    fn a_nested_search_path_keeps_the_target_name_only_beside_a_shared_library() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let target = unit.workspace.join("target-a");
+        let [plain, shared] = ["plain", "shared"].map(|name| {
+            let dir = target.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        });
+        std::fs::write(shared.join("libx.so.1"), b"library").unwrap();
+        let normalizer = PathNormalizer::from_invocation(Some(&unit.workspace), &unit.invocation)
+            .with_target_dir(Some(&target));
+        let kept = |dir: &Path, flags: &[&str]| {
+            let argv = ["rustc", "--crate-name=mylib", "lib.rs"]
+                .iter()
+                .chain(flags)
+                .map(|arg| arg.to_string())
+                .collect::<Vec<_>>();
+            let args = RustcArgs::parse_for(&argv, &unit.invocation).unwrap();
+            let path = dir.to_str().unwrap();
+            link_search_spelling(&args, path, &normalizer).contains("target-a")
+        };
+        for linked in [
+            &["--crate-type=bin"][..],
+            &["--crate-type=proc-macro"],
+            &["--crate-type=lib", "--test"],
+        ] {
+            assert!(kept(&shared, linked), "{linked:?}");
+            assert!(!kept(&plain, linked), "{linked:?}");
+        }
+        assert!(!kept(&shared, &["--crate-type=rlib"]));
+    }
+
+    /// An rlib's key does not read an archive outside the unit's own OUT_DIR,
+    /// so two nested target dirs that hold different ones share the key. The
+    /// key then has to hand the dir to the store-time bundle audit, which
+    /// refuses the rlib. A unit that links the archive scans the dir instead.
+    #[test]
+    fn an_unscanned_archive_in_nested_target_dirs_is_left_to_the_audit() {
+        let _lock = key_test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let unit = Unit::new(dir.path());
+        let shapes: &[&str] = if cfg!(unix) {
+            &["sibling", "symlink"]
+        } else {
+            &["sibling"]
+        };
+        for shape in shapes {
+            let keys = |crate_type: &str| {
+                [
+                    ("target-a", &b"object"[..]),
+                    ("target-b", b"another object"),
+                ]
+                .map(|(name, bytes)| {
+                    let target = unit.workspace.join(name);
+                    let own = Unit::out_dir(&target);
+                    let sibling = target.join("debug/build/dep-sys-0123456789abcdef/out");
+                    std::fs::create_dir_all(&sibling).unwrap();
+                    std::fs::write(
+                        sibling.join("libdep.a"),
+                        gnu_ar_named_object("dep.o", bytes),
+                    )
+                    .unwrap();
+                    let search = if *shape == "symlink" {
+                        let link = own.join("linked");
+                        let _ = std::fs::remove_file(&link);
+                        #[cfg(unix)]
+                        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+                        link
+                    } else {
+                        sibling
+                    };
+                    let key = unit.key(
+                        Some(&target),
+                        Some(&own),
+                        &[native(&search)],
+                        crate_type,
+                        &[],
+                        None,
+                    );
+                    (search, key)
+                })
+            };
+            let [a, b] = keys("rlib");
+            assert_eq!(a.1.0, b.1.0, "{shape}: the key cannot tell them apart");
+            for (search, (_, outputs)) in [a, b] {
+                let native = outputs.native_archives.unwrap();
+                assert!(native.archives.is_empty(), "{shape}");
+                assert_eq!(native.dirs, [search], "{shape}");
+            }
+            let [(_, a), (_, b)] = keys("staticlib");
+            assert_distinct_link(a, b, &format!("{shape}: a staticlib scans the dir"));
+        }
+    }
+
     /// The key holds a sysroot's path and none of its files, so two target
     /// dirs in one workspace keep their sysroots apart. The same goes for a
     /// path in a flag kache does not model.

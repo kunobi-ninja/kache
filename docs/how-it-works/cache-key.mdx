@@ -272,6 +272,8 @@ Kache maps known roots to stable sentinels before hashing and asks the compiler 
 
 Common mappings include the workspace, Cargo home, Rustup home, temporary directory, target directory, and configured base directories. Add a missing root with `KACHE_BASE_DIR` or `paths.base_dirs`.
 
+A target directory inside the workspace, such as the default `target/`, maps like one outside it, so a native search path below it is keyed without the target directory's name. The archives there are keyed by content or checked before the result is stored. A linked output keeps the name when that search path holds a `.so`, because the key does not cover its contents. `--sysroot` and flags Kache does not model are keyed by path alone, so there a target directory inside the workspace keeps its name.
+
 Source files under Cargo's profile directory, such as the code a build script generates in `OUT_DIR`, appear as `/kache/profile/...` in compiled output, and their key identity leaves out the profile name. A custom profile that inherits `dev` and changes nothing compiles the same crates as `dev`, so it reuses their entries, including crates that `include!` generated code.
 
 The current directory, the workspace, the target and profile directories, and `KACHE_BASE_DIR` are matched in the spelling they were given as well as in their normal absolute form. On Windows, Cargo joins a `build.build-dir` written with `/` to its own `\` layout, so a generated source can spell its root with both separators, as in `D:/build\debug\build\<pkg>-<hash>\out/gen.rs`. Such a source maps to the profile directory in the key, in compiled output and in stored dep-info alike.
@@ -306,9 +308,15 @@ exact bytes in the rlib key. Direct links retain the
 archive path in this case. This applies only when Rust path normalization is on,
 the search path and `OUT_DIR` are absolute, and the resolved search directory
 stays inside that `OUT_DIR`. Native links, test binaries, `staticlib` outputs,
-metadata-only outputs, and bare, `all=` or `framework=` search paths keep their existing path
-identity, as do coverage, trybuild and normalization opt-out builds. A Microsoft COFF
+metadata-only outputs, and bare, `all=` or `framework=` search paths keep the profile name in the
+path they are keyed by, as do coverage, trybuild and normalization opt-out builds. A Microsoft COFF
 library that a link or a metadata-only output reads is the exception, described next.
+
+A `#[link(kind = "static")]` attribute can bundle an archive from another
+`-L` directory without a `-l` flag, so the key does not cover its contents.
+Kache checks each rlib before storing it and leaves one that carries such an
+archive uncached. Archives inside a Cargo registry package or git checkout are
+exempt, because the path in the key names their version.
 
 A unit that links a Microsoft COFF library it can read (both linker indexes,
 recognized object machines), test binaries included, keys it by its content

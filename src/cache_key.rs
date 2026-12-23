@@ -2634,7 +2634,8 @@ fn package_directories(root: &Path, limit: usize) -> Option<Vec<PathBuf>> {
 /// Rlib native inputs beneath this unit's OUT_DIR are all content-keyed by
 /// `native_scan_dirs`, including archive member names and timestamps. Rustc
 /// bundles those members without recording their absolute search directory.
-/// Linked outputs and framework/all search paths keep their existing identity.
+/// Linked outputs and framework/all search paths keep their normalized path,
+/// profile name included.
 /// Source files always use `source_path_identity`: rustc can expose their
 /// spelling through file!(), caller locations and debug information.
 pub(crate) fn out_dir_native_search_identity(
@@ -5161,8 +5162,8 @@ fn compute_key_into(
     // key. Modeled diagnostics / lint / query / path flags are stripped
     // during arg parsing, so they never reach here. Normalize via PathNormalizer
     // (a residual token can embed a machine-local path, keyed by that path
-    // alone) and sort so argv order /
-    // host paths don't perturb the key. Folded only when non-empty, so the
+    // alone) and sort so argv order and host paths don't perturb the key.
+    // Folded only when non-empty, so the
     // common case (no residual) is byte-identical and needs no
     // CACHE_KEY_VERSION bump (same precedent as RUSTC_BOOTSTRAP above).
     if !args.residual_args.is_empty() {

@@ -24346,6 +24346,8 @@ mod build_script_target_paths {
         for (file, first, second) in [
             ("libx.so", elf([3, 0], b"one"), elf([3, 0], b"two")),
             ("libx.so.1", elf([3, 0], b"one"), elf([3, 0], b"two")),
+            // MinGW links a DLL directly.
+            ("x.DLL", b"MZ one".to_vec(), b"MZ two".to_vec()),
             // `-l dylib:+verbatim=plugin`.
             ("plugin", elf([0, 3], b"one"), elf([0, 3], b"two")),
             // A linker script.

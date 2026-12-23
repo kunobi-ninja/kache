@@ -452,7 +452,7 @@ impl Cause {
             ),
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
             Cause::NewUnit => {
-                "new Cargo unit: dependencies, features or profile changed".to_string()
+                "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
             }
             Cause::Unexplained => "miss details were not recorded".to_string(),
         }
@@ -1623,7 +1623,7 @@ mod tests {
         assert_eq!(unexplained_misses(&events, &now), 1);
         assert_eq!(
             Cause::NewUnit.describe(),
-            "new Cargo unit: dependencies, features or profile changed"
+            "first compile of this Cargo unit: dependencies, features, profile, version or command differ"
         );
     }
 

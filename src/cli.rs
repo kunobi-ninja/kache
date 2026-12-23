@@ -7608,8 +7608,8 @@ fn host_config_in_effect(status: &crate::config::HostConfigStatus) -> Option<Str
     }
 }
 
-/// Wording for the "Host config" check, as `(pass, detail, fix hint)`. Pure,
-/// so each state is testable without a host file on the machine.
+/// Wording for the "Host config" and "User config" checks, as `(pass, detail,
+/// fix hint)`. Pure, so each state is testable without either file.
 fn doctor_host_config_check(
     status: &crate::config::HostConfigStatus,
 ) -> (bool, String, Option<String>) {
@@ -8336,6 +8336,17 @@ pub fn doctor(
         detail: host_detail,
         fix: host_fix,
     });
+
+    // 3c. The user config, when the project file inherits it
+    if let Some(status) = crate::config::inherited_config_status() {
+        let (pass, detail, fix) = doctor_host_config_check(&status);
+        checks.push(Check {
+            label: "User config",
+            pass,
+            detail,
+            fix,
+        });
+    }
 
     // 4. Cache directory
     if let Some(ref cfg) = config {

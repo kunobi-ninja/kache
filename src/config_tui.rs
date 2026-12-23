@@ -1531,6 +1531,7 @@ mod tests {
     #[test]
     fn test_build_fields_preserves_values() {
         let config = FileConfig {
+            inherit: None,
             cc: None,
             paths: None,
             workspace: None,
@@ -2081,6 +2082,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 
+    /// The editor shows and saves the project file alone: `inherit` stays, and
+    /// no value from the user config is written into the project.
+    #[test]
+    fn editor_save_keeps_inherit_and_writes_only_project_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".kache.toml");
+        std::fs::write(
+            &path,
+            "inherit = true # keep\n\n[cache]\nlocal_max_size = \"10GiB\"\n",
+        )
+        .unwrap();
+
+        let mut state = load_editor_state(&path, &empty_env()).unwrap();
+        let salt = state
+            .fields
+            .iter()
+            .position(|field| field.key == "key_salt")
+            .unwrap();
+        state.fields[salt].value = "project".to_string();
+        do_save_to(&mut state, &path);
+
+        assert_eq!(state.status.as_deref(), Some("Saved!"));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "inherit = true # keep\n\n[cache]\nlocal_max_size = \"10GiB\"\nkey_salt = \"project\"\n"
+        );
+    }
+
     #[test]
     fn editor_save_clears_visible_values_without_clearing_hidden_settings() {
         let source = include_str!("../tests/fixtures/config_editor_legacy.toml");
@@ -2151,6 +2180,7 @@ mod tests {
     #[test]
     fn test_fields_to_file_config_roundtrip() {
         let original = FileConfig {
+            inherit: None,
             cc: None,
             paths: Some(PathsFileConfig {
                 base_dirs: Some(vec!["/snap".to_string(), "/var/lib/flatpak".to_string()]),

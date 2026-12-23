@@ -280,6 +280,11 @@ pub struct RustcArgs {
     /// The key normalizes known machine-local FROM prefixes while retaining
     /// unrelated FROM values, TO values, and occurrence order.
     pub remap_path_prefixes: Vec<String>,
+    /// Direct rustc `--remap-path-scope` values in argv order. Cargo passes one
+    /// to every crate when the `trim-paths` profile setting is on. Rustc refuses
+    /// a repeated flag, so every occurrence is kept: if `all` then `object` had
+    /// the key of `object` alone, a hit would hide that error.
+    pub remap_path_scopes: Vec<String>,
     /// Inner rustc path for double-wrapper case (RUSTC_WRAPPER + RUSTC_WORKSPACE_WRAPPER).
     /// When both wrappers are active, cargo passes: wrapper workspace_wrapper rustc <args>.
     /// This field holds the rustc path that the workspace wrapper expects as its first arg.
@@ -464,6 +469,7 @@ impl RustcArgs {
             unstable_flags: Vec::new(),
             frontend_jobs: Vec::new(),
             remap_path_prefixes: Vec::new(),
+            remap_path_scopes: Vec::new(),
             inner_rustc,
             all_args: rustc_args.to_vec(),
             raw_args,
@@ -665,6 +671,17 @@ impl RustcArgs {
                     parsed
                         .remap_path_prefixes
                         .push(arg["--remap-path-prefix=".len()..].to_string());
+                }
+                "--remap-path-scope" => {
+                    i += 1;
+                    parsed
+                        .remap_path_scopes
+                        .push(rustc_args.get(i).cloned().unwrap_or_default());
+                }
+                _ if arg.starts_with("--remap-path-scope=") => {
+                    parsed
+                        .remap_path_scopes
+                        .push(arg["--remap-path-scope=".len()..].to_string());
                 }
                 "--print" | "--explain" => {
                     is_query = true;
@@ -1643,6 +1660,7 @@ mod tests {
         unstable_flags: Vec<String>,
         frontend_jobs: Vec<String>,
         remap_path_prefixes: Vec<String>,
+        remap_path_scopes: Vec<String>,
         inner_rustc: Option<PathBuf>,
         all_args: Vec<String>,
         residual_args: Vec<String>,
@@ -1692,6 +1710,7 @@ mod tests {
             unstable_flags: parsed.unstable_flags.clone(),
             frontend_jobs: parsed.frontend_jobs.clone(),
             remap_path_prefixes: parsed.remap_path_prefixes.clone(),
+            remap_path_scopes: parsed.remap_path_scopes.clone(),
             inner_rustc: parsed.inner_rustc.clone(),
             all_args: parsed.all_args.clone(),
             residual_args: parsed.residual_args.clone(),
@@ -2362,6 +2381,45 @@ mod tests {
             parsed.remap_path_prefixes,
             vec!["/work/a=/src".to_string(), "/work/b=/generated".to_string()]
         );
+        assert!(parsed.residual_args.is_empty());
+    }
+
+    #[test]
+    fn remap_path_scopes_capture_both_spellings_and_every_occurrence() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["rustc".to_string()];
+            argv.extend(extra.iter().map(|s| s.to_string()));
+            let parsed = RustcArgs::parse(&argv).unwrap();
+            assert!(parsed.residual_args.is_empty(), "{extra:?}");
+            parsed
+        };
+
+        let separated = parse(&["--remap-path-scope", "macro,object"]);
+        let attached = parse(&["--remap-path-scope=macro,object"]);
+        assert_eq!(separated.remap_path_scopes, ["macro,object"]);
+        assert_eq!(attached.remap_path_scopes, separated.remap_path_scopes);
+
+        let repeated = parse(&["--remap-path-scope=all", "--remap-path-scope", "object"]);
+        assert_eq!(repeated.remap_path_scopes, ["all", "object"]);
+
+        // Rustc refuses a flag without its value, so that is recorded too.
+        let missing_value = parse(&["--remap-path-scope"]);
+        assert_eq!(missing_value.remap_path_scopes, [""]);
+    }
+
+    /// A positional argument that names an existing file is the source file. A
+    /// scope is a value, whatever files exist.
+    #[test]
+    fn remap_path_scope_value_is_never_the_source_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = dir.path().join("object");
+        std::fs::write(&scope, b"").unwrap();
+        let scope = scope.to_str().unwrap().to_string();
+        let argv = ["rustc", "--remap-path-scope", &scope, "src/lib.rs"].map(String::from);
+        let parsed = RustcArgs::parse(&argv).unwrap();
+
+        assert_eq!(parsed.source_file.as_deref(), Some(Path::new("src/lib.rs")));
+        assert_eq!(parsed.remap_path_scopes, [scope]);
         assert!(parsed.residual_args.is_empty());
     }
 

@@ -13327,6 +13327,31 @@ fn build_tree_roots_read_the_unit_out_dir_and_target() {
         "the target dir comes from --out-dir and --target"
     );
 }
+
+/// The bundle audit takes any `ar` archive, by its content and not its name.
+#[test]
+fn native_dir_ar_files_go_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("value.blob", &b"!<arch>\n"[..]),
+        ("libthin.a", b"!<thin>\n"),
+        ("libm.a", b"/* GNU ld script */"),
+        ("short.a", b"x"),
+    ] {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    std::fs::create_dir(dir.path().join("sub.a")).unwrap();
+    assert_eq!(
+        native_dir_ar_files(dir.path()).unwrap(),
+        ["libthin.a", "value.blob"].map(|name| dir.path().join(name))
+    );
+    assert!(
+        native_dir_ar_files(&dir.path().join("absent"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn native_dir_archives_list_regular_archives_in_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -13470,11 +13495,11 @@ fn is_under_any_compares_whole_components() {
     assert!(!is_under_any(Path::new("/a"), &[]));
 }
 
-/// The bundle audit reads an rlib's scanned `-L` dirs, so a system
-/// library dir outside the build tree cannot refuse every rlib that sees
-/// it. Other units report none.
+/// The bundle audit covers every native `-L` dir of an rlib outside Cargo's
+/// packages, system library dirs included: the scan reads those for no unit,
+/// so nothing else sees an archive bundled from one. Other units report none.
 #[test]
-fn audit_dirs_are_an_rlibs_scanned_dirs() {
+fn audit_dirs_are_an_rlibs_native_dirs() {
     let tree = native_tree();
     let normalizer = PathNormalizer::empty();
     let context = NativeLinkContext {
@@ -13486,8 +13511,87 @@ fn audit_dirs_are_an_rlibs_scanned_dirs() {
         let argv = unit_args(crate_type, &tree.deps, &[]);
         fold_inputs(&argv, &dirs, &[], &context).unwrap().1.dirs
     };
-    assert_eq!(audit_dirs("rlib"), std::slice::from_ref(&tree.out));
+    assert_eq!(
+        audit_dirs("rlib"),
+        [tree.out.clone(), tree.elsewhere.clone()]
+    );
     assert!(audit_dirs("bin").is_empty());
+
+    let cargo_home = PathNormalizer::from_invocation(
+        None,
+        &InvocationEnv::from_parts(
+            [("CARGO_HOME", tree.target.as_os_str())],
+            None,
+            None,
+            tree.deps.clone(),
+        ),
+    );
+    let package = PathBuf::from(crate::path_normalizer::canonical_string(&tree.target).unwrap())
+        .join("registry/src/index-1/foo-1.0.0/lib");
+    let argv = unit_args("rlib", &tree.deps, &[]);
+    let context = unix_context("x86_64-unknown-linux-gnu", &cargo_home);
+    let dirs = [package, tree.elsewhere.clone()];
+    assert_eq!(
+        fold_inputs(&argv, &dirs, &[], &context).unwrap().1.dirs,
+        std::slice::from_ref(&tree.elsewhere)
+    );
+}
+
+/// The scan skips a dir that is a symlink into a system library dir, so a
+/// linked output is keyed by where the link leads. A dir that needs no link,
+/// or that leads into the build tree, folds nothing.
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_system_dir_keys_a_linked_output_by_its_target() {
+    let tree = native_tree();
+    let normalizer = PathNormalizer::empty();
+    let system = resolved_path(&tree.elsewhere);
+    let versions = ["1", "2"].map(|version| {
+        let dir = system.join(version);
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    });
+    let link = tree.out.join("linked");
+    let context = |build_tree: Vec<PathBuf>| NativeLinkContext {
+        system_dirs: vec![system.clone()],
+        build_tree,
+        ..unix_context("x86_64-unknown-linux-gnu", &normalizer)
+    };
+    let outside = context(Vec::new());
+    let folds = |crate_type: &str, framework: bool| {
+        let argv = unit_args(crate_type, &tree.deps, &[]);
+        versions.each_ref().map(|version| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(version, &link).unwrap();
+            let dirs = std::slice::from_ref(&link);
+            let none: &[PathBuf] = &[];
+            let (native, frameworks) = if framework {
+                (none, dirs)
+            } else {
+                (dirs, none)
+            };
+            fold_inputs(&argv, native, frameworks, &outside).unwrap().0
+        })
+    };
+    for (crate_type, framework) in [("bin", false), ("staticlib", false), ("bin", true)] {
+        let [one, two] = folds(crate_type, framework);
+        assert_ne!(one, two, "{crate_type} framework={framework}");
+    }
+    // An rlib's bundle audit reads through the link instead.
+    let [one, two] = folds("rlib", false);
+    assert_eq!(one, two);
+
+    let env = InvocationEnv::capture();
+    let dirs = [tree.out.clone(), link.clone(), versions[0].clone()];
+    assert_eq!(
+        outside.linked_system_dirs(dirs.iter(), &env),
+        [(1, versions[1].clone())]
+    );
+    assert!(
+        context(vec![versions[1].clone()])
+            .linked_system_dirs(dirs.iter(), &env)
+            .is_empty()
+    );
 }
 
 /// rustc hands the value of a `link-arg` `-l` spec to the linker as is,
@@ -14029,7 +14133,7 @@ fn rlib_bundle_uses_one_effective_spec_per_library() {
 /// hashed and what the rlib carries.
 ///
 /// A dir outside the workspace counts like one inside it (see
-/// [`audit_dirs_are_an_rlibs_scanned_dirs`] for system library dirs).
+/// [`audit_dirs_are_an_rlibs_native_dirs`] for system library dirs).
 #[test]
 fn native_bundle_audit_marks_rlibs_with_a_native_dir() {
     let _lock = key_test_lock();

@@ -1278,10 +1278,9 @@ pub struct KeyedNativeArchives {
     /// The keyed archives the unit's rlib carries, through a bundled `-l
     /// static` spec. The other keyed archives are not in the rlib.
     pub bundled: Vec<BundledArchive>,
-    /// On an rlib, the unit's `native=`, `all=` and bare `-L` dirs the scan
-    /// reads (see [`NativeLinkContext::scanned_dirs`]), without repeats:
-    /// where the bundle audit looks for unkeyed archives. Empty on other
-    /// units.
+    /// On an rlib, the unit's `native=`, `all=` and bare `-L` dirs outside
+    /// Cargo's packages, without repeats: where the bundle audit looks for
+    /// unkeyed archives. Empty on other units.
     pub dirs: Vec<PathBuf>,
 }
 
@@ -5016,7 +5015,7 @@ fn compute_key_into(
     // without that audit must not serve this one.
     if needs_native_bundle_audit(args, &native_archives.dirs) {
         hasher.set_group("native_bundle_audit");
-        fold_field(&mut hasher, b"native_bundle_audit.v2", b"");
+        fold_field(&mut hasher, b"native_bundle_audit.v3", b"");
         tracing::trace!("[key:{}] native_bundle_audit", crate_name);
     }
     out.native_archives = Some(native_archives);
@@ -6240,10 +6239,22 @@ fn cargo_target_dir(profile: &Path, target: Option<&str>) -> PathBuf {
 
 /// The regular `*.a` and `*.lib` files directly in `dir`, sorted. A missing
 /// dir holds none; any other read failure is an error.
-pub(crate) fn native_dir_archives(dir: &Path) -> Result<Vec<PathBuf>> {
+fn native_dir_archives(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut archives = Vec::new();
     for path in native_dir_entries(dir)? {
         if is_native_archive_path(&path) && path.is_file() {
+            archives.push(path);
+        }
+    }
+    Ok(archives)
+}
+
+/// Every `ar` archive directly in `dir`, sorted, whatever its file name: a
+/// `+verbatim` library needs no `.a` or `.lib`.
+pub(crate) fn native_dir_ar_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut archives = Vec::new();
+    for path in native_dir_entries(dir)? {
+        if path.is_file() && crate::native_archive::has_archive_magic(&path)? {
             archives.push(path);
         }
     }
@@ -6518,6 +6529,27 @@ impl NativeLinkContext<'_> {
             .cloned()
             .collect()
     }
+
+    /// The dirs among `dirs` that only a symlink leads to a system library
+    /// dir, by position, with the dir each resolves to. The scan leaves them
+    /// out (see [`Self::scanned_dirs`]), and their own path does not say which
+    /// system dir they stand for.
+    fn linked_system_dirs<'a>(
+        &self,
+        dirs: impl Iterator<Item = &'a PathBuf>,
+        env: &InvocationEnv,
+    ) -> Vec<(usize, PathBuf)> {
+        dirs.enumerate()
+            .filter(|(_, dir)| !is_under_any(dir, &self.system_dirs))
+            .filter_map(|(index, dir)| Some((index, resolved_path_for(dir, env)?)))
+            .filter(|(_, resolved)| {
+                is_under_any(resolved, &self.system_dirs)
+                    && !self.build_tree.iter().any(|root| {
+                        resolved_path_for(root, env).is_some_and(|root| resolved.starts_with(root))
+                    })
+            })
+            .collect()
+    }
 }
 
 /// The `-L` dirs (`dirs`) whose every archive keys this unit. A unit whose
@@ -6534,7 +6566,8 @@ impl NativeLinkContext<'_> {
 /// would re-key every link, and one thin archive would make every link
 /// uncacheable. There only what an `-l` of this unit resolves to is keyed,
 /// so an archive that reaches the output with no such `-l` (through a
-/// dependency's rlib, a `#[link]` attribute or a `-bundle` spec) is not.
+/// dependency's rlib, a `#[link]` attribute or a `-bundle` spec) is not. The
+/// store-time bundle audit refuses an rlib that carries one.
 fn native_scan_dirs(
     args: &RustcArgs,
     dirs: &[PathBuf],
@@ -6568,7 +6601,8 @@ fn native_scan_dirs(
 ///   [`NativeLinkContext::scanned_dirs`] keeps. Cargo hands a build script's
 ///   `-L` to every dependent, so this keys archives that reach the output
 ///   only through a dependency's rlib, whose own bytes no `--extern` of this
-///   unit covers.
+///   unit covers;
+/// - on a linking unit, the system library dir a symlinked `-L` dir leads to.
 ///
 /// A linking unit with a `link-arg` `-l` spec is refused: rustc hands its
 /// value to the linker as is, and no rule here reads it.
@@ -6856,9 +6890,29 @@ fn fold_native_link_inputs<H: KeyFold>(
             hash_archive,
         )?);
     }
-    // Only an rlib's store runs the bundle audit.
+    if args.links_native_closure() {
+        for (index, resolved) in context.linked_system_dirs(
+            lib_dirs.iter().chain(search.framework),
+            args.invocation_env(),
+        ) {
+            let mut value = format!("{index}=").into_bytes();
+            value.extend(env_os_key_bytes(resolved.as_os_str()));
+            fold_field(hasher, b"link_search_system_dir.v1:", &value);
+            tracing::trace!(
+                "[key:{}] link_search_system_dir:{index}={}",
+                crate_name,
+                resolved.display()
+            );
+        }
+    }
+    // Only an rlib's store runs the bundle audit. It reads the system library
+    // dirs too, and only for an rlib with a member nothing accounts for. A
+    // Cargo package is fixed for the version its path names.
     let audit_dirs = if args.emits_rlib() {
-        context.scanned_dirs_for(search.native, args.invocation_env())
+        let unique = unique_dirs(search.native);
+        dirs_outside_packages(&unique, |dir| context.path_normalizer.normalize(dir))
+            .cloned()
+            .collect()
     } else {
         Vec::new()
     };

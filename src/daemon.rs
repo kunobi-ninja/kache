@@ -2075,7 +2075,7 @@ fn warn_window_open(last: &mut Option<Instant>, now: Instant, every: Duration) -
 /// on a shared runner a pull request job can leave one behind.
 fn readonly_upload_skip_message() -> String {
     let reason = crate::policy::forced_remote_readonly().map_or_else(
-        || "KACHE_REMOTE_READONLY or cache.remote_readonly".to_string(),
+        || "KACHE_REMOTE_READONLY, cache.remote_readonly or cache.remote.anonymous".to_string(),
         |forced| forced.reason,
     );
     format!(

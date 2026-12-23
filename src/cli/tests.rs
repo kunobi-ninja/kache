@@ -334,7 +334,7 @@ fn stats_names_the_host_config_only_when_in_effect() {
 /// wins over it.
 #[test]
 fn remote_access_reports_the_explained_cause() {
-    let ok = remote_access_from(Ok(()), None, None);
+    let ok = remote_access_from(Ok(()), None, None, false);
     assert!(ok.pass);
     assert_eq!(ok.detail, "reachable; credentials accepted");
     assert_eq!(ok.fix, None);
@@ -344,11 +344,16 @@ fn remote_access_reports_the_explained_cause() {
         r#"S3Error { code: "ExpiredToken" }"#,
     )
     .into();
-    let failed = remote_access_from(Err(expired), Some("us-east-1"), None);
+    let failed = remote_access_from(Err(expired), Some("us-east-1"), None, false);
     assert!(!failed.pass);
     assert!(failed.fix.unwrap().contains("expired"));
 
-    let unknown = remote_access_from(Err(anyhow::anyhow!("connection refused")), None, None);
+    let unknown = remote_access_from(
+        Err(anyhow::anyhow!("connection refused")),
+        None,
+        None,
+        false,
+    );
     assert!(!unknown.pass);
     assert!(unknown.detail.contains("connection refused"));
     assert_eq!(
@@ -362,7 +367,7 @@ fn remote_access_reports_the_explained_cause() {
 /// reason alone.
 #[test]
 fn remote_access_names_the_credential_source_and_a_stopped_chain() {
-    let ok = remote_access_from(Ok(()), None, Some("EC2 instance metadata"));
+    let ok = remote_access_from(Ok(()), None, Some("EC2 instance metadata"), false);
     assert!(ok.pass);
     assert_eq!(
         ok.detail,
@@ -380,7 +385,7 @@ fn remote_access_names_the_credential_source_and_a_stopped_chain() {
     ))
     .context("GET s3://bucket/kache-doctor-probe")
     .context(failure.clone());
-    let failed = remote_access_from(Err(stopped), Some("us-east-1"), None);
+    let failed = remote_access_from(Err(stopped), Some("us-east-1"), None, false);
     assert!(!failed.pass);
     assert_eq!(failed.detail, failure.to_string());
     assert_eq!(
@@ -390,6 +395,34 @@ fn remote_access_names_the_credential_source_and_a_stopped_chain() {
              instance credentials"
         )
     );
+}
+
+/// Doctor says that an anonymous remote is read-only and used no credentials.
+#[test]
+fn doctor_describes_an_anonymous_remote() {
+    let access = remote_access_from(Ok(()), None, None, true);
+    assert!(access.pass);
+    assert!(access.detail.contains("unsigned"), "{}", access.detail);
+    assert!(!access.detail.contains("credentials"), "{}", access.detail);
+    let refused = anyhow::anyhow!("connection refused");
+    let access = remote_access_from(Err(refused), None, None, true);
+    assert_eq!(
+        access.fix.as_deref(),
+        Some("check the endpoint, bucket and region")
+    );
+
+    let forced = Some("pull request".to_string());
+    let mut remote = test_remote_cfg();
+    assert_eq!(readonly_reason(&remote, None), None);
+    assert_eq!(readonly_reason(&remote, forced.clone()), forced);
+    let crate::config::RemoteBackendConfig::S3(s3) = &mut remote.backend else {
+        panic!("expected an S3 remote");
+    };
+    s3.anonymous = true;
+    for forced in [None, forced] {
+        let reason = readonly_reason(&remote, forced).unwrap();
+        assert!(reason.contains("cache.remote.anonymous"), "{reason}");
+    }
 }
 
 /// A transport whose GET never answers.

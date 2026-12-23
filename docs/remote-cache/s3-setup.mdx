@@ -103,6 +103,28 @@ On an EC2 machine where `AWS_PROFILE` names a profile without credentials, such 
 
 Kache logs which source supplied the credentials at info level, in `kache.log` and the daemon's log, when it first signs with that source and whenever the source changes. A passing `Remote access` check names the source too, for example `credentials from EC2 instance metadata accepted`.
 
+### Read a public bucket
+
+To read a bucket whose policy allows anonymous `s3:GetObject`, set `anonymous = true`:
+
+```toml
+[cache.remote]
+type = "s3"
+bucket = "acme-public-cache"
+region = "eu-west-1"
+anonymous = true
+```
+
+Whoever can write to the bucket controls the artifacts you get. Kache restores them into your build, so only read a bucket whose writers you trust.
+
+Kache then sends every request unsigned and loads no credentials, even when `KACHE_S3_ACCESS_KEY` or AWS variables are set. The remote is read-only: builds, `kache sync --push` and `kache save-manifest` upload nothing, and `pull_request_prefix` does not apply.
+
+Without `anonymous = true`, S3 requests still fail when Kache finds no credentials. The setting has no environment variable, so the background daemon and your builds read it from the same file.
+
+`anonymous = true` with a profile (`profile` or `KACHE_S3_PROFILE`), or with a `gcs`, `oci` or `filesystem` remote, is a configuration error. Builds then run without the remote, and `kache stats` shows the reason. Kache ignores `AWS_PROFILE` here. S3 Express One Zone buckets need credentials and cannot be read this way.
+
+If the bucket refuses anonymous reads, every lookup looks like a miss and `kache doctor` still reports the remote as reachable. Check the bucket policy if the cache never hits.
+
 ### Behind a proxy
 
 Kache asks for ECS and EC2 instance credentials through the HTTP client it uses for S3, and that client honors `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`. A metadata request sent through a proxy does not reach this machine's metadata service. When a proxy is set, exclude the metadata addresses:

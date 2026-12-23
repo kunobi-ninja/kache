@@ -23,7 +23,7 @@ use std::{
     process::{Output, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -41,6 +41,8 @@ struct MockS3 {
     objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     requests: Arc<Mutex<Vec<String>>>,
     sigv4_requests: Arc<AtomicUsize>,
+    /// Serve unsigned reads, as a public bucket does.
+    public: Arc<AtomicBool>,
 }
 
 impl MockS3 {
@@ -124,14 +126,18 @@ async fn s3_handler(
         })
         && headers.contains_key("x-amz-date")
         && headers.contains_key("x-amz-content-sha256");
-    if !has_sigv4 {
+    let public_read = store.public.load(Ordering::Relaxed)
+        && !headers.contains_key(AUTHORIZATION)
+        && (method == Method::GET || method == Method::HEAD);
+    if has_sigv4 {
+        store.sigv4_requests.fetch_add(1, Ordering::Relaxed);
+    } else if !public_read {
         return s3_error(
             StatusCode::FORBIDDEN,
             "SignatureDoesNotMatch",
             "required SigV4 headers are missing",
         );
     }
-    store.sigv4_requests.fetch_add(1, Ordering::Relaxed);
 
     let bucket_path = format!("/{BUCKET}");
     if (uri.path() == bucket_path || uri.path() == format!("{bucket_path}/"))
@@ -261,6 +267,15 @@ impl Client {
         .unwrap();
     }
 
+    /// The same remote read without credentials. The keys [`Self::command`]
+    /// sets stay in the environment.
+    fn configure_anonymous_s3(&self, endpoint: &str) {
+        self.configure_s3(endpoint);
+        let mut config = std::fs::read_to_string(&self.config_path).unwrap();
+        config.push_str("anonymous = true\n");
+        std::fs::write(&self.config_path, config).unwrap();
+    }
+
     fn command(&self) -> std::process::Command {
         let mut command = std::process::Command::new(kache_binary());
         command
@@ -372,6 +387,17 @@ impl Client {
         );
     }
 
+    fn succeed(&mut self, project: &Path, args: &[&str]) {
+        let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+        let output = self.run(project, &args);
+        assert!(
+            output.status.success(),
+            "kache {args:?} failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
     fn report(&mut self, project: &Path) -> serde_json::Value {
         let output = self.run(
             project,
@@ -462,9 +488,8 @@ fn run_round_trip(endpoint: &str) {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s3_sync_round_trip_across_isolated_caches() {
-    let store = MockS3::default();
+/// Run `work` against `store`, served at the endpoint it is given.
+async fn with_store(store: &MockS3, work: impl FnOnce(&str) + Send + 'static) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new()
@@ -480,10 +505,70 @@ async fn s3_sync_round_trip_across_isolated_caches() {
             .await
     });
 
-    let round_trip = tokio::task::spawn_blocking(move || run_round_trip(&endpoint)).await;
+    let result = tokio::task::spawn_blocking(move || work(&endpoint)).await;
     let _ = shutdown_tx.send(());
     server.await.unwrap().unwrap();
-    round_trip.expect("round-trip worker panicked");
+    result.expect("store worker panicked");
+}
+
+/// A daemon configured for a public bucket restores from it unsigned, and
+/// nothing it or the command line does sends a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_anonymous_remote_serves_compiles_and_is_never_written() {
+    let store = MockS3::default();
+    let bucket = store.clone();
+    with_store(&store, move |endpoint| {
+        build_kache();
+        let source = TempDir::new().unwrap();
+        write_fixture(source.path());
+        let mut producer = Client::new();
+        producer.configure_local_only();
+        producer.compile(source.path(), TempDir::new().unwrap().path());
+        producer.configure_s3(endpoint);
+        producer.sync(source.path(), "--push");
+        bucket.public.store(true, Ordering::Relaxed);
+        let published = bucket.requests().len();
+        let signed = bucket.sigv4_request_count();
+
+        let mut consumer = Client::new();
+        consumer.configure_anonymous_s3(endpoint);
+        consumer.succeed(source.path(), &["daemon", "start"]);
+        consumer.compile(source.path(), TempDir::new().unwrap().path());
+        // A second unit the bucket lacks gives the consumer something to push.
+        std::fs::write(source.path().join("lib.rs"), "pub fn local() {}\n").unwrap();
+        consumer.compile(source.path(), TempDir::new().unwrap().path());
+        let report = consumer.report(source.path());
+        let results: Vec<_> = report["all_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["crate_name"] == "s3remote")
+            .map(|event| event["result"].as_str().unwrap())
+            .collect();
+        assert!(results.contains(&"remote_hit"), "{report}");
+        assert!(
+            results.contains(&"miss") || results.contains(&"dup"),
+            "{report}"
+        );
+        consumer.sync(source.path(), "--push");
+        consumer.succeed(source.path(), &["save-manifest"]);
+        consumer.succeed(source.path(), &["daemon", "stop"]);
+
+        let requests = bucket.requests().split_off(published);
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|request| !request.starts_with("PUT ")),
+            "an anonymous client must not write: {requests:?}"
+        );
+        assert_eq!(bucket.sigv4_request_count(), signed, "{requests:?}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_sync_round_trip_across_isolated_caches() {
+    let store = MockS3::default();
+    with_store(&store, run_round_trip).await;
 
     let keys = store.keys();
     assert!(

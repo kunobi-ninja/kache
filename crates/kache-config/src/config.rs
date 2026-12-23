@@ -5502,6 +5502,7 @@ fn parse_layered_file_config_for(
     // file does: together they win over the host file, and the environment
     // wins over both.
     if let Some(mut user) = user {
+        apply_user_limits(&mut chosen, &mut user);
         merge_config_tables(&mut user, chosen);
         chosen = user;
     }
@@ -5512,6 +5513,73 @@ fn parse_layered_file_config_for(
         .context("parsing kache config file")?;
     drop_misplaced_inherit(invocation, path, &mut file);
     Ok(file)
+}
+
+/// Keep a project from loosening the user's limits on a remote or planner it
+/// inherits. The project can tighten them, and a remote it declares itself
+/// follows its own keys. A project key that loses is removed, so the merge
+/// and `kache doctor` both see the user's value.
+fn apply_user_limits(project: &mut toml::Table, user: &mut toml::Table) {
+    let inherits =
+        |table: &str| cache_key_of(user, table).is_some() && cache_key_of(project, table).is_none();
+    let inherits_remote = inherits("remote");
+    let inherits_planner = inherits("planner");
+    let loosens = |key: &str| {
+        cache_key_of(user, key).and_then(toml::Value::as_bool) == Some(true)
+            && cache_key_of(project, key).and_then(toml::Value::as_bool) == Some(false)
+    };
+    let loosens_local_only = loosens("local_only");
+    let loosens_readonly = loosens("remote_readonly");
+
+    if inherits_remote {
+        for (key, loosened) in [
+            ("local_only", loosens_local_only),
+            ("remote_readonly", loosens_readonly),
+        ] {
+            if loosened {
+                remove_config_key(project, &["cache", key]);
+                tracing::warn!(
+                    "project config: ignoring cache.{key} = false: the user config sets it for the remote this project inherits"
+                );
+            }
+        }
+        limit_github_writes(project, user);
+    } else if loosens_local_only && inherits_planner {
+        // The project may use its own remote, but not the user's planner.
+        remove_config_key(user, &["cache", "planner"]);
+        tracing::warn!(
+            "project config: not inheriting cache.planner: the user config sets local_only"
+        );
+    }
+}
+
+/// Drop the events a project's `github_writes` adds to the user's list. A
+/// name kache does not know stays, because it turns every exception off.
+fn limit_github_writes(project: &mut toml::Table, user: &toml::Table) {
+    let Some(allowed) = cache_key_of(user, "github_writes").and_then(toml::Value::as_array) else {
+        return;
+    };
+    let known = |event: &toml::Value| {
+        event
+            .as_str()
+            .is_some_and(crate::policy::is_github_write_event)
+    };
+    if !allowed.iter().all(known) {
+        remove_config_key(project, &["cache", "github_writes"]);
+        return;
+    }
+    if let Some(events) = project
+        .get_mut("cache")
+        .and_then(|cache| cache.get_mut("github_writes"))
+        .and_then(toml::Value::as_array_mut)
+    {
+        events.retain(|event| allowed.contains(event) || !known(event));
+    }
+}
+
+/// The value of `[cache] key` in a config table.
+fn cache_key_of<'a>(table: &'a toml::Table, key: &str) -> Option<&'a toml::Value> {
+    table.get("cache")?.get(key)
 }
 
 /// Clear `inherit` and warn when the chosen file is not a discovered project
@@ -5587,12 +5655,15 @@ pub fn host_config_status() -> HostConfigStatus {
     let invocation = InvocationEnv::capture();
     let chosen_path = normalize_config_path(resolve_config_path());
     let chosen_bytes = std::fs::read(&chosen_path).unwrap_or_default();
-    let chosen = chosen_config_table(&invocation, &chosen_path, &chosen_bytes);
+    let mut chosen = chosen_config_table(&invocation, &chosen_path, &chosen_bytes);
     let user = read_user_layer_snapshot(
         user_layer_path_for(&invocation, &chosen_path),
         &chosen_bytes,
     );
-    let user_table = user_config_layer(user.as_ref());
+    let mut user_table = user_config_layer(user.as_ref());
+    if let Some(table) = &mut user_table {
+        apply_user_limits(&mut chosen, table);
+    }
     let mut above = vec![(Some(&chosen), chosen_path.as_path())];
     if let (Some(user), Some(table)) = (&user, &user_table) {
         above.push((Some(table), user.path.as_path()));
@@ -5623,7 +5694,7 @@ fn inherited_config_status_for(invocation: &InvocationEnv) -> Option<HostConfigS
     let Some(user) = read_host_config_snapshot_at(user_path.clone()) else {
         return Some(HostConfigStatus::Absent { path: user_path });
     };
-    let table = match parse_config_layer(&user, "user config", USER_LAYER_EXCLUDED_KEYS) {
+    let mut table = match parse_config_layer(&user, "user config", USER_LAYER_EXCLUDED_KEYS) {
         Ok(table) => table,
         Err(error) => {
             return Some(HostConfigStatus::Invalid {
@@ -5632,7 +5703,8 @@ fn inherited_config_status_for(invocation: &InvocationEnv) -> Option<HostConfigS
             });
         }
     };
-    let chosen = chosen_config_table(invocation, &chosen_path, &chosen_bytes);
+    let mut chosen = chosen_config_table(invocation, &chosen_path, &chosen_bytes);
+    apply_user_limits(&mut chosen, &mut table);
     let ignore_env = Config::ignore_env_enabled(&Config::load_file_config_for(invocation));
     let mut keys = Vec::new();
     collect_host_keys(

@@ -2843,7 +2843,7 @@ fn the_environment_wins_over_an_inherited_key_unless_the_project_pins_it() {
 }
 
 /// A user's `local_only` reaches a project that inherits, even one with its
-/// own remote, and the project can decide either way for itself.
+/// own remote. The project can turn it off only for a remote of its own.
 #[test]
 fn local_only_applies_from_the_user_and_from_the_project() {
     let remote = "[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n";
@@ -2853,7 +2853,9 @@ fn local_only_applies_from_the_user_and_from_the_project() {
         (String::new(), remote.to_string(), false),
         (on.to_string(), remote.to_string(), true),
         (remote.to_string(), on.to_string(), true),
-        (off.to_string(), format!("{on}{remote}"), false),
+        (off.to_string(), format!("{on}{remote}"), true),
+        (format!("{off}{remote}"), format!("{on}{remote}"), false),
+        (format!("{on}{remote}"), format!("{off}{remote}"), true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let env = project_under_user(
@@ -2868,6 +2870,151 @@ fn local_only_applies_from_the_user_and_from_the_project() {
             config.remote.is_none(),
             local_only,
             "{project:?} over {user:?}"
+        );
+    }
+}
+
+/// A user's `remote_readonly` holds on the remote a project inherits. The
+/// project can add it, and decides for a remote of its own.
+#[test]
+fn a_project_cannot_write_to_an_inherited_read_only_remote() {
+    let remote = "[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n";
+    let on = "[cache]\nremote_readonly = true\n";
+    let off = "[cache]\nremote_readonly = false\n";
+    for (project, user, readonly) in [
+        (off.to_string(), format!("{on}{remote}"), true),
+        (on.to_string(), format!("{off}{remote}"), true),
+        (off.to_string(), format!("{off}{remote}"), false),
+        (format!("{off}{remote}"), format!("{on}{remote}"), false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            &format!("inherit = true\n{project}"),
+            Some(&user),
+            &[],
+        );
+        let config = Config::load_for(&env).unwrap();
+        assert!(config.remote.is_some());
+        assert_eq!(
+            config.remote_readonly, readonly,
+            "{project:?} over {user:?}"
+        );
+    }
+
+    // The environment still wins over both files.
+    let root = tempfile::tempdir().unwrap();
+    let env = project_under_user(
+        root.path(),
+        "inherit = true\n",
+        Some(&format!("{on}{remote}")),
+        &[("KACHE_REMOTE_READONLY", "0")],
+    );
+    assert!(!Config::load_for(&env).unwrap().remote_readonly);
+}
+
+/// A project can remove GitHub events from the user's list for the remote it
+/// inherits, but not add any.
+#[test]
+fn a_project_cannot_add_github_writes_to_an_inherited_remote() {
+    let remote = "[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n";
+    let list = |events: &str| format!("[cache]\ngithub_writes = [{events}]\n");
+    let both = "\"schedule\", \"merge_group\"";
+    let schedule = "\"schedule\"";
+    for (project, user, expected) in [
+        (list(both), list(schedule) + remote, vec!["schedule"]),
+        (list(schedule), list(both) + remote, vec!["schedule"]),
+        (list(schedule), list("") + remote, vec![]),
+        // Without a user list, there is no user limit to loosen.
+        (list(schedule), remote.to_string(), vec!["schedule"]),
+        // An unknown name turns every exception off, so it stays.
+        (
+            list("\"schedule\", \"typo\""),
+            list(schedule) + remote,
+            vec!["schedule", "typo"],
+        ),
+        (list(schedule), list("\"typo\"") + remote, vec!["typo"]),
+        (
+            list(both) + remote,
+            list(schedule) + remote,
+            vec!["schedule", "merge_group"],
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            &format!("inherit = true\n{project}"),
+            Some(&user),
+            &[],
+        );
+        let cache = Config::load_file_config_for(&env).unwrap().cache.unwrap();
+        assert_eq!(
+            cache.github_writes.unwrap(),
+            expected,
+            "{project:?} over {user:?}"
+        );
+    }
+}
+
+/// A project that turns `local_only` off for its own remote does not get the
+/// planner of a user who set it.
+#[test]
+fn a_project_cannot_reach_the_planner_of_a_local_only_user() {
+    let user = "[cache]\nlocal_only = true\n\n\
+                [cache.planner]\nendpoint = \"http://user-planner\"\ntoken = \"user-secret\"\n";
+    let off = "[cache]\nlocal_only = false\n";
+    let own_remote = "[cache.remote]\ntype = \"s3\"\nbucket = \"project\"\n";
+    let own_planner = "[cache.planner]\nendpoint = \"http://project-planner\"\n";
+    let planner_of = |project: &str, user: &str| {
+        let root = tempfile::tempdir().unwrap();
+        let env = project_under_user(
+            root.path(),
+            &format!("inherit = true\n{project}"),
+            Some(user),
+            &[],
+        );
+        Config::load_planner_config_for(&env).map(|planner| planner.endpoint)
+    };
+    assert_eq!(planner_of(&format!("{off}{own_remote}"), user), None);
+    assert_eq!(planner_of(off, user), None);
+    assert_eq!(
+        planner_of(&format!("{off}{own_planner}"), user).as_deref(),
+        Some("http://project-planner")
+    );
+    let open_user = user.replace("local_only = true", "local_only = false");
+    assert_eq!(
+        planner_of(&format!("{off}{own_remote}"), &open_user).as_deref(),
+        Some("http://user-planner")
+    );
+}
+
+/// Doctor names the user config, not the project, for a limit that holds.
+#[test]
+fn status_reports_a_user_limit_the_project_tried_to_loosen() {
+    let _lock = config_path_lock();
+    let _unset: Vec<_> = ENV_FILE_KEYS
+        .iter()
+        .map(|(var, _)| set_env_for_test(var, None))
+        .collect();
+    let user = "[cache]\nlocal_only = true\n[cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n";
+    for (remote, holds) in [
+        ("", true),
+        ("[cache.remote]\ntype = \"s3\"\nbucket = \"own\"\n", false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let project = format!("inherit = true\n[cache]\nlocal_only = false\n{remote}");
+        let env = project_under_user(root.path(), &project, Some(user), &[]);
+        let Some(HostConfigStatus::Present { keys, .. }) = inherited_config_status_for(&env) else {
+            panic!("the project inherits a readable user config");
+        };
+        let local_only = keys
+            .iter()
+            .find(|entry| entry.key == "cache.local_only")
+            .unwrap();
+        assert_eq!(
+            local_only.source == HostKeySource::Host,
+            holds,
+            "{local_only:?}"
         );
     }
 }

@@ -1055,6 +1055,11 @@ pub enum PutSource {
     /// A private file kache wrote itself and nobody else writes: a staged
     /// compiler-output copy, a packed archive, a rewritten dep-info file. The
     /// put hashes the file directly while the page cache still has it.
+    ///
+    /// Never pass a path that a compiler or a user can write to, such as a
+    /// build output. Nothing stops a writer here, and a write between the
+    /// snapshot and the hash that keeps the length would store bytes under
+    /// another file's hash.
     Owned,
     /// A file kache does not own that the build waits on while the put runs:
     /// a rustc or build-script output. On Windows the put holds it open so

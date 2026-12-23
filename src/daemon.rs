@@ -265,8 +265,9 @@ const HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// effect — no manual `kache daemon stop`. Cheap (one small-file read); rare to
 /// fire, so a coarse interval is fine.
 const DAEMON_CONFIG_WATCH_INTERVAL: Duration = Duration::from_secs(15);
-/// How often the daemon checks that its socket, control socket and run lock
-/// are still the files it created. A `stat` per path, so a short interval.
+/// How often the daemon checks that its socket, control socket, run lock and
+/// cache directory are still the ones it started with. A `stat` per path, so a
+/// short interval.
 const DAEMON_ENDPOINT_WATCH_INTERVAL: Duration = Duration::from_secs(5);
 const DAEMON_COORD_STALE_AFTER: Duration = Duration::from_secs(15);
 const VERSION: &str = crate::VERSION;
@@ -7541,10 +7542,18 @@ async fn reload_when_config_changes(
 /// service manager nothing replaces it, because the job is still running
 /// (kunobi-ninja/kache#2188).
 ///
+/// The cache directory is watched with them. With a runtime directory of its
+/// own, a daemon that loses it stays reachable but keeps an index open that no
+/// build uses any more.
+///
 /// A path is compared by device and inode, so a file put back at the same
-/// path also counts as lost. Paths missing at startup are not watched, and
-/// on Windows (named pipes, and a lock file that cannot be deleted while it
-/// is open) nothing is.
+/// path also counts as lost. An existence check would miss a deleted cache
+/// directory, which the daemon's own background writes can create again before
+/// the next check. The index the daemon holds open keeps the old directory's
+/// inode number from being reused. Links are followed, because the cache
+/// directory may be one. Paths missing at startup are not watched, and on
+/// Windows (named pipes, and a lock file that cannot be deleted while it is
+/// open) nothing is.
 struct EndpointFiles(Vec<(PathBuf, (u64, u64))>);
 
 impl EndpointFiles {
@@ -7576,7 +7585,7 @@ fn endpoint_file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+        std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
     }
     #[cfg(not(unix))]
     {
@@ -7585,13 +7594,13 @@ fn endpoint_file_identity(path: &Path) -> std::io::Result<(u64, u64)> {
     }
 }
 
-/// Close admission once `lost` reports a deleted or replaced endpoint file
+/// Close admission once `lost` reports a deleted or replaced watched path
 /// and no request is running. Returns true when it closed admission, false
 /// when admission closed for another reason first. `lost` is called once per
 /// `interval`, starting one interval in, until it first returns true.
 ///
 /// The daemon then exits with an error, so launchd's `KeepAlive` or
-/// systemd's `Restart=on-failure` starts a daemon that recreates the files,
+/// systemd's `Restart=on-failure` starts a daemon that recreates the paths,
 /// and an unmanaged daemon is started again by the next build.
 async fn drain_when_endpoint_lost(
     lifecycle: Arc<Lifecycle>,
@@ -7641,10 +7650,19 @@ async fn server_main(
     let mut control = lifecycle_control::serve(config, Arc::clone(&lifecycle)).await?;
     coord.control_version = Some(kunobi_daemon::wire::VERSION);
     coord.write_phase(DaemonPhase::Starting)?;
+    // Before the capture, which leaves out paths that do not exist yet. A
+    // failure is only logged here; opening the store reports it again.
+    if let Err(error) = std::fs::create_dir_all(&config.cache_dir) {
+        tracing::warn!(
+            path = %config.cache_dir.display(),
+            "could not create the cache directory: {error}"
+        );
+    }
     let endpoint_files = EndpointFiles::capture([
         socket_path.clone(),
         lifecycle_control::endpoint(config),
         daemon_run_lock_path(&socket_path),
+        config.cache_dir.clone(),
     ]);
     let endpoint_watch_handle = tokio::spawn(drain_when_endpoint_lost(
         Arc::clone(&lifecycle),
@@ -7655,7 +7673,7 @@ async fn server_main(
             };
             tracing::warn!(
                 path = %path.display(),
-                "a daemon endpoint file was deleted or replaced, so clients cannot reach this daemon; restarting once running requests finish"
+                "a daemon endpoint file or the cache directory was deleted or replaced, so this daemon can no longer serve builds; exiting once running requests finish"
             );
             true
         },
@@ -8027,7 +8045,7 @@ async fn server_main(
     // Socket file is cleaned up by `_socket_guard` (Drop).
     anyhow::ensure!(
         !endpoint_lost,
-        "daemon stopped: its socket, control socket or run lock was deleted or replaced"
+        "daemon stopped: its socket, control socket, run lock or cache directory was deleted or replaced"
     );
     // launchd's SuccessfulExit=false restarts this job on a nonzero exit.
     // Only the watcher that won the drain can request that restart.

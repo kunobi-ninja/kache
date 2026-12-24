@@ -2727,12 +2727,11 @@ fn has_shared_library_name(path: &Path) -> bool {
 fn is_elf_shared_object(path: &Path) -> std::io::Result<bool> {
     use std::io::Read;
 
-    let mut header = [0_u8; 18];
-    match std::fs::File::open(path)?.read_exact(&mut header) {
-        Ok(()) => Ok(header.starts_with(b"\x7fELF") && matches!(header[16..], [3, 0] | [0, 3])),
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
-    }
+    let mut header = Vec::new();
+    std::fs::File::open(path)?
+        .take(18)
+        .read_to_end(&mut header)?;
+    Ok(header.starts_with(b"\x7fELF") && matches!(header.get(16..), Some([3, 0] | [0, 3])))
 }
 
 /// The prediction identity of one rustc invocation, or `None` when there is

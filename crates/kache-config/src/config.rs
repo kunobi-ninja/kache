@@ -5680,11 +5680,7 @@ pub fn host_config_status() -> HostConfigStatus {
 /// Resolve what the chosen project file inherits from the user config and what
 /// overrides each of those keys. `None` when the project does not inherit.
 /// [`HostKeySource::Host`] marks a key whose user value is in effect.
-pub fn inherited_config_status() -> Option<HostConfigStatus> {
-    inherited_config_status_for(&InvocationEnv::capture())
-}
-
-fn inherited_config_status_for(invocation: &InvocationEnv) -> Option<HostConfigStatus> {
+pub fn inherited_config_status(invocation: &InvocationEnv) -> Option<HostConfigStatus> {
     let chosen_path = resolve_config_path_for(invocation).ok()?;
     let user_path = user_layer_path_for(invocation, &chosen_path)?;
     let chosen_bytes = std::fs::read(&chosen_path).ok()?;

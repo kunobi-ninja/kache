@@ -11,6 +11,7 @@
 
 use super::*;
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bump when the answers to the same operands change meaning.
@@ -768,18 +769,21 @@ where
     E: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
     Q: Eq + std::hash::Hash + ?Sized,
 {
-    if keyed.len() < entries.len() {
-        for (key, values) in keyed {
-            if entries.contains(key.borrow()) {
-                out.extend(values);
+    match keyed.len().cmp(&entries.len()) {
+        Ordering::Less => {
+            for (key, values) in keyed {
+                if entries.contains(key.borrow()) {
+                    out.extend(values);
+                }
             }
+            keyed.len()
         }
-        keyed.len()
-    } else {
-        for entry in entries {
-            out.extend(keyed.get(entry.borrow()).into_iter().flatten());
+        _ => {
+            for entry in entries {
+                out.extend(keyed.get(entry.borrow()).into_iter().flatten());
+            }
+            entries.len()
         }
-        entries.len()
     }
 }
 

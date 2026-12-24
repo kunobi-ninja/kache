@@ -552,6 +552,15 @@ fn a_backslash_separates_directories_for_msvc() {
         ),
         ["sub/x.h"]
     );
+
+    // It is part of the name for other compilers.
+    #[cfg(unix)]
+    {
+        tree.include_stack = false;
+        let reads = ["unit.c", "c/sub/x.h"];
+        let appearing = ["sub/x.h", "sub\\x.h"];
+        assert_eq!(noticed(&tree, &["-Ic"], &reads, &appearing), ["sub\\x.h"]);
+    }
 }
 
 #[test]
@@ -755,6 +764,7 @@ fn unread_files_an_include_finds_are_listed() {
     ]);
     let lookups = tree.lookups(&["-Ia"], &["src/unit.c", "src/x.h"]);
     assert_eq!(tree.unread(&lookups), ["src/no.h", "a/sys/no.h"]);
+    assert_eq!(lookups.answers("memo").cost.files, 2, "one for each");
 }
 
 #[test]

@@ -869,6 +869,34 @@ fn a_header_that_spells_its_checkout_keeps_the_includes_apart() {
     assert!(stale.is_empty(), "{stale:#?}");
 }
 
+/// A generated header includes a file by its full path. The memo then holds
+/// the operands of the checkout that recorded it last, and another looks up
+/// its own.
+#[test]
+fn an_include_that_spells_its_checkout_is_looked_up_there() {
+    let checkout = Checkout::new(&[]);
+    for root in ["one", "two"] {
+        let root = checkout.path(root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let header = root.join("c/x.h").to_string_lossy().replace('\\', "/");
+        write(
+            &root.join("gen/config.h"),
+            &format!("#include \"{header}\"\n"),
+        );
+        write(&root.join("src/unit.c"), "#include <config.h>\n");
+        write(&root.join("c/x.h"), &named("old"));
+    }
+    let build = |root: &str| {
+        let args = ["-Igen", "-c", "src/unit.c"];
+        let build = checkout.build_in(&checkout.path(root), &args);
+        (build.result, build.preprocessor_runs)
+    };
+    let builds = ["one", "two", "one", "two"].map(build);
+    let hit = |runs| ("local_hit".to_owned(), runs);
+    let expected = [("miss".to_owned(), 0), hit(1), hit(0), hit(0)];
+    assert_eq!(builds, expected);
+}
+
 /// One checkout has a header the other lacks, and no unit reads it.
 #[test]
 fn checkouts_that_differ_in_an_unread_header_share_a_memo() {

@@ -288,7 +288,10 @@ mod search_path_crates;
 // wrapper script named by `-C linker` keys by its content, not only by the
 // banner it forwards. Links through `cc` keep their keys; those through
 // another driver change once. A native macOS link folds such a driver's bytes
-// the same way, after its SDK identity (#1966), also with no bump.
+// the same way, after its SDK identity (#1966), also with no bump. Every other
+// link, such as one for another target, folds the driver's file name and bytes
+// (`link_driver`), again with no bump: links through the PATH's `cc` keep
+// their keys and those through another driver change once.
 //
 // #1190 needs no bump. A trybuild unit folds a raw prefix only when the
 // working directory, the crate source, or an `OUT_DIR` the compile reads from
@@ -5323,6 +5326,17 @@ fn compute_key_into(
     fold_generic_linker_identity(&mut hasher, args, native_windows_msvc, |args| {
         get_linker_identity_for(args, invocation)
     });
+    if !native_windows_msvc {
+        fold_cross_link_driver_for(
+            &mut hasher,
+            args,
+            &rustc_version,
+            cfg!(target_os = "linux"),
+            cfg!(target_os = "macos"),
+            |driver| file_hasher.hash(driver),
+            invocation,
+        )?;
+    }
 
     // A native Linux linked artifact also depends on the host libc ABI. The
     // rustc host triple does not include the libc version, so two machines with
@@ -13552,6 +13566,97 @@ fn fold_generic_linker_identity<H, Get>(
             linker_id
         );
     }
+}
+
+/// The file that runs when rustc starts the driver `linker`.
+///
+/// A bare name is looked up on PATH behind kache's own shims, whose bytes
+/// change with every kache release and say nothing about the compiler they
+/// start. A path with a directory gets each of `extensions` appended first,
+/// as Windows starts `bin/gcc.exe` for `bin/gcc`.
+fn started_link_driver(
+    linker: &str,
+    invocation: &InvocationEnv,
+    extensions: &[&str],
+) -> Option<PathBuf> {
+    let path = Path::new(linker);
+    if path.components().count() == 1 {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&invocation.var_os("PATH")?)
+            .filter_map(|dir| invocation.resolve(&dir))
+            .collect();
+        return crate::compiler::shim::resolve_real_compiler_on(linker, &dirs, None);
+    }
+    let path = invocation.resolve(path)?;
+    crate::compiler::shim::candidate_names(path.parent()?, path.file_name()?.to_str()?, extensions)
+        .into_iter()
+        .rev()
+        .find(|candidate| candidate.is_file())
+        .or(Some(path))
+}
+
+/// Fold the driver `-C linker` names, by file name and content, into a link
+/// that [`fold_native_link_runtime_identity_for`] does not describe: one for
+/// another target, or on a host without a native identity.
+///
+/// The key leaves the driver's path out, and `linker:` holds only the first
+/// line of its `--version`, which a wrapper script answers as the compiler it
+/// runs does. cargo-zigbuild writes the glibc version it links for into its
+/// wrapper, so a build for glibc 2.17 restored the program linked for 2.28.
+/// The file name is keyed too, because Clang can take its target from the name
+/// it is started under.
+///
+/// The `cc` on PATH adds nothing, so a link through it keeps its key. Another
+/// name for the same file does not count as that `cc` here. Nor does a bare
+/// name PATH does not hold: rustc has such tools in its sysroot, `rust-lld`
+/// for one, and the rustc version stands for them. A driver that cannot be
+/// read is an error, and the link passes through.
+fn fold_cross_link_driver_for<H: KeyFold>(
+    hasher: &mut H,
+    args: &RustcArgs,
+    rustc_version: &str,
+    running_on_linux: bool,
+    running_on_macos: bool,
+    hash: impl Fn(&Path) -> Result<String>,
+    invocation: &InvocationEnv,
+) -> Result<()> {
+    let Some(linker) = args.get_codegen_opt("linker") else {
+        return Ok(());
+    };
+    if !args.is_executable_output() || !args.emits_link() {
+        return Ok(());
+    }
+    let rustc_version = rustc_version_for_native_link(args, rustc_version, |rustc| {
+        get_rustc_version_for(rustc, invocation)
+    })?;
+    let native_identity = rustc_host_triple(&rustc_version).is_some_and(|host| {
+        args.target.as_deref().unwrap_or(host) == host
+            && host.split('-').any(|component| {
+                (running_on_linux && component == "linux")
+                    || (running_on_macos && component == "darwin")
+            })
+    });
+    if native_identity {
+        return Ok(());
+    }
+    let extensions = crate::compiler::shim::executable_extensions(cfg!(windows));
+    let Some(driver) = started_link_driver(linker, invocation, extensions) else {
+        return Ok(());
+    };
+    if started_link_driver("cc", invocation, extensions).as_ref() == Some(&driver) {
+        return Ok(());
+    }
+    let name = driver.file_name().unwrap_or_default();
+    let digest =
+        hash(&driver).with_context(|| format!("hashing the link driver {}", driver.display()))?;
+    fold_field(hasher, b"link_driver_name.v1:", name.as_encoded_bytes());
+    fold_field(hasher, b"link_driver.v1:", digest.as_bytes());
+    tracing::trace!(
+        "[key:{}] link_driver={} {}",
+        args.crate_name.as_deref().unwrap_or("unknown"),
+        name.to_string_lossy(),
+        digest
+    );
+    Ok(())
 }
 
 /// Native Windows MSVC links use the complete toolchain/runtime identity below

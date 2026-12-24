@@ -12,7 +12,7 @@ Apple targets and custom target specs use a new key namespace. Their first build
 The exact set depends on the invocation. It can include:
 
 - rustc identity and target, including the contents of a custom target spec file
-- linker identity for outputs that invoke linking
+- linker identity for outputs that invoke linking. Except in the native Linux, macOS and Windows MSVC links described below, such as when building for another target, a driver that `-C linker` names is also keyed by its file name and bytes, unless it is the `cc` on `PATH`. A wrapper script is keyed by its own bytes only, not by files or variables it reads
 - crate name, crate types, edition, cfg values, and features
 - source and included file contents discovered through dep-info
 - code-generation flags, rustflags, and requested emit kinds

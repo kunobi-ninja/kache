@@ -6542,7 +6542,8 @@ type CcParsedScans = CcShared<String, CcParsedScan>;
 /// 8: macro definitions are stored apart, by name.
 /// 9: include operands and the includes the search order can redirect.
 /// 10: `#include_next` operands are kept apart from `__has_include_next`.
-const CC_HEADER_SCAN_VERSION: i64 = 10;
+/// 11: operands with a `..` component, and whether an operand is computed.
+const CC_HEADER_SCAN_VERSION: i64 = 11;
 const CC_PARSED_SCANS_WEIGHT: usize = 64 << 20;
 static CC_PARSED_SCANS: std::sync::LazyLock<std::sync::Mutex<CcParsedScans>> =
     std::sync::LazyLock::new(Default::default);
@@ -6668,6 +6669,9 @@ fn cc_stored_header_scan(
         includes: &scan.includes,
         searches_next: scan.searches_next,
         next_includes: &scan.next_includes,
+        climbing_includes: &scan.climbing_includes,
+        climbing_next: &scan.climbing_next,
+        computed_include: scan.computed_include,
         probes_next: scan.probes_next,
         unplaced_include: scan.unplaced_include,
     };
@@ -6707,6 +6711,9 @@ struct CcHeaderProbeScanCore<'a> {
     includes: &'a [(String, bool)],
     searches_next: bool,
     next_includes: &'a [String],
+    climbing_includes: &'a [(String, bool)],
+    climbing_next: &'a [String],
+    computed_include: bool,
     probes_next: bool,
     unplaced_include: bool,
 }
@@ -6777,6 +6784,15 @@ struct CcHeaderProbeScan {
     /// Literal `#include_next`/`#import_next` operands.
     #[serde(default)]
     next_includes: Vec<String>,
+    /// As `includes`, for operands with a `..` component.
+    #[serde(default)]
+    climbing_includes: Vec<(String, bool)>,
+    /// As `next_includes`, for operands with a `..` component.
+    #[serde(default)]
+    climbing_next: Vec<String>,
+    /// An include whose operand is not a literal name.
+    #[serde(default)]
+    computed_include: bool,
     /// `__has_include_next`, whose uses the operands above do not cover.
     #[serde(default)]
     probes_next: bool,
@@ -7362,6 +7378,10 @@ fn cc_header_probe_scan(text: &[u8]) -> Option<CcHeaderProbeScan> {
     scan.includes.dedup();
     scan.next_includes.sort();
     scan.next_includes.dedup();
+    scan.climbing_includes.sort();
+    scan.climbing_includes.dedup();
+    scan.climbing_next.sort();
+    scan.climbing_next.dedup();
     Some(scan)
 }
 
@@ -7416,15 +7436,25 @@ fn cc_scan_header_probe_line(
             .get(offset + 1)
             .and_then(|first| cc_include_operand(&text[first.start..spans[spans.len() - 1].end]))
         {
-            // `#include_next "x.h"` continues the search path; it never
-            // looks beside its includer first.
-            Some((name, quoted)) if !cc_path_has_parent_component(&name) => {
+            Some((name, quoted)) => {
+                let climbs = cc_path_has_parent_component(&name);
+                scan.unplaced_include |= climbs;
+                let (includes, next_includes) = if climbs {
+                    (&mut scan.climbing_includes, &mut scan.climbing_next)
+                } else {
+                    (&mut scan.includes, &mut scan.next_includes)
+                };
                 if next {
-                    scan.next_includes.push(name.clone());
+                    next_includes.push(name.clone());
                 }
-                scan.includes.push((name, quoted && !next))
+                // `#include_next "x.h"` continues the search path; it never
+                // looks beside its includer first.
+                includes.push((name, quoted && !next));
             }
-            _ => scan.unplaced_include = true,
+            None => {
+                scan.computed_include = true;
+                scan.unplaced_include = true;
+            }
         }
     }
     let definition = offset != 0 && directive.first() == Some(&b"define".as_slice());

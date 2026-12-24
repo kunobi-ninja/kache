@@ -8338,7 +8338,8 @@ pub fn doctor(
     });
 
     // 3c. The user config, when the project file inherits it
-    if let Some(status) = crate::config::inherited_config_status() {
+    let invocation = crate::invocation::InvocationEnv::capture();
+    if let Some(status) = crate::config::inherited_config_status(&invocation) {
         let (pass, detail, fix) = doctor_host_config_check(&status);
         checks.push(Check {
             label: "User config",

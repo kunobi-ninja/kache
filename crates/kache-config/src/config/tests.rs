@@ -2774,7 +2774,7 @@ fn a_project_file_replaces_the_user_config_by_default() {
             ),
             "{project:?}"
         );
-        assert_eq!(inherited_config_status_for(&env), None, "{project:?}");
+        assert_eq!(inherited_config_status(&env), None, "{project:?}");
     }
 }
 
@@ -3004,7 +3004,7 @@ fn status_reports_a_user_limit_the_project_tried_to_loosen() {
         let root = tempfile::tempdir().unwrap();
         let project = format!("inherit = true\n[cache]\nlocal_only = false\n{remote}");
         let env = project_under_user(root.path(), &project, Some(user), &[]);
-        let Some(HostConfigStatus::Present { keys, .. }) = inherited_config_status_for(&env) else {
+        let Some(HostConfigStatus::Present { keys, .. }) = inherited_config_status(&env) else {
             panic!("the project inherits a readable user config");
         };
         let local_only = keys
@@ -3062,13 +3062,13 @@ fn inherited_status_names_what_overrides_each_key() {
     let project = "inherit = true\n[cache]\nlocal_max_size = \"10GiB\"\n";
     let env = project_under_user(root.path(), project, None, &[]);
     assert_eq!(
-        inherited_config_status_for(&env),
+        inherited_config_status(&env),
         Some(HostConfigStatus::Absent { path: user.clone() })
     );
 
     std::fs::write(&user, "malformed = [").unwrap();
     assert!(matches!(
-        inherited_config_status_for(&env),
+        inherited_config_status(&env),
         Some(HostConfigStatus::Invalid { .. })
     ));
 
@@ -3078,7 +3078,7 @@ fn inherited_status_names_what_overrides_each_key() {
          [cache.remote]\ntype = \"s3\"\nbucket = \"team\"\n",
     )
     .unwrap();
-    let Some(HostConfigStatus::Present { path, keys }) = inherited_config_status_for(&env) else {
+    let Some(HostConfigStatus::Present { path, keys }) = inherited_config_status(&env) else {
         panic!("the project inherits a readable user config");
     };
     assert_eq!(path, user);

@@ -1120,13 +1120,12 @@ fn a_second_checkout_shares_the_memo_and_the_entry() {
     }
 }
 
-/// GCC on Windows shortens `C:\two\s/lib/../y/y.h` to `C:/two/s/y/y.h` for a
-/// system header. No prefix map covers that spelling, so the memo names one
-/// checkout's file, which says nothing about another's.
+/// A `cc` that names every `y.h` in the dependencies through `alias`, a link
+/// to the directory of the checkouts that no prefix map covers. GCC does so
+/// for a system header when that path is shorter: it resolves links, and on
+/// Windows `C:\two\s/lib/../y/y.h` becomes `C:/two/s/y/y.h`.
 #[cfg(unix)]
-#[test]
-fn a_header_the_compiler_spells_another_way_belongs_to_its_checkout() {
-    let mut checkout = Checkout::new(&[]);
+fn compiler_that_respells_y(checkout: &mut Checkout) {
     let root = checkout.path("");
     std::fs::create_dir_all(&root).unwrap();
     std::os::unix::fs::symlink(&root, checkout.root.join("alias")).unwrap();
@@ -1139,34 +1138,136 @@ fn a_header_the_compiler_spells_another_way_belongs_to_its_checkout() {
              case \"$last\" in -MF) deps=$arg;; esac\n\
              case \"$arg\" in -MF?*) deps=${{arg#-MF}};; esac\nlast=$arg\ndone\n\
              if [ -f \"$deps\" ]; then\n\
-             sed 's#[^ ]*/w/\\([a-z]*\\)/s/[^ ]*y\\.h#{}/\\1/s/y/y.h#' \"$deps\" >\"$deps.new\" &&\n\
+             sed 's#[^ ]*/w/\\([a-z]*\\)/[^ ]*y\\.h#{}/\\1/s/y/y.h#' \"$deps\" >\"$deps.new\" &&\n\
              mv \"$deps.new\" \"$deps\" || exit 9\nfi\nexit $status\n",
             common::selected_cc_compiler(),
             checkout.root.join("alias").display(),
         ),
     );
     checkout.compiler = vec![program.to_string_lossy().into_owned()];
-    for (root, header) in [("one", "old"), ("same", "old"), ("two", "new")] {
-        let root = checkout.path(root);
-        std::fs::create_dir_all(root.join(".git")).unwrap();
-        write(&root.join("src/unit.c"), "#include <lib/w.h>\n");
-        write(&root.join("s/lib/w.h"), "#include \"../y/y.h\"\n");
-        write(&root.join("s/y/y.h"), &named(header));
+}
+
+/// The memo then names one checkout's file, which says nothing about
+/// another's.
+#[cfg(unix)]
+#[test]
+fn a_header_the_compiler_spells_another_way_belongs_to_its_checkout() {
+    let mut wrong = Vec::new();
+    for (name, unit, flags) in [
+        ("beside", "#include <lib/w.h>\n", &["-isystem", "@/s"][..]),
+        ("searched", "#include <y/y.h>\n", &["-isystem", "@/s"]),
+        ("parent", "#include <../s/y/y.h>\n", &["-isystem", "@/s"]),
+        ("system", "#include <y.h>\n", &["-isystem", "@/q/../s/y"]),
+        ("user", "#include <y.h>\n", &["-I", "@/q/../s/y"]),
+        ("quoted", "#include \"y.h\"\n", &["-iquote", "@/q/../s/y"]),
+        ("forced", "", &["-I", "@/s/y", "-include", "y.h"]),
+        ("next", "#include <n.h>\n", &["-I", "@/q", "-I", "@/s/y"]),
+        (
+            "computed",
+            "#define Y <y/y.h>\n#include Y\n",
+            &["-isystem", "@/s"],
+        ),
+    ] {
+        let mut checkout = Checkout::new(&[]);
+        compiler_that_respells_y(&mut checkout);
+        for (root, header) in [("one", "old"), ("same", "old"), ("two", "new")] {
+            let root = checkout.path(root);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            write(&root.join("src/unit.c"), unit);
+            write(&root.join("q/n.h"), "#include_next <y.h>\n");
+            write(&root.join("s/lib/w.h"), "#include \"../y/y.h\"\n");
+            write(&root.join("s/y/y.h"), &named(header));
+        }
+        let build = |root: &str| {
+            let root = checkout.path(root);
+            let mut args = vec!["-c".to_owned(), "src/unit.c".to_owned()];
+            args.extend(
+                flags
+                    .iter()
+                    .map(|flag| flag.replace('@', root.to_str().unwrap())),
+            );
+            let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+            assert!(!checkout.dependencies_name(&root, &args), "{name}");
+            let build = checkout.build_in(&root, &args);
+            (build.result, build.header)
+        };
+        let builds = ["one", "same", "two", "two", "one"].map(build);
+        let expected = [
+            ("miss", "old"),
+            ("dup", "old"),
+            ("miss", "new"),
+            ("local_hit", "new"),
+            ("local_hit", "old"),
+        ]
+        .map(|(result, header)| (result.to_owned(), header.to_owned()));
+        if builds != expected {
+            wrong.push(format!("{name}: {builds:?}"));
+        }
     }
-    let build = |root: &str| {
-        let root = checkout.path(root);
-        let include = root.join("s").to_string_lossy().into_owned();
-        let args = ["-isystem", include.as_str(), "-c", "src/unit.c"];
-        assert!(!checkout.dependencies_name(&root, &args));
-        let build = checkout.build_in(&root, &args);
-        (build.result, build.header)
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[cfg(unix)]
+fn gcc() -> Option<String> {
+    let versions = (10..=20).rev().map(|version| format!("gcc-{version}"));
+    ["cc".to_owned(), "gcc".to_owned()]
+        .into_iter()
+        .chain(versions)
+        .find(|name| {
+            let output = Command::new(name).arg("--version").output();
+            output.is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout).contains("Free Software Foundation")
+            })
+        })
+}
+
+/// Each checkout links to its own SDK outside it, and GCC names the headers
+/// there by where they are.
+#[cfg(unix)]
+#[test]
+fn a_linked_sdk_belongs_to_its_checkout() {
+    let Some(gcc) = gcc() else {
+        eprintln!("skipping: no GCC");
+        return;
     };
-    let expected = |result: &str, header: &str| (result.to_owned(), header.to_owned());
-    assert_eq!(build("one"), expected("miss", "old"));
-    assert_eq!(build("same"), expected("dup", "old"));
-    assert_eq!(build("two"), expected("miss", "new"));
-    assert_eq!(build("two"), expected("local_hit", "new"));
-    assert_eq!(build("one"), expected("local_hit", "old"));
+    let mut wrong = Vec::new();
+    for unit in ["#include <lib/y.h>\n", "#define Y <lib/y.h>\n#include Y\n"] {
+        let mut checkout = Checkout::new(&[]);
+        checkout.compiler = vec![gcc.clone()];
+        for (root, header) in [("one", "old"), ("two", "new")] {
+            let sdk = checkout.root.join(format!("sdk-{root}"));
+            write(&sdk.join("lib/y.h"), &named(header));
+            let root = checkout.path(root);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            write(&root.join("src/unit.c"), unit);
+            std::os::unix::fs::symlink(sdk, root.join("third_party_sdk")).unwrap();
+        }
+        let build = |root: &str| {
+            let root = checkout.path(root);
+            let sdk = root.join("third_party_sdk").to_string_lossy().into_owned();
+            let args = ["-isystem", sdk.as_str(), "-c", "src/unit.c"];
+            assert!(!checkout.dependencies_name(&root, &args));
+            let build = checkout.build_in(&root, &args);
+            (build.result, build.header)
+        };
+        let builds = ["one", "two", "two", "one"].map(build);
+        // Now `one` leads to the SDK of `two`.
+        let link = checkout.path("one/third_party_sdk");
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(checkout.root.join("sdk-two"), &link).unwrap();
+        let headers = builds
+            .iter()
+            .map(|(_, header)| header.clone())
+            .chain([build("one").1])
+            .collect::<Vec<_>>();
+        if headers != ["old", "new", "new", "old", "new"]
+            || builds[2].0 != "local_hit"
+            || builds[3].0 != "local_hit"
+        {
+            wrong.push(format!("{unit}: {builds:?} {headers:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// Eighty headers, each including the next one through its parent directory.

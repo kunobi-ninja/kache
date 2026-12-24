@@ -31,6 +31,13 @@ impl Tree {
         self.root.join(path)
     }
 
+    fn prefix_maps(&self) -> Vec<CcPrefixMap> {
+        vec![CcPrefixMap {
+            from: self.root.to_string_lossy().into_owned(),
+            to: "/checkout".to_owned(),
+        }]
+    }
+
     fn write(&self, path: &str, text: &str) {
         let path = self.path(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -874,14 +881,62 @@ fn checkouts_get_the_same_answers() {
     let [one, two] = [Tree::new(&files), Tree::new(&files)];
     let digest = |tree: &Tree, args: &[&str], canonical: &[&str]| {
         let mut lookups = tree.lookups(args, &reads);
-        lookups.search =
-            IncludeSearch::new(&tree.parse(args), &tree.parse(canonical), &[], false).unwrap();
+        lookups.search = IncludeSearch::new(&tree.parse(args), &tree.parse(canonical), &[], false)
+            .unwrap()
+            .with_prefix_maps(&tree.prefix_maps());
         lookups.answers("memo").digest
     };
     let ab = ["-Ia", "-Ib"];
     let expected = digest(&one, &ab, &ab);
     assert_eq!(digest(&two, &ab, &ab), expected);
     assert_eq!(digest(&two, &["-Ib", "-Ia"], &ab), expected);
+}
+
+/// The memo can name a file in another checkout, where this one has its own.
+#[test]
+fn a_file_that_was_not_read_is_another_answer() {
+    let tree = Tree::new(&[
+        ("unit.c", "#include <x.h>\n"),
+        ("a/x.h", "int x;\n"),
+        ("elsewhere/x.h", "int x;\n"),
+    ]);
+    let digest = |args: &[&str], read| {
+        let lookups = tree.lookups(args, &["unit.c", read]);
+        lookups.answers("memo").digest
+    };
+    for args in [&["-Ia"][..], &["-iquote", "a", "-Ia"]] {
+        assert_ne!(digest(args, "a/x.h"), digest(args, "elsewhere/x.h"));
+    }
+}
+
+/// A computed include can have read a file that no search directory has.
+/// Unless the memo names it for every checkout, only this one may answer.
+#[test]
+fn a_computed_include_of_a_file_elsewhere_stays_in_its_checkout() {
+    let files = |include: &'static str| [("unit.c", include), ("a/a", ""), ("sdk/x.h", "")];
+    let digest = |tree: &Tree, args: &[&str], mapped: bool| {
+        let mut lookups = tree.lookups(args, &["unit.c", "sdk/x.h"]);
+        if mapped {
+            lookups.search.prefix_maps = tree.prefix_maps();
+        }
+        lookups.answers("memo").digest
+    };
+    let same = |include, args: &[&str], mapped| {
+        let [one, two] = [Tree::new(&files(include)), Tree::new(&files(include))];
+        let first = digest(&one, args, mapped);
+        assert_eq!(digest(&one, args, mapped), first);
+        digest(&two, args, mapped) == first
+    };
+    assert!(!same("#include X\n", &["-Ia"], false));
+    assert!(same("#include X\n", &["-Ia"], true));
+    assert!(same("#include <x.h>\n", &["-Ia"], false));
+
+    let tree = Tree::new(&[]);
+    let search = tree.search(&["-Ia", "-iquote", "q"]);
+    assert!(search.is_elsewhere(&tree.path("sdk")));
+    assert!(!search.is_elsewhere(&tree.path("a/sub")));
+    assert!(!search.is_elsewhere(&tree.path("q")));
+    assert!(!search.is_elsewhere(Path::new("/usr/include")));
 }
 
 /// Each header of a chain through `../` is one more directory, however long

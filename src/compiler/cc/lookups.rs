@@ -225,6 +225,7 @@ pub(super) struct IncludeSearch {
     /// A quoted name is also looked up beside every file that is still being
     /// included, as MSVC does.
     include_stack: bool,
+    prefix_maps: Vec<CcPrefixMap>,
 }
 
 impl IncludeSearch {
@@ -341,7 +342,24 @@ impl IncludeSearch {
             dirs,
             forced: forced_includes(&parsed.rest, parsed.family.dialect()),
             include_stack,
+            prefix_maps: Vec::new(),
         })
+    }
+
+    /// `prefix_maps` are those the memo names its inputs under.
+    pub(super) fn with_prefix_maps(mut self, prefix_maps: &[CcPrefixMap]) -> Self {
+        self.prefix_maps = prefix_maps.to_vec();
+        self
+    }
+
+    /// Whether a file read in `home` has no path below a search directory, and
+    /// the memo names the same file for every checkout.
+    fn is_elsewhere(&self, home: &Path) -> bool {
+        let mut roots = self.quote.iter().chain(&self.dirs);
+        let raw = home.to_string_lossy();
+        !roots.any(|dir| home.starts_with(&dir.path))
+            && !cc_system_path(&raw)
+            && cc_mapped_path(home, &self.prefix_maps) == raw
     }
 
     pub(super) fn cwd(&self) -> &Path {
@@ -647,6 +665,20 @@ impl IncludeLookups {
         hasher.update(memo.as_bytes());
         hasher.update(self.operands_digest.as_bytes());
         hasher.update(&out);
+        // Such a file gives a computed include no name to look up, and may be
+        // another checkout's. GCC names a system header by where its links
+        // lead. The answer then holds only where the search leads now.
+        let mut elsewhere = homes.iter().collect::<BTreeSet<_>>().into_iter();
+        if !computed.homes.is_empty()
+            && elsewhere.any(|home| self.search.is_elsewhere(lookup.bases.path(*home)))
+        {
+            let dirs = self.search.quote.iter().chain(&self.search.dirs);
+            for path in dirs.map(|dir| &dir.path).chain([&self.search.cwd]) {
+                let path = canonicalize_or_self(path);
+                hasher.update(path.as_os_str().as_encoded_bytes());
+                hasher.update(b"\0");
+            }
+        }
         let mut unread = lookup.unread;
         unread.sort_unstable();
         unread.dedup();
@@ -952,14 +984,15 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// Write the places among `dirs` that supply `name`, in an order of their
-    /// own. Whether one of them ends the search.
+    /// own, and whether the file there was read: the memo can name one in
+    /// another checkout. Whether one of them ends the search.
     fn supplied(&mut self, dirs: &[Place], name: usize, ends: bool) -> bool {
         let mut places = Vec::new();
         let mut ended = false;
         for dir in dirs {
             let found = self.lookup.find(dir.base, name);
             if found != Found::Nothing {
-                places.push(dir.place);
+                places.push((dir.place, found as u8));
             }
             if ends && dir.ends && found == Found::Read {
                 ended = true;
@@ -970,8 +1003,9 @@ impl Walk<'_> {
         places.dedup();
         self.out
             .extend_from_slice(&(places.len() as u32).to_le_bytes());
-        for place in places {
+        for (place, found) in places {
             self.out.extend_from_slice(&place.to_le_bytes());
+            self.out.push(found);
         }
         ended
     }

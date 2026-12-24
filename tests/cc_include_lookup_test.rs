@@ -103,7 +103,8 @@ impl Checkout {
     }
 
     /// Whether every dependency the compiler lists for a unit in `root` is
-    /// spelled below it.
+    /// spelled below it. With glibc, GCC reads its `stdc-predef.h` before any
+    /// unit.
     fn dependencies_name(&self, root: &Path, args: &[&str]) -> bool {
         let deps = root.join("unit.d");
         let output = Command::new(&self.compiler[0])
@@ -120,7 +121,7 @@ impl Checkout {
         let root = root.to_str().unwrap();
         listed
             .split_whitespace()
-            .filter(|word| word.ends_with(".h"))
+            .filter(|word| word.ends_with(".h") && !word.ends_with("/stdc-predef.h"))
             .all(|header| header.starts_with(root))
     }
 
@@ -869,31 +870,67 @@ fn a_header_that_spells_its_checkout_keeps_the_includes_apart() {
     assert!(stale.is_empty(), "{stale:#?}");
 }
 
-/// A generated header includes a file by its full path. The memo then holds
-/// the operands of the checkout that recorded it last, and another looks up
-/// its own.
-#[test]
-fn an_include_that_spells_its_checkout_is_looked_up_there() {
+/// Two checkouts with a generated header that includes a file by its full path,
+/// spelled by `spell`. The results and preprocessor runs of building each, both
+/// again, and the last once more.
+fn builds_with_a_spelled_include(spell: impl Fn(&Checkout, &str) -> String) -> Vec<(String, u64)> {
     let checkout = Checkout::new(&[]);
-    for root in ["one", "two"] {
-        let root = checkout.path(root);
+    for name in ["one", "two"] {
+        let root = checkout.path(name);
         std::fs::create_dir_all(root.join(".git")).unwrap();
-        let header = root.join("c/x.h").to_string_lossy().replace('\\', "/");
-        write(
-            &root.join("gen/config.h"),
-            &format!("#include \"{header}\"\n"),
-        );
+        let include = format!("#include \"{}/c/x.h\"\n", spell(&checkout, name));
+        write(&root.join("gen/config.h"), &include);
         write(&root.join("src/unit.c"), "#include <config.h>\n");
         write(&root.join("c/x.h"), &named("old"));
     }
-    let build = |root: &str| {
-        let args = ["-Igen", "-c", "src/unit.c"];
-        let build = checkout.build_in(&checkout.path(root), &args);
-        (build.result, build.preprocessor_runs)
-    };
-    let builds = ["one", "two", "one", "two"].map(build);
-    let hit = |runs| ("local_hit".to_owned(), runs);
-    let expected = [("miss".to_owned(), 0), hit(1), hit(0), hit(0)];
+    ["one", "two", "one", "two", "two"]
+        .map(|root| {
+            let args = ["-Igen", "-c", "src/unit.c"];
+            let build = checkout.build_in(&checkout.path(root), &args);
+            (build.result, build.preprocessor_runs)
+        })
+        .to_vec()
+}
+
+fn results(expected: &[(&str, u64)]) -> Vec<(String, u64)> {
+    expected
+        .iter()
+        .map(|(result, runs)| ((*result).to_owned(), *runs))
+        .collect()
+}
+
+/// The memo then holds the operands of the checkout that recorded it last, and
+/// another looks up its own.
+#[cfg(unix)]
+#[test]
+fn an_include_that_spells_its_checkout_is_looked_up_there() {
+    let builds = builds_with_a_spelled_include(|checkout, name| {
+        checkout.path(name).to_str().unwrap().to_owned()
+    });
+    let hit = ("local_hit", 0);
+    let expected = results(&[("miss", 0), ("local_hit", 1), hit, hit, hit]);
+    assert_eq!(builds, expected);
+}
+
+/// No prefix map covers this spelling: a link on Unix, forward slashes on
+/// Windows. The checkouts have a key each, but one memo between them, so each
+/// asks the preprocessor after the other was built and not again.
+#[test]
+fn an_include_that_spells_its_checkout_another_way_is_not_shared() {
+    let builds = builds_with_a_spelled_include(|checkout, name| {
+        #[cfg(unix)]
+        {
+            let alias = checkout.root.join("alias");
+            if !alias.exists() {
+                std::os::unix::fs::symlink(checkout.path(""), &alias).unwrap();
+            }
+            alias.join(name).to_str().unwrap().to_owned()
+        }
+        #[cfg(windows)]
+        checkout.path(name).to_str().unwrap().replace('\\', "/")
+    });
+    let asks = ("local_hit", 1);
+    let expected = results(&[("miss", 0), ("dup", 1), asks, asks, ("local_hit", 0)]);
     assert_eq!(builds, expected);
 }
 

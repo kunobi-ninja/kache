@@ -289,9 +289,10 @@ mod search_path_crates;
 // banner it forwards. Links through `cc` keep their keys; those through
 // another driver change once. A native macOS link folds such a driver's bytes
 // the same way, after its SDK identity (#1966), also with no bump. Every other
-// link, such as one for another target, folds the driver's file name and bytes
-// (`link_driver`), again with no bump: links through the PATH's `cc` keep
-// their keys and those through another driver change once.
+// link but a native Windows MSVC one, such as a link for another target, folds
+// the driver's file name and bytes (`link_driver`), again with no bump: links
+// through the PATH's `cc` keep their keys and those through another driver
+// change once.
 //
 // #1190 needs no bump. A trybuild unit folds a raw prefix only when the
 // working directory, the crate source, or an `OUT_DIR` the compile reads from
@@ -13570,24 +13571,34 @@ fn fold_generic_linker_identity<H, Get>(
 
 /// The file that runs when rustc starts the driver `linker`.
 ///
-/// A bare name is looked up on PATH behind kache's own shims, whose bytes
-/// change with every kache release and say nothing about the compiler they
-/// start. A path with a directory gets each of `extensions` appended first,
-/// as Windows starts `bin/gcc.exe` for `bin/gcc`.
+/// One of kache's own shims stands for the compiler it starts, the next one of
+/// its name on PATH: the shim's bytes change with every kache release and say
+/// nothing about that compiler. CMake records a shim by its full path. A path
+/// with a directory gets each of `extensions` appended first, as Windows
+/// starts `bin/gcc.exe` for `bin/gcc`.
 fn started_link_driver(
     linker: &str,
     invocation: &InvocationEnv,
     extensions: &[&str],
 ) -> Option<PathBuf> {
-    let path = Path::new(linker);
-    if path.components().count() == 1 {
+    let behind_shims = |name: &str| {
         let dirs: Vec<PathBuf> = std::env::split_paths(&invocation.var_os("PATH")?)
             .filter_map(|dir| invocation.resolve(&dir))
             .collect();
-        return crate::compiler::shim::resolve_real_compiler_on(linker, &dirs, None);
+        crate::compiler::shim::resolve_real_compiler_on(name, &dirs, None)
+    };
+    let path = Path::new(linker);
+    if path.components().count() == 1 {
+        return behind_shims(linker);
     }
     let path = invocation.resolve(path)?;
-    crate::compiler::shim::candidate_names(path.parent()?, path.file_name()?.to_str()?, extensions)
+    let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
+    if kache_shims::farm::has_marker(dir)
+        || kache_shims::farm::resolves_to_kache(&path, None, &|path| path.canonicalize().ok())
+    {
+        return behind_shims(name);
+    }
+    crate::compiler::shim::candidate_names(dir, name, extensions)
         .into_iter()
         .rev()
         .find(|candidate| candidate.is_file())

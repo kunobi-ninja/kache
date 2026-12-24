@@ -2418,7 +2418,7 @@ fn initialize_db(db: &Connection, mode: IndexMode) -> rusqlite::Result<()> {
     let generation: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if generation >= INDEX_SCHEMA_GENERATION
         && crate::file_hash::has_rule_columns(db)?
-        && crate::cc_memo::has_shadowing_column(db)?
+        && crate::cc_memo::has_derived_columns(db)?
         && crate::cc_memo::has_header_macros_table(db)?
     {
         return Ok(());
@@ -2644,11 +2644,12 @@ fn stamp_index_schema_generation(db: &Connection) -> rusqlite::Result<()> {
 /// 16: `cc_header_macros`, checked for the same reason.
 /// 17: `entries.registry_package`, for lockfile-aware eviction order.
 /// 18: `idx_blobs_size`, so the size check stops scanning every blob row.
+/// 19: `cc_preprocess_memos.lookups`, checked as `shadowing` is.
 ///
 /// A release that finds a higher number leaves it (and skips the DDL): the
 /// stamp only ever goes up. Releases before this rule stamp their own number
 /// back, so a newer one runs its DDL once more after such an open.
-const INDEX_SCHEMA_GENERATION: i64 = 18;
+const INDEX_SCHEMA_GENERATION: i64 = 19;
 
 /// Registered blob bytes, summed over `idx_blobs_size`.
 const PHYSICAL_SIZE: &str = "SELECT COALESCE(SUM(size), 0) FROM blobs";

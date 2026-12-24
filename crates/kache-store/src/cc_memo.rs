@@ -108,6 +108,9 @@ pub struct CcPreprocessMemo {
     /// What the compiler derived from the inputs' header scans, opaque here.
     /// The value carries its own proof of which inputs it describes.
     pub shadowing: Option<String>,
+    /// The compiler's proof of what the inputs' includes find, opaque here.
+    /// The value names the row it was made for.
+    pub lookups: Option<Vec<u8>>,
     pub needs_touch: bool,
 }
 
@@ -120,7 +123,7 @@ fn has_current_schema(db: &Connection) -> rusqlite::Result<bool> {
 
 pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
     if has_current_schema(db)? {
-        return ensure_shadowing_column(db);
+        return ensure_derived_columns(db);
     }
     // Recheck after acquiring the writer lock: concurrent wrappers may have
     // observed the legacy table before the first migration committed.
@@ -134,7 +137,8 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
                 preprocessed_hash TEXT NOT NULL,
                 input_count INTEGER NOT NULL,
                 last_used INTEGER NOT NULL DEFAULT (unixepoch()),
-                shadowing TEXT
+                shadowing TEXT,
+                lookups BLOB
              );
              CREATE INDEX cc_preprocess_memos_last_used ON cc_preprocess_memos(last_used);
              CREATE TABLE cc_memo_inputs (
@@ -159,21 +163,29 @@ pub(crate) fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     tx.commit()?;
-    ensure_shadowing_column(db)
+    ensure_derived_columns(db)
 }
 
-/// Whether memo rows can carry the include-shadowing derivation.
-pub(crate) fn has_shadowing_column(db: &Connection) -> rusqlite::Result<bool> {
-    has_column(db, "cc_preprocess_memos", "shadowing")
+/// What the compiler keeps on a memo row beside its inputs, as `ALTER TABLE`
+/// adds it to a table from before it. Rows keep no value, and the next build
+/// that uses one computes it.
+const DERIVED_COLUMNS: [(&str, &str); 2] = [("shadowing", "TEXT"), ("lookups", "BLOB")];
+
+/// Whether memo rows can carry every one of [`DERIVED_COLUMNS`].
+pub(crate) fn has_derived_columns(db: &Connection) -> rusqlite::Result<bool> {
+    for (column, _) in DERIVED_COLUMNS {
+        if !has_column(db, "cc_preprocess_memos", column)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-/// Add `cc_preprocess_memos.shadowing` to a table from before it. Rows keep
-/// no value, and the first hit on each computes one.
-fn ensure_shadowing_column(db: &Connection) -> rusqlite::Result<()> {
-    if has_shadowing_column(db)? {
+fn ensure_derived_columns(db: &Connection) -> rusqlite::Result<()> {
+    if has_derived_columns(db)? {
         return Ok(());
     }
-    add_shadowing_column(db)
+    add_derived_columns(db)
 }
 
 /// Whether header scans can keep their macro definitions apart.
@@ -185,12 +197,19 @@ pub(crate) fn has_header_macros_table(db: &Connection) -> rusqlite::Result<bool>
     )
 }
 
-/// Another process may add the column between the look and the `ALTER`.
-fn add_shadowing_column(db: &Connection) -> rusqlite::Result<()> {
-    match db.execute_batch("ALTER TABLE cc_preprocess_memos ADD COLUMN shadowing TEXT") {
-        Err(error) if !error.to_string().contains("duplicate column name") => Err(error),
-        _ => Ok(()),
+/// Another process may add a column between the look and the `ALTER`.
+fn add_derived_columns(db: &Connection) -> rusqlite::Result<()> {
+    for (column, kind) in DERIVED_COLUMNS {
+        match db.execute_batch(&format!(
+            "ALTER TABLE cc_preprocess_memos ADD COLUMN {column} {kind}"
+        )) {
+            Err(error) if !error.to_string().contains("duplicate column name") => {
+                return Err(error);
+            }
+            _ => {}
+        }
     }
+    Ok(())
 }
 
 /// The mapped-content memo: what a file's bytes hash to once the prefix maps
@@ -568,6 +587,7 @@ impl FileHashCache<'_> {
                     preprocessed_hash: row.get(0)?,
                     inputs: Vec::new(),
                     shadowing: None,
+                    lookups: None,
                     needs_touch: row.get(2)?,
                 });
             }
@@ -596,12 +616,14 @@ impl FileHashCache<'_> {
         };
         // Apart from the rows above: the sort would copy it into every one.
         // A value from a newer row is harmless, since it names its inputs.
-        memo.shadowing = self
+        (memo.shadowing, memo.lookups) = self
             .db()
-            .prepare_cached("SELECT shadowing FROM cc_preprocess_memos WHERE memo_key = ?1")?
-            .query_row([memo_key], |row| row.get(0))
+            .prepare_cached(
+                "SELECT shadowing, lookups FROM cc_preprocess_memos WHERE memo_key = ?1",
+            )?
+            .query_row([memo_key], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
-            .flatten();
+            .unwrap_or_default();
         Ok(Some(memo))
     }
 
@@ -624,7 +646,7 @@ impl FileHashCache<'_> {
             "INSERT INTO cc_preprocess_memos(memo_key, preprocessed_hash, input_count)
              VALUES (?1, ?2, 0) ON CONFLICT(memo_key) DO UPDATE SET
              preprocessed_hash = excluded.preprocessed_hash, last_used = unixepoch(),
-             shadowing = NULL
+             shadowing = NULL, lookups = NULL
              RETURNING id",
             params![memo_key, preprocessed_hash],
             |row| row.get(0),
@@ -717,6 +739,21 @@ impl FileHashCache<'_> {
             "UPDATE cc_preprocess_memos SET shadowing = ?3
              WHERE memo_key = ?1 AND preprocessed_hash = ?2",
             params![memo_key, preprocessed_hash, shadowing],
+        )
+    }
+
+    /// Attach the compiler's include proof to the memo row that still records
+    /// `preprocessed_hash`.
+    pub fn set_cc_preprocess_memo_lookups(
+        &self,
+        memo_key: &str,
+        preprocessed_hash: &str,
+        lookups: &[u8],
+    ) -> rusqlite::Result<usize> {
+        self.db().execute(
+            "UPDATE cc_preprocess_memos SET lookups = ?3
+             WHERE memo_key = ?1 AND preprocessed_hash = ?2",
+            params![memo_key, preprocessed_hash, lookups],
         )
     }
 
@@ -846,22 +883,26 @@ mod tests {
     }
 
     #[test]
-    fn an_index_from_before_the_shadowing_column_gains_it() {
+    fn an_index_from_before_a_derived_column_gains_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.db");
         let cache = FileHashCache::open(&path).unwrap();
-        cache
-            .db()
-            .execute_batch("ALTER TABLE cc_preprocess_memos DROP COLUMN shadowing")
-            .unwrap();
-        assert!(!has_shadowing_column(cache.db()).unwrap());
-        ensure_schema(cache.db()).unwrap();
-        assert!(has_shadowing_column(cache.db()).unwrap());
+        for column in ["shadowing", "lookups"] {
+            cache
+                .db()
+                .execute_batch(&format!(
+                    "ALTER TABLE cc_preprocess_memos DROP COLUMN {column}"
+                ))
+                .unwrap();
+            assert!(!has_derived_columns(cache.db()).unwrap(), "{column}");
+            ensure_schema(cache.db()).unwrap();
+            assert!(has_derived_columns(cache.db()).unwrap(), "{column}");
+        }
         // A racing process that added it first is not an error; anything
         // else is.
-        add_shadowing_column(cache.db()).unwrap();
+        add_derived_columns(cache.db()).unwrap();
         let bare = Connection::open_in_memory().unwrap();
-        assert!(add_shadowing_column(&bare).is_err());
+        assert!(add_derived_columns(&bare).is_err());
     }
 
     #[test]
@@ -893,6 +934,32 @@ mod tests {
             .put_cc_preprocess_memo_inputs("unit", "second", &[input("b.h", "b")])
             .unwrap();
         assert_eq!(shadowing(&cache), None, "a replaced row drops it");
+    }
+
+    #[test]
+    fn an_include_proof_stays_with_the_row_it_was_made_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = FileHashCache::open(&dir.path().join("index.db")).unwrap();
+        let lookups = || {
+            cache
+                .get_cc_preprocess_memo("unit")
+                .unwrap()
+                .unwrap()
+                .lookups
+        };
+        cache
+            .put_cc_preprocess_memo_inputs("unit", "first", &[input("a.h", "a")])
+            .unwrap();
+        assert_eq!(lookups(), None);
+        for (row, updated) in [("other", 0), ("first", 1)] {
+            let set = cache.set_cc_preprocess_memo_lookups("unit", row, row.as_bytes());
+            assert_eq!(set.unwrap(), updated);
+        }
+        assert_eq!(lookups().as_deref(), Some(&b"first"[..]));
+        cache
+            .put_cc_preprocess_memo_inputs("unit", "first", &[input("b.h", "b")])
+            .unwrap();
+        assert_eq!(lookups(), None, "a replaced row drops it");
     }
 
     #[test]

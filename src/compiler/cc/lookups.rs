@@ -24,7 +24,7 @@ pub(super) struct IncludeOperands {
     names: Vec<String>,
     /// Names looked up through the search path only.
     angled: Vec<u32>,
-    /// One per distinct content of the read set, in content hash order.
+    /// One per distinct content of the read set, as they first come up in it.
     headers: Vec<HeaderOperands>,
 }
 
@@ -47,12 +47,16 @@ enum Computed {
     IncludeNext,
 }
 
-/// The distinct content hashes in `contents`, sorted.
-fn distinct(contents: &[String]) -> Vec<&str> {
-    let mut sorted = contents.iter().map(String::as_str).collect::<Vec<_>>();
-    sorted.sort_unstable();
-    sorted.dedup();
-    sorted
+/// The distinct content hashes in `contents`, numbered as they first come up.
+/// Their own order would differ between checkouts whose headers spell the
+/// checkout's path.
+fn distinct(contents: &[String]) -> foldhash::HashMap<&str, usize> {
+    let mut numbers = foldhash::HashMap::default();
+    for content in contents {
+        let next = numbers.len();
+        numbers.entry(content.as_str()).or_insert(next);
+    }
+    numbers
 }
 
 impl IncludeOperands {
@@ -65,8 +69,12 @@ impl IncludeOperands {
             computed: Computed,
         }
         let mut angled = BTreeSet::new();
-        let mut headers = BTreeMap::new();
+        let mut headers = Vec::new();
+        let mut seen = HashSet::new();
         for (content, scan) in scans {
+            if !seen.insert(content.as_str()) {
+                continue;
+            }
             let scan = scan
                 .as_ref()
                 .as_ref()
@@ -90,10 +98,10 @@ impl IncludeOperands {
                 (true, false) => Computed::Include,
                 (true, true) => Computed::IncludeNext,
             };
-            headers.insert(content.as_str(), named);
+            headers.push(named);
         }
         let names = headers
-            .values()
+            .iter()
             .flat_map(|header| &header.quoted)
             .chain(&angled)
             .copied()
@@ -107,7 +115,7 @@ impl IncludeOperands {
         Ok(Self {
             angled: indexes(&angled),
             headers: headers
-                .values()
+                .iter()
                 .map(|header| HeaderOperands {
                     quoted: indexes(&header.quoted),
                     next: indexes(&header.next),
@@ -128,31 +136,56 @@ impl IncludeOperands {
 }
 
 /// What a memo row keeps.
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Proof<'a> {
-    operands: Cow<'a, IncludeOperands>,
-    answers: Cow<'a, str>,
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Proof {
+    pub(super) operands: IncludeOperands,
+    /// [`contents_digest`] of the files the operands are from. A memo also
+    /// answers for a checkout whose headers spell another path, and their
+    /// operands can too.
+    pub(super) contents: String,
+    /// Digests of the answers under which a compile reads what the memo says.
+    pub(super) answers: Vec<String>,
 }
 
-/// Compressed, because names and indexes repeat and a large build keeps tens
-/// of thousands of these.
-pub(super) fn encode_proof(operands: &IncludeOperands, answers: &str) -> Result<Vec<u8>> {
-    let proof = serde_json::to_vec(&Proof {
-        operands: Cow::Borrowed(operands),
-        answers: Cow::Borrowed(answers),
-    })?;
-    Ok(zstd::encode_all(proof.as_slice(), 3)?)
+pub(super) fn contents_digest(contents: &[String]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for content in contents {
+        hasher.update(content.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.finalize().to_hex().to_string()
 }
 
-/// The operands and the digest of their answers.
-pub(super) fn decode_proof(proof: &[u8]) -> Result<(IncludeOperands, String)> {
-    let proof: Proof<'_> = serde_json::from_slice(&zstd::decode_all(proof)?)?;
-    let operands = proof.operands.into_owned();
-    anyhow::ensure!(
-        operands.indexes_are_valid(),
-        "cc: an include proof names an operand it does not hold"
-    );
-    Ok((operands, proof.answers.into_owned()))
+/// How many answers a proof keeps. Checkouts share a memo, and ones that
+/// differ in a header no unit reads answer differently for the same read set.
+const ACCEPTED_ANSWERS: usize = 16;
+
+/// `answers` with `new` first. Each digest covers the memo, the operands and
+/// what they find, and was accepted after a run that read the memo's files, so
+/// each stands on its own.
+pub(super) fn accept(new: &str, answers: &[String]) -> Vec<String> {
+    std::iter::once(new)
+        .chain(answers.iter().map(String::as_str).filter(|old| *old != new))
+        .take(ACCEPTED_ANSWERS)
+        .map(str::to_owned)
+        .collect()
+}
+
+impl Proof {
+    /// Compressed, because names and indexes repeat and a large build keeps
+    /// tens of thousands of these.
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        Ok(zstd::encode_all(serde_json::to_vec(self)?.as_slice(), 3)?)
+    }
+
+    pub(super) fn decode(proof: &[u8]) -> Result<Self> {
+        let proof: Self = serde_json::from_slice(&zstd::decode_all(proof)?)?;
+        anyhow::ensure!(
+            proof.operands.indexes_are_valid(),
+            "cc: an include proof names an operand it does not hold"
+        );
+        Ok(proof)
+    }
 }
 
 /// Which part of the search path a directory comes from, in search order.
@@ -215,12 +248,19 @@ impl IncludeSearch {
             .map(|root| absolutize_path(cwd, &root))
             .collect::<Vec<_>>();
         let sysroot = sysroots.first().map_or(Path::new("/"), PathBuf::as_path);
-        let user = |value: &Path| search_path(cwd, sysroot, value);
+        let guessed = std::cell::RefCell::new(HashSet::new());
+        let user = |value: &Path| {
+            let paths = search_paths(cwd, sysroot, value);
+            if paths.len() > 1 {
+                guessed.borrow_mut().extend(paths.iter().cloned());
+            }
+            paths
+        };
         let flag = |flags: &[&str]| {
             flags
                 .iter()
                 .flat_map(|flag| cc_flag_dir_values(&parsed.rest, flag))
-                .map(|value| absolutize_path(cwd, Path::new(value)))
+                .flat_map(|value| user(Path::new(value)))
                 .collect::<Vec<_>>()
         };
         let env = |names: &[&str]| {
@@ -238,6 +278,7 @@ impl IncludeSearch {
             matches!(group, Group::Quote | Group::User | Group::System)
                 && !cc_system_path(&path.to_string_lossy())
                 && !sysroots.iter().any(|root| path.starts_with(root))
+                && !guessed.borrow().contains(path)
         };
         let toolchain = env(&[
             "C_INCLUDE_PATH",
@@ -256,13 +297,15 @@ impl IncludeSearch {
             *places.entry(path.to_path_buf()).or_insert(next)
         };
         for include in &canonical.includes {
-            place(&user(include));
+            for path in user(include) {
+                place(&path);
+            }
         }
         let mut dirs = Vec::new();
         for (group, paths) in [
             (
                 Group::User,
-                parsed.includes.iter().map(|dir| user(dir)).collect(),
+                parsed.includes.iter().flat_map(|dir| user(dir)).collect(),
             ),
             (Group::UserEnv, env(&["CPATH"])),
             (Group::System, flag(&["-isystem"])),
@@ -303,6 +346,53 @@ impl IncludeSearch {
     pub(super) fn cwd(&self) -> &Path {
         &self.cwd
     }
+
+    /// Where every search directory, and the directory of each of `sources`,
+    /// leads now.
+    pub(super) fn destinations(&self, sources: &[PathBuf]) -> Destinations {
+        self.quote
+            .iter()
+            .chain(&self.dirs)
+            .map(|dir| dir.path.as_path())
+            .chain(sources.iter().filter_map(|source| source.parent()))
+            .map(|path| (path.to_path_buf(), Destination::of(path)))
+            .collect()
+    }
+}
+
+pub(super) type Destinations = BTreeMap<PathBuf, Option<Destination>>;
+
+/// What tells a directory from another put in its place. Writes inside it do
+/// not count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Destination {
+    path: PathBuf,
+    identity: Option<crate::machine::PathIdentity>,
+}
+
+impl Destination {
+    /// `None` when `path` leads nowhere.
+    pub(super) fn of(path: &Path) -> Option<Self> {
+        let path = fs::canonicalize(path).ok()?;
+        Some(Self {
+            identity: crate::machine::directory_identity(&path),
+            path,
+        })
+    }
+}
+
+/// How `after` differs from `before`: whether a directory was replaced or
+/// went away, and else those that are new.
+pub(super) fn moved<'a>(before: &Destinations, after: &'a Destinations) -> Option<Vec<&'a Path>> {
+    let mut new = Vec::new();
+    for (path, destination) in after {
+        match (before.get(path), destination) {
+            (Some(None), Some(_)) => new.push(path.as_path()),
+            (Some(earlier), now) if earlier == now => {}
+            _ => return None,
+        }
+    }
+    Some(new)
 }
 
 /// Whether quoted names are looked up along the include stack. A resolved
@@ -314,18 +404,20 @@ pub(super) fn searches_include_stack(parsed: &CcArgs, resolved: Option<&[String]
         || resolved.map_or(cfg!(windows), flag)
 }
 
-/// An `-I` operand as a directory. `=dir` and `$SYSROOT/dir` are below the
-/// sysroot.
-fn search_path(cwd: &Path, sysroot: &Path, value: &Path) -> PathBuf {
+/// The directories a search flag's operand can mean. `=dir` and
+/// `$SYSROOT/dir` are below the sysroot for some compilers and flags, and
+/// taken as they are written for others.
+fn search_paths(cwd: &Path, sysroot: &Path, value: &Path) -> Vec<PathBuf> {
     let below = value.to_str().and_then(|value| {
         value
             .strip_prefix('=')
             .or_else(|| value.strip_prefix("$SYSROOT"))
     });
-    match below {
-        Some(below) => sysroot.join(below.trim_start_matches('/')),
-        None => absolutize_path(cwd, value),
-    }
+    below
+        .map(|below| sysroot.join(below.trim_start_matches('/')))
+        .into_iter()
+        .chain([absolutize_path(cwd, value)])
+        .collect()
 }
 
 /// The files a command line includes before the source.
@@ -353,6 +445,8 @@ fn forced_includes(rest: &[String], dialect: Dialect) -> Vec<String> {
 pub(super) struct IncludeLookups {
     search: IncludeSearch,
     operands: IncludeOperands,
+    /// Covers `operands` in the answers.
+    operands_digest: blake3::Hash,
     reads: Vec<PathBuf>,
     /// The entry of `operands.headers` for each of `reads`.
     headers: Vec<usize>,
@@ -376,6 +470,8 @@ pub(super) struct Cost {
     pub(super) directories: usize,
     pub(super) listings: usize,
     pub(super) files: usize,
+    /// Names compared in memory.
+    pub(super) names: usize,
 }
 
 impl IncludeLookups {
@@ -395,10 +491,11 @@ impl IncludeLookups {
         );
         let headers = contents
             .iter()
-            .filter_map(|content| known.binary_search(&content.as_str()).ok())
+            .map(|content| known[content.as_str()])
             .collect();
         Ok(Self {
             search,
+            operands_digest: blake3::hash(&serde_json::to_vec(&operands)?),
             operands,
             reads,
             headers,
@@ -441,6 +538,7 @@ impl IncludeLookups {
                 names.push_split(parent, Some(file));
             }
         }
+        let computed_names = first_computed..names.names.len();
 
         let mut lookup = Lookup::new(bases, &names);
         for (read, home) in self.reads.iter().zip(&homes) {
@@ -505,28 +603,20 @@ impl IncludeLookups {
                 stacked.insert(name);
             }
         }
-        for (home, uses, continues) in computed.uses {
-            for name in uses.start + first_computed..uses.end + first_computed {
-                if self.search.include_stack {
-                    stacked.insert(name);
-                } else {
-                    walk.quoted(home, name);
-                }
-                if continues {
-                    next.insert(name);
-                }
-            }
+        if computed.continues {
+            next.extend(computed_names.clone());
         }
-        if !stacked.is_empty() {
+        if self.search.include_stack {
+            stacked.extend(computed_names);
             let mut seen = foldhash::HashSet::default();
             let homes = homes
                 .iter()
                 .copied()
                 .filter(|home| seen.insert(*home))
                 .collect::<Vec<_>>();
-            for name in stacked {
-                walk.beside_any(&homes, name);
-            }
+            walk.beside_each(&homes, &stacked.into_iter().collect::<Vec<_>>());
+        } else {
+            walk.beside_each(&computed.homes, &computed_names.collect::<Vec<_>>());
         }
         for name in next {
             walk.everywhere(&dirs, name);
@@ -539,6 +629,7 @@ impl IncludeLookups {
         hasher.update(&CC_HEADER_SCAN_VERSION.to_le_bytes());
         hasher.update(&(memo.len() as u64).to_le_bytes());
         hasher.update(memo.as_bytes());
+        hasher.update(self.operands_digest.as_bytes());
         hasher.update(&out);
         let mut unread = lookup.unread;
         unread.sort_unstable();
@@ -555,19 +646,21 @@ impl IncludeLookups {
 
     /// Names the computed includes can have used. The operand is not known,
     /// but it led to a file that was read, so it is that file's path below a
-    /// search directory or below the includer's own.
+    /// search directory. One found beside its includer needs no name: nothing
+    /// comes before it.
     fn computed_operands(&self, homes: &[u32]) -> ComputedOperands<'_> {
-        let mut includers = BTreeMap::<u32, bool>::new();
-        for (home, header) in homes.iter().zip(&self.headers) {
-            let continues = match self.operands.headers[*header].computed {
-                Computed::None => continue,
-                Computed::Include => false,
-                Computed::IncludeNext => true,
-            };
-            *includers.entry(*home).or_default() |= continues;
-        }
         let mut operands = ComputedOperands::default();
-        if includers.is_empty() {
+        for (home, header) in homes.iter().zip(&self.headers) {
+            match self.operands.headers[*header].computed {
+                Computed::None => continue,
+                Computed::Include => {}
+                Computed::IncludeNext => operands.continues = true,
+            }
+            operands.homes.push(*home);
+        }
+        operands.homes.sort_unstable();
+        operands.homes.dedup();
+        if operands.homes.is_empty() {
             return operands;
         }
         // Files share few directories, so compare those and not every file.
@@ -578,49 +671,25 @@ impl IncludeLookups {
                 files.push(file);
             }
         }
-        let mut below = |root: &Path| {
-            let mut parents = BTreeSet::new();
-            for (home, files) in inside.values() {
-                if let Ok(parent) = home.strip_prefix(root) {
-                    let parent = parent.as_os_str();
-                    parents.insert(parent);
-                    operands.names.entry(parent).or_default().extend(files);
-                }
-            }
-            parents
-        };
-        let mut shared = BTreeSet::new();
-        for dir in self.search.quote.iter().chain(&self.search.dirs) {
-            shared.extend(below(&dir.path));
-        }
-        if self.search.include_stack {
-            for (home, _) in inside.values() {
-                shared.extend(below(home));
-            }
-        }
-        let own = includers
-            .into_iter()
-            .map(|(home, continues)| {
-                let mut parents = below(inside[&home].0);
-                parents.extend(&shared);
-                (home, parents, continues)
-            })
-            .collect::<Vec<_>>();
-        let mut end = 0;
-        let ranges = operands
-            .names
+        let mut roots = self
+            .search
+            .quote
             .iter()
-            .map(|(parent, files)| {
-                let start = end;
-                end += files.len();
-                (*parent, start..end)
-            })
-            .collect::<BTreeMap<_, _>>();
-        for (home, parents, continues) in own {
-            for parent in parents {
-                operands
-                    .uses
-                    .push((home, ranges[parent].clone(), continues));
+            .chain(&self.search.dirs)
+            .map(|dir| dir.path.as_path())
+            .collect::<HashSet<_>>();
+        if self.search.include_stack {
+            roots.extend(inside.values().map(|(home, _)| *home));
+        }
+        for (home, files) in inside.values() {
+            for root in home.ancestors().filter(|above| roots.contains(above)) {
+                if let Ok(parent) = home.strip_prefix(root) {
+                    operands
+                        .names
+                        .entry(parent.as_os_str())
+                        .or_default()
+                        .extend(files);
+                }
             }
         }
         operands
@@ -631,9 +700,107 @@ impl IncludeLookups {
 struct ComputedOperands<'a> {
     /// File names by the path in front of them, numbered in this order.
     names: BTreeMap<&'a OsStr, BTreeSet<&'a OsStr>>,
-    /// The includer's directory, names it can have used, and whether it can
-    /// have used them in an `#include_next`.
-    uses: Vec<(u32, std::ops::Range<usize>, bool)>,
+    /// The directories of the files with such an include.
+    homes: Vec<u32>,
+    /// One of them can continue the search with `#include_next`.
+    continues: bool,
+}
+
+/// Values by the entry name that a directory needs to have for them.
+#[derive(Default)]
+struct ByEntry<'a> {
+    exact: foldhash::HashMap<&'a OsStr, Vec<u32>>,
+    folded: std::cell::OnceCell<foldhash::HashMap<String, Vec<u32>>>,
+}
+
+impl<'a> ByEntry<'a> {
+    fn insert(&mut self, entry: &'a OsStr, value: u32) {
+        self.exact.entry(entry).or_default().push(value);
+    }
+
+    /// Add the values whose entry `listing` may have, all of them without a
+    /// listing. Goes through the shorter side, and returns its length.
+    fn matching(&self, listing: Option<&CcDirectoryListing>, out: &mut Vec<u32>) -> usize {
+        let Some(listing) = listing else {
+            out.extend(self.exact.values().flatten());
+            return self.exact.len();
+        };
+        let Some(entries) = &listing.folded else {
+            return common::<_, _, OsStr>(&self.exact, &listing.names, out);
+        };
+        let folded = self.folded.get_or_init(|| {
+            let mut folded = foldhash::HashMap::<String, Vec<u32>>::default();
+            for (entry, values) in &self.exact {
+                folded
+                    .entry(entry.to_string_lossy().to_lowercase())
+                    .or_default()
+                    .extend(values);
+            }
+            folded
+        });
+        common::<_, _, str>(folded, entries, out)
+    }
+}
+
+/// The values in `keyed` whose key is one of `entries`.
+fn common<K, E, Q>(
+    keyed: &foldhash::HashMap<K, Vec<u32>>,
+    entries: &foldhash::HashSet<E>,
+    out: &mut Vec<u32>,
+) -> usize
+where
+    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    E: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    if keyed.len() < entries.len() {
+        for (key, values) in keyed {
+            if entries.contains(key.borrow()) {
+                out.extend(values);
+            }
+        }
+        keyed.len()
+    } else {
+        for entry in entries {
+            out.extend(keyed.get(entry.borrow()).into_iter().flatten());
+        }
+        entries.len()
+    }
+}
+
+/// Operands grouped so that a directory's listing leads to the few it can
+/// supply. Asking every directory for every name is the product of the two.
+struct Grouped<'a> {
+    /// Parents by their first directory.
+    parents: ByEntry<'a>,
+    /// Parents that no listing rules out.
+    anywhere: Vec<u32>,
+    names: BTreeMap<u32, ByEntry<'a>>,
+}
+
+impl<'a> Grouped<'a> {
+    fn new(paths: &'a OperandPaths<'a>, names: &[usize]) -> Self {
+        let mut grouped = Self {
+            parents: ByEntry::default(),
+            anywhere: Vec::new(),
+            names: BTreeMap::new(),
+        };
+        for name in names {
+            let (parent, Some(file)) = paths.names[*name] else {
+                continue;
+            };
+            let entry = paths.files[file as usize].raw;
+            let files = grouped.names.entry(parent).or_insert_with(|| {
+                match &paths.parents[parent as usize].first {
+                    Some(first) => grouped.parents.insert(first.raw, parent),
+                    None => grouped.anywhere.push(parent),
+                }
+                ByEntry::default()
+            });
+            files.insert(entry, *name as u32);
+        }
+        grouped
+    }
 }
 
 /// Include operands split for lookups in directory listings. Many share a
@@ -809,15 +976,32 @@ impl Walk<'_> {
         self.answered.insert((home, name), start..self.out.len());
     }
 
-    /// A quoted include that can be found beside any of its includers.
-    fn beside_any(&mut self, homes: &[u32], name: usize) {
+    /// Includes that can be found beside any of `homes` or, whether or not
+    /// they are, on the search path: a computed one may be in angle brackets.
+    fn beside_each(&mut self, homes: &[u32], names: &[usize]) {
+        let paths = self.lookup.names;
+        let grouped = Grouped::new(paths, names);
         for home in homes {
-            let beside = self.lookup.find(*home, name);
-            self.out.push(u8::from(beside != Found::Nothing));
+            let mut found = self
+                .lookup
+                .near(*home, &grouped)
+                .into_iter()
+                .map(|name| (name, self.lookup.find(*home, name as usize)))
+                .filter(|(_, found)| *found != Found::Nothing)
+                .collect::<Vec<_>>();
+            found.sort_unstable_by_key(|(name, _)| *name);
+            self.out
+                .extend_from_slice(&(found.len() as u32).to_le_bytes());
+            for (name, found) in found {
+                self.out.extend_from_slice(&name.to_le_bytes());
+                self.out.push(found as u8);
+            }
         }
         let quote = self.quote;
-        self.supplied(quote, name, false);
-        self.asked[name] = true;
+        for name in names {
+            self.supplied(quote, *name, false);
+            self.asked[*name] = true;
+        }
     }
 
     /// `#include_next` starts anywhere on the path, so every directory with
@@ -850,7 +1034,7 @@ struct Lookup<'a> {
     listings: Vec<Option<CcHeldListing>>,
     /// The operand file names that were read, by directory.
     reads: foldhash::HashSet<(u32, u32)>,
-    /// Every read in lower case, for directories that ignore case.
+    /// The reads in directories that ignore case, in lower case.
     folded_reads: foldhash::HashSet<(u32, String)>,
     files: foldhash::HashMap<(u32, u32), Found>,
     unread: Vec<(u32, usize)>,
@@ -922,12 +1106,6 @@ impl<'a> Lookup<'a> {
         }))
     }
 
-    fn ignores_case(&self, directory: u32) -> bool {
-        self.listings[directory as usize]
-            .as_ref()
-            .is_some_and(|listing| listing.folded.is_some())
-    }
-
     fn note_read(&mut self, home: u32, read: &Path) {
         if let Some(name) = read.file_name()
             && let Some(directory) = self.directory(home, OperandPaths::NO_PARENT)
@@ -935,15 +1113,34 @@ impl<'a> Lookup<'a> {
             if let Some(file) = self.names.file_index.get(name) {
                 self.reads.insert((directory, *file));
             }
-            if self.ignores_case(directory) {
+            if ignores_case(self.listings[directory as usize].as_deref()) {
                 self.folded_reads
                     .insert((directory, name.to_string_lossy().to_lowercase()));
             }
         }
     }
 
+    /// The names in `grouped` that the listings of `home` and of what is
+    /// below it may have.
+    fn near(&mut self, home: u32, grouped: &Grouped<'_>) -> Vec<u32> {
+        let mut parents = grouped.anywhere.clone();
+        if let Some(home) = self.directory(home, OperandPaths::NO_PARENT) {
+            let listing = self.listings[home as usize].as_deref();
+            self.cost.names += grouped.parents.matching(listing, &mut parents);
+        }
+        let mut names = Vec::new();
+        for parent in parents {
+            if let Some(directory) = self.directory(home, parent) {
+                let listing = self.listings[directory as usize].as_deref();
+                self.cost.names += grouped.names[&parent].matching(listing, &mut names);
+            }
+        }
+        names
+    }
+
     /// Whether the operand `name` is a file that can be included from `base`.
     fn find(&mut self, base: u32, name: usize) -> Found {
+        self.cost.names += 1;
         let (parent, Some(file)) = self.names.names[name] else {
             return Found::Nothing;
         };
@@ -982,17 +1179,23 @@ impl<'a> Lookup<'a> {
             return Found::Nothing;
         }
         self.cost.files += 1;
-        // A directory, or a link that leads nowhere, is passed over.
-        if !fs::metadata(path.join(file.raw)).is_ok_and(|found| found.is_file()) {
+        // A directory, or a link that leads nowhere, is passed over. A link
+        // to `/dev/null` is an empty header.
+        if !fs::metadata(path.join(file.raw)).is_ok_and(|found| !found.is_dir()) {
             return Found::Nothing;
         }
-        let folded = || file.raw.to_string_lossy().to_lowercase();
-        if self.ignores_case(directory) && self.folded_reads.contains(&(directory, folded())) {
+        let folded = file.raw.to_string_lossy().to_lowercase();
+        if self.folded_reads.contains(&(directory, folded)) {
             Found::Read
         } else {
             Found::Unread
         }
     }
+}
+
+/// Whether the listed directory finds an entry under another case.
+fn ignores_case(listing: Option<&CcDirectoryListing>) -> bool {
+    listing.is_some_and(|listing| listing.folded.is_some())
 }
 
 #[cfg(unix)]
@@ -1003,17 +1206,18 @@ type DirectoryId = (u64, u64);
 type DirectoryId = PathBuf;
 
 /// What identifies the directory `path` leads to; `None` when it is not one.
-#[cfg(unix)]
 fn directory_id(path: &Path) -> Option<DirectoryId> {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = fs::metadata(path).ok().filter(|found| found.is_dir())?;
-    Some((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(not(unix))]
-fn directory_id(path: &Path) -> Option<DirectoryId> {
-    fs::metadata(path).ok().filter(|found| found.is_dir())?;
-    Some(fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    let found = fs::metadata(path).ok().filter(|found| found.is_dir());
+    found.map(|_found| {
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt as _;
+            (_found.dev(), _found.ino())
+        };
+        #[cfg(not(unix))]
+        let id = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        id
+    })
 }
 
 #[cfg(test)]

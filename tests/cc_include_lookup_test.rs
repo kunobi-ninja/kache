@@ -102,6 +102,28 @@ impl Checkout {
         }
     }
 
+    /// Whether every dependency the compiler lists for a unit in `root` is
+    /// spelled below it.
+    fn dependencies_name(&self, root: &Path, args: &[&str]) -> bool {
+        let deps = root.join("unit.d");
+        let output = Command::new(&self.compiler[0])
+            .args(&self.compiler[1..])
+            .args(args)
+            .args(["-MD", "-MF", "unit.d", "-o", "deps.o"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let listed = std::fs::read_to_string(&deps).unwrap();
+        std::fs::remove_file(deps).unwrap();
+        std::fs::remove_file(root.join("deps.o")).unwrap();
+        let root = root.to_str().unwrap();
+        listed
+            .split_whitespace()
+            .filter(|word| word.ends_with(".h"))
+            .all(|header| header.starts_with(root))
+    }
+
     /// The header a compile without Kache uses.
     fn truth(&self, args: &[&str]) -> String {
         let command = Command::new(&self.compiler[0]);
@@ -1043,7 +1065,8 @@ fn a_second_checkout_shares_the_memo_and_the_entry() {
     ] {
         let checkout = Checkout::new(&[]);
         let mut keys = Vec::new();
-        for (root, result) in [("one", "miss"), ("two", "local_hit")] {
+        let mut respelled = false;
+        for root in ["one", "two"] {
             let root = checkout.path(root);
             std::fs::create_dir_all(root.join(".git")).unwrap();
             write(&root.join("src/unit.c"), "#include <lib/w.h>\n");
@@ -1053,12 +1076,69 @@ fn a_second_checkout_shares_the_memo_and_the_entry() {
             let include = root.join(include).to_string_lossy().into_owned();
             let args = ["-isystem", include.as_str(), "-c", "src/unit.c"];
             let build = checkout.build_in(&root, &args);
-            assert_eq!(build.result, result, "{name}");
-            assert_eq!(build.preprocessor_runs, 0, "{name}");
+            respelled = !checkout.dependencies_name(&root, &args);
+            let expected = match (keys.is_empty(), respelled) {
+                (true, _) => ("miss", 0),
+                (false, false) => ("local_hit", 0),
+                // The memo names a file of the other checkout.
+                (false, true) => ("dup", 1),
+            };
+            let result = (build.result.as_str(), build.preprocessor_runs);
+            assert_eq!(result, expected, "{name}");
             keys.push(build.key);
         }
-        assert_eq!(keys[0], keys[1], "{name}");
+        assert!(cfg!(windows) || !respelled, "{name}");
+        assert_eq!(keys[0] == keys[1], !respelled, "{name}");
     }
+}
+
+/// GCC on Windows shortens `C:\two\s/lib/../y/y.h` to `C:/two/s/y/y.h` for a
+/// system header. No prefix map covers that spelling, so the memo names one
+/// checkout's file, which says nothing about another's.
+#[cfg(unix)]
+#[test]
+fn a_header_the_compiler_spells_another_way_belongs_to_its_checkout() {
+    let mut checkout = Checkout::new(&[]);
+    let root = checkout.path("");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(&root, checkout.root.join("alias")).unwrap();
+    let program = checkout.root.join("bin/cc");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    kache_fs::testutil::write_executable(
+        &program,
+        format!(
+            "#!/bin/sh\n{} \"$@\"\nstatus=$?\nfor arg in \"$@\"; do\n\
+             case \"$last\" in -MF) deps=$arg;; esac\n\
+             case \"$arg\" in -MF?*) deps=${{arg#-MF}};; esac\nlast=$arg\ndone\n\
+             if [ -f \"$deps\" ]; then\n\
+             sed 's#[^ ]*/w/\\([a-z]*\\)/s/[^ ]*y\\.h#{}/\\1/s/y/y.h#' \"$deps\" >\"$deps.new\" &&\n\
+             mv \"$deps.new\" \"$deps\" || exit 9\nfi\nexit $status\n",
+            common::selected_cc_compiler(),
+            checkout.root.join("alias").display(),
+        ),
+    );
+    checkout.compiler = vec![program.to_string_lossy().into_owned()];
+    for (root, header) in [("one", "old"), ("same", "old"), ("two", "new")] {
+        let root = checkout.path(root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        write(&root.join("src/unit.c"), "#include <lib/w.h>\n");
+        write(&root.join("s/lib/w.h"), "#include \"../y/y.h\"\n");
+        write(&root.join("s/y/y.h"), &named(header));
+    }
+    let build = |root: &str| {
+        let root = checkout.path(root);
+        let include = root.join("s").to_string_lossy().into_owned();
+        let args = ["-isystem", include.as_str(), "-c", "src/unit.c"];
+        assert!(!checkout.dependencies_name(&root, &args));
+        let build = checkout.build_in(&root, &args);
+        (build.result, build.header)
+    };
+    let expected = |result: &str, header: &str| (result.to_owned(), header.to_owned());
+    assert_eq!(build("one"), expected("miss", "old"));
+    assert_eq!(build("same"), expected("dup", "old"));
+    assert_eq!(build("two"), expected("miss", "new"));
+    assert_eq!(build("two"), expected("local_hit", "new"));
+    assert_eq!(build("one"), expected("local_hit", "old"));
 }
 
 /// Eighty headers, each including the next one through its parent directory.

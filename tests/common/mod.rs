@@ -336,6 +336,38 @@ pub fn hermetic_command(
     command
 }
 
+/// The C compiler the tests drive: `cc`, or on Windows the first `cc` or
+/// `clang` on `PATH` that takes GCC-style arguments.
+#[allow(dead_code)]
+pub fn selected_cc_compiler() -> String {
+    #[cfg(not(windows))]
+    {
+        "cc".to_owned()
+    }
+    #[cfg(windows)]
+    {
+        for name in ["cc.exe", "clang.exe"] {
+            for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+                let path = dir.join(name);
+                if !path.is_file() {
+                    continue;
+                }
+                let Ok(probe) = std::process::Command::new(&path)
+                    .args(["-x", "c", "-E", "-"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                else {
+                    continue;
+                };
+                if probe.status.success() {
+                    return path.to_string_lossy().into_owned();
+                }
+            }
+        }
+        panic!("these C integration tests require a gcc/clang-style C compiler on PATH");
+    }
+}
+
 /// A scratch directory on the *repository's* filesystem, for tests whose
 /// subject is how artifacts are materialized.
 ///

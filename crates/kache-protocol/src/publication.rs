@@ -42,6 +42,10 @@ pub struct CcMemoHandoff {
     pub memo_key: String,
     pub preprocessed_hash: String,
     pub inputs: Vec<CcPreprocessMemoInput>,
+    /// The proof kept beside the memo. A daemon from before it drops it, and
+    /// the next build asks the preprocessor once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookups: Option<Vec<u8>>,
 }
 
 /// A compiler input and the filesystem identity observed by its wrapper.

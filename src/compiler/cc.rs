@@ -76,6 +76,7 @@ pub enum ToolFamily {
     Msvc,
 }
 
+mod lookups;
 mod msvc;
 
 /// Store name for a `-E` expansion that went to stdout (no `-o`).
@@ -2458,6 +2459,19 @@ fn confirms_empty_gnu_expansion(
     let output = run(&args)?;
     Ok(output.status.success()
         && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0))
+}
+
+/// Whether the preprocessor, run again, reads the set `digest` names.
+fn cc_reads_again(
+    parsed: &CcArgs,
+    prefix_maps: &[CcPrefixMap],
+    file_hasher: &crate::cache_key::FileHasher<'_>,
+    digest: &str,
+) -> bool {
+    preprocess_hash(parsed, prefix_maps, file_hasher, true)
+        .ok()
+        .and_then(|preprocessed| preprocessed.fingerprints)
+        .is_some_and(|inputs| cc_direct_inputs_digest(&inputs) == digest)
 }
 
 /// Whether a positional argument looks like a C-family source file
@@ -6080,8 +6094,10 @@ struct CcShadowingNames {
     /// A command-line definition names `__has_include_next`, for a use no
     /// scan places.
     definitions_search_next: bool,
-    /// The read inputs, absolute, for the slower operand check.
+    /// The read inputs, absolute, for the checks that go by operand.
     read_inputs: Vec<PathBuf>,
+    /// Their content hashes.
+    contents: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -6276,6 +6292,7 @@ fn cc_shadowing_names_reusing(
         }
     }
     result.read_inputs = read_inputs;
+    result.contents = contents;
     let fresh = fresh
         .then(|| serde_json::to_string(&derivation))
         .transpose()?;
@@ -8891,6 +8908,8 @@ struct PendingCcPreprocessMemo {
     captured: bool,
     /// The include-shadowing derivation to store with the memo.
     shadowing: Option<String>,
+    /// The include proof to store with the memo.
+    lookups: Option<Vec<u8>>,
 }
 
 /// How the key learns what the translation unit reads.
@@ -9330,6 +9349,41 @@ struct PendingIncludeDirDigest {
     stamps: Option<CcListingStamps>,
     /// The `-I` order the digest decided on.
     order: Option<CcIncludeOrder>,
+    /// What the includes of the read set found; `None` without a read set.
+    lookups: Option<CcKeyedLookups>,
+}
+
+/// The includes behind a key, and what they found when it was computed.
+struct CcKeyedLookups {
+    lookups: lookups::IncludeLookups,
+    memo: String,
+    answers: String,
+}
+
+impl CcKeyedLookups {
+    fn hold(&self) -> bool {
+        self.lookups.answers(&self.memo).digest == self.answers
+    }
+}
+
+/// Whether `operand`, found from `dir`, may have appeared since `since_ns`: a
+/// write to the file, or to a directory or link on the operand's way to it.
+/// Not to one it leaves through `..`, which was there before what is in it; an
+/// object written to the top of a source tree would count for every `../`.
+fn cc_candidate_written_since(dir: &Path, operand: &Path, since_ns: i64) -> bool {
+    use crate::cache_key::{FileFingerprint, stamp_written_since};
+    let mut path = dir.to_path_buf();
+    operand.components().any(|part| {
+        path.push(part);
+        if part == std::path::Component::ParentDir {
+            return false;
+        }
+        let link = fs::symlink_metadata(&path).is_ok_and(|link| {
+            stamp_written_since(&FileFingerprint::from_metadata(&path, &link), since_ns)
+        });
+        link || FileFingerprint::from_path(&path)
+            .is_ok_and(|target| stamp_written_since(&target, since_ns))
+    })
 }
 
 fn named_tool_family(name: &str) -> Option<ToolFamily> {
@@ -9511,6 +9565,13 @@ impl CcCompiler {
                 shadowing,
             );
         }
+        if let Some(lookups) = &pending.lookups {
+            file_hasher.cc_preprocess_memo_set_lookups(
+                &pending.memo_key,
+                &pending.preprocessed_hash,
+                lookups,
+            );
+        }
     }
 
     /// The memo a deferred compile would publish, for a daemon to record in
@@ -9543,6 +9604,7 @@ impl CcCompiler {
                 .iter()
                 .map(crate::daemon_publish::memo_input_for_wire)
                 .collect(),
+            lookups: pending.lookups.clone(),
         })
     }
 
@@ -9574,13 +9636,18 @@ impl CcCompiler {
     }
 
     /// True when user include-dir names still match the digest folded into
-    /// the key. A new shadowing header during compile must not be published
-    /// under the old key.
+    /// the key, and every include of the read set still finds what it did. A
+    /// new shadowing header during compile must not be published under the
+    /// old key.
     pub(crate) fn include_dir_names_still_match(&self, parsed: &CcArgs) -> bool {
         let pending = self.pending_include_dir_digest.borrow();
-        let Some(pending) = pending.as_ref() else {
-            return false;
-        };
+        pending.as_ref().is_some_and(|pending| {
+            Self::include_dir_digest_holds(pending, parsed)
+                && pending.lookups.as_ref().is_none_or(CcKeyedLookups::hold)
+        })
+    }
+
+    fn include_dir_digest_holds(pending: &PendingIncludeDirDigest, parsed: &CcArgs) -> bool {
         // Directories whose stamps still hold list as they did for the key,
         // so the digest over them is unchanged.
         if let Some(stamps) = &pending.stamps
@@ -10057,6 +10124,9 @@ impl CcCompiler {
         }
 
         let key_parsed = order.as_ref().map_or(parsed, |order| &order.canonical);
+        let include_stack = lookups::searches_include_stack(parsed, resolved_tokens.as_deref());
+        let include_search =
+            || lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack);
 
         hasher.update(b"cc_key_version:");
         hasher.update(crate::cache_key::CACHE_KEY_VERSION.to_string().as_bytes());
@@ -10435,14 +10505,15 @@ impl CcCompiler {
         // A content-matching read set is not enough: a formerly absent
         // header, or a new shadowing header, changes what preprocessing reads.
         // Validate resolution before accepting the memo and reuse this work
-        // for the artifact key below.
+        // for the artifact key below. A memo from a release that kept no
+        // include proof may already name the wrong files.
         let mut memo_shadowing = None;
         let memo_hit = if matches!(&discovery, CcKeyDiscovery::Captured(_)) {
             None
         } else {
             memo_key.as_ref().and_then(|key| {
                 let _trace = crate::phase_trace::phase("cc_memo_lookup");
-                ctx.file_hasher.cc_preprocess_memo_lookup_shadowing(
+                ctx.file_hasher.cc_preprocess_memo_lookup_derived(
                     key,
                     |name| cc_unmapped_path_candidates(name, &prefix_maps),
                     &|path| cc_mapped_content_hash(path, &prefix_maps),
@@ -10450,8 +10521,14 @@ impl CcCompiler {
             })
         };
         let memo_hit = memo_hit
-            .map(|(memo_hash, inputs, stored)| -> Result<_> {
-                let Some((hash, expected_resolution)) = memo_hash.split_once('@') else {
+            .map(|hit| -> Result<_> {
+                let (memo_hash, inputs) = (hit.preprocessed_hash, hit.inputs);
+                let proof = hit
+                    .lookups
+                    .and_then(|proof| lookups::decode_proof(&proof).ok());
+                let (Some((hash, expected_resolution)), Some((operands, answers))) =
+                    (memo_hash.split_once('@'), proof)
+                else {
                     return Ok(None);
                 };
                 let trace_names = crate::phase_trace::phase("cc_shadow_names");
@@ -10460,24 +10537,53 @@ impl CcCompiler {
                     &driver_dirs,
                     &inputs,
                     ctx.file_hasher,
-                    stored.as_deref(),
+                    hit.shadowing.as_deref(),
                 )?;
                 drop(trace_names);
-                let _trace_digest = crate::phase_trace::phase("cc_shadow_digest");
+                let trace_digest = crate::phase_trace::phase("cc_shadow_digest");
                 let (resolution, stamps) =
                     digest_cc_resolution(parsed, order.as_ref(), &names, Some(ctx.file_hasher))?;
                 if resolution != expected_resolution {
                     return Ok(None);
                 }
+                drop(trace_digest);
+                let _trace_lookups = crate::phase_trace::phase("cc_include_lookups");
+                let Ok(lookups) = lookups::IncludeLookups::new(
+                    include_search()?,
+                    operands,
+                    names.read_inputs.clone(),
+                    &names.contents,
+                ) else {
+                    return Ok(None);
+                };
+                let hash = hash.to_string();
+                let lookups = CcKeyedLookups {
+                    lookups,
+                    memo: memo_hash,
+                    answers,
+                };
+                if !lookups.hold() {
+                    tracing::debug!(
+                        "cc: {} may now include another file; asking again",
+                        cc_trace_name(parsed)
+                    );
+                    return Ok(None);
+                }
                 if let (Some(derived), Some(key)) = (derived, memo_key.as_deref()) {
                     ctx.file_hasher
-                        .cc_preprocess_memo_set_shadowing(key, &memo_hash, &derived);
+                        .cc_preprocess_memo_set_shadowing(key, &lookups.memo, &derived);
                 }
-                memo_shadowing = Some((names, resolution, stamps));
-                Ok(Some((hash.to_string(), inputs)))
+                memo_shadowing = Some((names, resolution, stamps, lookups));
+                Ok(Some((hash, inputs)))
             })
             .transpose()?
             .flatten();
+        // From when a file the includes find now may have come too late for
+        // the read set.
+        let read_since = match &discovery {
+            CcKeyDiscovery::Captured(_) => ctx.file_hasher.invocation_start_ns(),
+            _ => Some(crate::cache_key::stamp_clock_ns()),
+        };
         // The read set comes back with the expansion, from the memo when it
         // answers and from the dependency capture otherwise. It is what makes
         // the shadowing resolution below possible.
@@ -10503,6 +10609,7 @@ impl CcCompiler {
                         prefix_maps: prefix_maps.clone(),
                         captured: true,
                         shadowing: None,
+                        lookups: None,
                     });
             }
             tracing::trace!(
@@ -10574,6 +10681,7 @@ impl CcCompiler {
                         prefix_maps: prefix_maps.clone(),
                         captured: false,
                         shadowing: None,
+                        lookups: None,
                     });
             }
             tracing::trace!(
@@ -10626,51 +10734,74 @@ impl CcCompiler {
         // fall back to enumerating the directories, which is what the capped
         // walk has always done.
         let trace_shadowing = crate::phase_trace::phase("cc_shadowing");
-        let (names, include_dir_digest, stamps, include_dir_mode) = match memo_shadowing {
-            Some((names, digest, stamps)) => (Some(names), digest, stamps, "resolved"),
-            None => {
-                let derived = read_inputs
-                    .as_deref()
-                    .map(|inputs| {
-                        cc_shadowing_names_reusing(
-                            key_parsed,
-                            &driver_dirs,
-                            inputs,
-                            ctx.file_hasher,
+        let (names, include_dir_digest, stamps, include_dir_mode, keyed_lookups) =
+            match memo_shadowing {
+                Some((names, digest, stamps, lookups)) => {
+                    (Some(names), digest, stamps, "resolved", Some(lookups))
+                }
+                None => {
+                    let derived = read_inputs
+                        .as_deref()
+                        .map(|inputs| {
+                            cc_shadowing_names_reusing(
+                                key_parsed,
+                                &driver_dirs,
+                                inputs,
+                                ctx.file_hasher,
+                                None,
+                            )
+                        })
+                        .transpose()?;
+                    let names = derived.map(|(names, derivation)| {
+                        if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
+                            pending.shadowing = derivation;
+                        }
+                        names
+                    });
+                    let (digest, stamps, mode) = match &names {
+                        Some(names) => {
+                            let (digest, stamps) = digest_cc_resolution(
+                                parsed,
+                                order.as_ref(),
+                                names,
+                                Some(ctx.file_hasher),
+                            )?;
+                            (digest, stamps, "resolved")
+                        }
+                        None => (
+                            digest_cc_walked_resolution(parsed, order.as_ref())?,
                             None,
-                        )
-                    })
-                    .transpose()?;
-                let names = derived.map(|(names, derivation)| {
-                    if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
-                        pending.shadowing = derivation;
-                    }
-                    names
-                });
-                let (digest, stamps, mode) = match &names {
-                    Some(names) => {
-                        let (digest, stamps) = digest_cc_resolution(
-                            parsed,
-                            order.as_ref(),
-                            names,
-                            Some(ctx.file_hasher),
-                        )?;
-                        (digest, stamps, "resolved")
-                    }
-                    None => (
-                        digest_cc_walked_resolution(parsed, order.as_ref())?,
-                        None,
-                        "walked",
-                    ),
-                };
-                (names, digest, stamps, mode)
-            }
-        };
+                            "walked",
+                        ),
+                    };
+                    (names, digest, stamps, mode, None)
+                }
+            };
+        drop(trace_shadowing);
         if let Some(pending) = self.pending_preprocess_memo.borrow_mut().as_mut() {
             pending.preprocessed_hash.push('@');
             pending.preprocessed_hash.push_str(&include_dir_digest);
         }
-        drop(trace_shadowing);
+        let lookups = match (keyed_lookups, &names) {
+            (None, Some(names)) => {
+                let _trace = crate::phase_trace::phase("cc_include_lookups");
+                let search = include_search()?;
+                let sources = cc_absolute_sources(parsed, search.cwd());
+                let complete = |found: &[(PathBuf, PathBuf)]| {
+                    let appeared = read_since.is_some_and(|since| {
+                        found
+                            .iter()
+                            .any(|(dir, name)| cc_candidate_written_since(dir, name, since))
+                    });
+                    // MSVC has no preprocessor run to ask.
+                    !appeared
+                        || (!native_msvc
+                            && cc_reads_again(parsed, &prefix_maps, ctx.file_hasher, &pp_hash))
+                };
+                Some(self.look_up_includes(search, &sources, names, ctx.file_hasher, complete)?)
+            }
+            (lookups, _) => lookups,
+        };
         self.pending_include_dir_digest
             .borrow_mut()
             .replace(PendingIncludeDirDigest {
@@ -10678,6 +10809,7 @@ impl CcCompiler {
                 names,
                 stamps,
                 order,
+                lookups,
             });
         hasher.update(b"include_dir_names:");
         hasher.update(include_dir_digest.as_bytes());
@@ -10725,6 +10857,48 @@ impl CcCompiler {
             &key[..16]
         );
         Ok(CcKeyOutcome::Key(key))
+    }
+
+    /// What the includes of a fresh read set find now, kept as the proof of
+    /// the memo being recorded. `complete` gets the files they find that were
+    /// not read, and says whether a compile now would read the same set.
+    fn look_up_includes(
+        &self,
+        search: lookups::IncludeSearch,
+        sources: &[PathBuf],
+        names: &CcShadowingNames,
+        file_hasher: &crate::cache_key::FileHasher<'_>,
+        complete: impl FnOnce(&[(PathBuf, PathBuf)]) -> bool,
+    ) -> Result<CcKeyedLookups> {
+        let scans = cc_parsed_header_scans(&names.read_inputs, sources, file_hasher)?;
+        anyhow::ensure!(
+            scans.iter().map(|(content, _)| content).eq(&names.contents),
+            "cc: a header changed while its includes were looked up"
+        );
+        let lookups = lookups::IncludeLookups::new(
+            search,
+            lookups::IncludeOperands::collect(&scans)?,
+            names.read_inputs.clone(),
+            &names.contents,
+        )?;
+        let mut pending = self.pending_preprocess_memo.borrow_mut();
+        let memo = pending
+            .as_ref()
+            .map(|pending| pending.preprocessed_hash.clone())
+            .unwrap_or_default();
+        let found = lookups.answers(&memo);
+        if !complete(&found.unread) {
+            pending.take();
+            anyhow::bail!("cc: a header created during the build changes what an include finds");
+        }
+        if let Some(pending) = pending.as_mut() {
+            pending.lookups = Some(lookups::encode_proof(lookups.operands(), &found.digest)?);
+        }
+        Ok(CcKeyedLookups {
+            lookups,
+            memo,
+            answers: found.digest,
+        })
     }
 
     /// Compile first, capturing what the compiler read, for a unit whose key

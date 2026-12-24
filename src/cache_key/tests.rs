@@ -18267,10 +18267,13 @@ fn header_scans_share_content_and_warm_memos_do_not_reread_small_headers() {
     // The include-shadowing derivation rides on the row it was set for.
     first.cc_preprocess_memo_set_shadowing("memo", &"b".repeat(64), "other row");
     first.cc_preprocess_memo_set_shadowing("memo", &"a".repeat(64), "derived");
-    let (_, _, shadowing) = FileHasher::persistent(&db)
-        .cc_preprocess_memo_lookup_shadowing("memo", no_remap, &no_mapping)
+    first.cc_preprocess_memo_set_lookups("memo", &"b".repeat(64), b"other row");
+    first.cc_preprocess_memo_set_lookups("memo", &"a".repeat(64), b"proof");
+    let hit = FileHasher::persistent(&db)
+        .cc_preprocess_memo_lookup_derived("memo", no_remap, &no_mapping)
         .unwrap();
-    assert_eq!(shadowing.as_deref(), Some("derived"));
+    assert_eq!(hit.shadowing.as_deref(), Some("derived"));
+    assert_eq!(hit.lookups.as_deref(), Some(&b"proof"[..]));
     let warm = FileHasher::persistent(&db);
     let (_, satisfied) = warm
         .cc_preprocess_memo_lookup("memo", no_remap, &no_mapping)
@@ -27598,4 +27601,12 @@ fn the_checkout_path_scan_leaves_every_digest_unchanged() {
         tainted.unwrap(),
         std::collections::BTreeMap::from([("link".to_string(), vec!["cwd".to_string()])])
     );
+}
+
+#[test]
+fn the_invocation_start_is_known_once_the_guard_is_armed() {
+    let mut hasher = FileHasher::new();
+    assert_eq!(hasher.invocation_start_ns(), None);
+    hasher.arm_too_new_guard(100, 30);
+    assert_eq!(hasher.invocation_start_ns(), Some(70));
 }

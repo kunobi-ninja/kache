@@ -8857,6 +8857,7 @@ fn a_probe_rechecks_a_symlink_whose_target_appears_after_the_key() {
             names: Some(names),
             stamps,
             order: None,
+            lookups: None,
         }));
     assert!(compiler.include_dir_names_still_match(&parsed));
     fs::write(&target, "int value;\n").unwrap();
@@ -9580,6 +9581,7 @@ fn a_stamped_recheck_notices_a_header_added_after_the_key() {
                 names: Some(names.clone()),
                 stamps,
                 order: None,
+                lookups: None,
             }));
         stamped
     };
@@ -9720,6 +9722,123 @@ fn a_held_listing_answers_for_every_path_to_its_directory() {
     let on = |device| CcListedDirectory::new(&fingerprint, device);
     assert_eq!(on(1), on(1));
     assert_ne!(on(1), on(2), "inodes repeat across devices");
+}
+
+#[test]
+fn a_candidate_counts_as_new_from_any_write_on_the_way_to_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir_all(root.join("a/sub")).unwrap();
+    fs::write(root.join("a/sub/x.h"), "").unwrap();
+    fs::write(root.join("a/y.h"), "").unwrap();
+    let mtime = |path: &str| {
+        crate::cache_key::FileFingerprint::from_path(&root.join(path))
+            .unwrap()
+            .mtime_ns
+    };
+    let written = |dir: &str, operand: &str, since: i64| {
+        cc_candidate_written_since(&root.join(dir), Path::new(operand), since)
+    };
+    let long_ago = 1;
+    let later = mtime("a/sub/x.h") + 60_000_000_000;
+    assert!(written("a", "sub/x.h", long_ago));
+    assert!(!written("a", "sub/x.h", later));
+    assert!(!written("a", "missing.h", long_ago));
+    assert!(written("a", "sub/missing.h", long_ago), "`sub` is new");
+    assert!(!written("a", "../missing.h", long_ago), "`..` was there");
+    assert!(written("a/sub", "../y.h", long_ago));
+
+    // A link counts by its own stamp and by its target's.
+    #[cfg(unix)]
+    {
+        let since = later;
+        let now = std::time::SystemTime::now();
+        fs::File::open(root.join("a/y.h"))
+            .unwrap()
+            .set_modified(now + std::time::Duration::from_secs(3600))
+            .unwrap();
+        assert!(written("a", "y.h", since));
+        std::os::unix::fs::symlink("y.h", root.join("a/link.h")).unwrap();
+        assert!(written("a", "link.h", since), "the target is new");
+        std::os::unix::fs::symlink("gone.h", root.join("a/dangling.h")).unwrap();
+        assert!(written("a", "dangling.h", long_ago), "the link is new");
+    }
+}
+
+/// The includes of a fresh read set become the proof of its memo, unless a
+/// file they find came too late for the compile.
+#[test]
+fn the_includes_of_a_read_set_are_kept_with_its_memo() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("unit.c");
+    fs::write(&source, "#ifdef NO\n#include \"no.h\"\n#endif\n").unwrap();
+    fs::write(root.join("no.h"), "int no;\n").unwrap();
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(root.to_path_buf()),
+        None,
+        root.to_path_buf(),
+    );
+    let parsed = CcArgs::parse_for(&s(&["cc", "-c", "unit.c"]), &env).unwrap();
+    let hasher = crate::cache_key::FileHasher::new();
+    let names = cc_shadowing_names(&parsed, std::slice::from_ref(&source), &hasher).unwrap();
+    let compiler = CcCompiler::new();
+    let look_up = |names: &CcShadowingNames, complete: bool| {
+        compiler
+            .pending_preprocess_memo
+            .replace(Some(PendingCcPreprocessMemo {
+                memo_key: "key".into(),
+                preprocessed_hash: "memo".into(),
+                fingerprints: Vec::new(),
+                prefix_maps: Vec::new(),
+                captured: true,
+                shadowing: None,
+                lookups: None,
+            }));
+        let search = lookups::IncludeSearch::new(&parsed, &parsed, &[], false).unwrap();
+        let sources = std::slice::from_ref(&source);
+        compiler.look_up_includes(search, sources, names, &hasher, |found| {
+            assert_eq!(found, [(root.to_path_buf(), PathBuf::from("no.h"))]);
+            complete
+        })
+    };
+    let keyed = look_up(&names, true).unwrap();
+    assert_eq!(keyed.memo, "memo");
+    assert!(keyed.hold());
+    let proof = compiler
+        .pending_preprocess_memo
+        .borrow()
+        .as_ref()
+        .and_then(|pending| pending.lookups.clone())
+        .unwrap();
+    let (operands, answers) = lookups::decode_proof(&proof).unwrap();
+    assert_eq!(&operands, keyed.lookups.operands());
+    assert_eq!(answers, keyed.answers);
+
+    assert!(look_up(&names, false).is_err());
+    assert!(
+        compiler.pending_preprocess_memo.borrow().is_none(),
+        "nothing is recorded"
+    );
+    let mut other = names.clone();
+    other.contents = vec!["other".into()];
+    assert!(look_up(&other, true).is_err());
+
+    // A key stands while its includes find the same files.
+    let (digest, stamps) = digest_cc_shadowing_names_stamped(&parsed, &names, None).unwrap();
+    compiler
+        .pending_include_dir_digest
+        .replace(Some(PendingIncludeDirDigest {
+            digest,
+            names: Some(names),
+            stamps,
+            order: None,
+            lookups: Some(keyed),
+        }));
+    assert!(compiler.include_dir_names_still_match(&parsed));
+    fs::remove_file(root.join("no.h")).unwrap();
+    assert!(!compiler.include_dir_names_still_match(&parsed));
 }
 
 /// A symlink that leads elsewhere while it is listed must not leave the other
@@ -10683,6 +10802,7 @@ fn only_a_captured_memo_is_handed_to_the_daemon_and_discarding_forgets_it() {
         prefix_maps: Vec::new(),
         captured,
         shadowing: None,
+        lookups: Some(b"proof".to_vec()),
     };
     let compiler = CcCompiler::new();
     assert!(compiler.captured_preprocess_memo().is_none());
@@ -10698,6 +10818,7 @@ fn only_a_captured_memo_is_handed_to_the_daemon_and_discarding_forgets_it() {
     let memo = compiler.captured_preprocess_memo().unwrap();
     assert_eq!(memo.memo_key, "k".repeat(64));
     assert_eq!(memo.preprocessed_hash, "p".repeat(64));
+    assert_eq!(memo.lookups.as_deref(), Some(&b"proof"[..]));
     assert_eq!(
         memo.inputs,
         vec![crate::daemon_publish::memo_input_for_wire(&input)]

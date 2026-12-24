@@ -9782,7 +9782,8 @@ fn what_arrived_during_a_run_is_told_apart() {
     let long_after = crate::cache_key::stamp_clock_ns() + 60_000_000_000;
     let long_before = crate::cache_key::stamp_clock_ns() - 5_000_000_000;
     let moved = |dir: &str, since| {
-        cc_directory_moved_since(&root.join(dir), since, &mut Default::default())
+        let kept = HashSet::from([temp.path(), root.as_path()]);
+        CcWays::new(since, kept).changed(&root.join(dir))
     };
     // `settle` sets the mtime as a rename leaves it: only the ctime is new.
     assert!(moved("src", long_before));
@@ -9796,6 +9797,17 @@ fn what_arrived_during_a_run_is_told_apart() {
     assert!(!moved("a/sys", long_before));
     settle(&root.join("a"));
     assert!(moved("a/sys", long_before), "`a` was moved");
+    settle(&root.join("a/sys"));
+    let kept = [root.join("a"), root.join("a/sys")];
+    for (kept, changed) in [(&kept[..1], true), (&kept[1..], false)] {
+        let kept = kept.iter().map(PathBuf::as_path).collect();
+        let mut ways = CcWays::new(long_before, kept);
+        // The second answer comes from the first.
+        for file in ["a/sys/x.h", "a/sys/x.h", "a/sys/y.h"] {
+            assert_eq!(ways.changed(&root.join(file)), changed, "{file}");
+        }
+    }
+    fs::write(root.join("a/sys/v.o"), "").unwrap();
 
     let destination = |path: &str| {
         let path = root.join(path);
@@ -9820,6 +9832,7 @@ fn what_arrived_during_a_run_is_told_apart() {
     assert_eq!(arrivals(&a, &a, &[], since), CcArrivals::None);
     assert_eq!(arrivals(&a, &a, &found, since), CcArrivals::Found);
     assert_eq!(arrivals(&a, &a, &found, None), CcArrivals::None);
+    assert_eq!(arrivals(&absent, &a, &found, None), CcArrivals::Found);
     fs::write(root.join("a/v.o"), "").unwrap();
     assert!(!moved("a/sys", long_before));
     assert_eq!(
@@ -9831,6 +9844,66 @@ fn what_arrived_during_a_run_is_told_apart() {
         cc_arrivals(None, &a, &reads, &found, later),
         CcArrivals::None
     );
+}
+
+/// Links count by when they were made, also behind other links, and a
+/// directory only when the one above it changed too.
+#[cfg(unix)]
+#[test]
+fn a_way_changes_with_its_links_and_renames() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for dir in ["c", "g/v1", "g/v2"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("x.h"), "").unwrap();
+        settle(&root.join(dir));
+    }
+    symlink("cur", root.join("g/cfg")).unwrap();
+    symlink("v1", root.join("g/cur")).unwrap();
+    symlink("../g/cfg", root.join("c/cfg")).unwrap();
+    symlink("loop", root.join("c/loop")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let since = crate::cache_key::stamp_clock_ns();
+    let kept = root.join("g");
+    let changed = |path: &str, kept: &[&Path]| {
+        CcWays::new(since, kept.iter().copied().collect()).changed(&root.join(path))
+    };
+    for path in ["c/cfg/x.h", "c/loop/x.h", "c/../c/x.h", "g/v1/x.h"] {
+        assert!(!changed(path, &[]), "{path}");
+    }
+
+    let mode = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(root.join("g/v1"), mode).unwrap();
+    assert!(!changed("g/v1/x.h", &[]), "`g` is as it was");
+    fs::remove_file(root.join("g/cur")).unwrap();
+    assert!(
+        changed("g/v1/x.h", &[]),
+        "`v1` may have come with the write"
+    );
+    assert!(!changed("g/v2/x.h", &[]));
+    symlink("v2", root.join("g/cur")).unwrap();
+    assert!(changed("c/cfg/x.h", &[]));
+    assert!(changed("c/cfg/x.h", &[&kept]), "the link is below `g`");
+    let cur = root.join("g/cur");
+    assert!(changed("g/cur/x.h", &[]));
+    assert!(!changed("g/cur/x.h", &[&cur]));
+
+    // Another spelling of a kept directory, after a retargeted link or not.
+    let v1 = root.join("g/v1");
+    assert!(changed("c/../g/v1/x.h", &[]));
+    assert!(!changed("c/../g/v1/x.h", &[&v1]));
+    assert!(changed("g/cur/../v1/x.h", &[&v1]));
+
+    // Put back or never moved: a header that was read is taken to be the
+    // same, and one that was not is asked about.
+    let v1_leads = lookups::Destination::of(&v1);
+    let leads = lookups::Destinations::from([(v1.clone(), v1_leads)]);
+    let arrivals =
+        |reads: &[_], found: &[_]| cc_arrivals(Some(&leads), &leads, reads, found, Some(since));
+    let unread = (v1.clone(), PathBuf::from("x.h"));
+    assert_eq!(arrivals(&[v1.join("x.h")], &[]), CcArrivals::None);
+    assert_eq!(arrivals(&[], &[unread]), CcArrivals::Found);
 }
 
 /// The includes of a fresh read set become the proof of its memo, unless a

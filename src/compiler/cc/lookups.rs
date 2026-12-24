@@ -395,6 +395,21 @@ pub(super) fn moved<'a>(before: &Destinations, after: &'a Destinations) -> Optio
     Some(new)
 }
 
+/// The directories known to be the same `after` as `before`, by the path that
+/// was looked at and the one it leads to.
+pub(super) fn kept<'a>(before: &'a Destinations, after: &Destinations) -> HashSet<&'a Path> {
+    before
+        .iter()
+        .filter(|(path, destination)| after.get(*path) == Some(*destination))
+        .filter_map(|(path, destination)| {
+            let destination = destination.as_ref()?;
+            destination.identity.as_ref()?;
+            Some([path.as_path(), destination.path.as_path()])
+        })
+        .flatten()
+        .collect()
+}
+
 /// Whether quoted names are looked up along the include stack. A resolved
 /// Clang command line says so; without one, assume it where it can be true.
 pub(super) fn searches_include_stack(parsed: &CcArgs, resolved: Option<&[String]>) -> bool {

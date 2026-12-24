@@ -601,6 +601,153 @@ fn ordinary_writes_during_the_first_compile_cost_little() {
     }
 }
 
+/// A build step that touches a directory's own metadata while every compile
+/// runs puts no other directory in its place.
+#[cfg(unix)]
+#[test]
+fn a_directory_whose_metadata_changes_during_every_compile_stays_cached() {
+    let files = [
+        (
+            "src/unit.c",
+            "#include <lib/w.h>\n#include \"../inc/y.h\"\n",
+        ),
+        ("inc/y.h", ""),
+        ("inc/lib/w.h", "#include <x.h>\n"),
+        ("inc/x.h", &named("old")),
+        ("stage/other.h", ""),
+    ];
+    let args = ["-Iinc", "-c", "src/unit.c"];
+    let mut uncached = Vec::new();
+    for script in [
+        "install -d inc",
+        "chmod 700 inc; chmod 755 inc",
+        "touch -t 202001010000 stage; touch -r stage inc",
+        // As `rsync -a` leaves it.
+        "touch -t 202001010000 stage; cp stage/other.h inc/; touch -r stage inc",
+        #[cfg(target_os = "macos")]
+        "xattr -w user.kache \"$$\" src",
+        "chmod 700 src; chmod 755 src",
+        // Not a search directory, and nothing in the one above it changed.
+        "chmod 700 inc/lib; chmod 755 inc/lib",
+    ] {
+        let mut checkout = Checkout::new(&files);
+        compiler_that_runs(&mut checkout, "-c", &format!("{script}; touch once"));
+        let builds = [(); 2].map(|()| checkout.build(&args));
+        let results = builds.map(|build| (build.result, build.preprocessor_runs));
+        if results != [("miss".to_owned(), 0), ("local_hit".to_owned(), 0)] {
+            uncached.push(format!("{script}: {results:?}"));
+        }
+    }
+    assert!(uncached.is_empty(), "{uncached:#?}");
+}
+
+/// The compiler read a header through a link that leads to another file by the
+/// time Kache looks at it.
+#[cfg(unix)]
+#[test]
+fn a_link_retargeted_during_the_first_compile_is_not_missed() {
+    let (old, new) = (named("old"), named("new"));
+    let headers = [
+        ("unit.c", "#include <cfg/x.h>\n"),
+        ("c/v1/x.h", old.as_str()),
+        ("c/v2/x.h", new.as_str()),
+    ];
+    let mut stale = Vec::new();
+    for (name, links, script) in [
+        (
+            "directory",
+            vec![("v1", "c/cfg")],
+            "rm c/cfg; ln -s v2 c/cfg",
+        ),
+        (
+            "directory, renamed over",
+            vec![("v1", "c/cfg"), ("v2", "c/next")],
+            "rm c/cfg; mv c/next c/cfg",
+        ),
+        (
+            "link behind the link",
+            vec![("cur", "c/cfg"), ("v1", "c/cur")],
+            "rm c/cur; ln -s v2 c/cur",
+        ),
+        (
+            "link above the link's target",
+            vec![
+                ("../g/cur/dir", "c/cfg"),
+                ("../../c/v1", "g/one/dir"),
+                ("../../c/v2", "g/two/dir"),
+                ("one", "g/cur"),
+            ],
+            "rm g/cur; ln -s two g/cur",
+        ),
+        (
+            "directory above the link's target",
+            vec![
+                ("../g/dir", "c/cfg"),
+                ("../c/v1", "g/dir"),
+                ("../c/v2", "stage/dir"),
+            ],
+            "mv g oldg; mv stage g",
+        ),
+        (
+            "header",
+            vec![("../v1/x.h", "c/cfg/x.h")],
+            "rm c/cfg/x.h; ln -s ../v2/x.h c/cfg/x.h",
+        ),
+        (
+            "header, with another file beside it",
+            vec![("../v1/x.h", "c/cfg/x.h")],
+            "rm c/cfg/x.h; ln -s ../v2/x.h c/cfg/x.h; touch c/cfg/y.h",
+        ),
+    ] {
+        let mut checkout = Checkout::new(&headers);
+        for (target, link) in links {
+            let link = checkout.path(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        compiler_that_runs(&mut checkout, "-c", script);
+        let args = ["-Ic", "-c", "unit.c"];
+        assert_eq!(checkout.build(&args).header, "old", "{name}");
+        for build in 0..2 {
+            let build_result = checkout.build(&args);
+            if build_result.header != "new" {
+                stale.push(format!("{name}: {build}: {}", build_result.result));
+            }
+        }
+        // The object of the first compile must not be under the new key.
+        assert_eq!(checkout.truth(&args), "new", "{name}");
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
+}
+
+/// A link made again during the first compile, with the same target.
+#[cfg(unix)]
+#[test]
+fn a_link_made_again_costs_at_most_one_compile() {
+    let files = [
+        ("unit.c", "#include <cfg/x.h>\n"),
+        ("v1/cfg/x.h", &named("old")),
+        ("v1/real/x.h", &named("old")),
+    ];
+    let args = ["-Ic", "-c", "unit.c"];
+    // A search directory leads where it did. Below one, only a second compile
+    // can tell.
+    for (link, target, compiles) in [("c", "v1", 0), ("v1/cfg", "real", 1)] {
+        let mut checkout = Checkout::new(&files);
+        std::os::unix::fs::symlink("v1", checkout.path("c")).unwrap();
+        if link != "c" {
+            std::fs::remove_dir_all(checkout.path(link)).unwrap();
+            std::os::unix::fs::symlink(target, checkout.path(link)).unwrap();
+        }
+        let script = format!("rm {link}; ln -s {target} {link}");
+        compiler_that_runs(&mut checkout, "-c", &script);
+        checkout.build(&args);
+        let second = checkout.build(&args);
+        assert_eq!(second.compiler_runs, compiles, "{link}");
+        assert_eq!(checkout.build(&args).result, "local_hit", "{link}");
+    }
+}
+
 /// `=dir` and `$SYSROOT/dir` are below the sysroot where the compiler takes
 /// them so, which differs by compiler, version and flag.
 #[test]

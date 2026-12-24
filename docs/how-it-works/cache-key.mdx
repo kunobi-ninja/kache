@@ -258,7 +258,8 @@ or within the same margin before it started, leaves its result unstored and
 records no read set, so the unit's next build compiles first again. A unit
 whose input a build step rewrites right before every compile is therefore not
 cached. A record whose files changed is rediscovered with the preprocessor,
-which yields the same key.
+which yields the same key. So is one whose includes may now find a new header
+instead ([C/C++ memos](/docs/getting-started/c-cpp#preprocessor-memos)).
 
 Since v2.1.0, unchanged C/C++ header inputs reuse their recorded keys.
 Existing C/C++ objects miss once after upgrading because older memo validation

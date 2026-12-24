@@ -294,7 +294,9 @@ fn a_directory_of_the_toolchain_is_not_in_command_line_order() {
         ordered(&["-isysroot", "sdk", "-Isdk/usr/include", "-Ia"]),
         [false, true]
     );
-    assert_eq!(ordered(&["-I/usr/include", "-Ia"]), [false, true]);
+    // On Windows this is a directory of the current drive, and no compiler's
+    // own.
+    assert_eq!(ordered(&["-I/usr/include", "-Ia"]), [cfg!(windows), true]);
 }
 
 #[test]

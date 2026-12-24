@@ -12959,7 +12959,26 @@ fn include_operands_are_read_from_the_directive() {
     assert!(
         scan("#define N __has_include_next\n#if __has_include_next(<a.h>)\n#endif\n").searches_next
     );
-    assert!(scan("#include H\n#include G\n").unplaced_include);
+    assert!(!plain.computed_include && plain.climbing_includes.is_empty());
+    let computed = scan("#include H\n#include G\n");
+    assert!(computed.unplaced_include && computed.computed_include);
+    let climbing = scan(
+        "#include \"../b.h\"\n#include <a/../a.h>\n#include \"../b.h\"\n\
+         #include_next \"../n.h\"\n#include_next <../m.h>\n#include_next \"../n.h\"\n",
+    );
+    assert!(climbing.unplaced_include && !climbing.computed_include);
+    assert!(climbing.includes.is_empty() && climbing.next_includes.is_empty());
+    assert_eq!(
+        climbing.climbing_includes,
+        [
+            ("../b.h", true),
+            ("../m.h", false),
+            ("../n.h", false),
+            ("a/../a.h", false)
+        ]
+        .map(|(n, q)| (n.to_string(), q))
+    );
+    assert_eq!(climbing.climbing_next, ["../m.h", "../n.h"]);
     for unplaced in [
         "#include H\n",
         "#include <..\\a.h>\n",

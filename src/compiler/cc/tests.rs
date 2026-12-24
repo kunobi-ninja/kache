@@ -14360,7 +14360,28 @@ fn macos_bare_cc_maps_probed_sdk_and_resource_dir_end_to_end() {
         CcKeyOutcome::Key(_) | CcKeyOutcome::Deferred(_)
     ));
 
+    let version = env
+        .command("cc")
+        .unwrap()
+        .arg("--version")
+        .output()
+        .expect("run cc --version");
+    assert!(version.status.success(), "cc --version: {version:?}");
+    let version = String::from_utf8(version.stdout).unwrap();
+    let version = version.lines().next().unwrap_or_default();
+
     let maps = compiler.prefix_maps(&parsed);
+    // Nix builds with its own clang, whose version line does not name the build.
+    if !version.starts_with("Apple clang") {
+        assert!(version.contains("clang version"), "unknown cc: {version:?}");
+        assert!(
+            !maps
+                .iter()
+                .any(|m| m.to == CC_SDKROOT_SENTINEL || m.to == CC_RESOURCE_DIR_SENTINEL),
+            "{version} must keep its raw SDK and resource paths: {maps:?}"
+        );
+        return;
+    }
     assert!(
         maps.iter().any(|m| m.to == CC_SDKROOT_SENTINEL),
         "bare macOS cc must derive SDKROOT map from probe: {maps:?}"

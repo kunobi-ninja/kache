@@ -161,7 +161,16 @@ Kache remembers each unit's source and header inputs so an unchanged build can d
 
 A new header can take the place of one the memo lists without changing any of those files: beside the file that includes it, in an earlier search directory, or in a directory that `#include_next` goes on to. A hit therefore also checks that each `#include` in the unit still finds its file in the same place. If one may not, Kache runs the preprocessor again, or compiles again with native MSVC. When the headers turn out to be the same, the entry is still found.
 
-The check covers the directories Kache knows about: those on the command line and in include-path variables, the SDK, and the directories the compiler reports when Kache asks it. A header added to another of the compiler's built-in directories, in front of one that was read, is not noticed. Compiler updates change the key as before.
+The check covers the directories Kache knows about: those on the command line and in include-path variables, the SDK, and the directories the compiler reports when Kache asks it. Compiler updates change the key as before.
+
+Some changes are not noticed while the files that were read stay the same:
+
+- A header is added to one of the compiler's built-in directories that Kache does not know about, in front of one that was read.
+- Two paths come to name one file, which can change what `#pragma once` skips, or make the compiler drop a search directory it now sees twice.
+- A precompiled `x.h.gch` or `x.h.pch` appears beside a header given with `-include`.
+- A file that `__has_embed` looks for appears or disappears.
+- On APFS, a header appears under another Unicode spelling of the name in the `#include`.
+- During a unit's first compile, a directory below a search directory is replaced and another file is written into the new one.
 
 A memo from a release without this check is confirmed once. The first build after the upgrade runs the preprocessor for each C/C++ unit, or the compiler for native MSVC. Existing entries stay usable.
 

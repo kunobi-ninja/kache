@@ -10288,8 +10288,10 @@ impl CcCompiler {
 
         let key_parsed = order.as_ref().map_or(parsed, |order| &order.canonical);
         let include_stack = lookups::searches_include_stack(parsed, resolved_tokens.as_deref());
-        let include_search =
-            || lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack);
+        let include_search = || {
+            lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack)
+                .map(|search| search.with_prefix_maps(&prefix_maps))
+        };
 
         hasher.update(b"cc_key_version:");
         hasher.update(crate::cache_key::CACHE_KEY_VERSION.to_string().as_bytes());

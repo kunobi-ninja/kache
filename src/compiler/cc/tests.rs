@@ -9685,7 +9685,7 @@ fn a_held_listing_is_used_until_its_directory_changes() {
     assert_eq!(read(now), (Some(1), 2), "its ctime is still recent");
     assert_eq!(read(settled), (Some(1), 3));
     assert_eq!(read(settled), (Some(1), 3), "held");
-    let weight = dir.as_os_str().len() + CcDirectoryListing::read(&dir).unwrap().unwrap().weight();
+    let weight = CcDirectoryListing::read(&dir).unwrap().unwrap().weight();
     assert_eq!(shared.lock().unwrap().weight, weight);
 
     add("b.h");
@@ -9693,6 +9693,33 @@ fn a_held_listing_is_used_until_its_directory_changes() {
     assert_eq!(read(settled), (Some(2), 4), "held");
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(read(settled), (None, 5));
+}
+
+/// One directory has many `../` spellings, and is listed once for all.
+#[cfg(unix)]
+#[test]
+fn a_held_listing_answers_for_every_path_to_its_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    for dir in ["a", "b"] {
+        fs::create_dir(temp.path().join(dir)).unwrap();
+        settle(&temp.path().join(dir));
+    }
+    let shared = std::sync::Mutex::new(CcSharedListings::default());
+    let settled = crate::cache_key::wall_clock_ns() + 10_000_000_000;
+    let listed = std::cell::RefCell::new(Vec::new());
+    for path in ["a", "b/../a", "b", "a/../b"] {
+        CcStampedListing::read_through(&temp.path().join(path), settled, &shared, |dir| {
+            listed.borrow_mut().push(path);
+            CcDirectoryListing::read(dir)
+        })
+        .unwrap();
+    }
+    assert_eq!(listed.into_inner(), ["a", "b"]);
+
+    let fingerprint = crate::cache_key::FileFingerprint::from_path(&temp.path().join("a")).unwrap();
+    let on = |device| CcListedDirectory::new(&fingerprint, device);
+    assert_eq!(on(1), on(1));
+    assert_ne!(on(1), on(2), "inodes repeat across devices");
 }
 
 /// A symlink that leads elsewhere while it is listed must not leave the other

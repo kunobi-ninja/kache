@@ -7861,21 +7861,27 @@ fn cc_listing_settled(mtime_ns: i64, read_at: i64) -> bool {
 impl CcListingStamp {
     /// The stamp of `directory` now, or `None` when it cannot vouch for a
     /// listing read right after it.
+    #[cfg(all(test, unix))]
     fn take(directory: &Path) -> Option<Self> {
+        Self::take_on_device(directory).map(|(stamp, _)| stamp)
+    }
+
+    /// The stamp, and the device the directory is on.
+    fn take_on_device(directory: &Path) -> Option<(Self, u64)> {
         let read_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .as_nanos();
         let read_at = i64::try_from(read_at).ok()?;
-        match crate::cache_key::FileFingerprint::from_path(directory) {
-            Ok(fingerprint) if cc_listing_settled(fingerprint.mtime_ns, read_at) => {
-                Some(Self::Present(fingerprint))
+        match cc_fingerprint_on_device(directory) {
+            Ok((fingerprint, device)) if cc_listing_settled(fingerprint.mtime_ns, read_at) => {
+                Some((Self::Present(fingerprint), device))
             }
             Ok(_) => None,
             // Not even a dangling symlink: the include-order check reads the
             // path without following it, so a link appearing must break this.
             Err(_) => match std::fs::symlink_metadata(directory) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Some(Self::Absent),
+                Err(error) if error.kind() == ErrorKind::NotFound => Some((Self::Absent, 0)),
                 _ => None,
             },
         }
@@ -7908,6 +7914,23 @@ impl CcListingStamp {
             }
         }
     }
+}
+
+/// The fingerprint of `directory` and the device it is on, from one `stat`.
+#[cfg(unix)]
+fn cc_fingerprint_on_device(directory: &Path) -> Result<(crate::cache_key::FileFingerprint, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = fs::metadata(directory)?;
+    Ok((
+        crate::cache_key::FileFingerprint::from_metadata(directory, &metadata),
+        metadata.dev(),
+    ))
+}
+
+/// Without the device: no listing is shared here ([`CcListingStamp::lasting`]).
+#[cfg(not(unix))]
+fn cc_fingerprint_on_device(directory: &Path) -> Result<(crate::cache_key::FileFingerprint, u64)> {
+    Ok((crate::cache_key::FileFingerprint::from_path(directory)?, 0))
 }
 
 /// Index of the first user include directory that provides `name`, stopping
@@ -7975,10 +7998,14 @@ impl CcStampedListing {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         };
-        let stamp = CcListingStamp::take(directory);
-        let lasting = stamp.as_ref().and_then(|stamp| stamp.lasting(now_ns));
-        if let Some(fingerprint) = lasting
-            && let Some(listing) = shared().held.get(fingerprint).cloned()
+        let (stamp, device) = CcListingStamp::take_on_device(directory).unzip();
+        let lasting = stamp
+            .as_ref()
+            .and_then(|stamp| stamp.lasting(now_ns))
+            .zip(device)
+            .map(|(fingerprint, device)| CcListedDirectory::new(fingerprint, device));
+        if let Some(listed) = &lasting
+            && let Some(listing) = shared().held.get(listed).cloned()
         {
             return Ok(Self {
                 listing: Some(listing),
@@ -7989,15 +8016,11 @@ impl CcStampedListing {
         // A symlink can lead elsewhere by the time it is listed.
         let lasting =
             lasting.filter(|_| stamp.as_ref().is_some_and(|stamp| stamp.holds(directory)));
-        if let (Some(fingerprint), Some(listing)) = (lasting, &listing) {
-            let weight = listing.weight() + fingerprint.path.len();
+        if let (Some(listed), Some(listing)) = (lasting, &listing) {
+            let weight = listing.weight();
             // A full map is dropped after the lock is released.
-            let evicted = shared().admit(
-                fingerprint.clone(),
-                listing.clone(),
-                weight,
-                CC_SHARED_LISTINGS_WEIGHT,
-            );
+            let evicted =
+                shared().admit(listed, listing.clone(), weight, CC_SHARED_LISTINGS_WEIGHT);
             drop(evicted);
         }
         Ok(Self { listing, stamp })
@@ -8006,10 +8029,31 @@ impl CcStampedListing {
 
 type CcHeldListing = std::sync::Arc<CcDirectoryListing>;
 
-/// Directory listings by the fingerprint they were read under. Units of a
-/// build search the same directories, and listing them again for each was a
-/// large part of a warm C hit. An unchanged directory now costs a `stat`.
-type CcSharedListings = CcShared<crate::cache_key::FileFingerprint, CcHeldListing>;
+/// Directory listings by the state they were read in. Units of a build search
+/// the same directories, and one unit reaches the same directory under many
+/// `../` spellings; listing it again for each was a large part of a warm C
+/// hit. An unchanged directory now costs a `stat`.
+type CcSharedListings = CcShared<CcListedDirectory, CcHeldListing>;
+
+/// A directory as a settled stamp saw it, whatever path led there.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct CcListedDirectory {
+    device: u64,
+    inode: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+impl CcListedDirectory {
+    fn new(fingerprint: &crate::cache_key::FileFingerprint, device: u64) -> Self {
+        Self {
+            device,
+            inode: fingerprint.inode,
+            mtime_ns: fingerprint.mtime_ns,
+            ctime_ns: fingerprint.ctime_ns,
+        }
+    }
+}
 
 const CC_SHARED_LISTINGS_WEIGHT: usize = 64 << 20;
 static CC_SHARED_LISTINGS: std::sync::LazyLock<std::sync::Mutex<CcSharedListings>> =

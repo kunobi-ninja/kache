@@ -266,6 +266,17 @@ fn a_header_that_would_be_found_first_is_compiled() {
             &["-Ia", "-DA", "-Ib", "-isystem", "s", "-c", "unit.c"],
             "b/sys/o.h",
         ),
+        (
+            "computed include, with the header beside its includer",
+            &[
+                ("unit.c", "#include <m.h>\n"),
+                ("c/m.h", "#define H <o.h>\n#include H\n"),
+                ("c/o.h", old),
+                ("b/b.h", ""),
+            ],
+            &["-isystem", "b", "-isystem", "c", "-c", "unit.c"],
+            "b/o.h",
+        ),
     ];
     let mut stale = Vec::new();
     for (name, files, args, appears) in redirects {
@@ -360,14 +371,23 @@ fn clang_for_windows() -> Option<String> {
 /// A `cc` that writes `during` once, right after the run `when` selects.
 #[cfg(unix)]
 fn compiler_that_adds_a_header(checkout: &mut Checkout, when: &str, during: &str) {
+    checkout.write("pending/x.h", &named("new"));
+    let script =
+        format!("mkdir -p \"$(dirname {during})\" && mv pending/x.h {during} && touch {during}");
+    compiler_that_runs(checkout, when, &script);
+}
+
+/// A `cc` that runs `script` once, right after the run `when` selects.
+#[cfg(unix)]
+fn compiler_that_runs(checkout: &mut Checkout, when: &str, script: &str) {
     let program = checkout.root.join("bin/cc");
     std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-    checkout.write("pending", &named("new"));
+    checkout.write("once", "");
     kache_fs::testutil::write_executable(
         &program,
         format!(
             "#!/bin/sh\n{} \"$@\"\nstatus=$?\ncase \" $* \" in *' -### '*) ;; *' {when} '*)\n\
-             [ -f pending ] && mkdir -p \"$(dirname {during})\" && mv pending {during} && touch {during};;\n\
+             if [ -f once ]; then rm once; {{ {script}; }} || exit 9; fi;;\n\
              esac\nexit $status\n",
             common::selected_cc_compiler(),
         ),
@@ -422,6 +442,290 @@ fn a_header_created_during_the_first_compile_is_not_missed() {
         assert_eq!(checkout.build(&args).header, "old", "{during}: removed");
         assert_eq!(first.preprocessor_runs, 1, "{during}: checked once");
     }
+}
+
+/// A directory put in place during the first compile brings headers the
+/// compiler did not see, all of them older than the compile.
+#[cfg(unix)]
+#[test]
+fn a_directory_replaced_during_the_first_compile_is_not_missed() {
+    let old = named("old");
+    let new = named("new");
+    let (old, new) = (old.as_str(), new.as_str());
+    let plain = ("unit.c", "#include <x.h>\n");
+    let before_c = &["-Ia", "-DA", "-Ic", "-c", "unit.c"][..];
+    let swap = "mv a olda; mv stage a";
+    type Case<'a> = (
+        &'a str,
+        Vec<(&'a str, &'a str)>,
+        &'a [&'a str],
+        Option<(&'a str, &'a str)>,
+        &'a str,
+    );
+    let staged = || vec![plain, ("a/a.h", ""), ("c/x.h", old), ("stage/x.h", new)];
+    let cases: Vec<Case> = vec![
+        ("-I", staged(), before_c, None, swap),
+        (
+            "-I, with an object written to it",
+            staged(),
+            before_c,
+            None,
+            "mv a olda; mv stage a; touch a/other.o",
+        ),
+        (
+            "-isystem",
+            staged(),
+            &["-isystem", "a", "-isystem", "c", "-c", "unit.c"],
+            None,
+            swap,
+        ),
+        (
+            "link",
+            vec![plain, ("v1/a.h", ""), ("c/x.h", old), ("v2/x.h", new)],
+            before_c,
+            Some(("v1", "a")),
+            "rm a; ln -s v2 a",
+        ),
+        (
+            "parent of an absent -I",
+            vec![plain, ("c/x.h", old), ("stage/inc/x.h", new)],
+            &["-Ig/inc", "-DA", "-Ic", "-c", "unit.c"],
+            None,
+            "mv stage g",
+        ),
+        (
+            "generated headers",
+            vec![plain, ("defaults/x.h", old), ("gen.tmp/include/x.h", new)],
+            &["-Igen/include", "-Idefaults", "-c", "unit.c"],
+            None,
+            "mv gen.tmp gen",
+        ),
+        (
+            "the header itself",
+            vec![plain, ("a/x.h", old), ("stage/x.h", new)],
+            &["-Ia", "-c", "unit.c"],
+            None,
+            swap,
+        ),
+        (
+            "an includer's directory",
+            vec![
+                ("unit.c", "#include <lib/w.h>\n"),
+                ("a/lib/w.h", "#include \"x.h\"\n"),
+                ("stage/w.h", "#include \"x.h\"\n"),
+                ("stage/x.h", new),
+                ("c/x.h", old),
+            ],
+            before_c,
+            None,
+            "mv a/lib oldlib; mv stage a/lib",
+        ),
+        (
+            "above an includer's directory",
+            vec![
+                ("unit.c", "#include <lib/sub/w.h>\n"),
+                ("a/lib/sub/w.h", "#include \"x.h\"\n"),
+                ("stage/sub/w.h", "#include \"x.h\"\n"),
+                ("stage/sub/x.h", new),
+                ("c/x.h", old),
+            ],
+            before_c,
+            None,
+            "mv a/lib oldlib; mv stage a/lib",
+        ),
+        (
+            "the source's directory",
+            vec![
+                ("src/unit.c", "#include \"x.h\"\n"),
+                ("stage/unit.c", "#include \"x.h\"\n"),
+                ("stage/x.h", new),
+                ("c/x.h", old),
+            ],
+            &["-Ic", "-c", "src/unit.c"],
+            None,
+            "mv src oldsrc; mv stage src; touch src/other.o",
+        ),
+        (
+            "behind a link",
+            vec![
+                ("unit.c", "#include <sys/x.h>\n"),
+                ("a/a.h", ""),
+                ("c/sys/x.h", old),
+                ("stage/sys/x.h", new),
+            ],
+            before_c,
+            Some(("../gen/sys", "a/sys")),
+            "mv stage gen",
+        ),
+    ];
+    let mut stale = Vec::new();
+    for (name, files, args, link, script) in &cases {
+        let mut checkout = Checkout::new(files);
+        if let Some((target, link)) = link {
+            std::os::unix::fs::symlink(target, checkout.path(link)).unwrap();
+        }
+        compiler_that_runs(&mut checkout, "-c", script);
+        assert_eq!(checkout.build(args).header, "old", "{name}");
+        for build in 0..2 {
+            let build_result = checkout.build(args);
+            if build_result.header != "new" {
+                stale.push(format!("{name}: {build}: {}", build_result.result));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
+}
+
+/// Other units write objects and create directories while one compiles.
+#[cfg(unix)]
+#[test]
+fn ordinary_writes_during_the_first_compile_cost_little() {
+    let files = [
+        ("unit.c", "#include <lib/w.h>\n"),
+        ("a/lib/w.h", "#include \"x.h\"\n"),
+        ("c/x.h", &named("old")),
+    ];
+    let args = ["-Igen", "-Ia", "-Ic", "-c", "unit.c"];
+    for script in [
+        "touch other.o a/other.o a/lib/other.o c/other.o",
+        "mkdir gen",
+    ] {
+        let mut checkout = Checkout::new(&files);
+        compiler_that_runs(&mut checkout, "-c", script);
+        let first = checkout.build(&args);
+        assert_eq!(first.result, "miss", "{script}");
+        assert_eq!(first.preprocessor_runs, 0, "{script}");
+        let second = checkout.build(&args);
+        assert_eq!(second.result, "local_hit", "{script}");
+        assert_eq!(second.preprocessor_runs, 0, "{script}");
+    }
+}
+
+/// `=dir` and `$SYSROOT/dir` are below the sysroot where the compiler takes
+/// them so, which differs by compiler, version and flag.
+#[test]
+fn a_search_directory_below_the_sysroot_is_checked() {
+    let old = named("old");
+    let mut stale = Vec::new();
+    for flag in ["-I", "-isystem", "-idirafter", "-iquote"] {
+        for prefix in ["=", "$SYSROOT"] {
+            let checkout = Checkout::new(&[
+                ("unit.c", "#include \"x.h\"\n"),
+                ("sdk/early/e.h", ""),
+                ("late/x.h", old.as_str()),
+            ]);
+            let early = format!("{prefix}/early");
+            let args = [
+                "-isysroot",
+                "sdk",
+                flag,
+                &early,
+                "-idirafter",
+                "late",
+                "-c",
+                "unit.c",
+            ];
+            assert_eq!(checkout.build(&args).header, "old");
+            checkout.build(&args);
+            checkout.write("sdk/early/x.h", &named("new"));
+            let truth = checkout.truth(&args);
+            let build = checkout.build(&args);
+            eprintln!("{flag}{early}: the compiler finds {truth}");
+            if build.header != truth {
+                stale.push(format!("{flag}{early}: {}", build.result));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_header_linked_to_the_null_device_is_compiled() {
+    let checkout = Checkout::new(&[
+        (
+            "unit.c",
+            "#include <x.h>\n#ifndef OLD\nconst char who[] = \"WHO=new;\";\n#endif\n",
+        ),
+        ("a/a.h", ""),
+        ("s/sys.h", ""),
+        ("t/x.h", &format!("#define OLD\n{}", named("old"))),
+    ]);
+    let args = ["-isystem", "a", "-isystem", "t", "-c", "unit.c"];
+    assert_eq!(checkout.build(&args).header, "old");
+    assert_eq!(checkout.build(&args).result, "local_hit");
+    std::os::unix::fs::symlink("/dev/null", checkout.path("a/x.h")).unwrap();
+    assert_eq!(checkout.truth(&args), "new");
+    for _ in 0..2 {
+        assert_eq!(checkout.build(&args).header, "new");
+    }
+}
+
+/// A memo also answers for a checkout whose generated header spells another
+/// path. Its includes are still looked up where they are.
+#[test]
+fn a_header_that_spells_its_checkout_keeps_the_includes_apart() {
+    let old = named("old");
+    let mut stale = Vec::new();
+    // Which header's content hash sorts first is up to chance.
+    for attempt in 0..8 {
+        let checkout = Checkout::new(&[]);
+        for root in ["one", "two"] {
+            let root = checkout.path(root);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            let config = format!("// {attempt} {}/gen\n", root.display());
+            write(&root.join("gen/config.h"), &config);
+            write(
+                &root.join("src/unit.c"),
+                "#include <config.h>\n#include <lib/w.h>\n",
+            );
+            write(&root.join("a/lib/w.h"), "#include \"x.h\"\n");
+            write(&root.join("c/x.h"), &old);
+        }
+        let args = ["-Igen", "-DA", "-Ia", "-DB", "-Ic", "-c", "src/unit.c"];
+        let two = checkout.path("two");
+        assert_eq!(
+            checkout.build_in(&checkout.path("one"), &args).result,
+            "miss"
+        );
+        let shared = checkout.build_in(&two, &args);
+        assert_eq!(shared.result, "local_hit", "{attempt}");
+        assert_eq!(shared.preprocessor_runs, 0, "{attempt}");
+        write(&two.join("a/lib/x.h"), &named("new"));
+        let hidden = checkout.build_in(&two, &args);
+        if hidden.header != "new" {
+            stale.push(format!("{attempt}: {}", hidden.result));
+        }
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
+}
+
+/// One checkout has a header the other lacks, and no unit reads it.
+#[test]
+fn checkouts_that_differ_in_an_unread_header_share_a_memo() {
+    let checkout = Checkout::new(&[]);
+    let header = named("old");
+    let source = "#ifdef NO\n#include \"no.h\"\n#endif\n#include <x.h>\n";
+    let args = ["-Ic", "-c", "src/unit.c"];
+    for root in ["one", "two"] {
+        let root = checkout.path(root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        write(&root.join("src/unit.c"), source);
+        write(&root.join("c/x.h"), &header);
+    }
+    checkout.write("two/src/no.h", "#error unread\n");
+    let build = |root: &str| {
+        let build = checkout.build_in(&checkout.path(root), &args);
+        (build.result, build.preprocessor_runs)
+    };
+    assert_eq!(build("one"), ("miss".to_owned(), 0));
+    assert_eq!(build("two"), ("local_hit".to_owned(), 1));
+    for root in ["one", "two", "one", "two"] {
+        assert_eq!(build(root), ("local_hit".to_owned(), 0), "{root}");
+    }
+    // Now `one` looks as `two` does.
+    checkout.write("one/src/no.h", "#error unread\n");
+    assert_eq!(build("one"), ("local_hit".to_owned(), 0));
 }
 
 /// A header that appears during the first compile, but that no branch

@@ -6161,6 +6161,22 @@ fn cc_shadowing_derivation_digest(contents: &[String], definitions: &str) -> Str
     hasher.finalize().to_hex().to_string()
 }
 
+impl CcShadowingNames {
+    /// The include operands of the read inputs.
+    fn include_operands(
+        &self,
+        sources: &[PathBuf],
+        file_hasher: &crate::cache_key::FileHasher<'_>,
+    ) -> Result<lookups::IncludeOperands> {
+        let scans = cc_parsed_header_scans(&self.read_inputs, sources, file_hasher)?;
+        anyhow::ensure!(
+            scans.iter().map(|(content, _)| content).eq(&self.contents),
+            "cc: a header changed while its includes were looked up"
+        );
+        lookups::IncludeOperands::collect(&scans)
+    }
+}
+
 /// [`cc_shadowing_names`], reusing `stored` when it was derived from exactly
 /// these inputs. Returns a new derivation to store when it computed one.
 /// `driver_dirs` are include directories only the driver names; a header
@@ -7933,21 +7949,20 @@ impl CcListingStamp {
     }
 }
 
-/// The fingerprint of `directory` and the device it is on, from one `stat`.
-#[cfg(unix)]
+/// The fingerprint of `directory` and the device it is on, from one `stat` on
+/// Unix. Elsewhere the device is unknown, and no listing is shared
+/// ([`CcListingStamp::lasting`]).
 fn cc_fingerprint_on_device(directory: &Path) -> Result<(crate::cache_key::FileFingerprint, u64)> {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = fs::metadata(directory)?;
-    Ok((
-        crate::cache_key::FileFingerprint::from_metadata(directory, &metadata),
-        metadata.dev(),
-    ))
-}
-
-/// Without the device: no listing is shared here ([`CcListingStamp::lasting`]).
-#[cfg(not(unix))]
-fn cc_fingerprint_on_device(directory: &Path) -> Result<(crate::cache_key::FileFingerprint, u64)> {
-    Ok((crate::cache_key::FileFingerprint::from_path(directory)?, 0))
+    #[cfg(unix)]
+    let on_device = {
+        use std::os::unix::fs::MetadataExt as _;
+        let metadata = fs::metadata(directory)?;
+        let fingerprint = crate::cache_key::FileFingerprint::from_metadata(directory, &metadata);
+        (fingerprint, metadata.dev())
+    };
+    #[cfg(not(unix))]
+    let on_device = (crate::cache_key::FileFingerprint::from_path(directory)?, 0);
+    Ok(on_device)
 }
 
 /// Index of the first user include directory that provides `name`, stopping
@@ -9302,6 +9317,9 @@ pub struct CcCompiler {
     /// The include digest folded into the key, so the publish-time recheck
     /// can reproduce it exactly.
     pending_include_dir_digest: RefCell<Option<PendingIncludeDirDigest>>,
+    /// Where the search directories led before the run that finds the read
+    /// set.
+    destinations: RefCell<Option<lookups::Destinations>>,
     /// The last key bound itself to this checkout's roots. `execute` stores an
     /// object that embeds a raw root only under such a key.
     key_path_bound: Cell<bool>,
@@ -9366,6 +9384,57 @@ impl CcKeyedLookups {
     }
 }
 
+/// What came into the way of an include while the read set was being found.
+#[derive(Debug, PartialEq, Eq)]
+enum CcArrivals {
+    None,
+    /// A file that was not there, or not for all of the run.
+    Found,
+    /// Another directory is where the run found its files, so the files there
+    /// now may not be the ones it read.
+    Replaced,
+}
+
+/// Compare the search directories `before` the run with those `after`, and the
+/// files `found` beside the `reads` with `since`, when the run began.
+fn cc_arrivals(
+    before: Option<&lookups::Destinations>,
+    after: &lookups::Destinations,
+    reads: &[PathBuf],
+    found: &[(PathBuf, PathBuf)],
+    since: Option<i64>,
+) -> CcArrivals {
+    let new = match before {
+        Some(before) => match lookups::moved(before, after) {
+            Some(new) => new,
+            None => return CcArrivals::Replaced,
+        },
+        None => Vec::new(),
+    };
+    let mut seen = foldhash::HashMap::default();
+    let mut moved = |directory: Option<&Path>| {
+        since
+            .zip(directory)
+            .is_some_and(|(since, directory)| cc_directory_moved_since(directory, since, &mut seen))
+    };
+    let homes = reads
+        .iter()
+        .filter_map(|read| read.parent())
+        .collect::<HashSet<_>>();
+    if homes.into_iter().any(|home| moved(Some(home))) {
+        return CcArrivals::Replaced;
+    }
+    let arrived = |(dir, name): &(PathBuf, PathBuf)| {
+        new.contains(&dir.as_path())
+            || moved(dir.join(name).parent())
+            || since.is_some_and(|since| cc_candidate_written_since(dir, name, since))
+    };
+    if found.iter().any(arrived) {
+        return CcArrivals::Found;
+    }
+    CcArrivals::None
+}
+
 /// Whether `operand`, found from `dir`, may have appeared since `since_ns`: a
 /// write to the file, or to a directory or link on the operand's way to it.
 /// Not to one it leaves through `..`, which was there before what is in it; an
@@ -9383,6 +9452,34 @@ fn cc_candidate_written_since(dir: &Path, operand: &Path, since_ns: i64) -> bool
         });
         link || FileFingerprint::from_path(&path)
             .is_ok_and(|target| stamp_written_since(&target, since_ns))
+    })
+}
+
+/// Whether one of the directories on the resolved way to `directory` was moved
+/// into place since `since_ns`. A rename changes a directory's ctime and leaves
+/// its mtime; an entry written to it changes both and hides that. `seen` holds
+/// the answers so far.
+fn cc_directory_moved_since(
+    directory: &Path,
+    since_ns: i64,
+    seen: &mut foldhash::HashMap<PathBuf, bool>,
+) -> bool {
+    use crate::cache_key::{FileFingerprint, stamp_written_since};
+    let Ok(directory) = fs::canonicalize(directory) else {
+        return false;
+    };
+    directory.ancestors().any(|above| {
+        *seen.entry(above.to_path_buf()).or_insert_with(|| {
+            FileFingerprint::from_path(above).is_ok_and(|now| {
+                let only = |stamp| FileFingerprint {
+                    mtime_ns: stamp,
+                    ctime_ns: stamp,
+                    ..now.clone()
+                };
+                stamp_written_since(&only(now.ctime_ns), since_ns)
+                    && !stamp_written_since(&only(now.mtime_ns), since_ns)
+            })
+        })
     })
 }
 
@@ -9430,6 +9527,7 @@ impl CcCompiler {
             base_dirs: Vec::new(),
             pending_preprocess_memo: RefCell::new(None),
             pending_include_dir_digest: RefCell::new(None),
+            destinations: RefCell::new(None),
             key_path_bound: Cell::new(false),
             keyed_toolchain: RefCell::new(None),
             probed_paths: RefCell::new(CcProbedPaths::default()),
@@ -10508,6 +10606,8 @@ impl CcCompiler {
         // for the artifact key below. A memo from a release that kept no
         // include proof may already name the wrong files.
         let mut memo_shadowing = None;
+        // What a rejected memo accepted, still true if it is recorded again.
+        let mut accepted = None;
         let memo_hit = if matches!(&discovery, CcKeyDiscovery::Captured(_)) {
             None
         } else {
@@ -10525,8 +10625,8 @@ impl CcCompiler {
                 let (memo_hash, inputs) = (hit.preprocessed_hash, hit.inputs);
                 let proof = hit
                     .lookups
-                    .and_then(|proof| lookups::decode_proof(&proof).ok());
-                let (Some((hash, expected_resolution)), Some((operands, answers))) =
+                    .and_then(|proof| lookups::Proof::decode(&proof).ok());
+                let (Some((hash, expected_resolution)), Some(proof)) =
                     (memo_hash.split_once('@'), proof)
                 else {
                     return Ok(None);
@@ -10548,8 +10648,16 @@ impl CcCompiler {
                 }
                 drop(trace_digest);
                 let _trace_lookups = crate::phase_trace::phase("cc_include_lookups");
+                let search = include_search()?;
+                let operands = if proof.contents == lookups::contents_digest(&names.contents) {
+                    proof.operands
+                } else {
+                    // Another checkout's headers, equal but for its path.
+                    let sources = cc_absolute_sources(parsed, search.cwd());
+                    names.include_operands(&sources, ctx.file_hasher)?
+                };
                 let Ok(lookups) = lookups::IncludeLookups::new(
-                    include_search()?,
+                    search,
                     operands,
                     names.read_inputs.clone(),
                     &names.contents,
@@ -10558,15 +10666,16 @@ impl CcCompiler {
                 };
                 let hash = hash.to_string();
                 let lookups = CcKeyedLookups {
+                    answers: lookups.answers(&memo_hash).digest,
                     lookups,
                     memo: memo_hash,
-                    answers,
                 };
-                if !lookups.hold() {
+                if !proof.answers.contains(&lookups.answers) {
                     tracing::debug!(
                         "cc: {} may now include another file; asking again",
                         cc_trace_name(parsed)
                     );
+                    accepted = Some((lookups.memo, proof.answers));
                     return Ok(None);
                 }
                 if let (Some(derived), Some(key)) = (derived, memo_key.as_deref()) {
@@ -10578,6 +10687,10 @@ impl CcCompiler {
             })
             .transpose()?
             .flatten();
+        let destinations = || -> Result<_> {
+            let search = include_search()?;
+            Ok(search.destinations(&cc_absolute_sources(parsed, search.cwd())))
+        };
         // From when a file the includes find now may have come too late for
         // the read set.
         let read_since = match &discovery {
@@ -10631,6 +10744,7 @@ impl CcCompiler {
             let (CcKeyDiscovery::Deferrable, Some(memo_key)) = (discovery, memo_key) else {
                 anyhow::bail!("native MSVC requires compile-first dependency capture");
             };
+            self.destinations.replace(Some(destinations()?));
             return Ok(CcKeyOutcome::Deferred(CcDeferredKey { memo_key }));
         } else if let (CcKeyDiscovery::Deferrable, Some(memo_key)) = (&discovery, &memo_key)
             && cc_direct_key_eligible(parsed)
@@ -10649,11 +10763,13 @@ impl CcCompiler {
                 "[key:{}] preprocessed_memo=none deferred",
                 trace_name
             );
+            self.destinations.replace(Some(destinations()?));
             return Ok(CcKeyOutcome::Deferred(CcDeferredKey {
                 memo_key: memo_key.clone(),
             }));
         } else {
             let _trace = crate::phase_trace::phase("cc_preprocess");
+            self.destinations.replace(Some(destinations()?));
             let preprocessed =
                 preprocess_hash(parsed, &prefix_maps, ctx.file_hasher, memo_key.is_some())?;
             self.key_path_bound.set(preprocessed.path_bound);
@@ -10787,18 +10903,33 @@ impl CcCompiler {
                 let _trace = crate::phase_trace::phase("cc_include_lookups");
                 let search = include_search()?;
                 let sources = cc_absolute_sources(parsed, search.cwd());
+                let before = self.destinations.take();
+                let after = search.clone();
                 let complete = |found: &[(PathBuf, PathBuf)]| {
-                    let appeared = read_since.is_some_and(|since| {
-                        found
-                            .iter()
-                            .any(|(dir, name)| cc_candidate_written_since(dir, name, since))
-                    });
-                    // MSVC has no preprocessor run to ask.
-                    !appeared
-                        || (!native_msvc
-                            && cc_reads_again(parsed, &prefix_maps, ctx.file_hasher, &pp_hash))
+                    match cc_arrivals(
+                        before.as_ref(),
+                        &after.destinations(&sources),
+                        &names.read_inputs,
+                        found,
+                        read_since,
+                    ) {
+                        CcArrivals::None => true,
+                        // MSVC has no preprocessor run to ask.
+                        CcArrivals::Found => {
+                            !native_msvc
+                                && cc_reads_again(parsed, &prefix_maps, ctx.file_hasher, &pp_hash)
+                        }
+                        CcArrivals::Replaced => false,
+                    }
                 };
-                Some(self.look_up_includes(search, &sources, names, ctx.file_hasher, complete)?)
+                Some(self.look_up_includes(
+                    search,
+                    &sources,
+                    names,
+                    accepted,
+                    ctx.file_hasher,
+                    complete,
+                )?)
             }
             (lookups, _) => lookups,
         };
@@ -10862,22 +10993,19 @@ impl CcCompiler {
     /// What the includes of a fresh read set find now, kept as the proof of
     /// the memo being recorded. `complete` gets the files they find that were
     /// not read, and says whether a compile now would read the same set.
+    /// `accepted` is what a memo this one may replace accepted.
     fn look_up_includes(
         &self,
         search: lookups::IncludeSearch,
         sources: &[PathBuf],
         names: &CcShadowingNames,
+        accepted: Option<(String, Vec<String>)>,
         file_hasher: &crate::cache_key::FileHasher<'_>,
         complete: impl FnOnce(&[(PathBuf, PathBuf)]) -> bool,
     ) -> Result<CcKeyedLookups> {
-        let scans = cc_parsed_header_scans(&names.read_inputs, sources, file_hasher)?;
-        anyhow::ensure!(
-            scans.iter().map(|(content, _)| content).eq(&names.contents),
-            "cc: a header changed while its includes were looked up"
-        );
         let lookups = lookups::IncludeLookups::new(
             search,
-            lookups::IncludeOperands::collect(&scans)?,
+            names.include_operands(sources, file_hasher)?,
             names.read_inputs.clone(),
             &names.contents,
         )?;
@@ -10892,7 +11020,16 @@ impl CcCompiler {
             anyhow::bail!("cc: a header created during the build changes what an include finds");
         }
         if let Some(pending) = pending.as_mut() {
-            pending.lookups = Some(lookups::encode_proof(lookups.operands(), &found.digest)?);
+            let accepted = accepted
+                .filter(|(recorded, _)| *recorded == memo)
+                .map(|(_, answers)| answers)
+                .unwrap_or_default();
+            let proof = lookups::Proof {
+                operands: lookups.operands().clone(),
+                contents: lookups::contents_digest(&names.contents),
+                answers: lookups::accept(&found.digest, &accepted),
+            };
+            pending.lookups = Some(proof.encode()?);
         }
         Ok(CcKeyedLookups {
             lookups,

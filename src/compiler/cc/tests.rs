@@ -9765,6 +9765,74 @@ fn a_candidate_counts_as_new_from_any_write_on_the_way_to_it() {
     }
 }
 
+/// Renaming leaves a directory's own mtime, which tells it from a write.
+#[cfg(unix)]
+#[test]
+fn what_arrived_during_a_run_is_told_apart() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for file in ["src/w.h", "a/sys/x.h", "stage/w.h"] {
+        let file = root.join(file);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+    for dir in ["src", "a", "a/sys", "stage", "."] {
+        settle(&root.join(dir));
+    }
+    let long_after = crate::cache_key::stamp_clock_ns() + 60_000_000_000;
+    let long_before = crate::cache_key::stamp_clock_ns() - 5_000_000_000;
+    let moved = |dir: &str, since| {
+        cc_directory_moved_since(&root.join(dir), since, &mut Default::default())
+    };
+    // `settle` sets the mtime as a rename leaves it: only the ctime is new.
+    assert!(moved("src", long_before));
+    assert!(!moved("src", long_after));
+    assert!(!moved("missing", long_before));
+    fs::write(root.join("w.o"), "").unwrap();
+    fs::write(root.join("a/w.o"), "").unwrap();
+    assert!(!moved("a", long_before), "written to");
+    assert!(moved("a/sys", long_before));
+    fs::write(root.join("a/sys/w.o"), "").unwrap();
+    assert!(!moved("a/sys", long_before));
+    settle(&root.join("a"));
+    assert!(moved("a/sys", long_before), "`a` was moved");
+
+    let destination = |path: &str| {
+        let path = root.join(path);
+        let leads = lookups::Destination::of(&path);
+        lookups::Destinations::from([(path, leads)])
+    };
+    let absent = lookups::Destinations::from([(root.join("a"), None)]);
+    let reads = [root.join("src/w.h")];
+    let found = [(root.join("a"), PathBuf::from("sys/x.h"))];
+    let arrivals =
+        |before, after, found: &[_], since| cc_arrivals(Some(before), after, &reads, found, since);
+    let a = destination("a");
+    let later = Some(long_after);
+    assert_eq!(arrivals(&a, &a, &found, later), CcArrivals::None);
+    assert_eq!(arrivals(&absent, &a, &found, later), CcArrivals::Found);
+    assert_eq!(arrivals(&absent, &a, &[], later), CcArrivals::None);
+    assert_eq!(arrivals(&a, &absent, &[], later), CcArrivals::Replaced);
+    // The includer's directory was moved, then only the candidate's.
+    let since = Some(long_before);
+    assert_eq!(arrivals(&a, &a, &[], since), CcArrivals::Replaced);
+    fs::write(root.join("src/w.o"), "").unwrap();
+    assert_eq!(arrivals(&a, &a, &[], since), CcArrivals::None);
+    assert_eq!(arrivals(&a, &a, &found, since), CcArrivals::Found);
+    assert_eq!(arrivals(&a, &a, &found, None), CcArrivals::None);
+    fs::write(root.join("a/v.o"), "").unwrap();
+    assert!(!moved("a/sys", long_before));
+    assert_eq!(
+        arrivals(&a, &a, &found, since),
+        CcArrivals::Found,
+        "the header is new"
+    );
+    assert_eq!(
+        cc_arrivals(None, &a, &reads, &found, later),
+        CcArrivals::None
+    );
+}
+
 /// The includes of a fresh read set become the proof of its memo, unless a
 /// file they find came too late for the compile.
 #[test]
@@ -9784,7 +9852,8 @@ fn the_includes_of_a_read_set_are_kept_with_its_memo() {
     let hasher = crate::cache_key::FileHasher::new();
     let names = cc_shadowing_names(&parsed, std::slice::from_ref(&source), &hasher).unwrap();
     let compiler = CcCompiler::new();
-    let look_up = |names: &CcShadowingNames, complete: bool| {
+    let earlier = |memo: &str| Some((memo.to_owned(), vec!["earlier".to_owned()]));
+    let look_up = |names: &CcShadowingNames, accepted: Option<(String, Vec<String>)>, complete| {
         compiler
             .pending_preprocess_memo
             .replace(Some(PendingCcPreprocessMemo {
@@ -9798,32 +9867,33 @@ fn the_includes_of_a_read_set_are_kept_with_its_memo() {
             }));
         let search = lookups::IncludeSearch::new(&parsed, &parsed, &[], false).unwrap();
         let sources = std::slice::from_ref(&source);
-        compiler.look_up_includes(search, sources, names, &hasher, |found| {
+        compiler.look_up_includes(search, sources, names, accepted.clone(), &hasher, |found| {
             assert_eq!(found, [(root.to_path_buf(), PathBuf::from("no.h"))]);
             complete
         })
     };
-    let keyed = look_up(&names, true).unwrap();
+    let keyed = look_up(&names, earlier("memo"), true).unwrap();
     assert_eq!(keyed.memo, "memo");
     assert!(keyed.hold());
-    let proof = compiler
-        .pending_preprocess_memo
-        .borrow()
-        .as_ref()
-        .and_then(|pending| pending.lookups.clone())
-        .unwrap();
-    let (operands, answers) = lookups::decode_proof(&proof).unwrap();
-    assert_eq!(&operands, keyed.lookups.operands());
-    assert_eq!(answers, keyed.answers);
+    let proof = || {
+        let pending = compiler.pending_preprocess_memo.borrow();
+        let proof = pending.as_ref().unwrap().lookups.clone().unwrap();
+        lookups::Proof::decode(&proof).unwrap()
+    };
+    assert_eq!(&proof().operands, keyed.lookups.operands());
+    assert_eq!(proof().contents, lookups::contents_digest(&names.contents));
+    assert_eq!(proof().answers, [keyed.answers.as_str(), "earlier"]);
+    look_up(&names, earlier("another memo"), true).unwrap();
+    assert_eq!(proof().answers, [keyed.answers.as_str()]);
 
-    assert!(look_up(&names, false).is_err());
+    assert!(look_up(&names, None, false).is_err());
     assert!(
         compiler.pending_preprocess_memo.borrow().is_none(),
         "nothing is recorded"
     );
     let mut other = names.clone();
     other.contents = vec!["other".into()];
-    assert!(look_up(&other, true).is_err());
+    assert!(look_up(&other, None, true).is_err());
 
     // A key stands while its includes find the same files.
     let (digest, stamps) = digest_cc_shadowing_names_stamped(&parsed, &names, None).unwrap();

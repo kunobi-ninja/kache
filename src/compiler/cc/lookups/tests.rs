@@ -130,24 +130,16 @@ fn operands_are_sorted_and_kept_once_per_content() {
         "{angled:?}"
     );
     assert!(!angled.contains(&"../up.h"), "{angled:?}");
-    let mut headers = scans[..3]
-        .iter()
-        .map(|(content, _)| content.as_str())
-        .zip([
-            (vec![1, 3], vec![], Computed::None),
-            (vec![0, 4], vec![0, 4], Computed::IncludeNext),
-            (vec![], vec![], Computed::Include),
-        ])
-        .collect::<Vec<_>>();
-    headers.sort_by_key(|(content, _)| *content);
-    let expected = headers
-        .into_iter()
-        .map(|(_, (quoted, next, computed))| HeaderOperands {
-            quoted,
-            next,
-            computed,
-        })
-        .collect::<Vec<_>>();
+    let expected = [
+        (vec![1, 3], vec![], Computed::None),
+        (vec![0, 4], vec![0, 4], Computed::IncludeNext),
+        (vec![], vec![], Computed::Include),
+    ]
+    .map(|(quoted, next, computed)| HeaderOperands {
+        quoted,
+        next,
+        computed,
+    });
     assert_eq!(operands.headers, expected);
 }
 
@@ -159,26 +151,47 @@ fn operands_of_a_header_that_cannot_be_scanned_are_refused() {
 
 #[test]
 fn a_proof_round_trips_and_an_invalid_one_is_refused() {
-    let operands =
-        IncludeOperands::collect(&[scanned("#include \"b.h\"\n#include_next <c.h>\n")]).unwrap();
-    let proof = encode_proof(&operands, "answers").unwrap();
-    assert_eq!(
-        decode_proof(&proof).unwrap(),
-        (operands.clone(), "answers".to_owned())
-    );
-    assert!(decode_proof(b"proof").is_err());
-    assert!(decode_proof(&proof[..proof.len() - 1]).is_err());
+    let scan = scanned("#include \"b.h\"\n#include_next <c.h>\n");
+    let proof = Proof {
+        operands: IncludeOperands::collect(&[scan]).unwrap(),
+        contents: contents_digest(&s(&["content"])),
+        answers: s(&["one", "two"]),
+    };
+    let stored = proof.encode().unwrap();
+    assert_eq!(Proof::decode(&stored).unwrap(), proof);
+    assert!(Proof::decode(b"proof").is_err());
+    assert!(Proof::decode(&stored[..stored.len() - 1]).is_err());
 
-    let end = operands.names.len() as u32;
+    let end = proof.operands.names.len() as u32;
     for damage in [
         |operands: &mut IncludeOperands, end| operands.angled.push(end),
         |operands: &mut IncludeOperands, end| operands.headers[0].quoted.push(end),
         |operands: &mut IncludeOperands, end| operands.headers[0].next.push(end),
     ] {
-        let mut damaged = operands.clone();
-        damage(&mut damaged, end);
-        assert!(decode_proof(&encode_proof(&damaged, "answers").unwrap()).is_err());
+        let mut damaged = proof.clone();
+        damage(&mut damaged.operands, end);
+        assert!(Proof::decode(&damaged.encode().unwrap()).is_err());
     }
+}
+
+#[test]
+fn contents_are_told_apart_with_their_order() {
+    let digest = |contents: &[&str]| contents_digest(&s(contents));
+    assert_eq!(digest(&["a", "b"]), digest(&["a", "b"]));
+    assert_ne!(digest(&["a", "b"]), digest(&["b", "a"]));
+    assert_ne!(digest(&["ab"]), digest(&["a", "b"]));
+}
+
+#[test]
+fn the_latest_answers_are_kept_once_each() {
+    assert_eq!(accept("a", &[]), ["a"]);
+    assert_eq!(accept("b", &s(&["a", "b", "c"])), ["b", "a", "c"]);
+    let old = (0..20).map(|old| old.to_string()).collect::<Vec<_>>();
+    let kept = accept("new", &old);
+    assert_eq!(
+        (kept.len(), kept[0].as_str(), kept[15].as_str()),
+        (16, "new", "14")
+    );
 }
 
 #[test]
@@ -195,7 +208,7 @@ fn operands_belong_to_the_contents_they_came_from() {
     };
     assert_eq!(
         new(&["a", "b", "c"], &["2", "1", "2"]).unwrap().headers,
-        [1, 0, 1]
+        [0, 1, 0]
     );
     assert!(new(&["a"], &["1"]).is_err());
     assert!(new(&["a", "b", "c"], &["1", "2", "3"]).is_err());
@@ -287,15 +300,30 @@ fn a_directory_of_the_toolchain_is_not_in_command_line_order() {
 #[test]
 fn an_include_operand_can_be_below_the_sysroot() {
     let cwd = Path::new("/cwd");
-    let path = |value: &str| search_path(cwd, Path::new("/sdk"), Path::new(value));
-    assert_eq!(path("a"), cwd.join("a"));
-    assert_eq!(path("=/a/b"), Path::new("/sdk/a/b"));
-    assert_eq!(path("$SYSROOT/a"), Path::new("/sdk/a"));
+    let paths = |value: &str| search_paths(cwd, Path::new("/sdk"), Path::new(value));
+    assert_eq!(paths("a"), [cwd.join("a")]);
+    assert_eq!(
+        paths("=/a/b"),
+        [PathBuf::from("/sdk/a/b"), cwd.join("=/a/b")]
+    );
+    assert_eq!(
+        paths("$SYSROOT/a"),
+        [PathBuf::from("/sdk/a"), cwd.join("$SYSROOT/a")]
+    );
 
     let tree = Tree::new(&[]);
     let first = |args: &[&str]| tree.search(args).dirs[0].path.clone();
     assert_eq!(first(&["-I=/x"]), Path::new("/x"));
-    assert_eq!(first(&["-I=/x", "-isysroot", "sdk"]), tree.path("sdk/x"));
+    for flag in ["-I", "-isystem", "-idirafter"] {
+        let args = [flag, "=/x", "-isysroot", "sdk"];
+        assert_eq!(first(&args), tree.path("sdk/x"), "{flag}");
+    }
+    let quote = tree.search(&["-iquote", "=/x", "-isysroot", "sdk"]).quote;
+    assert_eq!(quote[0].path, tree.path("sdk/x"));
+    // Which one the compiler takes is not known, so neither ends a search.
+    let ordered = |args: &[&str]| tree.search(args).dirs.iter().any(|dir| dir.ordered);
+    assert!(ordered(&["-Ix"]));
+    assert!(!ordered(&["-I=x"]));
 }
 
 #[test]
@@ -558,40 +586,148 @@ fn a_computed_include_is_looked_up_by_what_was_read() {
     assert_eq!(noticed(&tree, &late, &reads, &["b/sys/o.h"]), ["b/sys/o.h"]);
 }
 
-/// The includer's own directory gives a name that no search directory does.
 #[test]
-fn a_computed_include_beside_its_includer_is_looked_up_there() {
-    let tree = Tree::new(&[
+fn a_computed_include_can_name_what_a_search_directory_supplies() {
+    let mut tree = Tree::new(&[
         ("src/unit.c", "#include CONFIG\n"),
-        ("src/cfg/a.h", "#include CONFIG\n"),
-        ("src/cfg/b.h", "int b;\n"),
+        ("inc/m.h", "#include CONFIG\n"),
+        ("inc/cfg/a.h", "int a;\n"),
+        ("inc/cfg/b.h", "int b;\n"),
     ]);
-    let lookups = tree.lookups(&[], &["src/unit.c", "src/cfg/a.h", "src/cfg/b.h"]);
-    let homes = [0, 1, 1];
-    let computed = lookups.computed_operands(&homes);
-    let names = computed
-        .names
-        .iter()
-        .flat_map(|(parent, files)| {
-            files
-                .iter()
-                .map(|file| Path::new(parent).join(file))
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let expected = ["a.h", "b.h", "unit.c", "cfg/a.h", "cfg/b.h"].map(PathBuf::from);
-    assert_eq!(names, expected);
+    let args = ["-Iinc", "-iquote", "inc/cfg"];
+    let reads = ["src/unit.c", "inc/m.h", "inc/cfg/b.h", "inc/cfg/a.h"];
+    let homes = [0, 1, 2, 2];
+    let named = |lookups: &IncludeLookups| {
+        let computed = lookups.computed_operands(&homes);
+        let names = computed
+            .names
+            .iter()
+            .flat_map(|(parent, files)| files.iter().map(|file| Path::new(parent).join(file)))
+            .map(|name| name.to_str().unwrap().replace('\\', "/"))
+            .collect::<Vec<_>>();
+        (names, computed.homes, computed.continues)
+    };
+    let names = s(&["a.h", "b.h", "m.h", "cfg/a.h", "cfg/b.h"]);
+    let lookups = tree.lookups(&args, &reads);
+    assert_eq!(named(&lookups), (names.clone(), vec![0, 1], false));
+
+    // MSVC also finds what is below any includer.
+    tree.include_stack = true;
+    let mut names = names;
+    names.insert(3, "unit.c".to_owned());
     assert_eq!(
-        computed.uses,
-        [(0, 0..3, false), (0, 3..5, false), (1, 0..3, false)]
+        named(&tree.lookups(&args, &reads)),
+        (names, vec![0, 1], false)
     );
+
+    tree.include_stack = false;
+    tree.write("inc/m.h", "#include_next CONFIG\n");
+    assert!(named(&tree.lookups(&args, &reads)).2);
+    tree.write("src/unit.c", "");
+    tree.write("inc/m.h", "");
+    let none = (Vec::new(), Vec::new(), false);
+    assert_eq!(named(&tree.lookups(&args, &reads)), none);
+}
+
+/// The operand may be in angle brackets, so the copy beside the includer does
+/// not settle it.
+#[test]
+fn a_computed_include_read_beside_its_includer_is_still_searched_for() {
+    let tree = Tree::new(&[
+        ("unit.c", ""),
+        ("b/b", ""),
+        ("c/m.h", "#include CONFIG\n"),
+        ("c/o.h", "int o;\n"),
+        ("d/d", ""),
+    ]);
+    let reads = ["unit.c", "c/m.h", "c/o.h"];
+    for args in [
+        &["-Ib", "-Ic", "-Id"][..],
+        &["-iquote", "c", "-Ib", "-Ic", "-Id"],
+    ] {
+        let appearing = ["b/o.h", "d/o.h"];
+        assert_eq!(noticed(&tree, args, &reads, &appearing), ["b/o.h"]);
+    }
+}
+
+/// Each of many directories has a computed include, and what they name is as
+/// many files.
+#[test]
+fn computed_includes_cost_no_more_for_each_directory() {
+    let cost = |directories: usize, include_stack: bool| {
+        let mut tree = Tree::new(&[("unit.c", "")]);
+        tree.include_stack = include_stack;
+        let reads = (0..directories)
+            .map(|directory| {
+                let read = format!("inc/d{directory}/h.h");
+                tree.write(&read, &format!("#include H{directory}\n"));
+                read
+            })
+            .collect::<Vec<_>>();
+        let reads = reads.iter().map(String::as_str).collect::<Vec<_>>();
+        tree.lookups(&["-Iinc"], &reads).answers("memo").cost
+    };
+    for include_stack in [false, true] {
+        let (small, large) = (cost(20, include_stack), cost(40, include_stack));
+        assert_eq!(
+            small.names,
+            if include_stack { 81 } else { 40 },
+            "{small:?}"
+        );
+        assert!(large.names <= small.names * 2 + 10, "{small:?} {large:?}");
+        assert!(large.directories <= small.directories * 2 + 10);
+        assert!(large.files <= small.files * 2 + 10);
+    }
 }
 
 #[test]
-fn a_read_set_without_computed_includes_has_no_such_names() {
-    let tree = Tree::new(&[("unit.c", "#include \"x.h\"\n"), ("x.h", "")]);
-    let lookups = tree.lookups(&["-I."], &["unit.c", "x.h"]);
-    assert!(lookups.computed_operands(&[0, 0]).names.is_empty());
+fn entries_are_matched_from_the_shorter_side() {
+    let names = ["a", "b", "c"].map(std::ffi::OsString::from);
+    let listing = |count: usize, folded: Option<&[&str]>| CcDirectoryListing {
+        names: names[..count].iter().cloned().collect(),
+        folded: folded.map(|names| names.iter().map(|name| name.to_string()).collect()),
+    };
+    let mut keyed = ByEntry::default();
+    keyed.insert(OsStr::new("b"), 1);
+    keyed.insert(OsStr::new("b"), 2);
+    keyed.insert(OsStr::new("D"), 3);
+    let matching = |listing: Option<&CcDirectoryListing>| {
+        let mut out = Vec::new();
+        let looked = keyed.matching(listing, &mut out);
+        out.sort_unstable();
+        (looked, out)
+    };
+    assert_eq!(matching(Some(&listing(3, None))), (2, vec![1, 2]));
+    assert_eq!(matching(Some(&listing(1, None))), (1, vec![]));
+    assert_eq!(matching(Some(&listing(2, None))), (2, vec![1, 2]));
+    let folded = listing(3, Some(&["b", "c", "d"]));
+    assert_eq!(matching(Some(&folded)), (2, vec![1, 2, 3]));
+    assert_eq!(matching(Some(&listing(1, Some(&["d"])))), (1, vec![3]));
+    assert_eq!(matching(None), (2, vec![1, 2, 3]));
+
+    assert!(!ignores_case(None));
+    assert!(!ignores_case(Some(&listing(1, None))));
+    assert!(ignores_case(Some(&folded)));
+}
+
+#[test]
+fn a_directory_put_in_place_of_another_has_moved() {
+    let tree = Tree::new(&[("a/x", ""), ("b/x", ""), ("q/x", ""), ("src/unit.c", "")]);
+    let search = tree.search(&["-Ia", "-iquote", "q", "-isystem", "later"]);
+    let look = || search.destinations(&[tree.path("src/unit.c")]);
+    let before = look();
+    let paths = ["a", "later", "q", "src"].map(|path| tree.path(path));
+    assert_eq!(before.keys().cloned().collect::<Vec<_>>(), paths);
+    tree.write("a/other.o", "");
+    assert_eq!(moved(&before, &look()), Some(vec![]));
+    tree.write("later/x.h", "");
+    assert_eq!(moved(&before, &look()), Some(vec![paths[1].as_path()]));
+    let with_later = look();
+    fs::rename(tree.path("a"), tree.path("old")).unwrap();
+    assert_eq!(moved(&with_later, &look()), None, "gone");
+    fs::rename(tree.path("b"), tree.path("a")).unwrap();
+    assert_eq!(moved(&with_later, &look()), None, "replaced");
+    assert_eq!(moved(&Destinations::new(), &look()), None);
 }
 
 #[test]
@@ -764,14 +900,8 @@ fn a_missing_first_directory_is_seen_in_the_listing() {
     let lookups = tree.lookups(&["-Ia", "-Ib"], &["unit.c", "b/sys/x.h"]);
     // `unit.c`'s, `a`, `b`, `b/sys` for the read and the operand, and the
     // missing `b/sys/deep`.
-    assert_eq!(
-        lookups.answers("memo").cost,
-        Cost {
-            directories: 6,
-            listings: 4,
-            files: 0
-        }
-    );
+    let cost = lookups.answers("memo").cost;
+    assert_eq!((cost.directories, cost.listings, cost.files), (6, 4, 0));
 }
 
 /// `a/..` needs an `a` everywhere but on Windows, which drops the pair.
@@ -802,4 +932,30 @@ fn a_directory_is_identified_through_any_path() {
     assert_ne!(id("a"), id("b"));
     assert_eq!(id("a/x"), None);
     assert_eq!(id("missing"), None);
+}
+
+#[test]
+fn msvc_system_directories_are_searched() {
+    let tree = Tree::new(&[]);
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(tree.root.clone()),
+        None,
+        tree.root.clone(),
+    );
+    for flag in ["/imsvc", "-imsvc", "/external:I", "-external:I"] {
+        let args = s(&["clang-cl", "/c", "unit.c", flag, "sys"]);
+        let parsed = CcArgs::parse_for(&args, &env).unwrap();
+        let search = IncludeSearch::new(&parsed, &parsed, &[], true).unwrap();
+        let dirs = search
+            .dirs
+            .iter()
+            .map(|dir| (dir.path.clone(), dir.group, dir.ordered))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            dirs,
+            [(tree.path("sys"), Group::Toolchain, false)],
+            "{flag}"
+        );
+    }
 }

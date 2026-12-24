@@ -34,6 +34,7 @@ fn recorded_input(message: &str) -> Option<(&str, &str)> {
         | "host_sdk"
         | "host_deployment_target"
         | "linker"
+        | "link_driver"
         | "host_windows_msvc" => value,
         _ => return None,
     };
@@ -177,6 +178,7 @@ mod tests {
             "key_version=1",
             "env_dep:PRIVATE=secret",
             "linker=lld 18",
+            "link_driver=zigcc.sh aaa",
             "link_lib:z",
             "link_lib:ssl",
             "native_archive:/a/libz.a=abc (Bundled)",
@@ -186,6 +188,7 @@ mod tests {
         let right = log(&[
             "key_version=1",
             "linker=lld 19",
+            "link_driver=zigcc.sh bbb",
             "link_lib:ssl",
             "link_lib:z",
             "host_deployment_target=15.0",
@@ -197,7 +200,7 @@ mod tests {
         assert!(compare("demo", left.path(), right.path(), false, &mut output).unwrap());
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "host_deployment_target[0]: <absent> -> \"15.0\"\nlink_lib[0]: \"z\" -> \"ssl\"\nlink_lib[1]: \"ssl\" -> \"z\"\nlinker[0]: \"lld 18\" -> \"lld 19\"\n"
+            "host_deployment_target[0]: <absent> -> \"15.0\"\nlink_driver[0]: \"zigcc.sh aaa\" -> \"zigcc.sh bbb\"\nlink_lib[0]: \"z\" -> \"ssl\"\nlink_lib[1]: \"ssl\" -> \"z\"\nlinker[0]: \"lld 18\" -> \"lld 19\"\n"
         );
         let mut json = Vec::new();
         assert!(compare("demo", right.path(), left.path(), true, &mut json).unwrap());

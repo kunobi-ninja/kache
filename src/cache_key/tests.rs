@@ -1117,6 +1117,356 @@ fn a_macos_link_through_a_missing_driver_is_not_keyed() {
     );
 }
 
+/// Like cargo-zigbuild's: the glibc version is in the script, and every one
+/// of them answers `--version` with the same line.
+#[cfg(unix)]
+fn zigcc_wrapper(glibc: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+[ "$1" = --version ] && {{ echo "clang version 21.1.0"; exit; }}
+exec cargo-zigbuild zig cc -- -target aarch64-linux-gnu.{glibc} "$@"
+"#
+    )
+}
+
+#[cfg(unix)]
+struct CrossLink {
+    _directory: tempfile::TempDir,
+    root: PathBuf,
+    env: InvocationEnv,
+}
+
+#[cfg(unix)]
+impl CrossLink {
+    /// A client whose PATH holds `cc` and nothing else.
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let link = Self {
+            env: InvocationEnv::from_parts(
+                [("PATH", root.join("bin").to_str().unwrap())],
+                Some(root.clone()),
+                None,
+                root.clone(),
+            ),
+            _directory: directory,
+            root,
+        };
+        link.write("bin/cc", "#!/bin/sh\n");
+        link
+    }
+
+    fn write(&self, name: &str, content: &str) -> String {
+        let path = self.root.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        kache_fs::testutil::write_executable(&path, content);
+        path.to_str().unwrap().to_string()
+    }
+
+    /// What the driver adds to the key, `None` when it adds nothing.
+    fn fold(
+        &self,
+        args: &[&str],
+        rustc_version: &str,
+        running_on: (bool, bool),
+    ) -> Result<Option<blake3::Hash>> {
+        let argv = ["rustc", "--crate-name", "probe", "src/lib.rs"].iter();
+        let argv: Vec<_> = argv.chain(args).map(|arg| arg.to_string()).collect();
+        let mut hasher = blake3::Hasher::new();
+        fold_cross_link_driver_for(
+            &mut hasher,
+            &RustcArgs::parse(&argv).unwrap(),
+            rustc_version,
+            running_on.0,
+            running_on.1,
+            |path| Ok(blake3::hash(&std::fs::read(path)?).to_hex().to_string()),
+            &self.env,
+        )?;
+        let folded = hasher.finalize();
+        Ok((folded != blake3::Hasher::new().finalize()).then_some(folded))
+    }
+
+    /// A program for `aarch64-unknown-linux-gnu` linked through `linker`.
+    fn cross(&self, linker: &str) -> Result<Option<blake3::Hash>> {
+        let linker = format!("-Clinker={linker}");
+        self.fold(
+            &[
+                "--crate-type=bin",
+                "--target=aarch64-unknown-linux-gnu",
+                &linker,
+            ],
+            GNU_RUSTC_VERSION,
+            (true, false),
+        )
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cross_link_keys_its_driver_by_name_and_bytes() {
+    let link = CrossLink::new();
+    let old = link.write("home/zigcc.sh", &zigcc_wrapper("2.17"));
+    let new = link.write("other/zigcc.sh", &zigcc_wrapper("2.28"));
+    let old_key = link.cross(&old).unwrap();
+    assert!(old_key.is_some());
+    assert_ne!(
+        old_key,
+        link.cross(&new).unwrap(),
+        "two wrappers with one banner must not share a link key"
+    );
+
+    let moved = link.write("elsewhere/zigcc.sh", &zigcc_wrapper("2.17"));
+    assert_eq!(
+        old_key,
+        link.cross(&moved).unwrap(),
+        "the driver's directory must stay out of the key"
+    );
+
+    let clang = link.write("bin/aarch64-linux-android21-clang", "one clang");
+    link.write("bin/aarch64-linux-android24-clang", "one clang");
+    assert_ne!(
+        link.cross(&clang).unwrap(),
+        link.cross("aarch64-linux-android24-clang").unwrap(),
+        "a driver can take its target from its own name"
+    );
+
+    let mut aliases = Vec::new();
+    for name in ["aarch64-linux-android21-cc", "aarch64-linux-android24-cc"] {
+        std::os::unix::fs::symlink(link.root.join("bin/cc"), link.root.join("bin").join(name))
+            .unwrap();
+        aliases.push(link.cross(name).unwrap());
+    }
+    assert!(
+        aliases[0].is_some(),
+        "a symlink to cc has a name of its own"
+    );
+    assert_ne!(aliases[0], aliases[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn links_a_native_identity_or_the_path_cc_describes_fold_no_cross_driver() {
+    let link = CrossLink::new();
+    let driver = format!("-Clinker={}", link.write("cc-wrapper", "wrapper"));
+    let driver = driver.as_str();
+    let bin = "--crate-type=bin";
+    let cross = "--target=aarch64-unknown-linux-gnu";
+    let host = "--target=x86_64-unknown-linux-gnu";
+    let gnu = GNU_RUSTC_VERSION;
+    let darwin = DARWIN_RUSTC_VERSION;
+    let (linux, macos, other) = ((true, false), (false, true), (false, false));
+    for (case, args, rustc, running_on, folds) in [
+        ("another target", vec![bin, cross, driver], gnu, linux, true),
+        (
+            "another target on macOS",
+            vec![bin, cross, driver],
+            darwin,
+            macos,
+            true,
+        ),
+        (
+            "a test program",
+            vec!["--test", cross, driver],
+            gnu,
+            linux,
+            true,
+        ),
+        (
+            "a cdylib",
+            vec!["--crate-type=cdylib", cross, driver],
+            gnu,
+            linux,
+            true,
+        ),
+        (
+            "a host without a native identity",
+            vec![bin, driver],
+            gnu,
+            other,
+            true,
+        ),
+        (
+            "a rustc for another system",
+            vec![bin, driver],
+            darwin,
+            linux,
+            true,
+        ),
+        (
+            "a rustc for another system on macOS",
+            vec![bin, driver],
+            gnu,
+            macos,
+            true,
+        ),
+        ("native Linux", vec![bin, driver], gnu, linux, false),
+        (
+            "native Linux by name",
+            vec![bin, host, driver],
+            gnu,
+            linux,
+            false,
+        ),
+        ("native macOS", vec![bin, driver], darwin, macos, false),
+        ("no -C linker", vec![bin, cross], gnu, linux, false),
+        (
+            "the cc on PATH",
+            vec![bin, cross, "-Clinker=cc"],
+            gnu,
+            linux,
+            false,
+        ),
+        (
+            "rustc's own linker",
+            vec![bin, cross, "-Clinker=rust-lld"],
+            gnu,
+            linux,
+            false,
+        ),
+        (
+            "an rlib",
+            vec!["--crate-type=rlib", cross, driver],
+            gnu,
+            linux,
+            false,
+        ),
+        (
+            "a check",
+            vec![bin, cross, driver, "--emit=metadata"],
+            gnu,
+            linux,
+            false,
+        ),
+    ] {
+        let folded = link.fold(&args, rustc, running_on).unwrap();
+        assert_eq!(folded.is_some(), folds, "{case}");
+    }
+}
+
+/// A shim's bytes are kache's: they would hide a changed compiler and change
+/// with every kache release.
+#[cfg(unix)]
+#[test]
+fn a_cross_link_keys_the_compiler_behind_a_kache_shim() {
+    let mut link = CrossLink::new();
+    let real = link.write("bin/aarch64-linux-gnu-gcc", "one gcc");
+    let without_shims = link.cross("aarch64-linux-gnu-gcc").unwrap();
+    assert!(without_shims.is_some());
+
+    let kache = link.write("install/kache", "kache");
+    let shims = link.root.join("shims");
+    std::fs::create_dir(&shims).unwrap();
+    kache_shims::farm::write_marker(&shims).unwrap();
+    for name in ["aarch64-linux-gnu-gcc", "cc"] {
+        std::os::unix::fs::symlink(&kache, shims.join(name)).unwrap();
+    }
+    let bin = link.root.join("bin");
+    let cc = bin.join("cc");
+    link.env
+        .set("PATH", std::env::join_paths([&shims, &bin]).unwrap());
+    let through_shim = || link.cross("aarch64-linux-gnu-gcc").unwrap();
+    assert_eq!(through_shim(), without_shims);
+    assert_eq!(link.cross(&real).unwrap(), without_shims);
+    assert_eq!(link.cross(cc.to_str().unwrap()).unwrap(), None);
+
+    link.write("install/kache", "the next kache release");
+    assert_eq!(through_shim(), without_shims);
+    link.write("bin/aarch64-linux-gnu-gcc", "another gcc");
+    assert_ne!(through_shim(), without_shims);
+}
+
+/// Windows starts `bin/gcc.exe` for `bin/gcc`, even next to a file `gcc`.
+#[cfg(unix)]
+#[test]
+fn a_driver_path_without_its_extension_names_the_file_that_runs() {
+    let link = CrossLink::new();
+    let bare = link.write("mingw/gcc", "a script");
+    let exe = link.write("mingw/gcc.exe", "the compiler");
+    let only_exe = link.write("mingw/ld.exe", "the linker");
+    let started = |linker: &str, extensions: &[&str]| {
+        let path = started_link_driver(linker, &link.env, extensions).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    assert_eq!(started(&bare, &[".exe"]), exe);
+    assert_eq!(started(&exe, &[".exe"]), exe);
+    assert_eq!(started(&bare, &[]), bare);
+    assert_eq!(started("mingw/ld", &[".exe"]), only_exe);
+    let missing = link.root.join("mingw/missing");
+    let missing = missing.to_str().unwrap();
+    assert_eq!(started(missing, &[".exe"]), missing);
+}
+
+/// The link would fail too, so passing it through costs nothing.
+#[cfg(unix)]
+#[test]
+fn a_cross_link_through_a_missing_driver_is_not_keyed() {
+    let link = CrossLink::new();
+    let missing = link.root.join("missing");
+    let error = link.cross(missing.to_str().unwrap()).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("hashing the link driver"),
+        "{error:#}"
+    );
+}
+
+/// The whole key: `compute_key_into` hands a link for another target through
+/// [`fold_cross_link_driver_for`]. Naming the PATH's `cc` keeps the key of a
+/// link without `-C linker`.
+#[cfg(unix)]
+#[test]
+fn a_program_for_another_target_keys_the_glibc_version_in_its_wrapper() {
+    let _lock = key_test_lock();
+    let link = CrossLink::new();
+    let source = link.write("main.rs", "fn main() {}");
+    let old = link.write("old/zigcc.sh", &zigcc_wrapper("2.17"));
+    let new = link.write("new/zigcc.sh", &zigcc_wrapper("2.28"));
+    let invocation = client_invocation(&link.root, &[]);
+    let fh = FileHasher::new_for(&invocation);
+    let pn = PathNormalizer::empty();
+    let key = |linker: Option<&str>| {
+        let mut argv: Vec<String> = ["rustc", "--crate-name", "app", &source]
+            .map(str::to_string)
+            .to_vec();
+        argv.push("--crate-type=bin".to_string());
+        argv.push("--target=riscv64gc-unknown-linux-gnu".to_string());
+        argv.extend(linker.map(|linker| format!("-Clinker={linker}")));
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(&parsed, &fh, &pn, &KeyEnv::default()).unwrap()
+    };
+    assert_ne!(
+        key(Some(&old)),
+        key(Some(&new)),
+        "a build for one glibc version must not restore the other's program"
+    );
+    assert_eq!(key(Some("cc")), key(None));
+}
+
+/// A native identity keys the driver's bytes alone, so the whole key shows
+/// whether a link for the host folds the cross driver's name as well.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_program_for_the_host_does_not_key_its_drivers_name() {
+    let _lock = key_test_lock();
+    let link = CrossLink::new();
+    let source = link.write("main.rs", "fn main() {}");
+    let invocation = client_invocation(&link.root, &[]);
+    let fh = FileHasher::new_for(&invocation);
+    let pn = PathNormalizer::empty();
+    let key = |name: &str| {
+        let linker = link.write(name, "#!/bin/sh\nexec cc \"$@\"\n");
+        let argv: Vec<String> = ["rustc", "--crate-name", "app", &source, "--crate-type=bin"]
+            .into_iter()
+            .map(str::to_string)
+            .chain([format!("-Clinker={linker}")])
+            .collect();
+        let mut parsed = RustcArgs::parse_for(&argv, &invocation).unwrap();
+        parsed.source_file = None;
+        compute_cache_key(&parsed, &fh, &pn, &KeyEnv::default()).unwrap()
+    };
+    assert_eq!(key("one-cc"), key("another-cc"));
+}
+
 /// The whole key on a Mac, with the real SDK: `compute_key_into` hands the
 /// SDK identity through `native_macos_link_identity_for`, so the #1966
 /// wrapper keys apart from a link through `cc` and from another wrapper,

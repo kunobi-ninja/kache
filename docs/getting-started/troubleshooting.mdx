@@ -99,6 +99,12 @@ build scripts, are not cached by default on Windows; C/C++ flags and compiler
 modes also affect eligibility. Check [current support](/docs#current-support)
 and the relevant compiler guide.
 
+On Linux, programs, test binaries and dynamic libraries that cargo-zigbuild
+links for the host's own target also compile every time, with or without a
+glibc version such as `x86_64-unknown-linux-gnu.2.17`. In the report, their
+reason contains `the linker driver resolved no startup object`. Rust libraries,
+build scripts and proc macros still cache.
+
 For a Rust crate that misses, use its name from the report:
 
 ```bash

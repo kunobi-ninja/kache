@@ -153,7 +153,7 @@ When a record exists but a file in it changed, Kache runs the preprocessor to re
 
 On a GCC or Clang miss Kache compiles with `SOURCE_DATE_EPOCH=0` unless the build exports its own value, so objects that use `__DATE__` or `__TIME__` stay identical between rebuilds and show the Unix epoch date. The value is part of the key, so builds that export different dates do not share objects. Set `KACHE_CC_SOURCE_DATE_EPOCH=passthrough` to stop Kache from setting it. If the build has no exported value, Kache runs the compiler directly so date and time macros use the wall clock. Native MSVC uses `/Brepro` to fix time macros independently of these settings.
 
-Kache recognizes GCC, Clang, Apple Clang, clang-cl, versioned names such as `gcc-13`, target-prefixed compiler names, and cargo-zigbuild's `zigcc-*` wrappers. It can probe other wrapper names to identify the underlying compiler family.
+Kache recognizes GCC, Clang, Apple Clang, clang-cl, versioned names such as `gcc-13`, target-prefixed compiler names, and cargo-zigbuild's `zigcc-*` wrappers. It can probe other wrapper names to identify the underlying compiler family. On Linux, Kache does not cache the Rust programs, test binaries and dynamic libraries that `zigcc-*` wrappers link for the host's own target; see [Rust key inputs](/docs/how-it-works/cache-key#rust-key-inputs).
 
 ## Preprocessor memos
 

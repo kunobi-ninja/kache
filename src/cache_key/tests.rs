@@ -1369,6 +1369,19 @@ fn a_cross_link_keys_the_compiler_behind_a_kache_shim() {
     assert_eq!(link.cross(&real).unwrap(), without_shims);
     assert_eq!(link.cross(cc.to_str().unwrap()).unwrap(), None);
 
+    // By its path, in a marked folder of copies and an unmarked one of links.
+    let copy = link.write("copies/aarch64-linux-gnu-gcc", "kache");
+    kache_shims::farm::write_marker(&link.root.join("copies")).unwrap();
+    let old_farm = link.root.join("old-farm");
+    std::fs::create_dir(&old_farm).unwrap();
+    let old = old_farm.join("aarch64-linux-gnu-gcc");
+    std::os::unix::fs::symlink(&kache, &old).unwrap();
+    for shim in [copy.as_str(), old.to_str().unwrap()] {
+        assert_eq!(link.cross(shim).unwrap(), without_shims, "{shim}");
+    }
+    let cc_shim = shims.join("cc");
+    assert_eq!(link.cross(cc_shim.to_str().unwrap()).unwrap(), None);
+
     link.write("install/kache", "the next kache release");
     assert_eq!(through_shim(), without_shims);
     link.write("bin/aarch64-linux-gnu-gcc", "another gcc");

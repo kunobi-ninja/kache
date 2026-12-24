@@ -14,6 +14,19 @@
 
 use std::path::Path;
 
+/// What a test clone in `<store>/staging` says about reflinks there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReflinkSupport {
+    /// The test clone succeeded.
+    Works,
+    /// The filesystem has no reflinks.
+    Unsupported,
+    /// The volume advertises reflinks, but the test clone failed.
+    CloneFailed { error: String },
+    /// The probe could not run, or the volume could not be queried.
+    Unknown,
+}
+
 /// Outcome of [`probe_link_layout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkLayoutReport {
@@ -35,10 +48,8 @@ pub struct LinkLayoutReport {
     pub source_owner: Option<u32>,
     /// Owner uid of the staging dir, if determinable (unix).
     pub dest_owner: Option<u32>,
-    /// Whether FICLONE (CoW reflink) works in `<store>/staging`: `Some(true)`
-    /// on CoW filesystems, `Some(false)` where the ioctl fails (ext4), `None`
-    /// when the probe could not run.
-    pub ficlone_supported: Option<bool>,
+    /// Whether reflinks work in `<store>/staging`.
+    pub reflinks: ReflinkSupport,
 }
 
 /// Probe whether a build-tree file can be hardlinked into `<store>/staging`.
@@ -66,7 +77,7 @@ pub fn probe_link_layout(build_dir: &Path, staging_dir: &Path) -> LinkLayoutRepo
         uid: current_uid(),
         source_owner: None,
         dest_owner: None,
-        ficlone_supported: None,
+        reflinks: ReflinkSupport::Unknown,
     };
 
     // The build dir may not exist in a fresh doctor run (e.g. cwd deleted);
@@ -80,7 +91,7 @@ pub fn probe_link_layout(build_dir: &Path, staging_dir: &Path) -> LinkLayoutRepo
         return report;
     }
     // Probed once staging exists: a first doctor run creates it above.
-    report.ficlone_supported = ficlone_supported_in(staging_dir);
+    report.reflinks = probe_reflinks(staging_dir);
     if let Err(e) = std::fs::write(&source_tmp, b"kache-link-probe") {
         report.error_kind = Some(io_kind_name(&e));
         report.error_message = Some(format!("creating probe file {}: {e}", source_tmp.display()));
@@ -172,12 +183,15 @@ pub(crate) fn format_eperm_detail(
 /// Pure so each arm is unit-testable without bind mounts.
 pub(crate) fn format_probe_detail(report: &LinkLayoutReport) -> String {
     if report.hardlink_supported {
-        let ficlone = match report.ficlone_supported {
-            Some(true) => "reflinks supported",
-            Some(false) => "reflinks unsupported on this filesystem",
-            None => "reflink support unknown",
+        let reflinks = match &report.reflinks {
+            ReflinkSupport::Works => "reflinks supported".to_string(),
+            ReflinkSupport::Unsupported => "reflinks unsupported on this filesystem".to_string(),
+            ReflinkSupport::CloneFailed { error } => {
+                format!("this volume supports reflinks, but a test clone failed: {error}")
+            }
+            ReflinkSupport::Unknown => "reflink support unknown".to_string(),
         };
-        return format!("hardlink build-tree → <store>/staging works ({ficlone})");
+        return format!("hardlink build-tree → <store>/staging works ({reflinks})");
     }
     let kind = report.error_kind.as_deref().unwrap_or("Unknown");
     if kind == "CrossesDevices" {
@@ -328,12 +342,40 @@ fn file_owner(path: &Path) -> Option<u32> {
     }
 }
 
-/// Whether FICLONE works in `dir`: create two temps and try to clone one into
-/// the other. `Some(true)` on CoW filesystems, `Some(false)` where the ioctl
-/// fails (ext4), `None` when the probe could not run.
-fn ficlone_supported_in(dir: &Path) -> Option<bool> {
+/// Bytes in the file the reflink probe clones. ReFS clones whole clusters of
+/// 4 or 64 KiB, so a smaller file cannot be cloned even where reflinks work.
+const REFLINK_PROBE_LEN: usize = 65_536;
+
+/// Whether the volume holding `dir` advertises reflinks, `None` if it could
+/// not be queried. Only Windows has such a flag; elsewhere this is
+/// `Some(false)`, which leaves a failed clone to mean "unsupported".
+fn reflinks_advertised(dir: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        crate::link::windows_volume_supports_block_clone(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Some(false)
+    }
+}
+
+/// What a failed test clone means on a volume that does or does not advertise
+/// reflinks.
+fn failed_clone_support(advertised: Option<bool>, error: String) -> ReflinkSupport {
+    match advertised {
+        Some(true) => ReflinkSupport::CloneFailed { error },
+        Some(false) => ReflinkSupport::Unsupported,
+        None => ReflinkSupport::Unknown,
+    }
+}
+
+/// Whether reflinks work in `dir`: clone a temp file, and ask the volume what
+/// a failure means.
+fn probe_reflinks(dir: &Path) -> ReflinkSupport {
     if !dir.exists() {
-        return None;
+        return ReflinkSupport::Unknown;
     }
     let pid = std::process::id();
     let nonce = std::time::SystemTime::now()
@@ -342,18 +384,13 @@ fn ficlone_supported_in(dir: &Path) -> Option<bool> {
         .unwrap_or(0);
     let src = dir.join(format!(".kache-ficlone-probe-{pid}-{nonce}.src"));
     let dst = dir.join(format!(".kache-ficlone-probe-{pid}-{nonce}.dst"));
-    let probed = (|| -> Option<bool> {
-        std::fs::write(&src, b"kache-ficlone-probe").ok()?;
-        match crate::link::try_reflink(&src, &dst) {
-            Ok(()) => Some(true),
-            Err(_) => {
-                // `try_reflink` on Linux removes a failed dst; on other
-                // platforms ensure no litter remains.
-                let _ = std::fs::remove_file(&dst);
-                Some(false)
-            }
-        }
-    })();
+    let probed = match std::fs::write(&src, [b'k'; REFLINK_PROBE_LEN]) {
+        Ok(()) => match crate::link::try_reflink(&src, &dst) {
+            Ok(()) => ReflinkSupport::Works,
+            Err(error) => failed_clone_support(reflinks_advertised(dir), format!("{error:#}")),
+        },
+        Err(_) => ReflinkSupport::Unknown,
+    };
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&dst);
     probed
@@ -374,7 +411,7 @@ mod tests {
             uid: None,
             source_owner: None,
             dest_owner: None,
-            ficlone_supported: None,
+            reflinks: ReflinkSupport::Unknown,
         }
     }
 
@@ -585,10 +622,10 @@ mod tests {
     }
 
     #[test]
-    fn format_probe_detail_reports_success_with_ficlone() {
+    fn format_probe_detail_reports_success_with_reflinks() {
         let mut report = empty_report();
         report.hardlink_supported = true;
-        report.ficlone_supported = Some(true);
+        report.reflinks = ReflinkSupport::Works;
         let got = format_probe_detail(&report);
         assert!(got.contains("works"));
         assert!(got.contains("reflinks supported"), "{got}");
@@ -596,22 +633,66 @@ mod tests {
     }
 
     #[test]
-    fn format_probe_detail_reports_success_without_ficlone() {
+    fn format_probe_detail_reports_success_without_reflinks() {
         let mut report = empty_report();
         report.hardlink_supported = true;
-        report.ficlone_supported = Some(false);
+        report.reflinks = ReflinkSupport::Unsupported;
         let got = format_probe_detail(&report);
         assert!(got.contains("reflinks unsupported"), "{got}");
         assert!(!got.contains("ext4"), "{got}");
     }
 
     #[test]
-    fn format_probe_detail_reports_success_with_unknown_ficlone() {
+    fn format_probe_detail_reports_success_with_unknown_reflinks() {
         let mut report = empty_report();
         report.hardlink_supported = true;
-        report.ficlone_supported = None;
+        report.reflinks = ReflinkSupport::Unknown;
         let got = format_probe_detail(&report);
         assert!(got.contains("reflink support unknown"), "{got}");
+    }
+
+    #[test]
+    fn format_probe_detail_reports_a_failed_clone_with_its_error() {
+        let mut report = empty_report();
+        report.hardlink_supported = true;
+        report.reflinks = ReflinkSupport::CloneFailed {
+            error: "access denied".to_string(),
+        };
+        let got = format_probe_detail(&report);
+        assert!(got.contains("supports reflinks"), "{got}");
+        assert!(got.contains("access denied"), "{got}");
+    }
+
+    #[test]
+    fn a_failed_clone_is_judged_by_what_the_volume_advertises() {
+        let judge = |advertised| failed_clone_support(advertised, "denied".to_string());
+        assert_eq!(
+            judge(Some(true)),
+            ReflinkSupport::CloneFailed {
+                error: "denied".to_string()
+            }
+        );
+        assert_eq!(judge(Some(false)), ReflinkSupport::Unsupported);
+        assert_eq!(judge(None), ReflinkSupport::Unknown);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn only_windows_volumes_advertise_reflinks() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(reflinks_advertised(dir.path()), Some(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_test_clone_agrees_with_what_the_volume_advertises() {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = match reflinks_advertised(dir.path()) {
+            Some(true) => ReflinkSupport::Works,
+            Some(false) => ReflinkSupport::Unsupported,
+            None => panic!("the temp volume could not be queried"),
+        };
+        assert_eq!(probe_reflinks(dir.path()), expected);
     }
 
     #[test]
@@ -676,12 +757,18 @@ mod tests {
     }
 
     #[test]
-    fn ficlone_probe_returns_determinate_for_existing_dir() {
+    fn reflink_probe_is_determinate_for_an_existing_dir() {
         let dir = tempfile::tempdir().unwrap();
         // CoW or not, an existing dir yields a determinate answer; a missing
-        // dir yields None. Do not assert true/false: that varies by
+        // dir yields Unknown. Do not assert true/false: that varies by
         // filesystem (APFS vs ext4) and would flake.
-        assert!(ficlone_supported_in(dir.path()).is_some());
+        assert_ne!(probe_reflinks(dir.path()), ReflinkSupport::Unknown);
+    }
+
+    #[test]
+    fn reflink_probe_file_fills_the_largest_refs_cluster() {
+        assert_eq!(REFLINK_PROBE_LEN % (64 << 10), 0);
+        assert_ne!(REFLINK_PROBE_LEN, 0);
     }
 
     #[test]
@@ -689,7 +776,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging_dir = dir.path().join("store").join("staging");
         let report = probe_link_layout(dir.path(), &staging_dir);
-        assert!(report.ficlone_supported.is_some(), "{report:?}");
+        assert_ne!(report.reflinks, ReflinkSupport::Unknown, "{report:?}");
     }
 
     #[cfg(unix)]
@@ -710,9 +797,9 @@ mod tests {
     }
 
     #[test]
-    fn ficlone_probe_returns_none_for_missing_dir() {
+    fn reflink_probe_is_unknown_for_a_missing_dir() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("no-such-dir");
-        assert!(ficlone_supported_in(&missing).is_none());
+        assert_eq!(probe_reflinks(&missing), ReflinkSupport::Unknown);
     }
 }

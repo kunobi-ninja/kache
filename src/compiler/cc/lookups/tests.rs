@@ -720,6 +720,14 @@ fn a_directory_put_in_place_of_another_has_moved() {
     assert_eq!(before.keys().cloned().collect::<Vec<_>>(), paths);
     tree.write("a/other.o", "");
     assert_eq!(moved(&before, &look()), Some(vec![]));
+    let after = look();
+    let same = kept(&before, &after);
+    for (path, stayed) in paths.iter().zip([true, false, true, true]) {
+        let leads = path.canonicalize();
+        assert_eq!(same.contains(path.as_path()), stayed, "{path:?}");
+        assert!(leads.is_err() || same.contains(leads.unwrap().as_path()));
+    }
+    assert!(kept(&before, &Destinations::new()).is_empty());
     tree.write("later/x.h", "");
     assert_eq!(moved(&before, &look()), Some(vec![paths[1].as_path()]));
     let with_later = look();
@@ -727,6 +735,7 @@ fn a_directory_put_in_place_of_another_has_moved() {
     assert_eq!(moved(&with_later, &look()), None, "gone");
     fs::rename(tree.path("b"), tree.path("a")).unwrap();
     assert_eq!(moved(&with_later, &look()), None, "replaced");
+    assert!(!kept(&with_later, &look()).contains(paths[0].as_path()));
     assert_eq!(moved(&Destinations::new(), &look()), None);
 }
 

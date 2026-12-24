@@ -9411,25 +9411,30 @@ fn cc_arrivals(
         },
         None => Vec::new(),
     };
-    let mut seen = foldhash::HashMap::default();
-    let mut moved = |directory: Option<&Path>| {
-        since
-            .zip(directory)
-            .is_some_and(|(since, directory)| cc_directory_moved_since(directory, since, &mut seen))
+    let Some(since) = since else {
+        return if found.iter().any(|(dir, _)| new.contains(&dir.as_path())) {
+            CcArrivals::Found
+        } else {
+            CcArrivals::None
+        };
     };
-    let homes = reads
-        .iter()
-        .filter_map(|read| read.parent())
-        .collect::<HashSet<_>>();
-    if homes.into_iter().any(|home| moved(Some(home))) {
+    // Nothing on the way to a directory that leads where it did was replaced.
+    let kept = before
+        .map(|before| lookups::kept(before, after))
+        .unwrap_or_default();
+    let mut ways = CcWays::new(since, kept);
+    if reads.iter().any(|read| ways.changed(read)) {
         return CcArrivals::Replaced;
     }
-    let arrived = |(dir, name): &(PathBuf, PathBuf)| {
+    // A run can be asked again about these, so ask also when a directory may
+    // have been replaced and put back.
+    let mut ways = CcWays::new(since, HashSet::new());
+    let mut arrived = |(dir, name): &(PathBuf, PathBuf)| {
         new.contains(&dir.as_path())
-            || moved(dir.join(name).parent())
-            || since.is_some_and(|since| cc_candidate_written_since(dir, name, since))
+            || ways.changed(&dir.join(name))
+            || cc_candidate_written_since(dir, name, since)
     };
-    if found.iter().any(arrived) {
+    if found.iter().any(&mut arrived) {
         return CcArrivals::Found;
     }
     CcArrivals::None
@@ -9455,32 +9460,92 @@ fn cc_candidate_written_since(dir: &Path, operand: &Path, since_ns: i64) -> bool
     })
 }
 
-/// Whether one of the directories on the resolved way to `directory` was moved
-/// into place since `since_ns`. A rename changes a directory's ctime and leaves
-/// its mtime; an entry written to it changes both and hides that. `seen` holds
-/// the answers so far.
-fn cc_directory_moved_since(
-    directory: &Path,
+/// Which paths may lead somewhere else than when a run began.
+struct CcWays<'a> {
     since_ns: i64,
-    seen: &mut foldhash::HashMap<PathBuf, bool>,
-) -> bool {
-    use crate::cache_key::{FileFingerprint, stamp_written_since};
-    let Ok(directory) = fs::canonicalize(directory) else {
-        return false;
-    };
-    directory.ancestors().any(|above| {
-        *seen.entry(above.to_path_buf()).or_insert_with(|| {
-            FileFingerprint::from_path(above).is_ok_and(|now| {
-                let only = |stamp| FileFingerprint {
-                    mtime_ns: stamp,
-                    ctime_ns: stamp,
-                    ..now.clone()
-                };
-                stamp_written_since(&only(now.ctime_ns), since_ns)
-                    && !stamp_written_since(&only(now.mtime_ns), since_ns)
-            })
-        })
-    })
+    /// Directories that lead where they did then.
+    kept: HashSet<&'a Path>,
+    seen: foldhash::HashMap<PathBuf, bool>,
+}
+
+impl<'a> CcWays<'a> {
+    fn new(since_ns: i64, kept: HashSet<&'a Path>) -> Self {
+        Self {
+            since_ns,
+            kept,
+            seen: Default::default(),
+        }
+    }
+
+    /// Whether a link on the way to `path` was made since, or a directory
+    /// moved into place. Links are followed one by one.
+    fn changed(&mut self, path: &Path) -> bool {
+        let mut walked = Vec::new();
+        let mut changed = false;
+        for step in path.ancestors() {
+            if self.kept.contains(step) {
+                break;
+            }
+            if let Some(known) = self.seen.get(step) {
+                changed = *known;
+                break;
+            }
+            // Until it is known, which also ends a link that leads to itself.
+            self.seen.insert(step.to_path_buf(), false);
+            walked.push(step);
+            if self.step_changed(step) {
+                changed = true;
+                break;
+            }
+        }
+        if changed {
+            for step in walked {
+                self.seen.insert(step.to_path_buf(), true);
+            }
+        }
+        changed
+    }
+
+    fn step_changed(&mut self, step: &Path) -> bool {
+        use crate::cache_key::{FileFingerprint, stamp_written_since};
+        // `..` leads to a directory that is on the way already.
+        let (Some(parent), Some(_)) = (step.parent(), step.file_name()) else {
+            return false;
+        };
+        let Ok(metadata) = fs::symlink_metadata(step) else {
+            return false;
+        };
+        if metadata.is_symlink() {
+            let link = FileFingerprint::from_metadata(step, &metadata);
+            return stamp_written_since(&link, self.since_ns)
+                || fs::read_link(step).is_ok_and(|target| self.changed(&parent.join(target)));
+        }
+        metadata.is_dir()
+            && cc_directory_moved_since(step, parent, self.since_ns)
+            && !self.is_kept(step)
+    }
+
+    /// Whether `directory` is a kept one under another spelling. The way to it
+    /// is another too, and may still have changed.
+    fn is_kept(&self, directory: &Path) -> bool {
+        let identity = crate::machine::directory_identity(directory);
+        identity.is_some()
+            && self
+                .kept
+                .iter()
+                .any(|kept| crate::machine::directory_identity(kept) == identity)
+    }
+}
+
+/// Whether `directory` was moved into `parent` since `since_ns`. A rename
+/// changes the ctime of both and leaves the directory's mtime. An entry
+/// written to the directory changes that too and hides the rename.
+fn cc_directory_moved_since(directory: &Path, parent: &Path, since_ns: i64) -> bool {
+    use crate::cache_key::{FileFingerprint, stamp_window_ns};
+    let new = |stamp: i64| stamp >= since_ns.saturating_sub(stamp_window_ns(stamp));
+    let stamps = |path| FileFingerprint::from_path(path).ok();
+    stamps(directory).is_some_and(|now| new(now.ctime_ns) && !new(now.mtime_ns))
+        && stamps(parent).is_some_and(|now| new(now.ctime_ns))
 }
 
 fn named_tool_family(name: &str) -> Option<ToolFamily> {

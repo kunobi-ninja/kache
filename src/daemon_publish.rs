@@ -92,6 +92,22 @@ pub(crate) fn memo_input_for_wire(
     }
 }
 
+fn record_memo(
+    cache: crate::store::file_hash::FileHashCache<'_>,
+    memo: &CcMemoHandoff,
+) -> rusqlite::Result<()> {
+    let inputs = memo
+        .inputs
+        .iter()
+        .map(memo_input_from_wire)
+        .collect::<Vec<_>>();
+    cache.put_cc_preprocess_memo_inputs(&memo.memo_key, &memo.preprocessed_hash, &inputs)?;
+    if let Some(lookups) = &memo.lookups {
+        cache.set_cc_preprocess_memo_lookups(&memo.memo_key, &memo.preprocessed_hash, lookups)?;
+    }
+    Ok(())
+}
+
 fn memo_input_from_wire(
     input: &kache_protocol::CcPreprocessMemoInput,
 ) -> crate::cache_key::CcPreprocessMemoInput {
@@ -449,15 +465,7 @@ fn publish_one(daemon: &Arc<Daemon>, config: &Config, store: &Store, job: Publis
             event.store_new_blobs = put.new_blobs;
             bytes_before.charge(&mut event);
             if let Some(memo) = &request.memo
-                && let Err(error) = store.file_hash_cache().put_cc_preprocess_memo_inputs(
-                    &memo.memo_key,
-                    &memo.preprocessed_hash,
-                    &memo
-                        .inputs
-                        .iter()
-                        .map(memo_input_from_wire)
-                        .collect::<Vec<_>>(),
-                )
+                && let Err(error) = record_memo(store.file_hash_cache(), memo)
             {
                 tracing::debug!("daemon could not record the cc memo: {error}");
             }
@@ -1129,6 +1137,7 @@ mod tests {
                 memo_input_for_wire(&settled),
                 memo_input_for_wire(&unobserved),
             ],
+            lookups: Some(b"proof".to_vec()),
         };
         request.memo = Some(memo.clone());
         request.event.schema = 26;
@@ -1160,6 +1169,7 @@ mod tests {
             .unwrap()
             .expect("the memo is recorded with the entry");
         assert_eq!(recorded.preprocessed_hash, memo.preprocessed_hash);
+        assert_eq!(recorded.lookups, memo.lookups);
         assert_eq!(recorded.inputs.len(), 2);
         assert_eq!(
             recorded.inputs[0],

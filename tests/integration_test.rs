@@ -5,7 +5,7 @@ use tempfile::TempDir;
 mod common;
 use common::{
     build_kache, cc_published_crate_name, hermetic_command, isolated_config_path, kache_binary,
-    settle_writes,
+    selected_cc_compiler, settle_writes,
 };
 
 fn run_kache_cc(project: &Path, cache_dir: &Path, args: &[&str]) {
@@ -31,35 +31,6 @@ fn run_kache_cc_from(cwd: &Path, cache_dir: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-}
-
-fn selected_cc_compiler() -> String {
-    #[cfg(not(windows))]
-    {
-        "cc".to_owned()
-    }
-    #[cfg(windows)]
-    {
-        for name in ["cc.exe", "clang.exe"] {
-            for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-                let path = dir.join(name);
-                if !path.is_file() {
-                    continue;
-                }
-                let Ok(probe) = std::process::Command::new(&path)
-                    .args(["-x", "c", "-E", "-"])
-                    .stdin(std::process::Stdio::null())
-                    .output()
-                else {
-                    continue;
-                };
-                if probe.status.success() {
-                    return path.to_string_lossy().into_owned();
-                }
-            }
-        }
-        panic!("these C integration tests require a gcc/clang-style C compiler on PATH");
-    }
 }
 
 #[test]

@@ -9210,6 +9210,15 @@ fn confirm_missing_tool_directory(
     }
 }
 
+/// A C/C++ memo whose every input still holds the recorded bytes.
+pub(crate) struct CcMemoHit {
+    pub(crate) preprocessed_hash: String,
+    /// The paths that satisfied it here.
+    pub(crate) inputs: Vec<PathBuf>,
+    pub(crate) shadowing: Option<String>,
+    pub(crate) lookups: Option<Vec<u8>>,
+}
+
 /// Thin abstraction over file hashing.
 ///
 /// When backed by the persistent index DB, hashes are memoized by
@@ -10018,18 +10027,18 @@ impl<'db> FileHasher<'db> {
         resolve: impl Fn(&str) -> Vec<PathBuf>,
         mapped_content: &impl Fn(&Path) -> Option<CcContentHashes>,
     ) -> Option<(String, Vec<PathBuf>)> {
-        self.cc_preprocess_memo_lookup_shadowing(memo_key, resolve, mapped_content)
-            .map(|(hash, satisfied, _)| (hash, satisfied))
+        self.cc_preprocess_memo_lookup_derived(memo_key, resolve, mapped_content)
+            .map(|hit| (hit.preprocessed_hash, hit.inputs))
     }
 
-    /// [`Self::cc_preprocess_memo_lookup`], with the include-shadowing
-    /// derivation the compiler stored on the memo row, if any.
-    pub(crate) fn cc_preprocess_memo_lookup_shadowing(
+    /// [`Self::cc_preprocess_memo_lookup`], with what the compiler stored on
+    /// the memo row.
+    pub(crate) fn cc_preprocess_memo_lookup_derived(
         &self,
         memo_key: &str,
         resolve: impl Fn(&str) -> Vec<PathBuf>,
         mapped_content: &impl Fn(&Path) -> Option<CcContentHashes>,
-    ) -> Option<(String, Vec<PathBuf>, Option<String>)> {
+    ) -> Option<CcMemoHit> {
         let cache = self.cache.as_ref()?;
         let trace_fetch = crate::phase_trace::phase("cc_memo_fetch");
         let record = cache.get_cc_preprocess_memo(memo_key);
@@ -10168,7 +10177,34 @@ impl<'db> FileHasher<'db> {
         {
             tracing::debug!("cc preprocess memo touch failed: {error}");
         }
-        Some((record.preprocessed_hash, satisfied, record.shadowing))
+        Some(CcMemoHit {
+            preprocessed_hash: record.preprocessed_hash,
+            inputs: satisfied,
+            shadowing: record.shadowing,
+            lookups: record.lookups,
+        })
+    }
+
+    /// Store the compiler's include proof on a memo row.
+    pub(crate) fn cc_preprocess_memo_set_lookups(
+        &self,
+        memo_key: &str,
+        preprocessed_hash: &str,
+        lookups: &[u8],
+    ) {
+        if let Some(cache) = &self.cache
+            && let Err(error) =
+                cache.set_cc_preprocess_memo_lookups(memo_key, preprocessed_hash, lookups)
+        {
+            tracing::debug!("cc preprocess memo proof update failed: {error}");
+        }
+    }
+
+    /// When the invocation began, on the clock file stamps are taken from;
+    /// `None` while the too-new guard is not armed.
+    pub(crate) fn invocation_start_ns(&self) -> Option<i64> {
+        let start = self.too_new.invocation_start_ns;
+        (start > 0).then(|| start.saturating_sub(self.too_new.margin_ns))
     }
 
     /// Store the compiler's include-shadowing derivation on a memo row.

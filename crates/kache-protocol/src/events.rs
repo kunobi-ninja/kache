@@ -387,7 +387,9 @@ pub struct BuildEvent {
     /// link, env_cfg, remap, crate), computed as a tee of the exact bytes the
     /// final key hashes. Powers `explain_miss` — diffing two events' maps
     /// names which input group changed. A Rust entry stored for one terminal
-    /// width adds `diagnostic_width`, the width in columns. Empty for cc
+    /// width adds `diagnostic_width`, the width in columns, and one stored for
+    /// a capped unit's diagnostic flags adds `diagnostic_presentation`, their
+    /// digest. Empty for cc
     /// compiles and passthroughs.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub key_fields: std::collections::BTreeMap<String, String>,

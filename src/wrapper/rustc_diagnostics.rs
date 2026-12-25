@@ -101,6 +101,22 @@ fn presentation_key(shared: &str, args: &RustcArgs, capped: &CappedPresentation<
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kache.rustc.capped-presentation.v1\0");
     hasher.update(shared.as_bytes());
+    hash_presentation(&mut hasher, args, capped);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// The omitted flags of a capped unit as a digest, for the event log.
+pub(super) fn presentation_digest(args: &RustcArgs) -> Option<String> {
+    let mut hasher = blake3::Hasher::new();
+    hash_presentation(&mut hasher, args, &args.capped_presentation()?);
+    Some(hasher.finalize().to_hex()[..16].to_string())
+}
+
+fn hash_presentation(
+    hasher: &mut blake3::Hasher,
+    args: &RustcArgs,
+    capped: &CappedPresentation<'_>,
+) {
     let diagnostics = args
         .diagnostic_flags
         .iter()
@@ -111,7 +127,6 @@ fn presentation_key(shared: &str, args: &RustcArgs, capped: &CappedPresentation<
         hasher.update(&(token.len() as u64).to_le_bytes());
         hasher.update(token.as_bytes());
     }
-    hasher.finalize().to_hex().to_string()
 }
 
 /// The key rendered output of this invocation is stored under, if its shared

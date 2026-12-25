@@ -472,6 +472,17 @@ fn nightly_future_incompat_reports_replay_at_the_requested_width() {
     }
     assert_ne!(recorded[0]["cache_key"], recorded[2]["cache_key"]);
     assert_ne!(recorded[2]["cache_key"], recorded[4]["cache_key"]);
+    // The unit is capped, so its key omits the width. The event names what the
+    // stored key was derived from, on the hit as on the miss.
+    let presentation = |index: usize| {
+        let event: &Value = &recorded[index];
+        event["key_fields"]["diagnostic_presentation"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(presentation(2), presentation(3));
+    assert_ne!(presentation(2), presentation(4));
 }
 
 #[test]

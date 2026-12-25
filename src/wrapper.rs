@@ -5337,7 +5337,7 @@ fn run_parsed_rustc(
         Some(checkout) => entry_key.bound_to_checkout(checkout),
         None => entry_key,
     };
-    key_record.note_entry_key(&entry_key);
+    key_record.note_entry_key(&entry_key, args);
 
     // Put-side admission control: the compile already ran and its outputs are
     // in place; a configured threshold may decline local retention. A writable
@@ -10342,13 +10342,24 @@ impl KeyEventRecord {
         self.unit_metadata = outputs.unit_metadata.clone();
     }
 
-    /// Name the terminal width an entry key was derived for, so a miss
-    /// explained against a hit at another width says what changed.
-    fn note_entry_key(&mut self, key: &rustc_diagnostics::EntryKey) {
-        if let (Some(rustc_diagnostics::Derived::Width(columns)), Some(fields)) =
-            (key.derived, self.fields.as_mut())
-        {
-            fields.insert("diagnostic_width".to_string(), columns.to_string());
+    /// Name what an entry key was derived from, the terminal width or a capped
+    /// unit's diagnostic and lint flags, so a miss explained against an entry
+    /// that rendered otherwise says what changed.
+    fn note_entry_key(&mut self, key: &rustc_diagnostics::EntryKey, args: &RustcArgs) {
+        let Some(fields) = self.fields.as_mut() else {
+            return;
+        };
+        match key.derived {
+            Some(rustc_diagnostics::Derived::Width(columns)) => {
+                fields.insert("diagnostic_width".to_string(), columns.to_string());
+            }
+            Some(rustc_diagnostics::Derived::Presentation) => {
+                fields.extend(
+                    rustc_diagnostics::presentation_digest(args)
+                        .map(|digest| ("diagnostic_presentation".to_string(), digest)),
+                );
+            }
+            None => {}
         }
     }
 }

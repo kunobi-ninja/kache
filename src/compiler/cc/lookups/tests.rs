@@ -977,6 +977,132 @@ fn a_computed_include_is_looked_up_where_the_search_leads() {
     }
 }
 
+/// GCC names a system header by its real path, which hides a link below a search
+/// directory. The same read is settled where something else accounts for it.
+#[test]
+fn a_macro_include_through_an_unnamed_link_is_not_settled() {
+    let files = [
+        ("src/unit.c", "#include X\n"),
+        ("src/plain.c", "int plain;\n"),
+        ("src/quoting.c", "#include X\n#include \"../p/lib/y.h\"\n"),
+        ("src/beside.h", ""),
+        ("src/named.c", "#include X\n#include \"../p/lib/w.h\"\n"),
+        ("p/lib/w.h", "#include X\n// w\n"),
+        ("src/sub/y.h", ""),
+        ("inc/lib/z.h", ""),
+        ("p/lib/y.h", ""),
+        ("tool/bin/gcc", ""),
+        ("tool/include/y.h", ""),
+        ("work/w", ""),
+    ];
+    let mut tree = Tree::new(&files);
+    // Real, as the working directory of a process is.
+    tree.root = canonicalize_or_self(&tree.root);
+    if let Some(plain) = tree.root.to_str().unwrap().strip_prefix(r"\\?\") {
+        tree.root = PathBuf::from(plain);
+    }
+    let answers =
+        |version: &str, args: &[&str], reads: &[&str], change: &dyn Fn(&mut IncludeSearch)| {
+            let mut lookups = tree.lookups(args, reads);
+            lookups.search = lookups.search.with_compiler(&tree.parse(args), version);
+            lookups.search.sources = vec![tree.path(reads[0])];
+            lookups.search.real_names = lookups.search.real_names.map(|_| tree.path("tool"));
+            lookups.search.cwd = tree.path("work");
+            change(&mut lookups.search);
+            lookups.answers("memo")
+        };
+    let gcc = "gcc-13 (Debian 13.2.0-4) 13.2.0";
+    let as_is = |_: &mut IncludeSearch| {};
+    let unsettled = |args: &[&str], reads: &[&str]| answers(gcc, args, reads, &as_is).unsettled;
+    let inc = ["-Iinc"];
+    let through = ["src/unit.c", "p/lib/y.h"];
+    assert!(unsettled(&inc, &through));
+    // Clang keeps the path it searched.
+    for version in ["Debian clang version 16.0.6", "Apple clang version 21.0.0"] {
+        assert!(
+            !answers(version, &inc, &through, &as_is).unsettled,
+            "{version}"
+        );
+    }
+    // Nothing computed, below a search directory, and beside an includer.
+    assert!(!unsettled(&inc, &["src/plain.c", "p/lib/y.h"]));
+    assert!(!unsettled(&inc, &["src/unit.c", "inc/lib/z.h"]));
+    assert!(!unsettled(&["-Ip"], &through));
+    assert!(!unsettled(&["-iquote", "p"], &through));
+    assert!(!unsettled(&inc, &["src/unit.c", "src/beside.h"]));
+    assert!(unsettled(&inc, &["src/unit.c", "src/sub/y.h"]));
+    // An includer vouches for what is beside it when it is accounted for.
+    let nested = ["src/unit.c", "p/lib/w.h", "p/lib/y.h"];
+    assert!(unsettled(&inc, &nested));
+    let named = ["src/named.c", "p/lib/w.h", "p/lib/y.h"];
+    assert!(!unsettled(&inc, &named));
+    assert!(!unsettled(&["-Ip"], &nested));
+    // Another include names it, or the command line does.
+    assert!(!unsettled(&inc, &["src/quoting.c", "p/lib/y.h"]));
+    let source = |search: &mut IncludeSearch| search.sources.push(tree.path("p/lib/y.h"));
+    assert!(!answers(gcc, &inc, &through, &source).unsettled);
+    // As it was searched, not as it is.
+    assert!(!unsettled(&inc, &["src/unit.c", "src/../p/lib/y.h"]));
+    // The compiler's own directory, unless that is where the work is.
+    let own = ["src/unit.c", "tool/include/y.h"];
+    assert!(!unsettled(&inc, &own));
+    let inside = |search: &mut IncludeSearch| search.cwd = tree.path("tool/include");
+    assert!(answers(gcc, &inc, &own, &inside).unsettled);
+    let unknown = |search: &mut IncludeSearch| search.real_names = Some(PathBuf::new());
+    assert!(answers(gcc, &inc, &own, &unknown).unsettled);
+    let sysroot = |search: &mut IncludeSearch| search.sysroots = vec![tree.path("p")];
+    assert!(!answers(gcc, &inc, &through, &sysroot).unsettled);
+    let search = tree.search(&inc);
+    assert!(search.is_toolchain(Path::new("/usr/include/bits")));
+    let mapped = search.with_prefix_maps(&[CcPrefixMap {
+        from: "/opt/work".to_owned(),
+        to: "/checkout".to_owned(),
+    }]);
+    assert!(!mapped.is_toolchain(Path::new("/opt/work/p")));
+    assert_eq!(answers(gcc, &inc, &through, &as_is).cost.resolved, 3);
+}
+
+/// The compiler's directory is the one above its `bin`.
+#[test]
+fn a_compiler_that_names_real_paths_is_found() {
+    let tree = Tree::new(&[("tool/bin/cc", "")]);
+    let mut parsed = tree.parse(&["-Ia"]);
+    parsed.program = tree.path("tool/bin/cc").to_str().unwrap().to_owned();
+    let named = |parsed: &CcArgs| {
+        let search = tree.search(&["-Ia"]).with_compiler(parsed, "cc (GCC) 13");
+        search.real_names
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let runs = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(tree.path("tool/bin/cc"), runs).unwrap();
+        let tool = tree.path("tool").canonicalize().unwrap();
+        assert_eq!(named(&parsed), Some(tool));
+    }
+    parsed.program = tree.path("none").to_str().unwrap().to_owned();
+    assert_eq!(named(&parsed), Some(PathBuf::new()));
+    parsed.family = ToolFamily::ClangCl;
+    assert_eq!(named(&parsed), None);
+}
+
+/// A header is named by where its search directory leads. An earlier directory
+/// can still get one of that name.
+#[cfg(unix)]
+#[test]
+fn a_computed_include_through_a_linked_search_directory_has_a_name() {
+    let mut tree = Tree::new(&[
+        ("unit.c", "#include X\n"),
+        ("a/a", ""),
+        ("real/lib/y.h", ""),
+    ]);
+    tree.root = tree.root.canonicalize().unwrap();
+    std::os::unix::fs::symlink("real", tree.path("link")).unwrap();
+    let args = ["-Ia", "-Ilink"];
+    let reads = ["unit.c", "real/lib/y.h"];
+    assert_eq!(noticed(&tree, &args, &reads, &["a/lib/y.h"]), ["a/lib/y.h"]);
+}
+
 /// A map for the build directory and one for the checkout give the same name.
 #[test]
 fn a_place_is_told_from_one_below_another_root_of_that_name() {

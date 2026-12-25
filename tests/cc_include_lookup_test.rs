@@ -1463,6 +1463,87 @@ fn a_linked_sdk_moved_between_nested_roots_is_compiled() {
     assert_eq!(build("two").0, "old", "its link did not");
 }
 
+/// A link below a search directory leads to a header that GCC names by its
+/// shorter real path, and a macro include does not say which link it was.
+#[cfg(unix)]
+#[test]
+fn a_link_below_a_search_directory_is_followed_again() {
+    let Some(gcc) = gcc() else {
+        eprintln!("skipping: no GCC");
+        return;
+    };
+    let mut wrong = Vec::new();
+    let direct = "#define Y <lib/y.h>\n#include Y\n";
+    // Through a header with a macro include of its own, the same in each place.
+    let searched = "#define W <lib/w.h>\n#include W\n";
+    let beside = "#define W <lib/quoted.h>\n#include W\n";
+    for (name, unit, link, old, new) in [
+        ("directory", direct, "lib", "../p/lib", "../q/lib"),
+        (
+            "header",
+            direct,
+            "lib/y.h",
+            "../../p/lib/y.h",
+            "../../q/lib/y.h",
+        ),
+        ("nested roots", direct, "lib", "../build/v/lib", "../v/lib"),
+        (
+            "searched for by a header",
+            searched,
+            "lib",
+            "../p/lib",
+            "../q/lib",
+        ),
+        ("beside a header", beside, "lib", "../p/lib", "../q/lib"),
+    ] {
+        let mut checkout = Checkout::new(&[]);
+        checkout.compiler = vec![gcc.clone()];
+        for root in ["one", "two"] {
+            let root = checkout.path(root);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            write(&root.join("build/gen/unit.c"), unit);
+            write(&root.join("inc/i.h"), "");
+            for (dir, header) in [("p", "old"), ("q", "new"), ("build/v", "old"), ("v", "new")] {
+                let lib = root.join(dir).join("lib");
+                write(&lib.join("y.h"), &named(header));
+                write(&lib.join("w.h"), direct);
+                write(&lib.join("quoted.h"), "#define Y \"y.h\"\n#include Y\n");
+            }
+            let link = root.join("a-long-include-directory").join(link);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(old, link).unwrap();
+        }
+        let build = |root: &str| {
+            let root = checkout.path(root);
+            let inc = format!("-I{}/inc", root.display());
+            let links = format!("{}/a-long-include-directory", root.display());
+            let args = [&inc, "-isystem", &links, "-c", "gen/unit.c"];
+            let build = checkout.build_in(&root.join("build"), &args);
+            (build.header, build.compiler_runs)
+        };
+        let before = ["one", "one", "two"].map(build);
+        let link = checkout.path("one/a-long-include-directory").join(link);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(new, &link).unwrap();
+        let after = ["one", "one", "two"].map(build);
+        // The preprocessor finds the entry again; only the first compiles.
+        let expected = |headers: [&str; 3]| {
+            let runs = [1, 0, 0].into_iter();
+            headers
+                .into_iter()
+                .map(str::to_owned)
+                .zip(runs)
+                .collect::<Vec<_>>()
+        };
+        if before.to_vec() != expected(["old", "old", "old"])
+            || after.to_vec() != expected(["new", "new", "old"])
+        {
+            wrong.push(format!("{name}: {before:?} {after:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Eighty headers, each including the next one through its parent directory.
 #[test]
 fn a_long_chain_of_parent_includes_stays_cached() {

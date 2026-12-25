@@ -169,9 +169,11 @@ Some changes are not noticed while the files that were read stay the same:
 - Two paths come to name one file, which can change what `#pragma once` skips, or make the compiler drop a search directory it now sees twice.
 - A precompiled `x.h.gch` or `x.h.pch` appears beside a header given with `-include`.
 - A file that `__has_embed` looks for appears or disappears.
-- A link below a search directory leads elsewhere, and only a macro include (`#include CONFIG`) read a header through it. GCC reports such a system header by its real path. The same goes for a second checkout whose link leads elsewhere, if `KACHE_BASE_DIR` or another search directory covers both targets, or they are in a system directory such as `/opt`.
+- With GCC, a link below a search directory leads elsewhere, and only a macro include (`#include CONFIG`) read a header through it. GCC reports a system header by its real path when that is shorter. Kache misses the change when that real directory is below a search directory such as `-I.`, holds the file with the macro include, or belongs to the system or the compiler, such as `/opt`. It also misses it when another include names the same file, even one that is never taken. The same limit applies to a second checkout whose link leads elsewhere.
 - On APFS, a header appears under another Unicode spelling of the name in the `#include`.
 - During a unit's first compile, a directory below a search directory is replaced and another file is written into the new one, or a search directory is replaced and put back.
+
+With GCC, Kache runs the preprocessor on every build of a unit whose macro include read a header it cannot place: one reached through such a link, or, without any link, one in a directory below the unit's own (`"sub/x.h"`) that no search directory covers and no other include names.
 
 A memo from a release without this check is confirmed once. The first build after the upgrade runs the preprocessor for each C/C++ unit, or the compiler for native MSVC. Existing entries stay usable.
 

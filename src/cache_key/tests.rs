@@ -22117,6 +22117,49 @@ fn key_computation_returns_unit_identity() {
     assert!(outputs.fields.is_some(), "per-group digests too");
 }
 
+/// Cargo can pass one dependency as `.rlib` and `.rmeta` under one name. Both
+/// digests are recorded, so a change in either names the dependency.
+#[test]
+fn a_dependency_passed_twice_records_both_digests() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let rlib = dir.path().join("libdep-0532daf0ee3516f0.rlib");
+    let rmeta = dir.path().join("libdep-0532daf0ee3516f0.rmeta");
+    std::fs::write(&rmeta, b"rmeta").unwrap();
+    let record = |rlib_bytes: &[u8]| {
+        std::fs::write(&rlib, rlib_bytes).unwrap();
+        let args: Vec<String> = [
+            "rustc".to_string(),
+            "--crate-name".to_string(),
+            "app".to_string(),
+            "src/lib.rs".to_string(),
+            "--extern".to_string(),
+            format!("dep={}", rlib.display()),
+            "--extern".to_string(),
+            format!("dep={}", rmeta.display()),
+        ]
+        .to_vec();
+        let mut parsed = RustcArgs::parse(&args).unwrap();
+        parsed.source_file = None;
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &parsed,
+            &FileHasher::new(),
+            &PathNormalizer::empty(),
+            &KeyEnv::default(),
+        );
+        (key.unwrap(), outputs.externs.unwrap()["dep"].clone())
+    };
+    let (first_key, first) = record(b"one");
+    let (second_key, second) = record(b"two");
+    assert_ne!(first_key, second_key);
+    assert_ne!(first, second, "the .rlib changed, the .rmeta did not");
+    let (first_rlib, first_rmeta) = first.split_once('+').unwrap();
+    let (second_rlib, second_rmeta) = second.split_once('+').unwrap();
+    assert_ne!(first_rlib, second_rlib);
+    assert_eq!(first_rmeta, second_rmeta);
+    assert_eq!(first_rlib.len(), KEY_FIELD_HEX);
+}
+
 /// True if a bare `rustc` is invocable. `compute_cache_key` forks
 /// rustc for the version probe and dep-info pre-pass; without it
 /// the key still computes (the pre-pass falls back) but the

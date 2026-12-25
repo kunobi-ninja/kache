@@ -176,6 +176,12 @@ fn served_stale(
     let hit = checkout.build(args);
     assert_eq!(hit.result, "local_hit", "{name}: unchanged tree");
     assert_eq!(hit.header, "old", "{name}: unchanged tree");
+    assert_eq!(
+        hit.preprocessor_runs,
+        0,
+        "{name}: unchanged tree\n{}",
+        checkout.log()
+    );
     appear(checkout);
     assert_eq!(checkout.truth(args), "new", "{name}: direct compile");
     let changed = checkout.build(args);

@@ -77,7 +77,8 @@ as outdated.
 GC compares the limit with eligible registered blob bytes. Blobs retained by
 targets can keep the reported cache above its budget because evicting their
 entries would not release the disk space. `kache stats` reports that split in
-`On disk`. `cache.gc_evict_shared` changes that policy; see
+`On disk`, and adds `Over limit` with what frees the space while the cache is
+above its budget. `cache.gc_evict_shared` changes that policy; see
 [GC and shared build outputs](/docs/getting-started/configuration#gc-and-shared-build-outputs).
 
 ## Free-space recovery

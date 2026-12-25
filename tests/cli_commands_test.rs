@@ -629,6 +629,79 @@ fn stats_on_empty_cache_succeeds() {
     e.cmd().args(["stats", "--since", "1h"]).assert().success();
 }
 
+/// Rules for the plain object files the next test stores.
+struct PlainArtifacts;
+
+impl kache_store::ArtifactPolicy for PlainArtifacts {
+    fn allow_hardlink(_: &str) -> bool {
+        false
+    }
+    fn allow_empty(_: &str, _: &[String]) -> bool {
+        false
+    }
+    fn emit_kind(_: &str) -> Option<&'static str> {
+        None
+    }
+    fn stable_after_store(_: &str) -> bool {
+        true
+    }
+}
+
+/// Over the limit, stats says how much build outputs hold as GC counts it:
+/// a blob two entries share is held too, but the limit counts it. Within the
+/// limit there is no such row.
+#[test]
+fn stats_explains_a_store_over_its_limit_and_only_then() {
+    for (limit, over) in [("5000", true), ("6144", false)] {
+        let e = env();
+        std::fs::write(
+            e.cache.join("config.toml"),
+            format!("[cache]\nlocal_max_size = \"{limit}\"\n"),
+        )
+        .unwrap();
+        let store =
+            kache_store::ArtifactStore::<PlainArtifacts>::open(kache_store::config::Config {
+                cache_dir: e.cache.clone(),
+                max_size: u64::MAX,
+                gc_evict_shared: false,
+                held_bytes_budget: Default::default(),
+                upload_spool_max_jobs: 0,
+                deferred_durability: false,
+                index_mode: Default::default(),
+            })
+            .unwrap();
+        for (name, size, keys) in [
+            ("solo", 2048, &["solo"][..]),
+            ("shared", 4096, &["shared-1", "shared-2"][..]),
+        ] {
+            let output = e.home.join(name);
+            std::fs::write(&output, &name.as_bytes().repeat(size)[..size]).unwrap();
+            for key in keys {
+                let files = [(output.clone(), format!("{name}.o"))];
+                store
+                    .put(key, "demo", &[], &[], "host", "dev", &files, "", "")
+                    .unwrap();
+            }
+            store.remove_clone_for_test(&output);
+            let hash = &store.get(keys[0]).unwrap().unwrap().files[0].hash;
+            std::fs::hard_link(store.blob_path(hash), &output).unwrap();
+        }
+        assert_eq!(store.physical_size().unwrap(), 6144);
+        drop(store);
+
+        let output = e.cmd().arg("stats").output().unwrap();
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("6.0 KiB cloned into target/"), "{text}");
+        assert_eq!(text.contains("Over limit"), over, "{text}");
+        assert_eq!(
+            text.contains("build outputs hold 2.0 KiB that the limit leaves out"),
+            over,
+            "{text}"
+        );
+    }
+}
+
 /// Seeds sit outside the artifact store's size, so stats and the full clean
 /// name them on their own.
 #[test]

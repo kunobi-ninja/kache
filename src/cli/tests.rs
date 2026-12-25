@@ -772,23 +772,24 @@ fn the_volume_row_says_what_is_free_and_whether_recovery_is_on() {
 #[test]
 fn cloned_targets_summary_only_appears_for_retained_blocks() {
     let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_support::test_config(dir.path().join("cache"));
     let mut disk = crate::machine::disk_view(dir.path(), 0, 1024);
-    assert!(cloned_targets_row(&disk).map(row_text).is_none());
+    assert!(cloned_targets_row(&disk, &config).map(row_text).is_none());
 
     disk.disk_private_bytes = 3;
     disk.cloned_into_targets_bytes = 7;
-    let line = cloned_targets_row(&disk)
+    let line = cloned_targets_row(&disk, &config)
         .map(row_text)
         .expect("cloned blocks need a summary");
     assert!(line.contains("3 B"), "{line}");
     assert!(
-        line.contains("7 B cloned into target/, which the limit leaves out"),
+        line.contains("7 B cloned into target/, left out of the limit unless entries share it"),
         "{line}"
     );
     assert!(!line.contains("snapshots"), "{line}");
 
     disk.snapshot_retained_bytes = 5;
-    let line = cloned_targets_row(&disk)
+    let line = cloned_targets_row(&disk, &config)
         .map(row_text)
         .expect("both retainers are named");
     assert!(line.contains("7 B cloned"), "{line}");
@@ -798,11 +799,73 @@ fn cloned_targets_summary_only_appears_for_retained_blocks() {
     );
 
     disk.cloned_into_targets_bytes = 0;
-    let line = cloned_targets_row(&disk)
+    let line = cloned_targets_row(&disk, &config)
         .map(row_text)
         .expect("snapshot blocks need a summary");
     assert!(!line.contains("cloned"), "{line}");
     assert!(line.contains("5 B held only"), "{line}");
+
+    disk.cloned_into_targets_bytes = 7;
+    for (budget, evict_shared) in [
+        (HeldBytesBudget::Counted, false),
+        // Such a sweep may evict every entry, so nothing is left out.
+        (HeldBytesBudget::LeftOut, true),
+    ] {
+        config.held_bytes_budget = budget;
+        config.gc_evict_shared = evict_shared;
+        let line = cloned_targets_row(&disk, &config).map(row_text).unwrap();
+        assert!(
+            line.contains("cloned into target/, counted in the limit"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn an_over_limit_note_says_what_brings_the_store_down() {
+    let note =
+        |bytes: u64, held: u64, budget| over_limit_note(bytes << 30, held << 30, 30 << 30, budget);
+    let (left_out, counted) = (HeldBytesBudget::LeftOut, HeldBytesBudget::Counted);
+    let gc = "`kache gc` evicts toward 90% of the limit; entries in recent use or waiting to be uploaded stay";
+    assert_eq!(note(31, 0, left_out), gc);
+    // 30 of its own is at the limit, not over it.
+    let outputs = "that the limit leaves out; once they are removed, kache can evict it";
+    assert_eq!(
+        note(47, 17, left_out),
+        format!("build outputs hold 17.0 GiB {outputs}")
+    );
+    assert_eq!(
+        note(48, 14, left_out),
+        format!(
+            "build outputs hold 14.0 GiB {outputs}. The other 34.0 GiB is over the limit too: {gc}"
+        )
+    );
+    let kept = "which eviction cannot free while they exist";
+    assert_eq!(
+        note(48, 14, counted),
+        format!("build outputs hold 14.0 GiB, {kept}. For the other 34.0 GiB: {gc}")
+    );
+    assert_eq!(
+        note(48, 48, counted),
+        format!("build outputs hold 48.0 GiB, {kept}")
+    );
+}
+
+#[test]
+fn the_over_limit_row_covers_the_main_store_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_support::test_config(dir.path().join("cache"));
+    let over = crate::machine::disk_view(dir.path(), 3 * 1024, 1024);
+    let row = over_limit_row(&over, 0, &config);
+    assert_eq!((row.0, row.1.as_str()), ("Over limit", "2.0 KiB"));
+    assert!(row.2.starts_with("`kache gc`"), "{}", row.2);
+    config.volume_stores = vec![crate::config::VolumeStore {
+        volume: "/mnt/shard/".into(),
+        store: dir.path().join("shard"),
+        max_size: None,
+    }];
+    let row = over_limit_row(&over, 0, &config);
+    assert!(row.2.starts_with("main store only: "), "{}", row.2);
 }
 
 #[test]
@@ -1461,6 +1524,22 @@ fn stats_gc_note_suffixes_start_at_one() {
             "Last GC | not a time | daemon, 3 evicted, 1 failed (1 lost the index write lock), 1 ms in index writes"
                 .to_string()
         ]
+    );
+    let measured = machine_rows(&crate::otel::MachineSnapshot {
+        gc: Some(crate::report::GcStatsPersisted {
+            last_run: "now".to_string(),
+            last_eviction: Some(crate::report::LastEviction {
+                at: "before".to_string(),
+                entries_evicted: 812,
+                bytes_freed: 3 << 30,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    assert_eq!(
+        measured.into_iter().map(row_text).collect::<Vec<_>>(),
+        vec!["Last GC | now | daemon, 0 evicted (last evicted 812, 3.0 GiB, before)".to_string()]
     );
     let index_only = machine_rows(&crate::otel::MachineSnapshot {
         index_bytes: Some(4096),
@@ -10222,7 +10301,7 @@ fn the_clean_preview_splits_what_goes_from_what_stays() {
     assert!(lines[keep + 2].ends_with("/wt/busy/target"), "{lines:#?}");
     assert!(lines.contains(&"  + 1 more with nothing to free".to_string()));
     assert!(lines.contains(&"  /wt/here/target   belongs to the current workspace".to_string()));
-    assert!(lines.contains(&"Cache    3.0 MiB of 5.0 GiB · 1,234 entries · kept under its limit automatically; `kache clean --cache` empties it".to_string()));
+    assert!(lines.contains(&"Cache    3.0 MiB of 5.0 GiB · 1,234 entries · within its limit; `kache clean --cache` empties it".to_string()));
     assert_eq!(
         lines[lines.len() - 2..],
         [
@@ -10299,6 +10378,7 @@ fn test_cache_line() -> CacheLine {
         bytes: 3 << 20,
         limit: 5 << 30,
         entries: 1_234,
+        over_note: None,
     }
 }
 
@@ -12928,4 +13008,99 @@ fn clean_notices_join_on_separate_lines() {
     assert_eq!(join_notices(some("a"), None), some("a"));
     assert_eq!(join_notices(None, some("b")), some("b"));
     assert_eq!(join_notices(some("a"), some("b")), some("a\nb"));
+}
+
+/// The last line of a clean preview, for a store of `config`.
+fn cache_lines(config: &Config) -> Vec<String> {
+    let selection = TrackedSelection::Orphaned;
+    let plan = TrackedPlan::new(config, selection, &[], (true, true), 0).unwrap();
+    let lines = plan_lines(&plan, &[], &[], PlanEnd::DryRun);
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("Cache "))
+        .unwrap();
+    lines[start..]
+        .iter()
+        .take_while(|line| !line.is_empty())
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_clean_preview_says_when_the_cache_is_over_its_limit_and_what_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_support::test_config(dir.path().join("cache"));
+    config.max_size = 5000;
+    let store = Store::open(&config).unwrap();
+    put_idle_entry(&store, dir.path(), "held", 4000);
+    let hash = store.get("held").unwrap().unwrap().files[0].hash.clone();
+    std::fs::hard_link(store.blob_path(&hash), dir.path().join("target.rlib")).unwrap();
+    let within = cache_lines(&config).join("\n");
+    assert!(within.contains("within its limit"), "{within}");
+    assert!(!within.contains("build outputs"), "{within}");
+
+    put_idle_entry(&store, dir.path(), "own", 2000);
+    let over = cache_lines(&config).join("\n");
+    assert!(!over.contains("under its limit"), "{over}");
+    assert!(over.contains("1000 B over its limit"), "{over}");
+    assert!(over.contains("build outputs hold 3.9 KiB"), "{over}");
+
+    // `--json` shows no cache line, so nothing is probed for it.
+    let hidden =
+        TrackedPlan::new(&config, TrackedSelection::Orphaned, &[], (true, false), 0).unwrap();
+    assert!(hidden.cache.over_note.is_none());
+
+    // The limit counts a blob two entries share, so it is not left out.
+    let twin = dir.path().join("held.o");
+    std::fs::write(&twin, b"held".repeat(1000)).unwrap();
+    store_put(&store, "held-twin", &[(twin.clone(), "held.o".into())]);
+    let shared = cache_lines(&config).join("\n");
+    assert!(!shared.contains("build outputs"), "{shared}");
+}
+
+#[test]
+fn a_clean_preview_survives_a_cache_it_cannot_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = crate::test_support::test_config(dir.path().join("cache"));
+    config.max_size = 1000;
+    let store = Store::open(&config).unwrap();
+    put_idle_entry(&store, dir.path(), "own", 2000);
+    rusqlite::Connection::open(config.index_db_path())
+        .unwrap()
+        .execute_batch("DROP TABLE entry_blobs")
+        .unwrap();
+    assert!(store.held_bytes().is_err());
+    let lines = cache_lines(&config);
+    assert!(lines[0].contains("1000 B over its limit"), "{lines:?}");
+    assert_eq!(lines.len(), 1, "no note: {lines:?}");
+}
+
+#[test]
+fn doctor_compares_a_shard_with_its_limit_by_deduplicated_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _, shard) = config_with_an_over_budget_shard(dir.path(), 5000);
+    let twin = dir.path().join("twin.o");
+    std::fs::write(&twin, [7u8; 1000]).unwrap();
+    for key in ["twin-1", "twin-2"] {
+        let files = [(twin.clone(), "twin.o".to_string())];
+        store_put(&shard, key, &files);
+    }
+    let (physical, logical) = (shard.physical_size().unwrap(), shard.total_size().unwrap());
+    assert!(physical < logical);
+    let checks = doctor_shards(&config);
+    let detail = &checks
+        .iter()
+        .find(|check| check.pass)
+        .expect("the shard that exists")
+        .detail;
+    assert!(
+        detail.contains(&format!("{} / {}", ByteSize(physical), ByteSize(5000))),
+        "{detail}"
+    );
+}
+
+fn store_put(store: &Store, key: &str, files: &[(std::path::PathBuf, String)]) {
+    store
+        .put(key, "test-crate", &[], &[], "host", "dev", files, "", "")
+        .unwrap();
 }

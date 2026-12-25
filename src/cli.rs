@@ -16,6 +16,7 @@ use crate::events;
 use crate::machine::{PathIdentity, directory_identity};
 use crate::since::SinceWindow;
 use crate::store::{STAGING_SWEEP_GRACE, Store, StoreLock};
+use kache_store::eviction::HeldBytesBudget;
 
 mod doctor_daemon;
 mod doctor_keys;
@@ -738,7 +739,58 @@ fn otel_snapshot_from_stats(config: &Config, snap: &StatsSnapshot) -> crate::ote
 
 // ── kache stats ────────────────────────────────────────────────────────────
 
-fn cloned_targets_row(disk: &crate::machine::DiskView) -> Option<StatsRow> {
+/// What `kache gc` does about a store over its limit.
+const GC_EVICTS: &str = "`kache gc` evicts toward 90% of the limit; entries in recent use or \
+                         waiting to be uploaded stay";
+
+/// Why a store over its `limit` is there, and what brings it down. `held`
+/// is the part a size sweep finds build outputs holding
+/// ([`Store::held_bytes`]), none when it may evict the entries behind it.
+fn over_limit_note(bytes: u64, held: u64, limit: u64, budget: HeldBytesBudget) -> String {
+    if held == 0 {
+        return GC_EVICTS.to_string();
+    }
+    let own = bytes.saturating_sub(held);
+    let held = term::bytes(held);
+    if budget == HeldBytesBudget::Counted {
+        let note =
+            format!("build outputs hold {held}, which eviction cannot free while they exist");
+        return if own == 0 {
+            note
+        } else {
+            format!("{note}. For the other {}: {GC_EVICTS}", term::bytes(own))
+        };
+    }
+    let note = format!(
+        "build outputs hold {held} that the limit leaves out; once they are removed, kache can evict it"
+    );
+    if store_over_limit(Some(own), limit) {
+        format!(
+            "{note}. The other {} is over the limit too: {GC_EVICTS}",
+            term::bytes(own)
+        )
+    } else {
+        note
+    }
+}
+
+/// The `kache stats` row of a main store over its limit.
+fn over_limit_row(disk: &crate::machine::DiskView, held: u64, config: &Config) -> StatsRow {
+    let (bytes, limit) = (disk.store_bytes, disk.store_limit_bytes);
+    let note = over_limit_note(bytes, held, limit, config.held_bytes_budget);
+    (
+        "Over limit",
+        term::bytes(bytes.saturating_sub(limit)),
+        // The other rows add the volume stores up.
+        if config.volume_stores.is_empty() {
+            note
+        } else {
+            format!("main store only: {note}")
+        },
+    )
+}
+
+fn cloned_targets_row(disk: &crate::machine::DiskView, config: &Config) -> Option<StatsRow> {
     let cloned = disk.cloned_into_targets_bytes;
     let snapshot = disk.snapshot_retained_bytes;
     if cloned == 0 && snapshot == 0 {
@@ -746,11 +798,16 @@ fn cloned_targets_row(disk: &crate::machine::DiskView) -> Option<StatsRow> {
     }
     let mut notes = vec!["private".to_string()];
     if cloned > 0 {
-        // Evicting a blob a target still holds frees nothing, so a size
-        // sweep leaves these out, and the Cache size can stay above Limit.
+        // Every cloned blob counts here. The limit leaves out only those a
+        // single entry keeps, so do not say that it leaves this figure out.
         notes.push(format!(
-            "{} cloned into target/, which the limit leaves out",
-            term::bytes(cloned)
+            "{} cloned into target/{}",
+            term::bytes(cloned),
+            if config.gc_evict_shared || config.held_bytes_budget == HeldBytesBudget::Counted {
+                ", counted in the limit"
+            } else {
+                ", left out of the limit unless entries share it"
+            }
         ));
     }
     if snapshot > 0 {
@@ -1007,7 +1064,15 @@ pub fn stats(
         lifetime: lifetime_rows(lifetime.as_ref(), jiff::Zoned::now().date()),
         ..Default::default()
     };
-    extras.cache.extend(cloned_targets_row(&disk));
+    // Without a blob inventory the size is logical, not what is limited.
+    let inventory = main_store.map_or(&snap.blob_stats, |s| &s.blob_stats);
+    if inventory.is_some()
+        && store_over_limit(Some(disk.store_bytes), disk.store_limit_bytes)
+        && let Ok(held) = Store::open(config).and_then(|store| store.held_bytes())
+    {
+        extras.cache.push(over_limit_row(&disk, held, config));
+    }
+    extras.cache.extend(cloned_targets_row(&disk, config));
     extras.cache.extend(volume.as_ref().map(volume_row));
     let mut compact_machine = machine.clone();
     compact_machine.rowid_high_water.clear();
@@ -1144,17 +1209,28 @@ fn machine_rows(machine: &crate::otel::MachineSnapshot) -> Vec<StatsRow> {
         } else {
             gc.source.as_str()
         };
-        let when = kache_protocol::time::parse_rfc3339(&gc.last_run)
-            .map(|at| {
-                at.to_zoned(jiff::tz::TimeZone::system())
-                    .strftime("%b %d %H:%M")
-                    .to_string()
-            })
-            .unwrap_or_else(|| gc.last_run.clone());
+        let local = |recorded: &str| {
+            kache_protocol::time::parse_rfc3339(recorded)
+                .map(|at| {
+                    at.to_zoned(jiff::tz::TimeZone::system())
+                        .strftime("%b %d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| recorded.to_string())
+        };
+        let when = local(&gc.last_run);
         let mut note = format!(
             "{source}, {} evicted",
             term::count(gc.entries_evicted as u64)
         );
+        if let Some(last) = &gc.last_eviction {
+            note.push_str(&format!(
+                " (last evicted {}, {}, {})",
+                term::count(last.entries_evicted as u64),
+                term::bytes(last.bytes_freed),
+                local(&last.at)
+            ));
+        }
         if gc.entries_failed > 0 {
             note.push_str(&format!(
                 ", {} failed ({} lost the index write lock)",
@@ -5872,16 +5948,14 @@ fn clean_with_terminal(
     // Sort by size descending
     targets.sort_by_key(|entry| std::cmp::Reverse(entry.size));
 
+    let shown = prints_plan(json, dry_run, targets.len());
     let plan = plan_selection(selection, preview, targets.len())
         .map(|selection| {
             let now = kache_store::markers::now_epoch_secs() as i64;
-            TrackedPlan::new(config, selection, &targets, preview, now)
+            TrackedPlan::new(config, selection, &targets, (preview, shown), now)
         })
         .transpose()?;
-    if let Some(plan) = plan
-        .as_ref()
-        .filter(|_| prints_plan(json, dry_run, targets.len()))
-    {
+    if let Some(plan) = plan.as_ref().filter(|_| shown) {
         let end = plan_end(dry_run, &interrupted);
         let notes = if dry_run {
             let paths: Vec<&std::path::Path> = plan
@@ -6753,20 +6827,28 @@ struct TrackedPlan {
 }
 
 impl TrackedPlan {
-    /// Reads the registry and the store; removes nothing.
+    /// Reads the registry and the store; removes nothing. Probes what holds
+    /// a cache over its limit only when the plan is `shown`.
     fn new(
         config: &Config,
         selection: TrackedSelection,
         remove: &[TargetEntry],
-        preview: bool,
+        (preview, shown): (bool, bool),
         now: i64,
     ) -> Result<Self> {
         let rows = target_rows(config, now)?;
         let store = Store::open(config)?;
+        let bytes = store.physical_size()?;
+        let limit = config.max_size;
         let cache = CacheLine {
-            bytes: store.physical_size()?,
-            limit: config.max_size,
+            bytes,
+            limit,
             entries: store.entry_count()? as u64,
+            // A probe that fails costs the note, not the preview.
+            over_note: (shown && store_over_limit(Some(bytes), limit))
+                .then(|| store.held_bytes().ok())
+                .flatten()
+                .map(|held| over_limit_note(bytes, held, limit, config.held_bytes_budget)),
         };
         let remove: std::collections::HashSet<String> = remove
             .iter()
@@ -6888,6 +6970,9 @@ struct CacheLine {
     bytes: u64,
     limit: u64,
     entries: u64,
+    /// [`over_limit_note`], when a shown plan's cache is over its limit and
+    /// could be probed.
+    over_note: Option<String>,
 }
 
 /// What a tracked clean selects, in words.
@@ -6988,11 +7073,25 @@ fn plan_lines(
     }
     lines.push(String::new());
     lines.push(format!(
-        "Cache    {} of {} · {} · kept under its limit automatically; `kache clean --cache` empties it",
+        "Cache    {} of {} · {} · {}; `kache clean --cache` empties it",
         term::bytes(cache.bytes),
         term::bytes(cache.limit),
-        term::counted(cache.entries, "entry", "entries")
+        term::counted(cache.entries, "entry", "entries"),
+        if store_over_limit(Some(cache.bytes), cache.limit) {
+            format!(
+                "{} over its limit",
+                term::bytes(cache.bytes.saturating_sub(cache.limit))
+            )
+        } else {
+            "within its limit".to_string()
+        }
     ));
+    lines.extend(
+        cache
+            .over_note
+            .iter()
+            .map(|note| format!("  Over the limit: {note}.")),
+    );
     lines.push(String::new());
     lines.push(match end {
         PlanEnd::DryRun => "Dry run, nothing removed.".to_string(),
@@ -7987,15 +8086,10 @@ pub(crate) fn doctor_shards(config: &Config) -> Vec<Check> {
                     ),
                 };
             }
-            let result = Store::open(shard).and_then(|store| {
-                Ok((
-                    store.entry_count()?,
-                    store.total_size()?,
-                    store.blob_stats()?,
-                ))
-            });
+            let result = Store::open(shard)
+                .and_then(|store| Ok((store.entry_count()?, store.blob_stats()?)));
             match result {
-                Ok((entries, bytes, blobs)) => {
+                Ok((entries, blobs)) => {
                     let fs = crate::cache_fs::advisory_for(
                         &crate::cache_fs::probe(&shard.cache_dir),
                         &shard.cache_dir,
@@ -8007,7 +8101,7 @@ pub(crate) fn doctor_shards(config: &Config) -> Vec<Check> {
                         detail: format!(
                             "{path}: {}, {} / {}{}",
                             term::counted(entries as u64, "entry", "entries"),
-                            ByteSize(bytes),
+                            ByteSize(blobs.total_blob_size),
                             ByteSize(shard.max_size),
                             if drift {
                                 "; blob accounting needs repair"

@@ -1584,7 +1584,12 @@ fn draw_now_figures(frame: &mut Frame, state: &AppState, area: Rect) {
     let snap = &state.stats_snapshot;
     let loaded = state.stats_loaded;
     let store = if loaded {
-        ByteSize(snap.total_size).to_string()
+        // The cap bounds deduplicated bytes; `total_size` is logical.
+        let bytes = snap
+            .blob_stats
+            .as_ref()
+            .map_or(snap.total_size, |stats| stats.total_blob_size);
+        ByteSize(bytes).to_string()
     } else {
         "…".to_string()
     };

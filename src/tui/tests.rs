@@ -3636,3 +3636,20 @@ fn tree_detail_lists_only_categories_that_hold_bytes() {
     assert!(text.contains("incremental"), "{text}");
     assert!(!text.contains("fingerprints"), "{text}");
 }
+
+/// The limit bounds deduplicated bytes, so that is what stands beside it.
+#[test]
+fn the_now_tab_shows_deduplicated_bytes_beside_the_cap() {
+    let mut state = populated_state();
+    state.stats_snapshot.total_size = 9 << 30;
+    state.stats_snapshot.max_size = 5 << 30;
+    state.stats_snapshot.blob_stats = Some(kache_format::BlobStats {
+        total_blobs: 2,
+        total_blob_size: 4 << 30,
+        total_logical_size: 9 << 30,
+        savings: 5 << 30,
+    });
+    let now = rendered_tab(&mut state, Tab::Now);
+    assert!(now.contains("4.0 GiB") && !now.contains("9.0 GiB"), "{now}");
+    assert!(now.contains("cap 5.0 GiB"), "{now}");
+}

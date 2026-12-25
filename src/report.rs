@@ -63,6 +63,31 @@ pub struct GcStatsPersisted {
     /// File hash memo rows deleted as not written for a month.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_hashes_pruned: Option<usize>,
+    /// The latest run that evicted, when this one evicted nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_eviction: Option<LastEviction>,
+}
+
+/// What `gc_stats.json` keeps of an eviction once later runs replace it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastEviction {
+    pub at: String,
+    pub entries_evicted: usize,
+    pub bytes_freed: u64,
+}
+
+impl GcStatsPersisted {
+    /// What the run after this one keeps, if it evicts nothing.
+    fn into_last_eviction(self) -> Option<LastEviction> {
+        if self.entries_evicted == 0 {
+            return self.last_eviction;
+        }
+        Some(LastEviction {
+            at: self.last_run,
+            entries_evicted: self.entries_evicted,
+            bytes_freed: self.bytes_freed,
+        })
+    }
 }
 
 pub(crate) const GC_STATS_FILE: &str = "gc_stats.json";
@@ -205,7 +230,11 @@ pub(crate) fn write_last_gc_run(
     source: &str,
     stats: &crate::store::GcStats,
 ) -> Result<()> {
+    let last_eviction = (stats.entries_evicted == 0)
+        .then(|| read_gc_stats(cache_dir)?.into_last_eviction())
+        .flatten();
     let persisted = GcStatsPersisted {
+        last_eviction,
         last_run: kache_protocol::time::rfc3339(jiff::Timestamp::now()),
         entries_evicted: stats.entries_evicted,
         bytes_freed: stats.bytes_freed,

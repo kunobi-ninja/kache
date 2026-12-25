@@ -359,7 +359,11 @@ mod tests {
             (false, below(profile.clone(), "unit")),
             (false, profile.join("other").join(POLICY_VERSION).join(&key)),
             (false, below(root.join("link"), &key)),
-            (false, below(root.join("target/../target/debug"), &key)),
+            // `join` resolves `..` in the `\\?\` paths Windows gives here.
+            (
+                cfg!(windows),
+                below(root.join("target/../target/debug"), &key),
+            ),
         ] {
             assert_eq!(
                 names(SeedHome::Checkout, dir.clone(), &key),

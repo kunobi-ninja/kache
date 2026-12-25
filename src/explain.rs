@@ -87,7 +87,7 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
                 .to_string()
         }
         Cause::Unexplained if recording => {
-            "`explain_miss` is on, but these compiles recorded no details; Kache records none for build scripts and rustdoc"
+            "`explain_miss` is on, but these compiles recorded no details: they ran before it was turned on, or are build scripts or rustdoc, for which Kache records none"
                 .to_string()
         }
         Cause::Unexplained => {
@@ -409,7 +409,15 @@ pub fn run(config: &Config, root: Option<&Path>, json: bool) -> Result<()> {
         println!("{NO_BUILD}");
         return Ok(());
     };
-    let analysis = tui_sessions::analyze_session(&events, builds.latest, &sessions);
+    let mut analysis = tui_sessions::analyze_session(&events, builds.latest, &sessions);
+    // A build whose only misses are of a kind that never records details says
+    // nothing about the setting; the config and the build's hits do.
+    analysis.cascade_recorded |= config.explain_miss
+        || builds
+            .latest
+            .events
+            .iter()
+            .any(|&index| events[index].key_externs_recorded);
     if json {
         let body = json_body(&builds, &analysis, &events, config.max_size);
         return crate::machine::emit("explain", body, Vec::new());

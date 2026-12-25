@@ -11014,12 +11014,20 @@ impl CcCompiler {
         let memo_hit = memo_hit
             .map(|hit| -> Result<_> {
                 let (memo_hash, inputs) = (hit.preprocessed_hash, hit.inputs);
+                let refused = |why: &str| {
+                    tracing::debug!(
+                        memo = %memo_hash,
+                        "cc: not using the memo of {}: {why}",
+                        cc_trace_name(parsed)
+                    );
+                };
                 let proof = hit
                     .lookups
                     .and_then(|proof| lookups::Proof::decode(&proof).ok());
                 let (Some((hash, expected_resolution)), Some(proof)) =
                     (memo_hash.split_once('@'), proof)
                 else {
+                    refused("it has no include proof");
                     return Ok(None);
                 };
                 let trace_names = crate::phase_trace::phase("cc_shadow_names");
@@ -11035,6 +11043,7 @@ impl CcCompiler {
                 let (resolution, stamps) =
                     digest_cc_resolution(parsed, order.as_ref(), &names, Some(ctx.file_hasher))?;
                 if resolution != expected_resolution {
+                    refused("a header name now resolves to another directory");
                     return Ok(None);
                 }
                 drop(trace_digest);
@@ -11053,20 +11062,23 @@ impl CcCompiler {
                     names.read_inputs.clone(),
                     &names.contents,
                 ) else {
+                    refused("its include operands describe other files");
                     return Ok(None);
                 };
                 let hash = hash.to_string();
                 let found = lookups.answers(&memo_hash);
+                let stale = !proof.answers.contains(&found.digest);
+                if found.unsettled {
+                    refused("a macro include may have followed an unnamed link");
+                } else if stale {
+                    refused("an include may now find another file");
+                }
                 let lookups = CcKeyedLookups {
                     answers: found.digest,
                     lookups,
                     memo: memo_hash,
                 };
-                if found.unsettled || !proof.answers.contains(&lookups.answers) {
-                    tracing::debug!(
-                        "cc: {} may now include another file; asking again",
-                        cc_trace_name(parsed)
-                    );
+                if found.unsettled || stale {
                     accepted = Some((lookups.memo, proof.answers));
                     return Ok(None);
                 }

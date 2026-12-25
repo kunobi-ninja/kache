@@ -10170,7 +10170,11 @@ impl<'db> FileHasher<'db> {
             }
             let path = candidates.pop()?;
             let resolved = self.invocation_env.resolve(&path)?;
-            let current = ObservedFingerprint::from_path(&resolved).ok()?;
+            let current = ObservedFingerprint::from_path(&resolved)
+                .inspect_err(|error| {
+                    tracing::debug!("cc preprocess memo input is unreadable: {error:#}");
+                })
+                .ok()?;
             if !self.memo_stamp_matches(expected, &resolved, &current) {
                 changed.push((expected, resolved, current));
             }
@@ -10215,6 +10219,7 @@ impl<'db> FileHasher<'db> {
             if raw != expected.content {
                 let read = mapped_content(path)?;
                 if read.raw != raw || read.mapped != expected.mapped {
+                    tracing::debug!("cc preprocess memo input {} changed", expected.name);
                     return None;
                 }
             }
@@ -10763,9 +10768,9 @@ impl<'db> FileHasher<'db> {
                 return;
             }
         }
-        if let Err(error) = cache.put_cc_preprocess_memo_inputs(memo_key, preprocessed_hash, inputs)
-        {
-            tracing::debug!("cc preprocess memo update failed: {error}");
+        match cache.put_cc_preprocess_memo_inputs(memo_key, preprocessed_hash, inputs) {
+            Ok(()) => tracing::debug!(memo = %preprocessed_hash, "cc preprocess memo recorded"),
+            Err(error) => tracing::debug!("cc preprocess memo update failed: {error}"),
         }
     }
 

@@ -53,6 +53,16 @@ impl Checkout {
         self.root.join("cache")
     }
 
+    fn log_path(&self) -> PathBuf {
+        self.root.join("kache-debug.log")
+    }
+
+    /// What Kache and its daemon logged so far, to say why a memo was refused.
+    fn log(&self) -> String {
+        let bytes = std::fs::read(self.log_path()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
     fn path(&self, path: &str) -> PathBuf {
         self.root.join("w").join(path)
     }
@@ -88,7 +98,11 @@ impl Checkout {
 
     fn build_in(&self, cwd: &Path, args: &[&str]) -> Build {
         let cache = self.cache();
-        let command = hermetic_command(kache_binary(), &cache, Some(&isolated_config_path(&cache)));
+        let mut command =
+            hermetic_command(kache_binary(), &cache, Some(&isolated_config_path(&cache)));
+        command
+            .env("KACHE_LOG_FILE", "kache=debug")
+            .env("KACHE_LOG_FILE_PATH", self.log_path());
         let header = self.compile(command, &self.compiler, cwd, args);
         let events = std::fs::read_to_string(cache.join("events.jsonl")).unwrap();
         let event: serde_json::Value =
@@ -173,7 +187,12 @@ fn served_stale(
         ));
     }
     assert_eq!(again.result, "local_hit", "{name}: rebuilt");
-    assert_eq!(again.preprocessor_runs, 0, "{name}: rebuilt");
+    assert_eq!(
+        again.preprocessor_runs,
+        0,
+        "{name}: rebuilt\n{}",
+        checkout.log()
+    );
     None
 }
 
@@ -996,7 +1015,7 @@ fn a_memo_without_a_proof_is_asked_about_once() {
     assert_eq!(first.result, "miss");
     let memos = "UPDATE cc_preprocess_memos SET lookups = NULL";
     let drop_column = "ALTER TABLE cc_preprocess_memos DROP COLUMN lookups";
-    for damage in [memos, drop_column] {
+    for (round, damage) in [memos, drop_column].into_iter().enumerate() {
         rusqlite::Connection::open(checkout.cache().join("index.db"))
             .unwrap()
             .execute_batch(damage)
@@ -1008,6 +1027,8 @@ fn a_memo_without_a_proof_is_asked_about_once() {
             assert_eq!(build.compiler_runs, 0, "{damage}");
             assert_eq!(build.preprocessor_runs, preprocessor_runs, "{damage}");
         }
+        let refusals = checkout.log().matches("it has no include proof").count();
+        assert_eq!(refusals, round + 1, "{damage}");
     }
 }
 

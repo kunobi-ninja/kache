@@ -409,7 +409,8 @@ pub struct BuildEvent {
     /// Per-dependency artifact digests folded into the `externs` group
     /// (kunobi-ninja/kache#609), as `crate name -> 16-hex of the dependency's
     /// artifact content hash`, or `(sysroot)` for a dependency whose artifact
-    /// isn't readable.
+    /// isn't readable. A dependency passed twice under one name, as `.rlib` and
+    /// `.rmeta`, has both digests joined by `+`.
     ///
     /// The group digest in `key_fields` says only that SOME dependency moved.
     /// This map says which one, which is what lets `why-miss` walk an

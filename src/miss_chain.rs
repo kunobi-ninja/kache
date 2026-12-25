@@ -76,6 +76,7 @@
 //! Everything here is a pure function over already-read events: no store, no
 //! filesystem, no clock. `cli` renders the result.
 
+use crate::cache_key::EXTERN_DIGEST_SEPARATOR;
 use crate::events::{BuildEvent, EventResult};
 use std::collections::{BTreeMap, HashSet};
 
@@ -615,7 +616,7 @@ fn diff_externs(
     let mut out = Vec::new();
     for (name, to) in after {
         match before.get(name) {
-            Some(from) if from == to => {}
+            Some(from) if same_extern_digest(from, to) => {}
             from => out.push(ChangedDep {
                 name: name.clone(),
                 from: from.cloned(),
@@ -637,6 +638,17 @@ fn diff_externs(
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
+}
+
+/// Whether two recorded digests of one dependency agree. Releases before both
+/// digests of a dependency passed twice were kept recorded only the last, so
+/// a lone digest is compared with the last one of a pair.
+fn same_extern_digest(before: &str, after: &str) -> bool {
+    let pair_ends_with = |pair: &str, lone: &str| {
+        pair.rsplit_once(EXTERN_DIGEST_SEPARATOR)
+            .is_some_and(|(_, last)| last == lone)
+    };
+    before == after || pair_ends_with(before, after) || pair_ends_with(after, before)
 }
 
 /// Explain a crate's own divergence, dependencies aside.
@@ -917,6 +929,24 @@ mod tests {
             .collect();
         e.key_externs_recorded = true;
         e
+    }
+
+    /// A dependency passed as `.rlib` and `.rmeta` changed when either did. A
+    /// lone digest from an older release stands for the last of the two.
+    #[test]
+    fn either_digest_of_a_dependency_passed_twice_counts() {
+        let changed = |before: &str, after: &str| {
+            let map = |digest: &str| BTreeMap::from([("dep".to_string(), digest.to_string())]);
+            !diff_externs(&map(before), &map(after), &BTreeMap::new()).is_empty()
+        };
+        assert!(!changed("aa+bb", "aa+bb"));
+        assert!(changed("aa+bb", "cc+bb"), "the first one changed");
+        assert!(changed("aa+bb", "aa+cc"), "the last one changed");
+        assert!(!changed("bb", "aa+bb"));
+        assert!(!changed("aa+bb", "bb"));
+        assert!(changed("aa", "aa+bb"));
+        assert!(changed("aa+bb", "aa"));
+        assert!(changed("aa", "bb"));
     }
 
     #[test]

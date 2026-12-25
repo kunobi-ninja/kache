@@ -978,7 +978,8 @@ pub struct KeyOutputs {
     ///
     /// The value is the dependency artifact's own content hash (the same bytes
     /// folded into the key), truncated to [`KEY_FIELD_HEX`] — not a digest of
-    /// the folded segment. `Some` once the externs group was hashed, even
+    /// the folded segment. A dependency passed twice under one name has both
+    /// digests, joined by [`EXTERN_DIGEST_SEPARATOR`]. `Some` once the externs group was hashed, even
     /// when the map is empty (a crate with no dependencies).
     pub externs: Option<BTreeMap<String, String>>,
     /// Producing-unit identity per extern, teed off the same loop that fills
@@ -1364,6 +1365,9 @@ pub struct BundledArchive {
 /// sysroot crate (`std`, `core`), whose identity rides on rustc version + name
 /// instead. Distinct from any real hash, so it never reads as a content match.
 pub const EXTERN_UNREADABLE: &str = "(sysroot)";
+
+/// Between the digests of a dependency passed more than once under one name.
+pub(crate) const EXTERN_DIGEST_SEPARATOR: char = '+';
 
 /// Cap on entries digested for the tree guard. A crate directory past this is
 /// a build tree or a monorepo root, and the pre-pass stays cheaper than
@@ -4878,12 +4882,10 @@ fn compute_key_into(
                     hasher.update(b"=");
                     hasher.update(dep_hash.as_bytes());
                     hasher.update(b"\n");
-                    extern_digests.insert(
-                        ext.name.clone(),
-                        dep_hash
-                            .get(..KEY_FIELD_HEX)
-                            .unwrap_or(dep_hash.as_str())
-                            .to_string(),
+                    record_extern_digest(
+                        &mut extern_digests,
+                        &ext.name,
+                        dep_hash.get(..KEY_FIELD_HEX).unwrap_or(&dep_hash),
                     );
                     tracing::trace!(
                         "[key:{}] extern:{}={}",
@@ -4899,7 +4901,7 @@ fn compute_key_into(
                     hasher.update(b"extern_unreadable:");
                     hasher.update(ext.name.as_bytes());
                     hasher.update(b"\n");
-                    extern_digests.insert(ext.name.clone(), EXTERN_UNREADABLE.to_string());
+                    record_extern_digest(&mut extern_digests, &ext.name, EXTERN_UNREADABLE);
                     tracing::trace!("[key:{}] extern_unreadable:{}", crate_name, ext.name);
                 }
             }
@@ -5586,6 +5588,19 @@ fn compute_key_into(
     let key = hash.to_hex().to_string();
     tracing::trace!("[key:{}] final={}", crate_name, &key[..16]);
     complete_key(env, key)
+}
+
+/// Record one `--extern` digest for the event log. Cargo can pass a dependency
+/// twice under one name, as `.rlib` and `.rmeta`; both digests are kept, in
+/// key order, so a change in either shows.
+fn record_extern_digest(digests: &mut BTreeMap<String, String>, name: &str, digest: &str) {
+    digests
+        .entry(name.to_string())
+        .and_modify(|seen| {
+            seen.push(EXTERN_DIGEST_SEPARATOR);
+            seen.push_str(digest);
+        })
+        .or_insert_with(|| digest.to_string());
 }
 
 /// `key`, unless key computation read a variable its snapshot does not hold.

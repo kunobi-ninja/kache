@@ -39,6 +39,9 @@
 //!   checkout path with `\` separators also counts when written with `/`,
 //!   as CMake writes it on Windows, with the mix of both that Cargo records,
 //!   or with each `\` doubled, and its drive letter matches in either case.
+//!   So does a path with a Windows 8.3 name (`CHECKO~1`) for any part of it.
+//!   When Windows does not say which short names the other checkout has, no
+//!   build script's output is copied from it.
 //! - The other checkout must have been built by the same `rustc`: the one
 //!   kache recorded while building into it, else the one Cargo's rustc info
 //!   cache names (Cargo does not write that cache when it cannot fingerprint
@@ -207,6 +210,35 @@ pub(crate) struct Donor {
     pub(crate) workspace_root: PathBuf,
     /// The `rustc -vV` kache recorded building into it, if any.
     pub(crate) rustc: Option<String>,
+    short_names: ShortNames,
+}
+
+/// The 8.3 spellings of a donor's paths, asked for once. `None` inside when
+/// Windows does not say.
+type ShortNames = std::sync::OnceLock<Option<Vec<String>>>;
+
+impl Donor {
+    pub(crate) fn new(target_dir: PathBuf, workspace_root: PathBuf, rustc: Option<String>) -> Self {
+        Donor {
+            target_dir,
+            workspace_root,
+            rustc,
+            short_names: ShortNames::new(),
+        }
+    }
+
+    fn short_names(&self) -> Option<&[String]> {
+        self.short_names
+            .get_or_init(|| {
+                let short = crate::path_normalizer::short_spellings;
+                let mut names = short(&self.target_dir)?;
+                names.extend(short(&self.workspace_root)?);
+                names.sort();
+                names.dedup();
+                Some(names)
+            })
+            .as_deref()
+    }
 }
 
 /// Which of Cargo's layouts a profile directory uses.
@@ -309,9 +341,11 @@ fn names_the_donor(profile: &Path, layout: Layout, unit: &Unit, donor: &Donor) -
         "" => output.into_owned(),
         out_dir => output.replace(out_dir, ""),
     };
-    donor_needles(donor, &out_dir)
-        .iter()
-        .any(|needle| contains_path(rest.as_bytes(), needle))
+    donor_needles(donor, &out_dir).is_none_or(|needles| {
+        needles
+            .iter()
+            .any(|needle| contains_path(rest.as_bytes(), needle))
+    })
 }
 
 /// The `OUT_DIR` Cargo recorded beside a build script's output in `run`, or
@@ -358,7 +392,9 @@ fn out_dir_names_the_donor(
     if !run.join(stdout).is_file() {
         return false;
     }
-    let needles = donor_needles(donor, &recorded_out_dir(&run));
+    let Some(needles) = donor_needles(donor, &recorded_out_dir(&run)) else {
+        return true;
+    };
     OutScan::new(&needles, deadline).keeps_out(&build_script_out_dir(profile, layout, unit))
 }
 
@@ -383,9 +419,9 @@ fn build_script_out_dir(profile: &Path, layout: Layout, unit: &Unit) -> PathBuf 
 /// `C:/Users/me/ws/target` on Windows, and with each `\` doubled, as JSON,
 /// `{:?}` and string literals write it. `out_dir`, a path in the donor that
 /// Cargo recorded, adds the spelling Cargo gives it, which can mix `/` and
-/// `\`.
-fn donor_needles(donor: &Donor, out_dir: &str) -> Vec<String> {
-    let mut needles = Vec::new();
+/// `\`. The donor's 8.3 spellings come first; `None` when they are not known.
+fn donor_needles(donor: &Donor, out_dir: &str) -> Option<Vec<String>> {
+    let mut needles = donor.short_names()?.to_vec();
     for path in [&donor.target_dir, &donor.workspace_root] {
         let native = path.to_string_lossy().into_owned();
         if native.is_empty() {
@@ -404,7 +440,7 @@ fn donor_needles(donor: &Donor, out_dir: &str) -> Vec<String> {
         }
         needles.push(native);
     }
-    needles
+    Some(needles)
 }
 
 /// Whether `text` holds `path`, with a leading drive letter in either case:
@@ -1270,10 +1306,18 @@ source = "git+https://example.com/gitdep#abc"
                 }
             }
         }
+        Donor::new(target_dir, workspace_root, None)
+    }
+
+    /// `donor` moved to paths that exist only as text, so that Windows is
+    /// not asked for their 8.3 names.
+    fn on_paper(donor: &Donor, target: &str, workspace: &str, short: Option<&[&str]>) -> Donor {
+        let names = short.map(|names| names.iter().map(|name| name.to_string()).collect());
         Donor {
-            target_dir,
-            workspace_root,
-            rustc: None,
+            target_dir: target.into(),
+            workspace_root: workspace.into(),
+            rustc: donor.rustc.clone(),
+            short_names: names.into(),
         }
     }
 
@@ -2065,11 +2109,7 @@ source = "git+https://example.com/gitdep#abc"
         drop(held);
         // The target itself, and a donor with no units, give nothing.
         let other = checkout(dir.path(), "c");
-        let own = Donor {
-            target_dir: other.target_dir.clone(),
-            workspace_root: other.workspace_root.clone(),
-            rustc: None,
-        };
+        let own = Donor::new(other.target_dir.clone(), other.workspace_root.clone(), None);
         let empty = donor(dir.path(), "empty", Layout::Shared);
         std::fs::remove_dir_all(empty.target_dir.join(PROFILE)).unwrap();
         std::fs::create_dir_all(empty.target_dir.join(PROFILE)).unwrap();
@@ -2379,11 +2419,11 @@ source = "git+https://example.com/gitdep#abc"
                     "{layout:?}: generated input changed"
                 );
                 write(&out.join("generated.rs"), "pub const VALUE: u8 = 1;\n");
-                donor = Donor {
-                    target_dir: current.target_dir,
-                    workspace_root: current.workspace_root,
-                    rustc: Some(VERSION.into()),
-                };
+                donor = Donor::new(
+                    current.target_dir,
+                    current.workspace_root,
+                    Some(VERSION.into()),
+                );
             }
         }
     }
@@ -2741,9 +2781,7 @@ source = "git+https://example.com/gitdep#abc"
             write_script_stdout(&from, layout, "cargo:rustc-cfg=x\n");
             let cache = cmake_cache(&from, layout);
 
-            let mut named = donor.clone();
-            named.target_dir = PathBuf::from("/needle-target");
-            named.workspace_root = PathBuf::from("/needle-workspace");
+            let named = on_paper(&donor, "/needle-target", "/needle-workspace", Some(&[]));
             write(&cache, "see /needle-workspace/src\n");
             assert!(
                 out_dir_names_the_donor(&from, layout, &dep, &named, later()),
@@ -2824,12 +2862,8 @@ source = "git+https://example.com/gitdep#abc"
     #[test]
     fn a_donor_path_with_backslashes_is_also_searched_with_slashes_and_doubled() {
         let spelled = |target: &str, workspace: &str, out_dir: &str| {
-            let donor = Donor {
-                target_dir: PathBuf::from(target),
-                workspace_root: PathBuf::from(workspace),
-                rustc: None,
-            };
-            donor_needles(&donor, out_dir)
+            let blank = Donor::new(PathBuf::new(), PathBuf::new(), None);
+            donor_needles(&on_paper(&blank, target, workspace, Some(&[])), out_dir).unwrap()
         };
         let needles = |target: &str, workspace: &str| spelled(target, workspace, "");
         assert_eq!(
@@ -2877,9 +2911,7 @@ source = "git+https://example.com/gitdep#abc"
             let donor = donor(dir.path(), "a", layout);
             let from = donor.target_dir.join(PROFILE);
             let dep = unit("dep", HASH);
-            let mut windows = donor.clone();
-            windows.target_dir = PathBuf::from(r"D:\target\ws-a");
-            windows.workspace_root = PathBuf::from(r"C:\Users\me\ws-a");
+            let windows = on_paper(&donor, r"D:\target\ws-a", r"C:\Users\me\ws-a", Some(&[]));
             let stdout = script_stdout(&from, layout);
             let cache = cmake_cache(&from, layout);
 
@@ -2968,6 +3000,77 @@ source = "git+https://example.com/gitdep#abc"
                     "{layout:?}: {recorded}"
                 );
             }
+        }
+    }
+
+    /// aws-lc-sys prints its `OUT_DIR` as `GetShortPathNameW` spells it. The
+    /// names are given here, so this runs on every platform.
+    #[test]
+    fn a_donor_named_by_an_8_3_path_is_not_seeded() {
+        for layout in [Layout::PerUnit, Layout::Shared] {
+            let dir = tempfile::tempdir().unwrap();
+            let donor = donor(dir.path(), "a", layout);
+            let from = donor.target_dir.join(PROFILE);
+            let dep = unit("dep", HASH);
+            let windows = |short| {
+                on_paper(
+                    &donor,
+                    r"C:\long parent\checkout-first\target",
+                    r"C:\long parent\checkout-first",
+                    short,
+                )
+            };
+            let known = windows(Some(&["CHECKO~1", "LONGPA~1"]));
+            let unknown = windows(None);
+            let stdout = script_stdout(&from, layout);
+            let cache = cmake_cache(&from, layout);
+            let seen = |donor: &Donor| {
+                (
+                    names_the_donor(&from, layout, &dep, donor),
+                    out_dir_names_the_donor(&from, layout, &dep, donor, later()),
+                )
+            };
+
+            write_script_stdout(&from, layout, "cargo:rustc-cfg=x\n");
+            write(&cache, "CMAKE_HOME_DIRECTORY:INTERNAL=C:/other/CHECKO~2\n");
+            assert_eq!(seen(&known), (false, false), "{layout:?}");
+            assert_eq!(seen(&unknown), (true, true), "{layout:?}");
+
+            for path in [
+                r"C:\LONGPA~1\CHECKO~1\target\debug\build\dep\out\include",
+                "C:/long parent/CHECKO~1/target/debug/build/dep/out/include",
+                r"C:\\LONGPA~1\\checkout-first\\target\\debug",
+            ] {
+                write(&stdout, &format!("cargo:include={path}\n"));
+                write(&cache, &format!("DIR:PATH={path}\n"));
+                assert_eq!(seen(&known), (true, true), "{layout:?}: {path}");
+            }
+
+            // A compiler unit has no script output that could name a path.
+            std::fs::remove_file(&stdout).unwrap();
+            assert_eq!(seen(&unknown), (false, false), "{layout:?}");
+        }
+    }
+
+    /// The real 8.3 name of a donor, where the volume has them.
+    #[cfg(windows)]
+    #[test]
+    fn a_donor_named_by_its_own_short_path_is_not_seeded() {
+        let dir = tempfile::tempdir().unwrap();
+        for layout in [Layout::PerUnit, Layout::Shared] {
+            let donor = donor(dir.path(), &format!("checkout-long-{layout:?}"), layout);
+            let from = donor.target_dir.join(PROFILE);
+            let short = donor.short_names().unwrap();
+            let Some(name) = short.iter().find(|name| name.starts_with("CHECKO~")) else {
+                eprintln!("skipped: this volume has no 8.3 names");
+                return;
+            };
+            write_script_stdout(
+                &from,
+                layout,
+                &format!("cargo:include=C:\\x\\{name}\\target\n"),
+            );
+            assert!(names_the_donor(&from, layout, &unit("dep", HASH), &donor));
         }
     }
 

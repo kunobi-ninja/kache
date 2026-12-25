@@ -9840,11 +9840,7 @@ fn handle_seed_target(config: &Config, req: &SeedTargetRequest) -> Response {
             .into_iter()
             .filter(|root| !root.discovered)
             .rev()
-            .map(|root| crate::target_seed::Donor {
-                target_dir: root.path,
-                workspace_root: root.workspace_root,
-                rustc: root.rustc,
-            })
+            .map(|root| crate::target_seed::Donor::new(root.path, root.workspace_root, root.rustc))
             .collect(),
         Err(error) => return Response::err(format!("reading tracked targets: {error:#}")),
     };

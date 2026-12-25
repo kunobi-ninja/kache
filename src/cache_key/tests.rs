@@ -9609,22 +9609,32 @@ fn portable_predictions_preserve_absent_and_empty_env_values() {
 fn mentions_root_finds_raw_canonical_and_escaped_spellings() {
     let raw = Path::new("/t/target");
     let canonical = Path::new("/private/t/target");
-    assert!(mentions_root(b"// built in /t/target/debug\n", &[raw]));
+    assert!(mentions_root(b"// built in /t/target/debug\n", &[raw], &[]));
     assert!(
         mentions_root(
             b"x /private/t/target/y",
-            &[Path::new("/nowhere"), canonical]
+            &[Path::new("/nowhere"), canonical],
+            &[]
         ),
         "any root"
     );
-    assert!(!mentions_root(b"pub fn generated() {}", &[raw, canonical]));
+    assert!(!mentions_root(
+        b"pub fn generated() {}",
+        &[raw, canonical],
+        &[]
+    ));
     let windows = Path::new("C:\\t\\target");
-    assert!(mentions_root(b"C:\\t\\target\\x", &[windows]), "as-is");
+    assert!(mentions_root(b"C:\\t\\target\\x", &[windows], &[]), "as-is");
     assert!(
-        mentions_root(b"\"C:\\\\t\\\\target\\\\x.rs\"", &[windows]),
+        mentions_root(b"\"C:\\\\t\\\\target\\\\x.rs\"", &[windows], &[]),
         "escaped in a string literal"
     );
-    assert!(!mentions_root(b"C:/t/target", &[windows]));
+    assert!(!mentions_root(b"C:/t/target", &[windows], &[]));
+    let short = ["CHECKO~1".to_string()];
+    for text in ["C:/w/CHECKO~1/target", r"C:\\w\\CHECKO~1\\target"] {
+        assert!(mentions_root(text.as_bytes(), &[windows], &short), "{text}");
+        assert!(!mentions_root(text.as_bytes(), &[windows], &[]), "{text}");
+    }
 }
 
 #[test]
@@ -9651,6 +9661,10 @@ fn an_out_dir_is_relocatable_only_when_no_file_names_the_target() {
         assert!(!out_dir_spells_no_root(&out, &roots), "a symlink's text");
         std::fs::remove_file(link).unwrap();
     }
+    let nested = "// C:/w/CHECKO~1/target\npub fn h() {}\n";
+    std::fs::write(out.join("nested/more.rs"), nested).unwrap();
+    let short = ["CHECKO~1".to_string()];
+    assert!(!out_dir_spells_none_of(&out, &roots, &short), "an 8.3 name");
     assert!(out_dir_spells_no_root(&out, &roots));
     assert!(
         !out_dir_spells_no_root(&dir.path().join("absent"), &roots),
@@ -9892,7 +9906,7 @@ fn an_out_dir_naming_only_the_canonical_target_is_not_relocated() {
     assert!(relocatable_record_in(&args, &dep_info, Some("tree"), vars()).is_some());
 
     let content = format!("// {}\n", real.display());
-    assert!(!mentions_root(content.as_bytes(), &[&target]));
+    assert!(!mentions_root(content.as_bytes(), &[&target], &[]));
     std::fs::write(out.join("gen.rs"), content).unwrap();
     assert_eq!(
         relocatable_record_in(&args, &dep_info, Some("tree"), vars()),

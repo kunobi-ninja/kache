@@ -1826,6 +1826,49 @@ fn short_path_name(_path: &str) -> Option<String> {
     None
 }
 
+/// What text that names `path` by an 8.3 name (`CHECKO~1`) contains: such a
+/// name on its own, as only some components may be shortened, or the whole
+/// short path, which can differ from `path` in case alone. `None` when
+/// Windows does not say, as for a path that does not exist. Off Windows
+/// there are none.
+pub(crate) fn short_spellings(path: &Path) -> Option<Vec<String>> {
+    if !cfg!(windows) || path.as_os_str().is_empty() {
+        return Some(Vec::new());
+    }
+    let long = path.to_str()?;
+    spellings_of_short(long, &short_path_name(long)?)
+}
+
+/// [`short_spellings`] of `long`, whose short path is `short`. `None` when
+/// the two do not have the same number of components.
+fn spellings_of_short(long: &str, short: &str) -> Option<Vec<String>> {
+    if long == short {
+        return Some(Vec::new());
+    }
+    let split = |path: &str| -> Vec<String> {
+        path.split(['/', '\\'])
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let (long, parts) = (split(long), split(short));
+    if long.len() != parts.len() {
+        return None;
+    }
+    let mut spellings = vec![
+        short.to_owned(),
+        short.replace('\\', "/"),
+        short.replace('\\', r"\\"),
+    ];
+    let shortened = parts.into_iter().zip(long);
+    spellings.extend(
+        shortened
+            .filter(|(short, long)| !short.eq_ignore_ascii_case(long))
+            .map(|(short, _)| short),
+    );
+    Some(spellings)
+}
+
 /// Return `Some(s with first byte lowercased)` if `s` looks like
 /// a Windows drive-letter path (`X:` prefix where X is an ASCII
 /// uppercase letter), else `None`. Only the drive letter is touched —
@@ -2586,6 +2629,43 @@ mod tests {
         assert!(prefixes.contains(&"c:\\Users\\Alice\\.cargo"));
         assert!(prefixes.contains(&"c:/Users/Alice/.cargo"));
         assert!(rules.iter().all(|r| r.key_sentinel == "<CARGO_HOME>"));
+    }
+
+    #[test]
+    fn a_short_path_is_listed_whole_and_by_its_shortened_components() {
+        let long = r"C:\work\checkout-first\target";
+        let listed = |short: &str| spellings_of_short(long, short).map(|all| all.join(" "));
+        assert_eq!(
+            listed(r"C:\work\CHECKO~1\target").unwrap(),
+            r"C:\work\CHECKO~1\target C:/work/CHECKO~1/target C:\\work\\CHECKO~1\\target CHECKO~1"
+        );
+        assert_eq!(
+            spellings_of_short(r"C:\work\ab", r"C:\WORK\AB").unwrap(),
+            [r"C:\WORK\AB", "C:/WORK/AB", r"C:\\WORK\\AB"],
+            "a change of case alone"
+        );
+        let mixed = spellings_of_short("C:/long parent/checkout-first/", r"C:\LONGPA~1\CHECKO~1");
+        assert_eq!(mixed.unwrap()[3..], ["LONGPA~1", "CHECKO~1"]);
+        assert_eq!(listed(long).unwrap(), "");
+        assert_eq!(listed(r"C:\work\CHECKO~1"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_spellings_come_from_the_volume() {
+        let dir = TempDir::new().unwrap();
+        let long = dir.path().join("Long Program Dir");
+        assert_eq!(short_spellings(&long), None, "it does not exist");
+        fs::create_dir(&long).unwrap();
+        let short = short_path_name(long.to_str().unwrap()).unwrap();
+        let name = Path::new(&short).file_name().unwrap().to_str().unwrap();
+        let listed = short_spellings(&long).unwrap();
+        // The volume may have short names turned off.
+        assert_eq!(
+            listed.iter().any(|part| part == name),
+            name != "Long Program Dir",
+            "{listed:?}"
+        );
     }
 
     /// Issue #126: a path's legacy 8.3 short name (`...\LONGPR~1`) must

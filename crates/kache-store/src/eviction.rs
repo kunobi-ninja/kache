@@ -51,6 +51,16 @@ pub fn over_eviction_trigger(physical_size: u64, max_size: u64) -> bool {
     physical_size > max_size
 }
 
+/// Slack over `max_size` before an automatic sweep evicts, in percent. It
+/// keeps the trigger apart from the target, so the store doesn't thrash at
+/// the boundary.
+pub const AUTO_GC_SLACK_PERCENT: u64 = 10;
+
+/// Size above which an automatic sweep evicts: `max_size` plus slack.
+pub fn auto_gc_threshold(max_size: u64) -> u64 {
+    max_size.saturating_add(max_size / 100 * AUTO_GC_SLACK_PERCENT)
+}
+
 /// The observable state of one cache entry, as seen by an eviction policy.
 ///
 /// Deliberately small: it is materialized for every entry in the store on each

@@ -1322,7 +1322,7 @@ fn auto_gc_constants_are_pinned() {
     assert_eq!(AUTO_GC_CHECK_INTERVAL.as_secs(), 300);
     assert_eq!(AUTO_GC_SLACK_PERCENT, 10);
     assert_eq!(AUTO_GC_MAX_BACKOFF.as_secs(), 7200);
-    assert_eq!(AUTO_GC_HELD_TTL.as_secs(), 21_600);
+    assert_eq!(AUTO_GC_HELD_TTL.as_secs(), 600);
     // Start above 110% of max_size, stop at 90%.
     assert_eq!(auto_gc_threshold(1000), 1100);
     assert_eq!(kache_store::eviction::eviction_target(1000), 900);
@@ -1335,6 +1335,7 @@ fn the_outcome_line_mentions_a_wait_only_when_there_is_one() {
         interval_secs: 0,
         size_after: 5000,
         held: 3900,
+        took_ms: 0,
     };
     let line = auto_gc_outcome_line(&held_only, 1000);
     assert!(
@@ -1357,7 +1358,7 @@ fn held_bytes_are_left_out_of_the_trigger_until_they_expire() {
     // Under the trigger only once the held bytes are left out: no
     // backoff, but a record that carries them.
     let record =
-        next_auto_gc_backoff(None, 50, 5000, 3900, 1000, HeldBytesBudget::LeftOut).unwrap();
+        next_auto_gc_backoff(None, 50, 5000, (3900, 0), 1000, HeldBytesBudget::LeftOut).unwrap();
     assert_eq!(
         record,
         AutoGcBackoff {
@@ -1365,26 +1366,41 @@ fn held_bytes_are_left_out_of_the_trigger_until_they_expire() {
             interval_secs: 0,
             size_after: 5000,
             held: 3900,
+            took_ms: 0,
         }
     );
     assert_eq!(
-        next_auto_gc_backoff(None, 50, 5000, 0, 1000, HeldBytesBudget::LeftOut)
+        next_auto_gc_backoff(None, 50, 5000, (0, 0), 1000, HeldBytesBudget::LeftOut)
             .map(|r| r.interval_secs),
         Some(600)
     );
     assert_eq!(
-        next_auto_gc_backoff(None, 50, 1100, 0, 1000, HeldBytesBudget::LeftOut),
+        next_auto_gc_backoff(None, 50, 1100, (0, 0), 1000, HeldBytesBudget::LeftOut),
         None
     );
     // Over it even so: a backoff, carrying the held bytes, doubling from
     // the check interval after a record that had none.
-    let backoff =
-        next_auto_gc_backoff(Some(record), 60, 5000, 3899, 1000, HeldBytesBudget::LeftOut).unwrap();
+    let backoff = next_auto_gc_backoff(
+        Some(record),
+        60,
+        5000,
+        (3899, 0),
+        1000,
+        HeldBytesBudget::LeftOut,
+    )
+    .unwrap();
     assert_eq!((backoff.interval_secs, backoff.held), (600, 3899));
 
     assert_eq!(recent_held_bytes(None, 50), 0);
     assert_eq!(recent_held_bytes(Some(record), 50 + ttl - 1), 3900);
     assert_eq!(recent_held_bytes(Some(record), 50 + ttl), 0);
+
+    // Twenty times what a slow sweep took, between ten minutes and six hours.
+    let slow = |took_ms| Some(AutoGcBackoff { took_ms, ..record });
+    assert_eq!(recent_held_bytes(slow(30_000), 50 + 600), 0);
+    assert_eq!(recent_held_bytes(slow(60_000), 50 + 1199), 3900);
+    assert_eq!(recent_held_bytes(slow(60_000), 50 + 1200), 0);
+    assert_eq!(recent_held_bytes(slow(u64::MAX), 50 + 21_600), 0);
 
     assert!(!auto_gc_due_at(
         Some(record),
@@ -1423,7 +1439,7 @@ fn held_bytes_are_left_out_of_the_trigger_until_they_expire() {
 #[test]
 fn counted_held_bytes_keep_the_store_over_the_trigger() {
     let counted = HeldBytesBudget::Counted;
-    let record = next_auto_gc_backoff(None, 50, 5000, 3900, 1000, counted).unwrap();
+    let record = next_auto_gc_backoff(None, 50, 5000, (3900, 0), 1000, counted).unwrap();
     assert_eq!((record.interval_secs, record.held), (600, 3900));
     let expired = AutoGcBackoff {
         interval_secs: 0,
@@ -1448,7 +1464,7 @@ fn auto_gc_sweep_due_starts_above_the_trigger_and_honours_the_backoff() {
     assert!(!auto_gc_sweep_due(&cfg, 1100));
     assert!(auto_gc_sweep_due(&cfg, 1101));
 
-    record_auto_gc_outcome(&cfg, 1101, 0);
+    record_auto_gc_outcome(&cfg, 1101, &Default::default());
     assert!(!auto_gc_sweep_due(&cfg, 1101), "a held backoff defers");
     assert!(!auto_gc_sweep_due(&cfg, 1201));
     assert!(auto_gc_sweep_due(&cfg, 1202), "growth past the slack");
@@ -1755,7 +1771,7 @@ fn auto_gc_worker_waits_out_a_backoff_another_driver_left() {
     cfg.record_sessions = true;
     let store = Store::open(&cfg).unwrap();
     put_sized_entry(&store, dir.path(), "evictable", 4096);
-    record_auto_gc_outcome(&cfg, 4096, 0);
+    record_auto_gc_outcome(&cfg, 4096, &Default::default());
 
     crate::cli::run_auto_gc_worker(&cfg, std::time::Duration::ZERO);
     assert!(store.contains("evictable"));
@@ -1826,10 +1842,11 @@ fn unix_now_secs_reads_the_wall_clock() {
 fn next_auto_gc_backoff_doubles_to_the_cap_and_clears_under_budget() {
     // max 1000: the trigger is 1100.
     assert_eq!(
-        next_auto_gc_backoff(None, 50, 1100, 0, 1000, HeldBytesBudget::LeftOut),
+        next_auto_gc_backoff(None, 50, 1100, (0, 0), 1000, HeldBytesBudget::LeftOut),
         None
     );
-    let first = next_auto_gc_backoff(None, 50, 1101, 0, 1000, HeldBytesBudget::LeftOut).unwrap();
+    let first =
+        next_auto_gc_backoff(None, 50, 1101, (0, 0), 1000, HeldBytesBudget::LeftOut).unwrap();
     assert_eq!(
         first,
         AutoGcBackoff {
@@ -1837,10 +1854,18 @@ fn next_auto_gc_backoff_doubles_to_the_cap_and_clears_under_budget() {
             interval_secs: 600,
             size_after: 1101,
             held: 0,
+            took_ms: 0,
         }
     );
-    let second =
-        next_auto_gc_backoff(Some(first), 90, 2000, 0, 1000, HeldBytesBudget::LeftOut).unwrap();
+    let second = next_auto_gc_backoff(
+        Some(first),
+        90,
+        2000,
+        (0, 0),
+        1000,
+        HeldBytesBudget::LeftOut,
+    )
+    .unwrap();
     assert_eq!(
         second,
         AutoGcBackoff {
@@ -1848,6 +1873,7 @@ fn next_auto_gc_backoff_doubles_to_the_cap_and_clears_under_budget() {
             interval_secs: 1200,
             size_after: 2000,
             held: 0,
+            took_ms: 0,
         }
     );
     let long = AutoGcBackoff {
@@ -1855,13 +1881,20 @@ fn next_auto_gc_backoff_doubles_to_the_cap_and_clears_under_budget() {
         ..second
     };
     assert_eq!(
-        next_auto_gc_backoff(Some(long), 90, 2000, 0, 1000, HeldBytesBudget::LeftOut)
+        next_auto_gc_backoff(Some(long), 90, 2000, (0, 0), 1000, HeldBytesBudget::LeftOut)
             .unwrap()
             .interval_secs,
         7200
     );
     assert_eq!(
-        next_auto_gc_backoff(Some(second), 100, 900, 0, 1000, HeldBytesBudget::LeftOut),
+        next_auto_gc_backoff(
+            Some(second),
+            100,
+            900,
+            (0, 0),
+            1000,
+            HeldBytesBudget::LeftOut
+        ),
         None
     );
 }
@@ -1873,6 +1906,7 @@ fn auto_gc_backoff_holds_until_it_expires_or_the_store_grows() {
         interval_secs: 600,
         size_after: 5000,
         held: 0,
+        took_ms: 0,
     });
     // max 1000: the slack is 100 bytes.
     assert!(!auto_gc_backoff_holds(None, 1000, 5000, 1000));
@@ -1889,19 +1923,28 @@ fn record_auto_gc_outcome_persists_the_backoff_until_the_store_fits() {
     let mut cfg = test_config(dir.path().to_path_buf());
     cfg.max_size = 1000;
     let before = unix_now_secs();
-    record_auto_gc_outcome(&cfg, 5000, 0);
+    record_auto_gc_outcome(&cfg, 5000, &Default::default());
     let backoff = read_auto_gc_backoff(&cfg.cache_dir).unwrap();
     assert_eq!((backoff.interval_secs, backoff.size_after), (600, 5000));
     assert!(backoff.since >= before && backoff.since <= unix_now_secs());
     assert!(!auto_gc_sweep_due(&cfg, 5000));
 
-    record_auto_gc_outcome(&cfg, 5000, 0);
+    record_auto_gc_outcome(&cfg, 5000, &Default::default());
     assert_eq!(
         read_auto_gc_backoff(&cfg.cache_dir).unwrap().interval_secs,
         1200
     );
 
-    record_auto_gc_outcome(&cfg, 900, 0);
+    let slow = crate::store::GcStats {
+        bytes_held: 4200,
+        duration_ms: 60_000,
+        ..Default::default()
+    };
+    record_auto_gc_outcome(&cfg, 5000, &slow);
+    let record = read_auto_gc_backoff(&cfg.cache_dir).unwrap();
+    assert_eq!((record.held, record.took_ms), (4200, 60_000));
+
+    record_auto_gc_outcome(&cfg, 900, &Default::default());
     assert!(!auto_gc_backoff_path(&cfg.cache_dir).exists());
     assert!(auto_gc_sweep_due(&cfg, 5000));
 }

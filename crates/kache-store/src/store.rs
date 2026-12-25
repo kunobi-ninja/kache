@@ -6898,12 +6898,14 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         // ranked `reclaimable_bytes` promised (a twin evicted earlier in the
         // same sweep) only makes the sweep continue longer — never stop early.
         // An automatic sweep evicts only while the store's own part, as the
-        // probe measures it, is over the trigger; a requested one keeps the
-        // band.
+        // probe measures it, is over the trigger that starts one. Held to
+        // `max_size` instead, a store just above it would lose a tenth at
+        // every measurement. A requested sweep keeps the band.
         self.evict_with_stop(
             &self.revision_pressure_policy()?,
             Some((size_before, target)),
-            (origin == SweepOrigin::Automatic).then_some(self.config.max_size),
+            (origin == SweepOrigin::Automatic)
+                .then(|| crate::eviction::auto_gc_threshold(self.config.max_size)),
             true,
             origin,
             &mut || false,

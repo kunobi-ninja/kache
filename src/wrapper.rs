@@ -10318,6 +10318,7 @@ pub(crate) struct KeyEventRecord {
     externs: Option<std::collections::BTreeMap<String, String>>,
     extern_units: Option<std::collections::BTreeMap<String, String>>,
     unit_id: Option<String>,
+    unit_metadata: Option<String>,
 }
 
 impl KeyEventRecord {
@@ -10338,6 +10339,7 @@ impl KeyEventRecord {
         self.externs = outputs.externs.clone();
         self.extern_units = outputs.extern_units.clone();
         self.unit_id = outputs.unit_id.clone();
+        self.unit_metadata = outputs.unit_metadata.clone();
     }
 
     /// Name the terminal width an entry key was derived for, so a miss
@@ -10425,13 +10427,15 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
     // dead weight on the wire.
     let recorded_extern_units = recorded.extern_units;
     let recorded_unit_id = recorded.unit_id;
-    let (unit_id, extern_units) = if key_externs_recorded {
+    let recorded_unit_metadata = recorded.unit_metadata;
+    let (unit_id, unit_metadata, extern_units) = if key_externs_recorded {
         (
             recorded_unit_id.unwrap_or_default(),
+            recorded_unit_metadata.unwrap_or_default(),
             recorded_extern_units.unwrap_or_default(),
         )
     } else {
-        (String::new(), Default::default())
+        (String::new(), String::new(), Default::default())
     };
     let key_diff = explain_miss_diff(
         config,
@@ -10458,7 +10462,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
             .then(|| cache_key.to_string()),
         rebuilt_path: rebuilt.primary,
         rebuilt_paths: rebuilt.paths,
-        schema: 31,
+        schema: 32,
         cargo_command: INVOCATION_SETTINGS
             .with_borrow(|settings| settings.as_ref().and_then(|s| s.cargo_command.clone())),
         demands: crate::demand::take(),
@@ -10539,6 +10543,7 @@ pub(crate) fn build_event_details(config: &Config, inputs: EventInputs<'_>) -> B
         key_externs,
         key_externs_recorded,
         unit_id,
+        unit_metadata,
         extern_units,
     }
 }

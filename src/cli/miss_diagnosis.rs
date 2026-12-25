@@ -1,7 +1,7 @@
 //! Diagnosis facts shared by terminal and JSON output.
 
 use crate::events::BuildEvent;
-use crate::miss_chain::{Chain, CheckoutComparison};
+use crate::miss_chain::{Chain, CheckoutComparison, CheckoutVerdict};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -23,6 +23,9 @@ pub(super) struct MissDiagnosis {
     /// Set when the miss was compared with another checkout of the project,
     /// because its own build tree had no earlier build of the crate.
     pub checkout: Option<CheckoutComparison>,
+    /// Something recorded says why the key differs, so the report need not
+    /// guess. Set by [`MissDiagnosis::note_known_cause`].
+    pub cause_known: bool,
     pub hints: Vec<String>,
 }
 
@@ -64,8 +67,25 @@ impl MissDiagnosis {
             dependency_chain,
             dependency_recording_missing,
             checkout: None,
+            cause_known: false,
             hints: Vec::new(),
         }
+    }
+
+    /// Record whether the dependency walk, the other checkout or a hint so far
+    /// names what differs. Call before adding hints that only warn.
+    pub fn note_known_cause(&mut self) {
+        self.cause_known = !self.hints.is_empty()
+            || self
+                .dependency_chain
+                .as_ref()
+                .is_some_and(Chain::has_resolved_root)
+            || self.checkout.as_ref().is_some_and(|checkout| {
+                matches!(
+                    checkout.verdict,
+                    CheckoutVerdict::OwnInputs | CheckoutVerdict::Dependencies
+                )
+            });
     }
 }
 
@@ -77,6 +97,15 @@ pub(super) fn env_hints(names: &[String]) -> Vec<String> {
         "OUT_DIR" => "OUT_DIR differs: this crate reads its build-script output path; compare the generated files and their paths before changing cache-key settings".to_string(),
         _ => format!("{name} differs: use the same value in both builds if they should produce the same output"),
     }).collect()
+}
+
+/// Says that another checkout built this unit under another Cargo file name.
+pub(super) fn file_name_hint(renamed: &crate::miss_chain::RenamedUnit) -> String {
+    format!(
+        "Cargo's file-name hash (`-C extra-filename`) differs from the build in {}, but its metadata hash does not: {}",
+        renamed.baseline_root,
+        crate::explain::FILE_NAME_FIX
+    )
 }
 
 /// The key fields of a miss that hold a path into its checkout, if any.
@@ -121,6 +150,72 @@ mod tests {
         let hint = path_taint_hint(&fields).unwrap();
         assert!(
             hint.contains("can miss: args (cwd, workspace), env_cfg (out_dir). "),
+            "{hint}"
+        );
+    }
+
+    /// Each source of a cause on its own ends the guessing.
+    #[test]
+    fn a_named_cause_is_known_and_an_unresolved_one_is_not() {
+        use crate::miss_chain::{Root, RootKind};
+        let known = |set: &dyn Fn(&mut MissDiagnosis)| {
+            let mut diagnosis = MissDiagnosis::new(&miss(), false, 2, true, None, true);
+            set(&mut diagnosis);
+            diagnosis.note_known_cause();
+            diagnosis.cause_known
+        };
+        assert!(!known(&|_| {}));
+        assert!(known(&|d| d.hints.push("MODE differs".into())));
+        let chain = |kind: RootKind| Chain {
+            roots: vec![Root {
+                crate_name: "dep".into(),
+                unit: None,
+                kind,
+                passthroughs: vec![],
+                branches: 1,
+                path: vec![],
+            }],
+            direct: vec![],
+            truncated: None,
+            baseline_root: None,
+        };
+        assert!(known(&|d| {
+            d.dependency_chain = Some(chain(RootKind::Groups(vec!["sources".into()])));
+        }));
+        assert!(!known(&|d| {
+            d.dependency_chain = Some(chain(RootKind::NoBaseline));
+        }));
+        for (verdict, expected) in [
+            (CheckoutVerdict::OwnInputs, true),
+            (CheckoutVerdict::Dependencies, true),
+            (CheckoutVerdict::PathOnly, false),
+            (CheckoutVerdict::Untraced, false),
+        ] {
+            let checkout = CheckoutComparison {
+                root: "/b".into(),
+                baseline_root: "/a".into(),
+                groups: vec![],
+                dependencies: vec![],
+                same_key: false,
+                verdict,
+            };
+            assert_eq!(
+                known(&|d| d.checkout = Some(checkout.clone())),
+                expected,
+                "{verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_renamed_unit_points_at_the_rustflags() {
+        let hint = file_name_hint(&crate::miss_chain::RenamedUnit {
+            baseline_root: "/first".into(),
+            other_groups: Vec::new(),
+        });
+        assert!(hint.contains("differs from the build in /first"), "{hint}");
+        assert!(
+            hint.contains("the rustflags probably hold a path"),
             "{hint}"
         );
     }

@@ -479,6 +479,7 @@ Without a crate, `explain` reads the latest recorded build and says why it misse
 | own inputs changed | Its sources, compiler flags, profile or features, an environment variable it reads, its linker, or its path remapping changed |
 | own inputs changed: key salt, extra inputs or key variables | Every recorded input group matches the last compile, but the key does not. The likely cause is a changed `KACHE_KEY_SALT`, a file declared in `extra_inputs`, or a variable named in `KACHE_KEY_ENV_VARS` |
 | differs from the build in another checkout | The first build of the crate in this tree, and its inputs differ from the same crate built in another checkout. `kache explain <crate>` names the input. A path into the checkout but outside the workspace and the target directory, which Kache already maps, needs `KACHE_BASE_DIR`; a generated C or C++ library may need prefix maps or [deterministic archive settings](/docs/getting-started/troubleshooting#native-archives-change-on-every-clean-build); a flag or file that really differs needs nothing |
+| Cargo's file-name hash differs from the build in another checkout | Cargo hashes the rustflags into the file names of a crate and of every crate built on it. A path of the checkout in them, such as `-L <checkout>/build`, therefore changes every key, and the two checkouts share nothing. Use a path that is the same for all checkouts. The crates are counted on one line, because one flag renames them all |
 | no earlier compile | The first build of the crate in this tree, or older history was rotated away |
 | first compile of this Cargo unit | The crate was built in this tree before, but not with these dependencies, features, profile, version or Cargo command. Cargo gives the crate a new unit, and every crate built on it gets one too, so there is no earlier compile to compare |
 | C or C++ compile whose source, headers, flags or compiler changed | This tree compiled the same object before under another key. Kache does not record which input changed for C and C++. To find it, run both builds with `KACHE_LOG=trace` and compare their `[key:...]` lines |
@@ -525,7 +526,7 @@ It then walks the dependency cascade through the builds the other tree used. It 
 
 Build trees are matched by Cargo's unit id. It is the same for a workspace member in every checkout of a project, and for a registry crate built the same way in unrelated projects. Kache records it only with `[cache] explain_miss` on, so both builds need it. A build of the crate in the same tree is always preferred.
 
-> A crate that depends on a path crate outside the workspace root, or is built with `RUSTFLAGS` that contain the checkout path, gets a different unit id in each checkout. It has no comparison.
+> A crate that depends on a path crate outside the workspace root gets a different unit id in each checkout. It has no comparison. Neither does one built with `RUSTFLAGS` that contain the checkout path, but Cargo's metadata hash still matches, so a hint says that the flags are why it missed.
 
 ## `kache telemetry push`
 

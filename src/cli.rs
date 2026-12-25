@@ -2279,7 +2279,13 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
     if let Some(index) = miss_index {
         diagnosis.hints =
             miss_diagnosis::env_hints(&crate::miss_chain::changed_env_inputs(&all_events, index));
+        diagnosis.hints.extend(
+            crate::miss_chain::renamed_unit(&all_events, index)
+                .as_ref()
+                .map(miss_diagnosis::file_name_hint),
+        );
     }
+    diagnosis.note_known_cause();
     diagnosis
         .hints
         .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));
@@ -2794,7 +2800,7 @@ fn miss_diagnosis_lines(
                         ))
                     })
                     .collect();
-                lines.extend(difference_lines(miss_meta, &others));
+                lines.extend(difference_lines(miss_meta, &others, diagnosis.cause_known));
             }
         }
     }
@@ -2806,10 +2812,12 @@ fn miss_diagnosis_lines(
 fn difference_lines(
     miss_meta: &crate::store::EntryMeta,
     others: &[(String, crate::store::EntryMeta)],
+    cause_known: bool,
 ) -> Vec<String> {
     let (diffs, extra) = why_miss_diff_messages(
         miss_meta,
         others.iter().map(|(key, meta)| (key.as_str(), meta)),
+        cause_known,
         5,
     );
     let mut lines: Vec<String> = diffs.iter().map(|diff| format!("    - {diff}")).collect();
@@ -3008,10 +3016,12 @@ fn uncached_compile_lines(
 
 /// What differs between the missed key's configuration and each other
 /// stored entry's (target, profile, features, crate types), at most `limit`
-/// lines and how many more there were.
+/// lines and how many more there were. Entries with the same configuration get
+/// a guess at the reason unless `cause_known`.
 fn why_miss_diff_messages<'a, I>(
     miss_meta: &crate::store::EntryMeta,
     other_entries: I,
+    cause_known: bool,
     limit: usize,
 ) -> (Vec<String>, usize)
 where
@@ -3072,10 +3082,12 @@ where
             && miss_meta.features == other.features
             && miss_meta.crate_types == other.crate_types
         {
-            push(
-                Some("same config"),
-                format!("same config as {ek}: likely a source, dependency or rustc version change"),
-            );
+            let guess = if cause_known {
+                ""
+            } else {
+                ": likely a source, dependency or rustc version change"
+            };
+            push(Some("same config"), format!("same config as {ek}{guess}"));
         }
     }
 

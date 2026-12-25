@@ -1582,6 +1582,7 @@ fn sample_build_event(
         path_tainted_fields: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
+        unit_metadata: String::new(),
         extern_units: Default::default(),
         miss_reason: events::MissReason::None,
         object_output: String::new(),

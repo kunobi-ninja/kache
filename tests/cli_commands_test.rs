@@ -4766,35 +4766,38 @@ fn why_miss_reports_key_mismatch_after_source_edit() {
         .stdout(predicates::str::contains("kachediff"));
 }
 
-/// Two checkouts whose rustflags hold their own path: the hint names the flags,
-/// and the diagnosis does not guess at another reason beside it.
+/// Two checkouts with different rustflags: the report says the flags differ. It
+/// neither guesses at another reason nor claims a checkout path that is not
+/// there, and it names an edit that came with the flags.
 #[test]
-fn explain_does_not_guess_beside_a_known_file_name_difference() {
+fn explain_says_only_that_the_rustflags_differ() {
     let e = env();
     std::fs::write(
         e.cache.join("config.toml"),
         "[cache]\nexplain_miss = true\nscheduler = false\ndaemon_publish = false\n",
     )
     .unwrap();
-    for _ in 0..2 {
-        let project = scaffold_lib("flagpath", "pub fn value() -> u32 { 42 }\n");
-        let native = project.path().join("native");
+    for (flags, value) in [("", 42), ("\"-Cdebug-assertions=no\"", 43)] {
+        let project = scaffold_lib("flagged", &format!("pub fn value() -> u32 {{ {value} }}\n"));
         std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
-        let flags = serde_json::json!(["-L", native]);
         std::fs::write(
             project.path().join(".cargo/config.toml"),
-            format!("[build]\nrustflags = {flags}\n"),
+            format!("[build]\nrustflags = [{flags}]\n"),
         )
         .unwrap();
         let built = e.wrapper_build(project.path(), &project.path().join("target"));
         assert!(built.status.success(), "{built:?}");
     }
     e.cmd()
-        .args(["explain", "flagpath"])
+        .args(["explain", "flagged"])
         .assert()
         .success()
         .stdout(predicates::str::contains("    - same config as "))
-        .stdout(predicates::str::contains("Cargo's file-name hash"))
+        .stdout(predicates::str::contains(
+            "the rustflags or `cargo rustc` arguments differ",
+        ))
+        .stdout(predicates::str::contains("Also differs: sources"))
+        .stdout(predicates::str::contains("probably").not())
         .stdout(predicates::str::contains("likely a source").not());
 }
 

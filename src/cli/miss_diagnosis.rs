@@ -99,13 +99,22 @@ pub(super) fn env_hints(names: &[String]) -> Vec<String> {
     }).collect()
 }
 
-/// Says that another checkout built this unit under another Cargo file name.
+/// Says that this unit was built before under another Cargo file name, and
+/// which other inputs differ.
 pub(super) fn file_name_hint(renamed: &crate::miss_chain::RenamedUnit) -> String {
-    format!(
-        "Cargo's file-name hash (`-C extra-filename`) differs from the build in {}, but its metadata hash does not: {}",
-        renamed.baseline_root,
+    let other = renamed.baseline_root.as_ref().map_or_else(
+        || "an earlier build of this tree".to_string(),
+        |root| format!("the build in {root}"),
+    );
+    let mut hint = format!(
+        "Cargo's file-name hash (`-C extra-filename`) differs from {other}, but its metadata hash does not: {}",
         crate::explain::FILE_NAME_FIX
-    )
+    );
+    if !renamed.other_groups.is_empty() {
+        hint.push_str(". Also differs: ");
+        hint.push_str(&crate::tui_sessions::group_names(&renamed.other_groups));
+    }
+    hint
 }
 
 /// The key fields of a miss that hold a path into its checkout, if any.
@@ -209,15 +218,19 @@ mod tests {
 
     #[test]
     fn a_renamed_unit_points_at_the_rustflags() {
-        let hint = file_name_hint(&crate::miss_chain::RenamedUnit {
-            baseline_root: "/first".into(),
-            other_groups: Vec::new(),
-        });
-        assert!(hint.contains("differs from the build in /first"), "{hint}");
-        assert!(
-            hint.contains("the rustflags probably hold a path"),
-            "{hint}"
-        );
+        let hint = |root: Option<&str>, groups: &[&str]| {
+            file_name_hint(&crate::miss_chain::RenamedUnit {
+                baseline_root: root.map(str::to_string),
+                other_groups: groups.iter().map(|group| group.to_string()).collect(),
+            })
+        };
+        let plain = hint(Some("/first"), &[]);
+        assert!(plain.contains("from the build in /first, but"), "{plain}");
+        assert!(plain.contains("not: the rustflags or"), "{plain}");
+        assert!(!plain.contains("Also differs"), "{plain}");
+        let own = hint(None, &["sources"]);
+        assert!(own.contains("from an earlier build of this tree"), "{own}");
+        assert!(own.ends_with(". Also differs: sources"), "{own}");
     }
 
     #[test]

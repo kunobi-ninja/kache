@@ -7771,9 +7771,7 @@ fn checkout_check(root: &str, count: usize, baseline: Option<&str>) -> Check {
             crate::term::home_path(std::path::Path::new(root)),
             if count == 1 { "s" } else { "" },
         ),
-        fix: Some(
-            "`kache explain` says what to set, often `KACHE_BASE_DIR` or C/C++ prefix maps".into(),
-        ),
+        fix: Some("`kache explain` says what differs and what can help".into()),
     }
 }
 

@@ -289,53 +289,56 @@ pub fn compare_checkout(events: &[BuildEvent], miss_index: usize) -> Option<Chec
     })
 }
 
-/// A compile whose unit another checkout built under another Cargo file-name
-/// hash.
+/// A compile whose unit was built before under another Cargo file-name hash.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenamedUnit {
-    /// The checkout that built the unit under the other name.
-    pub baseline_root: String,
+    /// The build tree that built it under the other name, or `None` for the
+    /// compile's own.
+    pub baseline_root: Option<String>,
     /// Own key input groups that differ besides `args`, which holds the name.
     pub other_groups: Vec<String>,
 }
 
-/// Find the unit compiled at `miss_index` in another checkout when only
-/// Cargo's file-name hash tells the two apart.
+/// Find an earlier build of the unit compiled at `miss_index` under another
+/// Cargo file-name hash: in its own tree, else in another one.
 ///
-/// Cargo hashes the rustflags into `-C extra-filename`, together with the
-/// file-name hashes of the dependencies, and leaves them out of `-C metadata`.
-/// Equal metadata under another file name therefore means that the rustflags
-/// differ, for this crate or one below it. The file name is part of the key.
+/// Cargo hashes the rustflags and the `cargo rustc` arguments into
+/// `-C extra-filename`, together with the file-name hashes of the
+/// dependencies, and leaves them out of `-C metadata`. Equal metadata under
+/// another file name therefore means that one of those differs, for this crate
+/// or one below it. It does not say which, or why. The other tree can be an
+/// unrelated project that uses the same registry crate. The file name is part
+/// of the key.
 ///
-/// `None` when an earlier build of the exact unit is there to compare with, or
-/// when this tree already built the unit under any name: a difference from its
-/// own past says nothing about checkouts.
+/// `None` when an earlier build of the exact unit is there to compare with.
 pub fn renamed_unit(events: &[BuildEvent], miss_index: usize) -> Option<RenamedUnit> {
     let compiled = events.get(miss_index)?;
     unit_of(compiled)?;
-    if compiled.root.is_empty()
-        || compiled.unit_metadata.is_empty()
-        || top_baseline(events, miss_index).is_some()
-    {
+    if compiled.root.is_empty() || compiled.unit_metadata.is_empty() {
         return None;
     }
-    let mut other = None;
-    for event in events[..miss_index].iter().rev().filter(|event| {
-        event.unit_metadata == compiled.unit_metadata && event.crate_name == compiled.crate_name
-    }) {
-        if event.root == compiled.root {
-            return None;
-        }
-        if other.is_none() && !event.root.is_empty() && is_keyed(event) && unit_of(event).is_some()
-        {
-            other = Some(event);
-        }
+    let exact = top_baseline(events, miss_index);
+    if matches!(exact, Some((_, false))) {
+        return None;
     }
-    let other = other?;
+    let last = |own_tree: bool| {
+        events[..miss_index].iter().rev().find(|event| {
+            event.unit_metadata == compiled.unit_metadata
+                && event.crate_name == compiled.crate_name
+                && !event.root.is_empty()
+                && (event.root == compiled.root) == own_tree
+                && is_keyed(event)
+        })
+    };
+    let other = match last(true) {
+        Some(own) => own,
+        None if exact.is_none() => last(false)?,
+        None => return None,
+    };
     let mut other_groups = own_groups(&other.key_fields, &compiled.key_fields);
     other_groups.retain(|group| group != "args");
     Some(RenamedUnit {
-        baseline_root: other.root.clone(),
+        baseline_root: (other.root != compiled.root).then(|| other.root.clone()),
         other_groups,
     })
 }
@@ -982,8 +985,8 @@ mod tests {
         e
     }
 
-    /// Two checkouts whose rustflags hold their own path give one unit two
-    /// file-name hashes and one metadata hash.
+    /// Two builds with different rustflags give one unit two file-name hashes
+    /// and one metadata hash.
     #[test]
     fn a_unit_another_checkout_named_differently_is_found_by_metadata() {
         let built = |root: &str, unit: &str, metadata: &str, args: &str, sources: &str| {
@@ -1000,7 +1003,7 @@ mod tests {
         let second = built("/second", "u2", "m", "a2", "s1");
         let renamed = |groups: &[&str]| {
             Some(RenamedUnit {
-                baseline_root: "/first".to_string(),
+                baseline_root: Some("/first".to_string()),
                 other_groups: groups.iter().map(|group| group.to_string()).collect(),
             })
         };
@@ -1034,10 +1037,18 @@ mod tests {
         let mut other_crate = first.clone();
         other_crate.crate_name = "lib".to_string();
         assert_eq!(find(&other_crate, &second), None);
-        // This tree built the unit before with other flags: not a checkout
-        // difference.
-        let events = [first, built("/second", "u3", "m", "a3", "s1"), second];
-        assert_eq!(renamed_unit(&events, 2), None);
+        // This tree's own earlier build comes before another tree's, even one
+        // of the exact unit.
+        let own = Some(RenamedUnit {
+            baseline_root: None,
+            other_groups: vec![],
+        });
+        let mine = built("/second", "u3", "m", "a3", "s1");
+        let events = [mine.clone(), first, second.clone()];
+        assert_eq!(renamed_unit(&events, 2), own);
+        let exact = built("/first", "u2", "m", "a2", "s1");
+        assert_eq!(renamed_unit(&[mine, exact.clone(), second.clone()], 2), own);
+        assert_eq!(find(&exact, &second), None);
         assert_eq!(renamed_unit(&events, 9), None);
     }
 

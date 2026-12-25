@@ -8584,27 +8584,37 @@ fn validate_portable_prediction(
 }
 
 /// Does `content` spell any of `roots`, as-is or with each `\` doubled the
-/// way a string literal escapes it?
+/// way a string literal escapes it, or hold one of `short`, their
+/// [`crate::path_normalizer::short_spellings`]?
 ///
 /// A generated file that names the target could make rustc read a file
 /// relocation does not move, so such an `OUT_DIR` is not relocated.
-pub(crate) fn mentions_root(content: &[u8], roots: &[&Path]) -> bool {
+pub(crate) fn mentions_root(content: &[u8], roots: &[&Path], short: &[String]) -> bool {
+    let holds = |needle: &[u8]| crate::build_script::find_bytes(content, needle).is_some();
     roots.iter().any(|root| {
         let raw = root.as_os_str().as_encoded_bytes();
         let doubled: Vec<u8> = raw
             .iter()
             .flat_map(|&byte| std::iter::repeat_n(byte, if byte == b'\\' { 2 } else { 1 }))
             .collect();
-        crate::build_script::find_bytes(content, raw).is_some()
-            || crate::build_script::find_bytes(content, &doubled).is_some()
-    })
+        holds(raw) || holds(&doubled)
+    }) || short.iter().any(|name| holds(name.as_bytes()))
 }
 
 /// True only when every entry under `out_dir` was read and none spells any
 /// of `roots`: file content and symlink text alike. Past
 /// [`OUT_DIR_TREE_MAX_ENTRIES`], or on any read error, the answer is false.
 fn out_dir_spells_no_root(out_dir: &Path, roots: &[&Path]) -> bool {
-    fn walk(directory: &Path, roots: &[&Path], budget: &mut usize) -> Option<()> {
+    let short: Option<Vec<_>> = roots
+        .iter()
+        .map(|root| crate::path_normalizer::short_spellings(root))
+        .collect();
+    short.is_some_and(|short| out_dir_spells_none_of(out_dir, roots, &short.concat()))
+}
+
+/// [`out_dir_spells_no_root`], given the 8.3 spellings of `roots`.
+fn out_dir_spells_none_of(out_dir: &Path, roots: &[&Path], short: &[String]) -> bool {
+    fn walk(directory: &Path, roots: &[&Path], short: &[String], budget: &mut usize) -> Option<()> {
         for entry in std::fs::read_dir(directory).ok()? {
             let path = entry.ok()?.path();
             *budget = budget.checked_sub(1)?;
@@ -8615,21 +8625,21 @@ fn out_dir_spells_no_root(out_dir: &Path, roots: &[&Path]) -> bool {
                     .into_os_string()
                     .into_encoded_bytes()
             } else if metadata.is_dir() {
-                walk(&path, roots, budget)?;
+                walk(&path, roots, short, budget)?;
                 continue;
             } else if metadata.is_file() {
                 std::fs::read(&path).ok()?
             } else {
                 return None;
             };
-            if mentions_root(&content, roots) {
+            if mentions_root(&content, roots, short) {
                 return None;
             }
         }
         Some(())
     }
     let mut budget = OUT_DIR_TREE_MAX_ENTRIES;
-    walk(out_dir, roots, &mut budget).is_some()
+    walk(out_dir, roots, short, &mut budget).is_some()
 }
 
 /// The relocated record for this invocation and the identity to file it

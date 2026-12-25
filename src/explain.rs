@@ -77,8 +77,12 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
             "a dependency, feature, profile, version or Cargo command change gives every crate built on it a new unit; later builds of the same unit reuse the result"
                 .to_string()
         }
+        Cause::CcInputs => {
+            "Kache does not record which one changed for C and C++; a run with `KACHE_LOG=trace` prints every key input on `[key:...]` lines, to compare between two builds"
+                .to_string()
+        }
         Cause::NoRecordedDiff => {
-            "details were recorded, but they do not say what changed; `kache explain <crate>` shows its key, its stored entries and its recent compiles"
+            "the recorded details do not say what changed; `kache explain <crate>` shows its key, its stored entries and its recent compiles"
                 .to_string()
         }
         Cause::Unexplained if recording => {
@@ -776,13 +780,14 @@ mod tests {
         );
         assert!(!edition.contains("KACHE_BASE_DIR"), "{edition}");
         let recorded_fix = fix(&Cause::NoRecordedDiff, max, false);
-        assert!(
-            recorded_fix.contains("details were recorded"),
-            "{recorded_fix}"
-        );
+        assert!(recorded_fix.contains("recorded details"), "{recorded_fix}");
         assert!(!recorded_fix.contains("explain_miss"), "{recorded_fix}");
         assert!(fix(&Cause::Unexplained, max, false).contains("config set cache.explain_miss"));
-        for text in [recorded_fix, fix(&Cause::Unexplained, max, true)] {
+        for text in [
+            recorded_fix,
+            fix(&Cause::CcInputs, max, false),
+            fix(&Cause::Unexplained, max, true),
+        ] {
             assert!(!text.contains("config set"), "already on: {text}");
         }
         for (group, words) in [

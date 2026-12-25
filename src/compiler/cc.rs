@@ -766,6 +766,15 @@ impl CcArgs {
             idx += 1;
         }
         parsed.depinfo = depinfo;
+        // `refuse_reasons` reports a request this cannot read.
+        if let Ok(Some(mut forwarded)) = forwarded_depinfo(rest, family.dialect()) {
+            // The driver names the object as it was given.
+            forwarded.target = forwarded.target.or_else(|| {
+                let object = parsed.object_output_path()?;
+                Some(object.to_string_lossy().into_owned())
+            });
+            parsed.depinfo = Some(forwarded);
+        }
 
         Ok(parsed)
     }
@@ -925,6 +934,10 @@ impl CcArgs {
             reasons.push(RefuseReason::Unsupported(
                 "cc multi-arch -arch X -arch Y (fat-binary caching) — not yet",
             ));
+        }
+
+        if let Err(reason) = forwarded_depinfo(&self.rest, self.family.dialect()) {
+            reasons.push(RefuseReason::Unsupported(reason));
         }
 
         // Coverage instrumentation.
@@ -1261,6 +1274,130 @@ impl CcArgs {
         }
         out
     }
+}
+
+const FORWARDED_DEPINFO_UNSUPPORTED: &str = "cc forwarded dependency output — not yet";
+
+/// The dependency file asked for past the driver's own command line: as
+/// clang-cl `/clang:-MD /clang:-MF<file>`, or as `-Xclang -dependency-file`.
+///
+/// `None` when there is no such file. An error means the compile may write one
+/// this cannot place, so a cache hit would lose it.
+fn forwarded_depinfo(
+    rest: &[String],
+    dialect: Dialect,
+) -> std::result::Result<Option<DepInfoSpec>, &'static str> {
+    let mut driver = Vec::new();
+    let mut cc1 = Vec::new();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        } else if arg == "-Xclang" {
+            cc1.extend(args.next().map(String::as_str));
+        } else if dialect == Dialect::Cl {
+            driver.extend(cl_forwarded_driver_flag(arg));
+        }
+    }
+    let by_driver = depinfo_of_forwarded_driver_flags(&driver)?;
+    let by_cc1 = depinfo_of_cc1_flags(&cc1)?;
+    let driver_emits =
+        dialect == Dialect::Gnu && rest.iter().any(|arg| arg == "-MD" || arg == "-MMD");
+    if by_cc1.is_some() && (by_driver.is_some() || driver_emits) {
+        return Err(FORWARDED_DEPINFO_UNSUPPORTED);
+    }
+    Ok(by_driver.or(by_cc1))
+}
+
+/// Several targets end up on one rule, and `-MQ` escapes what `-MT` does not.
+fn add_depinfo_target(depinfo: &mut DepInfoSpec, flag: &str, target: &str) {
+    let all = depinfo.target.get_or_insert_default();
+    if !all.is_empty() {
+        all.push('\n');
+    }
+    if flag == "-MQ" {
+        all.push_str("-MQ ");
+    }
+    all.push_str(target);
+}
+
+fn depinfo_of_forwarded_driver_flags(
+    flags: &[&str],
+) -> std::result::Result<Option<DepInfoSpec>, &'static str> {
+    let mut depinfo = DepInfoSpec {
+        include_system: true,
+        ..DepInfoSpec::default()
+    };
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match *flag {
+            "-MD" => depinfo.emit = true,
+            // Wins over `-MD` in either order.
+            "-MMD" => {
+                depinfo.emit = true;
+                depinfo.include_system = false;
+            }
+            "-MP" => depinfo.phony_targets = true,
+            // Reaches the key through the resolved tokens.
+            "-MV" => {}
+            flag if ["-MF", "-MT", "-MQ"]
+                .iter()
+                .any(|name| flag.starts_with(name)) =>
+            {
+                let (name, joined) = flag.split_at(3);
+                let value = if joined.is_empty() {
+                    flags.next().ok_or(FORWARDED_DEPINFO_UNSUPPORTED)?
+                } else {
+                    joined
+                };
+                if name == "-MF" {
+                    depinfo.output = Some(PathBuf::from(value));
+                } else {
+                    add_depinfo_target(&mut depinfo, name, value);
+                }
+            }
+            flag if flag.starts_with("-M")
+                || flag.starts_with("-Wp,")
+                || flag.starts_with("-dependency-") =>
+            {
+                return Err(FORWARDED_DEPINFO_UNSUPPORTED);
+            }
+            _ => {}
+        }
+    }
+    if !depinfo.emit {
+        return Ok(None);
+    }
+    // Without `-MF` the name depends on the driver version.
+    if depinfo.output.is_none() {
+        return Err(FORWARDED_DEPINFO_UNSUPPORTED);
+    }
+    Ok(Some(depinfo))
+}
+
+fn depinfo_of_cc1_flags(flags: &[&str]) -> std::result::Result<Option<DepInfoSpec>, &'static str> {
+    let mut depinfo = DepInfoSpec::default();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        match *flag {
+            "-dependency-file" => {
+                let path = flags.next().ok_or(FORWARDED_DEPINFO_UNSUPPORTED)?;
+                depinfo.emit = true;
+                depinfo.output = Some(PathBuf::from(path));
+            }
+            "-MT" | "-MQ" => {
+                let target = flags.next().ok_or(FORWARDED_DEPINFO_UNSUPPORTED)?;
+                add_depinfo_target(&mut depinfo, flag, target);
+            }
+            "-sys-header-deps" => depinfo.include_system = true,
+            "-MP" => depinfo.phony_targets = true,
+            "-MG" => depinfo.missing_generated = true,
+            // Writes a second file.
+            "-dependency-dot" => return Err(FORWARDED_DEPINFO_UNSUPPORTED),
+            _ => {}
+        }
+    }
+    Ok(depinfo.emit.then_some(depinfo))
 }
 
 fn cc_terminal_diagnostic_flag(arg: &str) -> bool {
@@ -4508,7 +4645,6 @@ const XCLANG_INERT_CC1_FLAGS: &[&str] = &[
     "-MV",              // NMake/Visual Studio style dependency output
     "-sys-header-deps", // include system headers in the dep output
     "-module-file-deps", // include module files in the dep output
-    "-dependency-dot",  // write DOT-format header deps (path is a separate value)
     // ── terminal diagnostics ─────────────────────────────────────────
     "-fansi-escape-codes", // emit ANSI color escapes regardless of TTY detection
 ];

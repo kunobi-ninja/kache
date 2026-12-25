@@ -15182,3 +15182,132 @@ fn a_codeview_object_name_keys_a_gnu_driver_unit() {
     let linux = "--target=x86_64-unknown-linux-gnu";
     assert_eq!(key(linux, "one.o"), key(linux, "two.o"));
 }
+
+fn forwarded_depinfo_of(compiler: &str, flags: &[&str]) -> Option<DepInfoSpec> {
+    let args = [&[compiler, "-c", "a.c", "-oout/a.obj"], flags].concat();
+    let args: Vec<&str> = args
+        .into_iter()
+        .flat_map(|arg| match arg.strip_prefix("-o") {
+            Some(path) => vec!["-o", path],
+            None => vec![arg],
+        })
+        .collect();
+    CcArgs::parse(&s(&args)).unwrap().depinfo
+}
+
+#[test]
+fn forwarded_dependency_flags_are_read_as_the_driver_reads_them() {
+    let spec = |include_system, phony_targets, target: &str| {
+        Some(DepInfoSpec {
+            emit: true,
+            include_system,
+            phony_targets,
+            missing_generated: false,
+            output: Some(PathBuf::from("x.d")),
+            target: Some(target.to_string()),
+        })
+    };
+    let read = |flags: &[&str]| forwarded_depinfo_of("clang-cl", flags);
+    // The default target is the object as spelled.
+    assert_eq!(
+        read(&["-clang:-MD", "-clang:-MFx.d"]),
+        spec(true, false, "out/a.obj")
+    );
+    assert_eq!(
+        read(&["/clang:-MF", "/clang:x.d", "/clang:-MP", "/clang:-MMD"]),
+        spec(false, true, "out/a.obj")
+    );
+    // `-MMD` wins in either order.
+    for flags in [["-clang:-MMD", "-clang:-MD"], ["-clang:-MD", "-clang:-MMD"]] {
+        assert_eq!(
+            read(&[&flags[..], &["-clang:-MFx.d"]].concat()),
+            spec(false, false, "out/a.obj")
+        );
+    }
+    assert_eq!(
+        read(&[
+            "-clang:-MD",
+            "-clang:-MFw.d",
+            "-clang:-MFx.d",
+            "-clang:-MTa",
+            "-clang:-MQ",
+            "-clang:b",
+            "-clang:-MV",
+        ]),
+        spec(true, false, "a\n-MQ b")
+    );
+    // Without `-MD` the others do nothing.
+    assert_eq!(read(&["-clang:-MFx.d", "-clang:-MP"]), None);
+    assert_eq!(read(&["/clang:-O2"]), None);
+    assert_eq!(read(&["--", "-clang:-MD", "-clang:-MFx.d"]), None);
+}
+
+#[test]
+fn a_cc1_dependency_file_is_read_under_either_driver() {
+    for compiler in ["clang", "clang-cl"] {
+        let read = |flags: &[&str]| {
+            let forwarded: Vec<&str> = flags.iter().flat_map(|flag| ["-Xclang", flag]).collect();
+            forwarded_depinfo_of(compiler, &forwarded)
+        };
+        let file = ["-dependency-file", "x.d", "-MT", "t"];
+        let plain = DepInfoSpec {
+            emit: true,
+            output: Some(PathBuf::from("x.d")),
+            target: Some("t".to_string()),
+            ..DepInfoSpec::default()
+        };
+        assert_eq!(read(&file), Some(plain.clone()), "{compiler}");
+        assert_eq!(
+            read(&[&file[..], &["-sys-header-deps", "-MP", "-MG"]].concat()),
+            Some(DepInfoSpec {
+                include_system: true,
+                phony_targets: true,
+                missing_generated: true,
+                ..plain
+            }),
+            "{compiler}"
+        );
+    }
+    assert_eq!(
+        forwarded_depinfo_of("clang-cl", &["-Xclang", "-MT", "-Xclang", "t"]),
+        None
+    );
+}
+
+/// A hit could not put these files back.
+#[test]
+fn a_dependency_request_kache_cannot_place_is_refused() {
+    let refused = |compiler: &str, flags: &[&str]| {
+        refuse_descriptions(&[&[compiler, "-c", "a.c", "-o", "a.obj"], flags].concat())
+            .contains(&FORWARDED_DEPINFO_UNSUPPORTED)
+    };
+    for flags in [
+        &["-clang:-MD"][..],
+        &["-clang:-MD", "-clang:-MF"],
+        &["/clang:-MJx.json"],
+        &["/clang:-M"],
+        &["/clang:-Wp,-MD,x.d"],
+        &["/clang:-Xclang", "/clang:-dependency-file", "/clang:x.d"],
+        &["-Xclang", "-dependency-file"],
+        &["-Xclang", "-MT"],
+        &["-Xclang", "-dependency-dot", "-Xclang", "x.dot"],
+        &[
+            "-clang:-MD",
+            "-clang:-MFx.d",
+            "-Xclang",
+            "-dependency-file",
+            "-Xclang",
+            "y.d",
+        ],
+    ] {
+        assert!(refused("clang-cl", flags), "{flags:?}");
+    }
+    let cc1 = ["-Xclang", "-dependency-file", "-Xclang", "x.d"];
+    for driver in ["-MD", "-MMD"] {
+        assert!(refused("clang", &[&cc1[..], &[driver]].concat()));
+        // For clang-cl these select the C runtime.
+        assert!(!refused("clang-cl", &[&cc1[..], &[driver]].concat()));
+    }
+    assert!(!refused("clang", &cc1));
+    assert!(!refused("clang-cl", &["-clang:-MD", "-clang:-MFx.d"]));
+}

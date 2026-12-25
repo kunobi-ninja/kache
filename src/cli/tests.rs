@@ -10790,7 +10790,11 @@ fn checkout_check_wording() {
     assert!(!one.pass);
     assert_eq!(one.label, OTHER_CHECKOUTS);
     assert_eq!(one.detail, "1 miss in /w/b differs from the build in /w/a");
-    assert!(one.fix.as_deref().unwrap().contains("kache explain"));
+    // The misses can differ in anything, rustflags included, so no setting is
+    // named here.
+    let fix = one.fix.as_deref().unwrap();
+    assert!(fix.contains("kache explain"), "{fix}");
+    assert!(!fix.contains("KACHE_BASE_DIR"), "{fix}");
 
     let many = checkout_check("/w/b", 3, None);
     assert_eq!(

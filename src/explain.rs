@@ -97,8 +97,8 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
     }
 }
 
-/// What makes two checkouts agree on Cargo's file names again.
-pub(crate) const FILE_NAME_FIX: &str = "the rustflags probably hold a path of the checkout. Cargo hashes them into the file names of a crate and of every crate built on it, and the names are part of the key. In `RUSTFLAGS`, `build.rustflags` or `target.*.rustflags`, replace a path such as `-L <checkout>/...` with one that is the same for all checkouts";
+/// What another file-name hash means, and what can remove it.
+pub(crate) const FILE_NAME_FIX: &str = "the rustflags or `cargo rustc` arguments differ, for this crate or one it is built on; if they hold a path, such as `-L <checkout>/...`, use one that is the same in both builds";
 
 /// What would let a second checkout reuse what another one built, from the
 /// key input groups that differ between them.
@@ -735,16 +735,17 @@ mod tests {
         assert!(fix(&Cause::NoHistory, max, false).starts_with("no earlier compile was retained"));
         let file_name = fix(
             &Cause::OtherFileName {
-                baseline_root: "/a".into(),
+                baseline_root: Some("/a".into()),
                 other_groups: Vec::new(),
             },
             max,
             false,
         );
         assert!(
-            file_name.contains("the same for all checkouts"),
+            file_name.starts_with("the rustflags or `cargo rustc` arguments differ"),
             "{file_name}"
         );
+        assert!(!file_name.contains("probably"), "{file_name}");
         assert!(fix(&Cause::NewUnit, max, false).starts_with(
             "a dependency, feature, profile, version or Cargo command change gives every crate"
         ));

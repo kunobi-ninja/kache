@@ -410,12 +410,12 @@ pub(crate) enum Cause {
         groups: Vec<String>,
         baseline_root: String,
     },
-    /// The first build of this unit in its tree, which another checkout
-    /// (`baseline_root`) built under another Cargo file-name hash. Every crate
-    /// above one with another name gets another name too, so one checkout's
-    /// misses share this cause. `other_groups` are inputs that differ besides.
+    /// The unit was built before under another Cargo file-name hash, in
+    /// another tree (`baseline_root`) or, without one, in this tree. Every
+    /// crate above one with another name gets another name too, so they share
+    /// this cause. `other_groups` are inputs that differ besides.
     OtherFileName {
-        baseline_root: String,
+        baseline_root: Option<String>,
         other_groups: Vec<String>,
     },
     /// No earlier compile of this crate in this build tree is in the loaded
@@ -472,9 +472,13 @@ impl Cause {
                 baseline_root,
                 other_groups,
             } => {
-                let mut words = format!(
-                    "Cargo's file-name hash differs from the build in {baseline_root}"
-                );
+                let mut words = match baseline_root {
+                    Some(root) => {
+                        format!("Cargo's file-name hash differs from the build in {root}")
+                    }
+                    None => "Cargo's file-name hash differs from an earlier build of this tree"
+                        .to_string(),
+                };
                 if !other_groups.is_empty() {
                     words.push_str("; also differs: ");
                     words.push_str(&group_names(other_groups));
@@ -1070,7 +1074,10 @@ pub(crate) fn other_checkout_misses(
             continue;
         }
         if let Cause::OtherCheckout { baseline_root, .. }
-        | Cause::OtherFileName { baseline_root, .. } = cause_of(events, index, &history)
+        | Cause::OtherFileName {
+            baseline_root: Some(baseline_root),
+            ..
+        } = cause_of(events, index, &history)
         {
             count += 1;
             match &baseline {
@@ -2131,10 +2138,10 @@ mod tests {
         );
     }
 
-    /// A path of the checkout in the rustflags renames every unit. The leaf and
-    /// the crates above it are one cause, not one each.
+    /// Other rustflags rename every unit. The leaf and the crates above it are
+    /// one cause, not one each.
     #[test]
-    fn a_checkout_path_in_the_rustflags_is_one_cause_for_the_whole_graph() {
+    fn different_rustflags_are_one_cause_for_the_whole_graph() {
         let build = |root: &str, session: &str, at: i64, tag: &str| {
             let unit = |name: &str, at: i64, externs: &[(&str, &str)]| {
                 let args = format!("args-{tag}");
@@ -2160,7 +2167,7 @@ mod tests {
         assert_eq!(
             analysis.causes[0].cause,
             Cause::OtherFileName {
-                baseline_root: "/first".into(),
+                baseline_root: Some("/first".into()),
                 other_groups: Vec::new(),
             }
         );
@@ -2173,8 +2180,16 @@ mod tests {
             other_checkout_misses(&events, &[2, 3]),
             (2, Some("/first".to_string()))
         );
+        // The same change within one tree is no difference between checkouts.
+        let mut events = build("/first", "before", 0, "1").to_vec();
+        events.extend(build("/first", "now", 100, "2"));
+        assert_eq!(
+            analyze_one(&events).causes[0].cause.describe(),
+            "Cargo's file-name hash differs from an earlier build of this tree"
+        );
+        assert_eq!(other_checkout_misses(&events, &[2, 3]), (0, None));
         let edited = Cause::OtherFileName {
-            baseline_root: "/first".into(),
+            baseline_root: Some("/first".into()),
             other_groups: vec!["sources".into()],
         };
         assert!(edited.describe().ends_with("; also differs: sources"));

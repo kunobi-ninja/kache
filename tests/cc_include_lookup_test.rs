@@ -71,7 +71,14 @@ impl Checkout {
         write(&self.path(path), content);
     }
 
-    fn compile(&self, mut command: Command, front: &[String], cwd: &Path, args: &[&str]) -> String {
+    /// The header the object names, and what the compile wrote to stderr.
+    fn compile(
+        &self,
+        mut command: Command,
+        front: &[String],
+        cwd: &Path,
+        args: &[&str],
+    ) -> (String, String) {
         let object = cwd.join("unit.o");
         let _ = std::fs::remove_file(&object);
         settle_writes(&[cwd]);
@@ -85,7 +92,8 @@ impl Checkout {
             .output()
             .unwrap();
         assert!(output.status.success(), "{args:?}: {output:?}");
-        header_in(&object)
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (header_in(&object), stderr)
     }
 
     fn is_cl(&self) -> bool {
@@ -101,10 +109,19 @@ impl Checkout {
         let mut command =
             hermetic_command(kache_binary(), &cache, Some(&isolated_config_path(&cache)));
         command
+            // When the daemon is slow to start, the wrapper compiles itself
+            // and hands the store and the event to the daemon, which can write
+            // the event after the wrapper exits.
+            .env("KACHE_DAEMON_PUBLISH", "0")
             .env("KACHE_LOG_FILE", "kache=debug")
             .env("KACHE_LOG_FILE_PATH", self.log_path());
-        let header = self.compile(command, &self.compiler, cwd, args);
-        let events = std::fs::read_to_string(cache.join("events.jsonl")).unwrap();
+        let (header, stderr) = self.compile(command, &self.compiler, cwd, args);
+        let events = std::fs::read_to_string(cache.join("events.jsonl")).unwrap_or_else(|error| {
+            panic!(
+                "{args:?}: no event log after the build: {error}\nstderr:\n{stderr}\nlog:\n{}",
+                self.log()
+            )
+        });
         let event: serde_json::Value =
             serde_json::from_str(events.lines().next_back().unwrap()).unwrap();
         Build {
@@ -143,6 +160,7 @@ impl Checkout {
     fn truth(&self, args: &[&str]) -> String {
         let command = Command::new(&self.compiler[0]);
         self.compile(command, &self.compiler[1..], &self.path(""), args)
+            .0
     }
 }
 

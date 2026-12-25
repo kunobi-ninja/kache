@@ -447,13 +447,15 @@ impl Cause {
                 root,
                 complete: false,
             } => format!("downstream of {root} (and more; cascade not fully resolved)"),
-            Cause::OwnInputs(groups) => format!("own inputs changed: {}", groups.join(", ")),
+            Cause::OwnInputs(groups) => {
+                format!("own inputs changed: {}", group_names(groups))
+            }
             Cause::OtherCheckout {
                 groups,
                 baseline_root,
             } => format!(
                 "differs from the build in {baseline_root}: {}",
-                groups.join(", ")
+                group_names(groups)
             ),
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
             Cause::NewUnit => {
@@ -477,6 +479,24 @@ impl Cause {
             Cause::StoreFailed(_) | Cause::LookupRejected(_) | Cause::Evicted
         )
     }
+}
+
+/// The group the wrapper records when the keys differ but no recorded group
+/// does. The key salt, extra inputs and configured environment variables are
+/// folded in after the groups.
+pub(crate) const SALT_OR_EXTRA_INPUTS: &str = "salt_or_extra_inputs";
+
+/// Key input groups on one line, by their recorded names except the one that
+/// is not a group.
+pub(crate) fn group_names(groups: &[String]) -> String {
+    let names: Vec<&str> = groups
+        .iter()
+        .map(|group| match group.as_str() {
+            SALT_OR_EXTRA_INPUTS => "key salt, extra inputs or key variables",
+            other => other,
+        })
+        .collect();
+    names.join(", ")
 }
 
 /// Misses sharing one cause.
@@ -927,8 +947,9 @@ fn unexplained_cause(event: &BuildEvent) -> Cause {
 }
 
 /// The key groups whose digests differ between two compiles of one unit,
-/// sorted, or `None` when every recorded group matches or either compile
-/// recorded none.
+/// sorted, or [`SALT_OR_EXTRA_INPUTS`] when they all match and the keys do
+/// not. `None` when the keys match too, either compile recorded no groups, or
+/// only one was stored under a key bound to its checkout.
 fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> {
     if before.key_fields.is_empty() || now.key_fields.is_empty() {
         return None;
@@ -939,7 +960,14 @@ fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> 
         .chain(now.key_fields.keys())
         .filter(|group| before.key_fields.get(*group) != now.key_fields.get(*group))
         .collect();
-    (!groups.is_empty()).then(|| groups.into_iter().cloned().collect())
+    if !groups.is_empty() {
+        return Some(groups.into_iter().cloned().collect());
+    }
+    let (before, now) = (&before.cache_key, &now.cache_key);
+    let comparable = !before.is_empty()
+        && !now.is_empty()
+        && kache_format::is_checkout_key(before) == kache_format::is_checkout_key(now);
+    (comparable && before != now).then(|| vec![SALT_OR_EXTRA_INPUTS.to_string()])
 }
 
 /// Misses in `indices` that could not be explained (whether details were
@@ -1723,10 +1751,47 @@ mod tests {
             Some(vec!["link".to_string(), "sources".to_string()])
         );
         assert_eq!(changed_groups(&before, &before), None);
+        // The same groups under another key: something outside every group.
+        let keyed = |key: &str| {
+            let mut e = before.clone();
+            e.cache_key = key.to_string();
+            e
+        };
+        let salted = Some(vec!["salt_or_extra_inputs".to_string()]);
+        assert_eq!(changed_groups(&keyed("k1"), &keyed("k2")), salted);
+        assert_eq!(changed_groups(&keyed("k1"), &keyed("k1")), None);
+        assert_eq!(changed_groups(&keyed(""), &keyed("k2")), None);
+        assert_eq!(changed_groups(&keyed("k1"), &keyed("")), None);
+        // A key bound to the checkout differs from the shared one by itself.
+        let bound = |digit: &str| format!("checkout-{}", digit.repeat(64));
+        assert_eq!(changed_groups(&keyed("k1"), &keyed(&bound("a"))), None);
+        assert_eq!(
+            changed_groups(&keyed(&bound("a")), &keyed(&bound("b"))),
+            salted
+        );
         // `explain_miss` was off for one of them: nothing to compare.
         let unrecorded = event("c", EventResult::Miss, 0, "/w", "a");
         assert_eq!(changed_groups(&unrecorded, &now), None);
         assert_eq!(changed_groups(&before, &unrecorded), None);
+    }
+
+    /// A changed key salt moves the key and no recorded group.
+    #[test]
+    fn a_changed_salt_reads_in_plain_words() {
+        let build = |session: &str, at: i64, key: &str| {
+            let mut e = with_fields(
+                with_externs(event("a", EventResult::Miss, at, "/w", session), &[]),
+                &[("args", "a1"), ("sources", "s1")],
+            );
+            e.unit_id = "u1".to_string();
+            e.cache_key = key.to_string();
+            e
+        };
+        let analysis = analyze_one(&[build("before", 0, "k1"), build("now", 100, "k2")]);
+        assert_eq!(
+            analysis.causes[0].cause.describe(),
+            "own inputs changed: key salt, extra inputs or key variables"
+        );
     }
 
     fn with_externs(mut e: BuildEvent, externs: &[(&str, &str)]) -> BuildEvent {

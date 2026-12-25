@@ -93,6 +93,12 @@ impl ProcessIdentity {
         }
     }
 
+    /// Whether a message may name this process: its start was recorded, or
+    /// this platform reports none to check against.
+    pub(crate) fn can_be_named(&self) -> bool {
+        self.start().is_some() || !cfg!(any(target_os = "linux", target_os = "macos"))
+    }
+
     /// Whether this process may still be running. Where the platform
     /// reports starts, that takes a process at this number that leads its
     /// thread group and started when this one did. Legacy records and

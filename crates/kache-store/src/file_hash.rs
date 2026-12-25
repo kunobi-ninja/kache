@@ -492,7 +492,8 @@ impl<'db> FileHashCache<'db> {
     /// [`GONE_DIRECTORY_PRUNE_ROWS`] a pass.
     pub fn prune_file_hashes(&self) -> rusqlite::Result<usize> {
         let old = self.prune_file_hashes_at(unix_now())?;
-        Ok(old + self.prune_gone_directories(GONE_DIRECTORY_PRUNE_ROWS)?)
+        Ok(old
+            + self.prune_gone_directories(GONE_DIRECTORY_PRUNE_ROWS, GONE_DIRECTORY_PRUNE_TIME)?)
     }
 
     /// Delete up to `limit` rows whose file lay below a directory that is
@@ -500,8 +501,10 @@ impl<'db> FileHashCache<'db> {
     /// write lock, and a missing directory's rows go as one key range, so a
     /// pass costs one stat for each run of files in a directory and not one
     /// for each deleted row. After each [`PRUNE_LOCK_HOLD`] of deleting, the
-    /// lock stays free for [`PRUNE_LOCK_GAP`].
-    fn prune_gone_directories(&self, limit: usize) -> rusqlite::Result<usize> {
+    /// lock stays free for [`PRUNE_LOCK_GAP`]. No further directory is checked
+    /// once the pass has taken `time`.
+    fn prune_gone_directories(&self, limit: usize, time: Duration) -> rusqlite::Result<usize> {
+        let started = Instant::now();
         let db = self.db();
         let mut page =
             db.prepare("SELECT path FROM file_hashes WHERE path >= ?1 ORDER BY path LIMIT 1000")?;
@@ -520,6 +523,9 @@ impl<'db> FileHashCache<'db> {
                 };
                 if dir == live {
                     continue;
+                }
+                if started.elapsed() >= time {
+                    break 'pages;
                 }
                 let Some((start, end)) = gone_directory_range(path, dir) else {
                     live = dir.to_path_buf();
@@ -647,6 +653,11 @@ pub const FILE_HASH_RETENTION_SECS: i64 = 30 * 86_400;
 /// one sweep busy.
 const GONE_DIRECTORY_PRUNE_ROWS: usize = 100_000;
 
+/// How long one prune looks for directories that are gone. Checking one on a
+/// network drive that does not answer can take seconds, and the sweep holds
+/// `gc.lock`. Rows it does not reach still expire by age.
+const GONE_DIRECTORY_PRUNE_TIME: Duration = Duration::from_secs(30);
+
 /// Leave the index's write lock free for [`PRUNE_LOCK_GAP`] once `held`
 /// reaches [`PRUNE_LOCK_HOLD`].
 fn yield_write_lock(held: &mut Duration) {
@@ -658,8 +669,9 @@ fn yield_write_lock(held: &mut Duration) {
 
 /// The key range below the topmost missing ancestor of `dir`, the parent of
 /// `path`. `None` when `dir` exists or cannot be judged: a relative path
-/// depends on the reader's working directory, and a missing root is a volume
-/// that is not mounted.
+/// depends on the reader's working directory, a missing root is a volume that
+/// is not mounted, and a replacement character may stand for bytes of the
+/// real name that are not Unicode.
 fn gone_directory_range(path: &str, dir: &Path) -> Option<(String, String)> {
     let gone = dir
         .ancestors()
@@ -668,10 +680,10 @@ fn gone_directory_range(path: &str, dir: &Path) -> Option<(String, String)> {
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         })
         .last()?;
-    if !dir.is_absolute() || gone.parent().is_none() {
+    let name = &path[..gone.as_os_str().len()];
+    if !dir.is_absolute() || gone.parent().is_none() || name.contains(char::REPLACEMENT_CHARACTER) {
         return None;
     }
-    let name = &path[..gone.as_os_str().len()];
     let separator = path[name.len()..].chars().next()?;
     let after = char::from_u32(separator as u32 + 1)?;
     Some((format!("{name}{separator}"), format!("{name}{after}")))
@@ -1765,13 +1777,20 @@ mod tests {
             row(&dir.path().join(gone));
         }
         // The limit ends inside the second gone directory.
-        assert_eq!(cache.prune_gone_directories(4).unwrap(), 4);
+        assert_eq!(cache.prune_gone_directories(4, Duration::MAX).unwrap(), 4);
         assert_eq!(cache.prune_file_hashes().unwrap(), 1);
         // More rows below one directory than one delete takes.
         for i in 0..1200 {
             row(&dir.path().join(format!("removed/{i}")));
         }
-        assert_eq!(cache.prune_gone_directories(700).unwrap(), 700);
+        assert_eq!(
+            cache.prune_gone_directories(700, Duration::ZERO).unwrap(),
+            0
+        );
+        assert_eq!(
+            cache.prune_gone_directories(700, Duration::MAX).unwrap(),
+            700
+        );
         assert_eq!(cache.prune_file_hashes().unwrap(), 500);
         let left: std::collections::BTreeSet<PathBuf> = db
             .prepare("SELECT path FROM file_hashes")
@@ -1781,6 +1800,35 @@ mod tests {
             .map(|path| path.unwrap().into())
             .collect();
         assert_eq!(left, kept.into());
+    }
+
+    #[test]
+    fn a_directory_that_cannot_be_judged_is_not_gone() {
+        let range =
+            |path: PathBuf| gone_directory_range(path.to_str().unwrap(), path.parent().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        // How a directory named `caf\xe9` is stored, whether it exists or not.
+        assert_eq!(range(dir.path().join("caf\u{fffd}/a")), None);
+        // Below a directory that is gone, the lossy name does not matter.
+        assert!(range(dir.path().join("gone/caf\u{fffd}/a")).is_some());
+        // An error other than "not found".
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.path().join("file"), "").unwrap();
+            assert_eq!(range(dir.path().join("file/below/a")), None);
+        }
+        // A drive that is not attached.
+        #[cfg(windows)]
+        {
+            let missing = ('D'..='Z')
+                .map(|letter| PathBuf::from(format!("{letter}:\\")))
+                .find(|root| {
+                    root.metadata()
+                        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                })
+                .expect("a free drive letter");
+            assert_eq!(range(missing.join("gone\\a")), None);
+        }
     }
 
     #[test]

@@ -60,8 +60,7 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
             "every crate built on {root} recompiled after it changed; an edit low in the dependency graph rebuilds the most"
         ),
         Cause::OwnInputs(groups) => {
-            let changed: Vec<&str> = groups.iter().map(|group| input_words(group)).collect();
-            let changed = changed.join(", ");
+            let changed = changed_inputs(groups);
             // Nothing more is recorded about an input outside every group.
             if *groups == [SALT_OR_EXTRA_INPUTS] {
                 changed
@@ -75,11 +74,15 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
             "no earlier compile was retained; later builds can reuse a stored result".to_string()
         }
         Cause::NewUnit => {
-            "a dependency, feature, profile, version or Cargo command change gives every crate built on it a new unit; later builds of the same unit reuse the result"
+            "a dependency, feature, profile, version, rustflags or Cargo command change gives every crate built on it a new unit; later builds of the same unit reuse the result"
                 .to_string()
         }
         Cause::CcInputs => {
             "Kache does not record which input changed: it can be the source, a header, a flag, the compiler, `KACHE_KEY_SALT` or a variable named in `KACHE_KEY_ENV_VARS`. To find it, compare the `[key:...]` lines of two builds run with `KACHE_LOG=trace`"
+                .to_string()
+        }
+        Cause::CcInconclusive => {
+            "no earlier compile is certain to be of the same object by the same Kache version. If one is, the source, a header, a flag, the compiler, `KACHE_KEY_SALT` or a variable named in `KACHE_KEY_ENV_VARS` can differ. To find it, compare the `[key:...]` lines of two builds run with `KACHE_LOG=trace`"
                 .to_string()
         }
         Cause::NoRecordedDiff => {
@@ -153,6 +156,12 @@ fn checkout_fix(groups: &[String]) -> String {
     message
 }
 
+/// What changed, in words, for the key input groups that differ.
+pub(crate) fn changed_inputs(groups: &[String]) -> String {
+    let changed: Vec<&str> = groups.iter().map(|group| input_words(group)).collect();
+    changed.join(", ")
+}
+
 /// A cache-key input group in words.
 fn input_words(group: &str) -> &str {
     match group {
@@ -172,7 +181,7 @@ fn input_words(group: &str) -> &str {
         "crate" => "its name, edition or crate type changed",
         "build_script_inputs" => "a file or variable its build script declared changed",
         SALT_OR_EXTRA_INPUTS => {
-            "every recorded input group matches; it can be the key salt (`KACHE_KEY_SALT`), an extra input (`extra_inputs`) or a variable named in `KACHE_KEY_ENV_VARS`"
+            "every input group both compiles recorded matches; it can be the key salt (`KACHE_KEY_SALT`), an extra input (`extra_inputs`), a variable named in `KACHE_KEY_ENV_VARS` or, if only one recorded it, the terminal width"
         }
         other => other,
     }
@@ -760,7 +769,7 @@ mod tests {
         );
         assert!(!file_name.contains("probably"), "{file_name}");
         assert!(fix(&Cause::NewUnit, max, false).starts_with(
-            "a dependency, feature, profile, version or Cargo command change gives every crate"
+            "a dependency, feature, profile, version, rustflags or Cargo command change gives every crate"
         ));
         let checkout = |groups: &[&str]| {
             fix(
@@ -816,7 +825,15 @@ mod tests {
         let cc = fix(&Cause::CcInputs, max, false);
         assert!(cc.contains("it can be the source"), "{cc}");
         assert!(cc.contains("`KACHE_KEY_SALT`"), "{cc}");
-        for text in [recorded_fix, cc, fix(&Cause::Unexplained, max, true)] {
+        let unsure = fix(&Cause::CcInconclusive, max, false);
+        assert!(unsure.contains("`KACHE_LOG=trace`"), "{unsure}");
+        assert!(unsure.contains("a flag, the compiler"), "{unsure}");
+        for text in [
+            recorded_fix,
+            cc,
+            unsure,
+            fix(&Cause::Unexplained, max, true),
+        ] {
             assert!(!text.contains("config set"), "already on: {text}");
         }
         for (group, words) in [

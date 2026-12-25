@@ -4807,6 +4807,49 @@ fn explain_does_not_suggest_explain_miss_when_it_is_on() {
     assert!(!suggested(), "it is on");
 }
 
+/// A recorded change is named, and a C miss gets its candidates, so neither
+/// report guesses at a source, dependency or compiler version change.
+#[test]
+fn explain_does_not_guess_past_a_recorded_change_or_for_c() {
+    let e = env();
+    let project = scaffold_lib("alone", "pub fn value() -> u32 { 42 }\n");
+    let source = project.path().join("unit.c");
+    std::fs::write(&source, "int unit(void) { return 1; }\n").unwrap();
+    let target = project.path().join("target");
+    for salt in ["one", "two"] {
+        std::fs::write(
+            e.cache.join("config.toml"),
+            format!("[cache]\nexplain_miss = true\nscheduler = false\ndaemon_publish = false\nkey_salt = \"{salt}\"\n"),
+        )
+        .unwrap();
+        let built = e.wrapper_build(project.path(), &target);
+        assert!(built.status.success(), "{built:?}");
+        std::fs::remove_dir_all(&target).unwrap();
+        #[cfg(unix)]
+        e.cmd()
+            .args(["cc", "-c"])
+            .arg(&source)
+            .arg("-o")
+            .arg(project.path().join("unit.o"))
+            // Cargo sets it for this test; it would name the compile.
+            .env_remove("CARGO_PKG_NAME")
+            .assert()
+            .success();
+    }
+    let explained = |name: &str, words: &str| {
+        e.cmd()
+            .args(["explain", name])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("    - same config as "))
+            .stdout(predicates::str::contains(words))
+            .stdout(predicates::str::contains("likely a source").not());
+    };
+    explained("alone", "it can be the key salt");
+    #[cfg(unix)]
+    explained("unit.c", "`KACHE_LOG=trace`");
+}
+
 /// Two checkouts with different rustflags: the report says the flags differ. It
 /// neither guesses at another reason nor claims a checkout path that is not
 /// there, and it names an edit that came with the flags.

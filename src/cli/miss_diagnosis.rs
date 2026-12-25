@@ -23,8 +23,8 @@ pub(super) struct MissDiagnosis {
     /// Set when the miss was compared with another checkout of the project,
     /// because its own build tree had no earlier build of the crate.
     pub checkout: Option<CheckoutComparison>,
-    /// Something recorded says why the key differs, so the report need not
-    /// guess. Set by [`MissDiagnosis::note_known_cause`].
+    /// The report need not guess why the key differs: something recorded says
+    /// it, or this is a C or C++ compile, which a hint covers.
     pub cause_known: bool,
     pub hints: Vec<String>,
 }
@@ -72,10 +72,10 @@ impl MissDiagnosis {
         }
     }
 
-    /// Record whether the dependency walk, the other checkout or a hint so far
-    /// names what differs. Call before adding hints that only warn.
-    pub fn note_known_cause(&mut self) {
-        self.cause_known = !self.hints.is_empty()
+    /// Whether the dependency walk, the other checkout or a hint so far names
+    /// what differs. Ask before adding hints that only warn.
+    pub fn names_a_cause(&self) -> bool {
+        !self.hints.is_empty()
             || self
                 .dependency_chain
                 .as_ref()
@@ -85,8 +85,20 @@ impl MissDiagnosis {
                     checkout.verdict,
                     CheckoutVerdict::OwnInputs | CheckoutVerdict::Dependencies
                 )
-            });
+            })
     }
+}
+
+/// What the build report says about a miss that the rest of this report does
+/// not cover: the unit's own inputs, or C and C++.
+pub(super) fn cause_hint(cause: &crate::tui_sessions::Cause) -> Option<String> {
+    use crate::tui_sessions::Cause;
+    let detail = match cause {
+        Cause::OwnInputs(groups) => crate::explain::changed_inputs(groups),
+        Cause::CcInputs | Cause::CcInconclusive => crate::explain::fix(cause, 0, true),
+        _ => return None,
+    };
+    Some(format!("{}: {detail}", cause.describe()))
 }
 
 /// Suggestions from observed input differences, without exposing values or
@@ -170,8 +182,7 @@ mod tests {
         let known = |set: &dyn Fn(&mut MissDiagnosis)| {
             let mut diagnosis = MissDiagnosis::new(&miss(), false, 2, true, None, true);
             set(&mut diagnosis);
-            diagnosis.note_known_cause();
-            diagnosis.cause_known
+            diagnosis.names_a_cause()
         };
         assert!(!known(&|_| {}));
         assert!(known(&|d| d.hints.push("MODE differs".into())));
@@ -214,6 +225,20 @@ mod tests {
                 "{verdict:?}"
             );
         }
+    }
+
+    #[test]
+    fn own_inputs_and_c_misses_get_the_build_report_words() {
+        use crate::tui_sessions::Cause;
+        assert_eq!(
+            cause_hint(&Cause::OwnInputs(vec!["sources".into()])).unwrap(),
+            "own inputs changed: sources: its source files changed"
+        );
+        for cause in [Cause::CcInputs, Cause::CcInconclusive] {
+            let hint = cause_hint(&cause).unwrap();
+            assert!(hint.contains("`KACHE_LOG=trace`"), "{hint}");
+        }
+        assert_eq!(cause_hint(&Cause::NewUnit), None);
     }
 
     #[test]

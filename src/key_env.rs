@@ -49,12 +49,18 @@ pub(crate) const KEY_ENV_VARS: &[&str] = &[
 /// The one family the key reads by prefix: Cargo's `CARGO_CFG_*` variables.
 const CARGO_CFG_PREFIX: &str = "CARGO_CFG_";
 
+/// Set by Cargo only while it compiles an integration test or a benchmark.
+const TARGET_TMPDIR: &str = "CARGO_TARGET_TMPDIR";
+const BIN_EXE_PREFIX: &str = "CARGO_BIN_EXE_";
+
 /// A snapshot of the variables in [`KEY_ENV_VARS`], the `CARGO_CFG_*` family,
-/// and the working directory.
+/// the target paths Cargo gives an integration test, and the working
+/// directory.
 #[derive(Debug, Default)]
 pub(crate) struct KeyEnv {
     vars: Vec<(&'static str, OsString)>,
     cargo_cfgs: Vec<(OsString, OsString)>,
+    test_paths: Vec<(String, OsString)>,
     cwd: Option<PathBuf>,
     /// Set when a read named a variable missing from [`KEY_ENV_VARS`].
     undeclared_read: Cell<bool>,
@@ -91,8 +97,15 @@ impl KeyEnv {
                 env.vars.push((declared, value.into()));
             } else if name.to_string_lossy().starts_with(CARGO_CFG_PREFIX) {
                 env.cargo_cfgs.push((name, value.into()));
+            } else if let Some(name) = name
+                .to_str()
+                .filter(|name| *name == TARGET_TMPDIR || name.starts_with(BIN_EXE_PREFIX))
+            {
+                env.test_paths.push((name.to_owned(), value.into()));
             }
         }
+        env.test_paths.retain(|(_, value)| !value.is_empty());
+        env.test_paths.sort();
         env
     }
 
@@ -127,6 +140,22 @@ impl KeyEnv {
     /// Every `CARGO_CFG_*` variable, in no particular order.
     pub(crate) fn cargo_cfgs(&self) -> impl Iterator<Item = (OsString, OsString)> + '_ {
         self.cargo_cfgs.iter().cloned()
+    }
+
+    /// `CARGO_TARGET_TMPDIR` and the `CARGO_BIN_EXE_*` variables, sorted, when
+    /// Cargo compiles an integration test or a benchmark. Empty for any other
+    /// unit: a Cargo that a test starts inherits `CARGO_BIN_EXE_*`, and its
+    /// dependencies must keep their keys.
+    pub(crate) fn test_paths(&self) -> &[(String, OsString)] {
+        if self
+            .test_paths
+            .iter()
+            .any(|(name, _)| name == TARGET_TMPDIR)
+        {
+            &self.test_paths
+        } else {
+            &[]
+        }
     }
 
     /// The working directory, `None` when it could not be read.
@@ -176,6 +205,27 @@ mod tests {
             "PATH and CARGO_PRIMARY_PACKAGE are dropped"
         );
         assert_eq!(env.cwd(), Some(Path::new("/work")));
+    }
+
+    #[test]
+    fn test_paths_need_the_variable_only_a_test_compile_has() {
+        let paths = |vars: &[(&str, &str)]| {
+            let env = KeyEnv::from_parts(vars.iter().copied(), None);
+            env.test_paths()
+                .iter()
+                .map(|(name, value)| format!("{name}={}", value.to_str().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let tool = ("CARGO_BIN_EXE_tool", "/t/debug/tool");
+        assert_eq!(
+            paths(&[("CARGO_TARGET_TMPDIR", "/t/tmp"), tool, ("CARGO", "/c")]),
+            [
+                "CARGO_BIN_EXE_tool=/t/debug/tool",
+                "CARGO_TARGET_TMPDIR=/t/tmp"
+            ]
+        );
+        assert!(paths(&[tool]).is_empty(), "inherited by a nested Cargo");
+        assert!(paths(&[tool, ("CARGO_TARGET_TMPDIR", "")]).is_empty());
     }
 
     #[test]

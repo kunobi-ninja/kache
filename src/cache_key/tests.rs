@@ -16545,6 +16545,95 @@ fn an_include_from_another_crates_macro_keys_both_with_and_without_the_path() {
     }
 }
 
+/// Cargo gives an integration test paths in its target directory. The shared
+/// key leaves out the ones rustc did not report, the alternate key holds them,
+/// and a compile whose outputs cannot be checked has them in the key itself.
+#[test]
+fn unreported_test_paths_are_only_in_the_alternate_key() {
+    let _lock = key_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("lib.rs");
+    std::fs::write(&source, "fn main() {}").unwrap();
+    let key = |vars: &[(&str, &str)], reported: &[&str], flags: &[&str]| {
+        let mut argv = vec!["rustc", "--crate-name", "helper", source.to_str().unwrap()];
+        argv.extend(flags);
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        let env_deps = vars
+            .iter()
+            .filter(|(name, _)| reported.contains(name))
+            .map(|(name, value)| (name.to_string(), Some(value.to_string())))
+            .collect();
+        provide_dep_info(
+            DepInfo {
+                source_files: vec![source.clone()],
+                env_deps,
+            },
+            None,
+        );
+        let (key, outputs) = compute_cache_key_with_outputs(
+            &RustcArgs::parse(&argv).unwrap(),
+            &FileHasher::new(),
+            &PathNormalizer::empty(),
+            &KeyEnv::from_parts(vars.iter().copied(), None),
+        );
+        (
+            key.unwrap(),
+            outputs.literal_paths_key,
+            outputs.unreported_paths,
+        )
+    };
+    const TMP: &str = "CARGO_TARGET_TMPDIR";
+    const TOOL: &str = "CARGO_BIN_EXE_tool";
+    const TOOL2: &str = "CARGO_BIN_EXE_tool2";
+    let one = [
+        (TMP, "/one/tmp"),
+        (TOOL, "/one/debug/tool"),
+        (TOOL2, "/one/debug/tool2"),
+    ];
+    let two = [
+        (TMP, "/two/tmp"),
+        (TOOL, "/two/debug/tool"),
+        (TOOL2, "/two/debug/tool2"),
+    ];
+
+    let first = key(&one, &[], &[]);
+    let second = key(&two, &[], &[]);
+    assert_eq!(first.0, second.0);
+    assert_eq!(
+        first.2,
+        ["/one/debug/tool", "/one/debug/tool2", "/one/tmp"].map(PathBuf::from)
+    );
+    assert!(first.1.is_some());
+    assert_ne!(first.1, second.1);
+    let one_differs = key(&[one[0], two[1], one[2]], &[], &[]);
+    assert_eq!(one_differs.0, first.0);
+    assert_ne!(one_differs.1, first.1, "every path counts");
+
+    let library = key(&[], &[], &[]);
+    assert_eq!((&library.1, library.2.len()), (&None, 0));
+    assert_ne!(library.0, first.0, "older entries of a test are not reused");
+    assert_eq!(key(&one[1..], &[], &[]), library, "an inherited variable");
+
+    let reported = key(&one, &[TOOL], &[]);
+    assert_eq!(reported.2, [PathBuf::from("/one/tmp")], "tool2 is settled");
+    assert_ne!(reported.0, key(&two, &[TOOL], &[]).0);
+    let all = key(&one, &[TMP, TOOL], &[]);
+    assert_eq!((all.1, all.2.len()), (None, 0));
+
+    for (flags, searched) in [
+        (&["-C", "linker-plugin-lto"][..], false),
+        (&["-O"], false),
+        (&["-C", "opt-level=0", "-C", "opt_level=s"], false),
+        (&["-C", "opt-level=0"], true),
+        (&["-O", "-C", "opt-level=0"], true),
+    ] {
+        let first = key(&one, &[], flags);
+        assert_eq!(first.1.is_some(), searched, "{flags:?}");
+        assert_eq!(first.2.len(), if searched { 3 } else { 0 }, "{flags:?}");
+        assert_eq!(first.0 == key(&two, &[], flags).0, searched, "{flags:?}");
+    }
+}
+
 /// The unit's OUT_DIR comes from the snapshot: a value under it is baked
 /// only when the snapshot names that OUT_DIR.
 #[test]

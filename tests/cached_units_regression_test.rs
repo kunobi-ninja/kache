@@ -628,6 +628,131 @@ fn code_included_by_another_crates_macro_is_shared_unless_it_keeps_the_path() {
     assert_eq!(build(second.path(), &two), outcome("8", "miss", "miss"));
 }
 
+/// Integration tests of a package with a binary `tool`. `named` holds paths
+/// that a proc macro read with `std::env::var`, which rustc does not report.
+/// `plain` runs the same macro and holds none.
+fn write_macro_test_paths_workspace(root: &Path) {
+    let write = |relative: &str, content: &str| {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"macros\", \"app\"]\nresolver = \"2\"\n",
+    );
+    write(
+        "macros/Cargo.toml",
+        "[package]\nname = \"macros\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        "macros/src/lib.rs",
+        r#"use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value_of(input: TokenStream) -> TokenStream {
+    let name = input.to_string();
+    let value = std::env::var(name.trim_matches('"')).unwrap();
+    format!("{value:?}").parse().unwrap()
+}
+"#,
+    );
+    write(
+        "app/Cargo.toml",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [dev-dependencies]\nmacros = { path = \"../macros\" }\n\n\
+         [[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n\n\
+         [[test]]\nname = \"named\"\nharness = false\n\n\
+         [[test]]\nname = \"plain\"\nharness = false\n\n\
+         [[test]]\nname = \"compared\"\nharness = false\n",
+    );
+    write("app/src/main.rs", "fn main() {}\n");
+    write(
+        "app/tests/named.rs",
+        r#"fn main() {
+    println!("{}", macros::value_of!("CARGO_BIN_EXE_tool"));
+    println!("{}", macros::value_of!("CARGO_TARGET_TMPDIR"));
+}
+"#,
+    );
+    write(
+        "app/tests/plain.rs",
+        "fn main() { println!(\"{}\", macros::value_of!(\"CARGO_PKG_NAME\")); }\n",
+    );
+    write(
+        "app/tests/compared.rs",
+        r#"fn main() {
+    let given = std::env::args().nth(1).unwrap();
+    println!("{}", given == macros::value_of!("CARGO_BIN_EXE_tool"));
+}
+"#,
+    );
+}
+
+#[test]
+fn a_test_path_only_a_macro_read_is_not_restored_into_another_target() {
+    let fx = fixture_from(write_macro_test_paths_workspace);
+    let second = TempDir::new().unwrap();
+    write_macro_test_paths_workspace(second.path());
+    let test = |workspace: &Path, target: &Path| {
+        common::settle_writes(&[workspace]);
+        let mark = event_count(&fx.cache);
+        let output = run(cargo("test", workspace, &fx.home, &fx.cache, target, &[])
+            .args(["-q", "--test", "named", "--test", "plain"]));
+        let printed = String::from_utf8(output.stdout).unwrap();
+        let paths: Vec<_> = printed
+            .lines()
+            .filter(|line| Path::new(line).is_absolute())
+            .collect();
+        assert_eq!(paths.len(), 2, "{printed}");
+        for path in paths {
+            assert!(
+                Path::new(path).starts_with(target),
+                "{path} in {target:?}: {printed}"
+            );
+        }
+        let events = events_since(&fx.cache, mark);
+        let result = |name| results_for(&events, name).join(",");
+        (result("named"), result("plain"))
+    };
+    let outcome = |named: &str, plain: &str| (named.to_owned(), plain.to_owned());
+    let (one, two, three) = (target(&fx, "one"), target(&fx, "two"), target(&fx, "three"));
+    assert_eq!(test(&fx.workspace, &one), outcome("miss", "miss"));
+    assert_eq!(test(second.path(), &two), outcome("miss", "local_hit"));
+    // Another target directory of the same checkout.
+    assert_eq!(test(&fx.workspace, &three), outcome("miss", "local_hit"));
+    // Back in the first target directory the path is the right one.
+    std::fs::remove_dir_all(&one).unwrap();
+    assert_eq!(test(&fx.workspace, &one), outcome("local_hit", "local_hit"));
+}
+
+/// Optimized code compares with a constant in pieces, so the output holds no
+/// path to find. Short targets, as LLVM only does this up to a length.
+#[cfg(unix)]
+#[test]
+fn an_optimized_test_that_compares_a_path_is_not_shared_between_targets() {
+    let fx = fixture_from(write_macro_test_paths_workspace);
+    let targets = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+    let targets = targets.path().canonicalize().unwrap();
+    for (name, expected) in [("one", "miss"), ("two", "miss"), ("one", "local_hit")] {
+        let target = targets.join(name);
+        let _ = std::fs::remove_dir_all(&target);
+        common::settle_writes(&[&fx.workspace]);
+        let mark = event_count(&fx.cache);
+        let output = run(
+            cargo("test", &fx.workspace, &fx.home, &fx.cache, &target, &[])
+                .args(["-q", "--release", "--test", "compared", "--"])
+                .arg(target.join("release/tool")),
+        );
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            printed.lines().any(|line| line == "true"),
+            "{name}: {printed}"
+        );
+        let events = events_since(&fx.cache, mark);
+        assert_eq!(results_for(&events, "compared"), [expected], "{name}");
+    }
+}
+
 /// Discovery can time out on a different tree before the owner knows its
 /// final key. Both checkouts can then compile; only one may publish.
 fn raced_other_checkout(first: &Value, second: &Value) -> bool {

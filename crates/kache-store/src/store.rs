@@ -1914,16 +1914,16 @@ const DELETE_ENTRY_UNREFERENCED_BLOBS: &str = "DELETE FROM blobs
 /// megabytes.
 pub const TOMBSTONE_RETENTION_DAYS: u64 = 14;
 
-/// How long one transaction of the tombstone prune deletes rows before it
+/// How long one transaction of an index prune deletes rows before it
 /// commits: it holds the index's write lock this long, plus one row and the
 /// commit.
-const PRUNE_LOCK_HOLD: Duration = Duration::from_millis(100);
+pub(crate) const PRUNE_LOCK_HOLD: Duration = Duration::from_millis(100);
 
-/// How long the tombstone prune leaves the write lock free before each of
+/// How long an index prune leaves the write lock free before each of
 /// its transactions: a little longer than the longest sleep (100 ms) of
 /// SQLite's default busy handler between tries, the poll interval of a
 /// writer that has already waited a while.
-const PRUNE_LOCK_GAP: Duration = Duration::from_millis(110);
+pub(crate) const PRUNE_LOCK_GAP: Duration = Duration::from_millis(110);
 
 /// Default maximum wait for another process to publish a key it is building.
 pub const BUILD_LOCK_TIMEOUT: Duration = Duration::from_secs(600);

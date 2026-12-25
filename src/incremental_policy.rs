@@ -18,7 +18,8 @@
 //! Cross-worktree imports keep independent files because codegen can rewrite
 //! data inherited from a finalized session. A crash, a signal, an unknown exit
 //! or an error about rustc's incremental files resets the unit (see
-//! [`compile_outcome`]).
+//! [`compile_outcome`]). A crash over imported state also retires the seed it
+//! came from (see [`seed_origin`]).
 
 use crate::args::RustcArgs;
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod cleanup;
+mod seed_origin;
 mod seed_store;
 mod worktree_seed;
 pub(crate) use cleanup::{preview_stale, prune_stale};
@@ -152,18 +154,59 @@ pub(crate) enum CompileOutcome {
     /// is then the previous one or, after a linker error or a late exit, a new
     /// and complete one.
     CompileError,
-    /// An internal compiler error (101), a signal, any other status, a spawn
-    /// or pipe failure, or an error about the incremental files.
+    /// rustc broke: an internal compiler error (101), a fatal signal or
+    /// Windows exception, or an error about the incremental files. The state
+    /// it read may be the cause.
+    Crash,
+    /// Nothing judged the state: the compiler was killed from outside, could
+    /// not run, or Kache gave the attempt up.
     Abnormal,
 }
 
-/// `signaled`: a Unix signal ended the compiler; `exit_code` then reads 1.
-pub(crate) fn compile_outcome(exit_code: i32, signaled: bool, stderr: &str) -> CompileOutcome {
-    match (signaled, exit_code) {
-        (false, 0) => CompileOutcome::Success,
-        (false, 1) if !reports_incremental_failure(stderr) => CompileOutcome::CompileError,
+/// `signal`: the Unix signal that ended the compiler; `exit_code` then reads 1.
+pub(crate) fn compile_outcome(exit_code: i32, signal: Option<i32>, stderr: &str) -> CompileOutcome {
+    let outcome = match (signal, exit_code) {
+        (Some(signal), _) if crash_signal(signal) => CompileOutcome::Crash,
+        (Some(_), _) => CompileOutcome::Abnormal,
+        (None, 0) => CompileOutcome::Success,
+        (None, 1) if !reports_incremental_failure(stderr) => CompileOutcome::CompileError,
+        (None, 1 | 101) => CompileOutcome::Crash,
+        (None, code) if windows_exception(code) => CompileOutcome::Crash,
         _ => CompileOutcome::Abnormal,
+    };
+    match outcome {
+        CompileOutcome::Crash if reports_full_disk(stderr) => CompileOutcome::Abnormal,
+        outcome => outcome,
     }
+}
+
+/// A full disk breaks a compile over any state. Windows translates the
+/// message, never the code.
+fn reports_full_disk(stderr: &str) -> bool {
+    stderr.contains("No space left on device") || stderr.contains("(os error 112)")
+}
+
+/// Signals a process raises by failing. SIGINT, SIGTERM and SIGKILL (also the
+/// kernel's out-of-memory choice) come from outside.
+#[cfg(unix)]
+fn crash_signal(signal: i32) -> bool {
+    matches!(
+        signal,
+        libc::SIGABRT | libc::SIGBUS | libc::SIGFPE | libc::SIGILL | libc::SIGSEGV | libc::SIGTRAP
+    )
+}
+
+#[cfg(not(unix))]
+fn crash_signal(_signal: i32) -> bool {
+    false
+}
+
+/// An NTSTATUS error such as an access violation, except the Ctrl-C exit.
+/// Unix exit codes are never this large.
+fn windows_exception(code: i32) -> bool {
+    const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+    let status = code as u32;
+    status >> 28 == 0xC && status != STATUS_CONTROL_C_EXIT
 }
 
 /// Whether rustc reported that its incremental files failed.
@@ -186,7 +229,7 @@ fn blames_incremental_state(line: &str) -> bool {
             field("level") != Some("warning")
                 && field("message").is_some_and(names_incremental_state)
         }
-        Err(_) => !line.starts_with("warning"),
+        Err(_) => !crate::term::strip_sgr(line).starts_with("warning"),
     }
 }
 
@@ -528,7 +571,7 @@ impl AdaptiveUnit {
             // resets it rather than borrowing an incomplete graph.
             return None;
         }
-        if !ensure_real_directory(&unit.rustc_dir) {
+        if !seed_origin::SeedOrigin::forget(&unit) || !ensure_real_directory(&unit.rustc_dir) {
             return None;
         }
         Some(Lease {
@@ -1100,8 +1143,14 @@ impl Lease {
             // (see `CompileOutcome::CompileError`). An empty directory is kept
             // too: an active lease still requires files.
             CompileOutcome::CompileError => true,
-            CompileOutcome::Abnormal => false,
+            CompileOutcome::Crash | CompileOutcome::Abnormal => false,
         };
+        // Before the reset below forgets which seed this state came from.
+        if outcome == CompileOutcome::Crash
+            && let Some(origin) = seed_origin::SeedOrigin::load(&self.unit)
+        {
+            origin.retire(self.seed_store.as_ref().map(|store| store.profile()));
+        }
         let next = match (self.completion, outcome) {
             (Completion::DeferredSeed { previous }, _) => {
                 // Unqualified success stored no artifact. Clear learning while
@@ -1435,6 +1484,7 @@ fn reset_locked(unit: &AdaptiveUnit) -> bool {
     }
     if !remove_path_safely(&unit.rustc_dir)
         || !remove_path_safely(&unit.unit_dir.join(DEFERRED_GRAPH))
+        || !seed_origin::SeedOrigin::forget(unit)
     {
         return false;
     }
@@ -1779,6 +1829,21 @@ mod tests {
                 .any(|arg| arg.contains("incremental="))
         );
         assert!(!lease.finish_at(CompileOutcome::Success, 101));
+    }
+
+    /// A deferred seed starts over, so an earlier import is not to blame.
+    #[test]
+    fn deferred_seed_forgets_where_the_discarded_graph_came_from() {
+        use seed_origin::{SeedHome, SeedOrigin};
+        let (temp, _args, unit) = fixture();
+        teach(&unit, 10);
+        fs::create_dir(&unit.rustc_dir).unwrap();
+        fs::write(temp.path().join(worktree_seed::MARKER), b"key").unwrap();
+        let origin = SeedOrigin::of(SeedHome::Store, temp.path(), "key").unwrap();
+        assert!(origin.store(&unit));
+        let lease = unit.try_deferred_seed().unwrap();
+        assert_eq!(SeedOrigin::load(&unit), None);
+        assert!(!lease.finish(CompileOutcome::Abnormal));
     }
 
     #[test]
@@ -3409,7 +3474,7 @@ mod tests {
 
     #[test]
     fn compile_outcome_trusts_only_an_ordinary_error() {
-        use CompileOutcome::{Abnormal, CompileError, Success};
+        use CompileOutcome::{Abnormal, CompileError, Crash, Success};
         // rustc 1.99 `--error-format=json` lines, shortened. The type error
         // quotes the phrase outside its message: in source and explanation.
         const TYPE_ERROR: &str = r#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":"Expected type did not match the received type, with or without incremental compilation.\n"},"level":"error","spans":[],"children":[],"rendered":"error[E0308]: mismatched types\n --> src/lib.rs:1:26\n  |\n1 | pub fn answer() -> u64 { \"incremental compilation\" }\n"}"#;
@@ -3420,44 +3485,83 @@ mod tests {
         const NO_HARD_LINKS: &str = r#"{"$message_type":"diagnostic","message":"hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working`","code":null,"level":"warning","spans":[],"children":[],"rendered":"warning: hard linking files in the incremental compilation cache failed\n\n"}"#;
         let no_hard_links_then_type_error = format!("{NO_HARD_LINKS}\n{TYPE_ERROR}\n");
 
-        for (exit_code, signaled, stderr, expected) in [
-            (0, false, "", Success),
-            (1, false, TYPE_ERROR, CompileError),
+        for (exit_code, signal, stderr, expected) in [
+            (0, None, "", Success),
+            (1, None, TYPE_ERROR, CompileError),
             // rustc's own Ctrl-C exit, or a Windows forced termination.
-            (1, false, "", CompileError),
-            (1, true, "", Abnormal),
+            (1, None, "", CompileError),
+            // Ctrl-C, the out-of-memory killer and a cancelled build.
+            (1, Some(2), "", Abnormal),
+            (1, Some(9), "", Abnormal),
+            (1, Some(15), "", Abnormal),
             // An internal compiler error.
-            (101, false, "", Abnormal),
-            (2, false, "", Abnormal),
+            (101, None, "", Crash),
+            (2, None, "", Abnormal),
             // STATUS_ACCESS_VIOLATION.
-            (0xC000_0005_u32 as i32, false, "", Abnormal),
-            (1, false, LOCK_FAILED, Abnormal),
-            (1, false, LOCK_FAILED_WITH_WARNING_CHILD, Abnormal),
-            (1, false, DEP_GRAPH_MOVE_FAILED, Abnormal),
+            (0xC000_0005_u32 as i32, None, "", Crash),
+            // A Windows console Ctrl-C, and codes that are no exception.
+            (0xC000_013A_u32 as i32, None, "", Abnormal),
+            (0x4000_0005, None, "", Abnormal),
+            (1, None, LOCK_FAILED, Crash),
+            (1, None, LOCK_FAILED_WITH_WARNING_CHILD, Crash),
+            // A full disk says nothing about the state.
+            (1, None, DEP_GRAPH_MOVE_FAILED, Abnormal),
+            (101, None, "panicked: No space left on device", Abnormal),
             (
                 1,
-                false,
+                None,
+                "error: incremental compilation: Espace insuffisant (os error 112)",
+                Abnormal,
+            ),
+            (
+                1,
+                None,
                 no_hard_links_then_type_error.as_str(),
                 CompileError,
             ),
             (
                 1,
-                false,
+                None,
                 "error: incremental compilation: could not create session directory lock file",
-                Abnormal,
+                Crash,
             ),
             (
                 1,
-                false,
+                None,
                 "warning: hard linking files in the incremental compilation cache failed\n\
                  error[E0308]: mismatched types",
                 CompileError,
             ),
+            (
+                1,
+                None,
+                "\x1b[1m\x1b[33mwarning\x1b[0m\x1b[1m: hard linking files in the incremental compilation cache failed",
+                CompileError,
+            ),
         ] {
             assert_eq!(
-                compile_outcome(exit_code, signaled, stderr),
+                compile_outcome(exit_code, signal, stderr),
                 expected,
-                "exit {exit_code}, signaled {signaled}, stderr {stderr:?}"
+                "exit {exit_code}, signal {signal:?}, stderr {stderr:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_raised_by_the_compiler_is_a_crash() {
+        for signal in [
+            libc::SIGABRT,
+            libc::SIGBUS,
+            libc::SIGFPE,
+            libc::SIGILL,
+            libc::SIGSEGV,
+            libc::SIGTRAP,
+        ] {
+            assert_eq!(
+                compile_outcome(1, Some(signal), ""),
+                CompileOutcome::Crash,
+                "signal {signal}"
             );
         }
     }

@@ -7186,7 +7186,7 @@ fn adaptive_compile_before_key(
         crate::invocation::io::stderr(),
     );
     after_rustc_exit(result.exit_code, &result.stderr, ctx.config, ctx.args);
-    let outcome = compile_outcome(result.exit_code, result.signaled, &result.stderr);
+    let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     // A portable lease uses different path remapping from the cache lane.
     // Only a target-local check has the same remaps and no linked artifacts.
@@ -9427,7 +9427,7 @@ fn adaptive_incremental_with_event<R: Into<String>>(
         crate::invocation::io::stderr(),
     );
     after_rustc_exit(result.exit_code, &result.stderr, config, args);
-    let outcome = compile_outcome(result.exit_code, result.signaled, &result.stderr);
+    let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
     let kept = lease.finish(outcome);
     tracing::debug!(

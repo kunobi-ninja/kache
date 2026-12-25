@@ -95,12 +95,23 @@ impl std::fmt::Display for MetadataMayBeVisible {
 
 impl std::error::Error for MetadataMayBeVisible {}
 
+/// The Unix signal that ended a process. Windows has none.
+pub(crate) fn exit_signal(status: &std::process::ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    return std::os::unix::process::ExitStatusExt::signal(status);
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
 /// Result of running rustc.
 pub struct CompileResult {
     pub exit_code: i32,
-    /// A Unix signal ended the compiler. `exit_code` then reads 1, as for a
-    /// compile error.
-    pub signaled: bool,
+    /// The Unix signal that ended the compiler. `exit_code` then reads 1, as
+    /// for a compile error.
+    pub signal: Option<i32>,
     pub stdout: String,
     /// Complete compiler stderr, retained for cache storage.
     pub stderr: String,
@@ -466,7 +477,7 @@ pub(crate) fn run_rustc(
 
     Ok(CompileResult {
         exit_code,
-        signaled: status.code().is_none(),
+        signal: exit_signal(&status),
         stdout,
         stderr: stderr.into_owned(),
         pending_stderr: forwarding_metadata
@@ -1224,7 +1235,7 @@ fi
                         )
                         .unwrap();
                         assert_eq!(result.exit_code, 0, "{}", result.stderr);
-                        assert!(!result.signaled);
+                        assert_eq!(result.signal, None);
                         assert_eq!(
                             fs::read_to_string(cwd.join("actual-args")).unwrap(),
                             format!("{}\n", expected_args.join("\n"))
@@ -2019,7 +2030,7 @@ fi
         ] {
             let result = CompileResult {
                 exit_code: 0,
-                signaled: false,
+                signal: None,
                 stdout: String::new(),
                 stderr: "complete stderr".to_owned(),
                 pending_stderr: pending.map(str::to_owned),

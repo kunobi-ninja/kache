@@ -1003,8 +1003,15 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         }
     } else if event.unit_id.is_empty() || previous_unit.is_some() {
         unexplained_cause(event)
-    } else {
+    } else if events[..index].iter().any(|before| {
+        before.root == event.root
+            && before.crate_name == event.crate_name
+            && !before.unit_id.is_empty()
+    }) {
         Cause::NewUnit
+    } else {
+        // The earlier compiles recorded no unit: this can be the same one.
+        Cause::NoRecordedDiff
     }
 }
 
@@ -1758,6 +1765,13 @@ mod tests {
         };
         assert_eq!(cause("edited"), Cause::OwnInputs(vec!["sources".into()]));
         assert_eq!(cause("rewired"), Cause::NewUnit);
+        // An earlier compile that recorded no unit can be of the same one.
+        let mut unnamed = events.clone();
+        unnamed[1].unit_id.clear();
+        assert_eq!(
+            cause_of(&unnamed, 4, &History::of(&unnamed)),
+            Cause::NoRecordedDiff
+        );
         assert_eq!(cause("again"), Cause::Unexplained);
         let now: Vec<usize> = (3..events.len()).collect();
         assert_eq!(unexplained_misses(&events, &now), 1);

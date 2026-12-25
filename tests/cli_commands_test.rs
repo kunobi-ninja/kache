@@ -4766,6 +4766,47 @@ fn why_miss_reports_key_mismatch_after_source_edit() {
         .stdout(predicates::str::contains("kachediff"));
 }
 
+/// Build script runs never record details, so a build with no other misses must
+/// not be told to turn on a setting that is on.
+#[test]
+fn explain_does_not_suggest_explain_miss_when_it_is_on() {
+    let e = env();
+    let lines: String = [("s1", 1, "aa"), ("s2", 2, "bb")]
+        .iter()
+        .map(|(session, minute, key)| {
+            serde_json::json!({
+                "ts": format!("2026-01-01T00:0{minute}:00Z"),
+                "crate_name": "build_script_run",
+                "package": "native-sys",
+                "root": "/w",
+                "session_id": session,
+                "result": "miss",
+                "elapsed_ms": 1,
+                "size": 1,
+                "cache_key": key,
+                "schema": 32
+            })
+            .to_string()
+                + "\n"
+        })
+        .collect();
+    std::fs::write(e.cache.join("events.jsonl"), lines).unwrap();
+    let suggested = || {
+        let output = e.cmd().arg("explain").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("miss details were not recorded"), "{text}");
+        text.contains("config set cache.explain_miss")
+    };
+    assert!(suggested(), "it is off");
+    std::fs::write(
+        e.cache.join("config.toml"),
+        "[cache]\nexplain_miss = true\n",
+    )
+    .unwrap();
+    assert!(!suggested(), "it is on");
+}
+
 /// Two checkouts with different rustflags: the report says the flags differ. It
 /// neither guesses at another reason nor claims a checkout path that is not
 /// there, and it names an edit that came with the flags.

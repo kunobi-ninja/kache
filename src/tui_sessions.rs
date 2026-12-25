@@ -410,6 +410,14 @@ pub(crate) enum Cause {
         groups: Vec<String>,
         baseline_root: String,
     },
+    /// The first build of this unit in its tree, which another checkout
+    /// (`baseline_root`) built under another Cargo file-name hash. Every crate
+    /// above one with another name gets another name too, so one checkout's
+    /// misses share this cause. `other_groups` are inputs that differ besides.
+    OtherFileName {
+        baseline_root: String,
+        other_groups: Vec<String>,
+    },
     /// No earlier compile of this crate in this build tree is in the loaded
     /// history. A cold cache or the `--since` cutoff; the events cannot tell.
     NoHistory,
@@ -460,6 +468,19 @@ impl Cause {
                 "differs from the build in {baseline_root}: {}",
                 group_names(groups)
             ),
+            Cause::OtherFileName {
+                baseline_root,
+                other_groups,
+            } => {
+                let mut words = format!(
+                    "Cargo's file-name hash differs from the build in {baseline_root}"
+                );
+                if !other_groups.is_empty() {
+                    words.push_str("; also differs: ");
+                    words.push_str(&group_names(other_groups));
+                }
+                words
+            }
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
             Cause::NewUnit => {
                 "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
@@ -945,6 +966,12 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
             baseline_root: checkout.baseline_root,
         };
     }
+    if let Some(renamed) = miss_chain::renamed_unit(events, index) {
+        return Cause::OtherFileName {
+            baseline_root: renamed.baseline_root,
+            other_groups: renamed.other_groups,
+        };
+    }
     if event.root.is_empty() {
         // "Here" has no identity; two unknown-root events with one crate
         // name may be unrelated workspaces.
@@ -1042,7 +1069,9 @@ pub(crate) fn other_checkout_misses(
         if !is_miss(&events[index]) {
             continue;
         }
-        if let Cause::OtherCheckout { baseline_root, .. } = cause_of(events, index, &history) {
+        if let Cause::OtherCheckout { baseline_root, .. }
+        | Cause::OtherFileName { baseline_root, .. } = cause_of(events, index, &history)
+        {
             count += 1;
             match &baseline {
                 None => baseline = Some(baseline_root),
@@ -2100,6 +2129,55 @@ mod tests {
             other_checkout_misses(&events, &[2, 3]),
             (2, Some("/first".to_string()))
         );
+    }
+
+    /// A path of the checkout in the rustflags renames every unit. The leaf and
+    /// the crates above it are one cause, not one each.
+    #[test]
+    fn a_checkout_path_in_the_rustflags_is_one_cause_for_the_whole_graph() {
+        let build = |root: &str, session: &str, at: i64, tag: &str| {
+            let unit = |name: &str, at: i64, externs: &[(&str, &str)]| {
+                let args = format!("args-{tag}");
+                let mut e = with_fields(
+                    with_externs(event(name, EventResult::Miss, at, root, session), externs),
+                    &[("args", &args), ("sources", "s1")],
+                );
+                e.unit_id = format!("{name}-{tag}");
+                e.unit_metadata = format!("{name}-metadata");
+                e.cache_key = format!("{name}-key-{tag}");
+                e
+            };
+            let leaf_out = format!("leaf-out-{tag}");
+            let mut app = unit("app", at + 1, &[("leaf", &leaf_out)]);
+            app.extern_units = [("leaf".to_string(), format!("leaf-{tag}"))].into();
+            [unit("leaf", at, &[]), app]
+        };
+        let mut events = build("/first", "before", 0, "1").to_vec();
+        events.extend(build("/second", "now", 100, "2"));
+
+        let analysis = analyze_one(&events);
+        assert_eq!(analysis.causes.len(), 1, "{:?}", analysis.causes);
+        assert_eq!(
+            analysis.causes[0].cause,
+            Cause::OtherFileName {
+                baseline_root: "/first".into(),
+                other_groups: Vec::new(),
+            }
+        );
+        assert_eq!(analysis.causes[0].examples, ["leaf", "app"]);
+        assert_eq!(
+            analysis.causes[0].cause.describe(),
+            "Cargo's file-name hash differs from the build in /first"
+        );
+        assert_eq!(
+            other_checkout_misses(&events, &[2, 3]),
+            (2, Some("/first".to_string()))
+        );
+        let edited = Cause::OtherFileName {
+            baseline_root: "/first".into(),
+            other_groups: vec!["sources".into()],
+        };
+        assert!(edited.describe().ends_with("; also differs: sources"));
     }
 
     /// A miss below two changed leaves names both, not the first one the

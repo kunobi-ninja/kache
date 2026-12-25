@@ -289,6 +289,57 @@ pub fn compare_checkout(events: &[BuildEvent], miss_index: usize) -> Option<Chec
     })
 }
 
+/// A compile whose unit another checkout built under another Cargo file-name
+/// hash.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenamedUnit {
+    /// The checkout that built the unit under the other name.
+    pub baseline_root: String,
+    /// Own key input groups that differ besides `args`, which holds the name.
+    pub other_groups: Vec<String>,
+}
+
+/// Find the unit compiled at `miss_index` in another checkout when only
+/// Cargo's file-name hash tells the two apart.
+///
+/// Cargo hashes the rustflags into `-C extra-filename`, together with the
+/// file-name hashes of the dependencies, and leaves them out of `-C metadata`.
+/// Equal metadata under another file name therefore means that the rustflags
+/// differ, for this crate or one below it. The file name is part of the key.
+///
+/// `None` when an earlier build of the exact unit is there to compare with, or
+/// when this tree already built the unit under any name: a difference from its
+/// own past says nothing about checkouts.
+pub fn renamed_unit(events: &[BuildEvent], miss_index: usize) -> Option<RenamedUnit> {
+    let compiled = events.get(miss_index)?;
+    unit_of(compiled)?;
+    if compiled.root.is_empty()
+        || compiled.unit_metadata.is_empty()
+        || top_baseline(events, miss_index).is_some()
+    {
+        return None;
+    }
+    let mut other = None;
+    for event in events[..miss_index].iter().rev().filter(|event| {
+        event.unit_metadata == compiled.unit_metadata && event.crate_name == compiled.crate_name
+    }) {
+        if event.root == compiled.root {
+            return None;
+        }
+        if other.is_none() && !event.root.is_empty() && is_keyed(event) && unit_of(event).is_some()
+        {
+            other = Some(event);
+        }
+    }
+    let other = other?;
+    let mut other_groups = own_groups(&other.key_fields, &compiled.key_fields);
+    other_groups.retain(|group| group != "args");
+    Some(RenamedUnit {
+        baseline_root: other.root.clone(),
+        other_groups,
+    })
+}
+
 /// Variable names whose normalized values differ from the same baseline used
 /// by the dependency diagnosis. Older events cannot establish such a diff.
 pub(crate) fn changed_env_inputs(events: &[BuildEvent], miss_index: usize) -> Vec<String> {
@@ -929,6 +980,65 @@ mod tests {
             .collect();
         e.key_externs_recorded = true;
         e
+    }
+
+    /// Two checkouts whose rustflags hold their own path give one unit two
+    /// file-name hashes and one metadata hash.
+    #[test]
+    fn a_unit_another_checkout_named_differently_is_found_by_metadata() {
+        let built = |root: &str, unit: &str, metadata: &str, args: &str, sources: &str| {
+            let mut e = event("app", EventResult::Miss, 1, &[]);
+            e.root = root.to_string();
+            e.unit_id = unit.to_string();
+            e.unit_metadata = metadata.to_string();
+            e.key_fields = [("args", args), ("sources", sources)]
+                .map(|(group, digest)| (group.to_string(), digest.to_string()))
+                .into();
+            e
+        };
+        let first = built("/first", "u1", "m", "a1", "s1");
+        let second = built("/second", "u2", "m", "a2", "s1");
+        let renamed = |groups: &[&str]| {
+            Some(RenamedUnit {
+                baseline_root: "/first".to_string(),
+                other_groups: groups.iter().map(|group| group.to_string()).collect(),
+            })
+        };
+        let find = |earlier: &BuildEvent, now: &BuildEvent| {
+            renamed_unit(&[earlier.clone(), now.clone()], 1)
+        };
+        assert_eq!(find(&first, &second), renamed(&[]));
+        assert_eq!(
+            find(&first, &built("/second", "u2", "m", "a2", "s2")),
+            renamed(&["sources"]),
+            "an edit is named beside it"
+        );
+        // The same name in both, or another metadata hash, is another case.
+        assert_eq!(find(&first, &built("/second", "u1", "m", "a1", "s2")), None);
+        assert_eq!(find(&first, &built("/second", "u2", "n", "a2", "s1")), None);
+        // Older events have no metadata, and an unknown tree is no checkout.
+        assert_eq!(
+            find(
+                &built("/first", "u1", "", "a1", "s1"),
+                &built("/second", "u2", "", "a2", "s1")
+            ),
+            None
+        );
+        assert_eq!(find(&built("", "u1", "m", "a1", "s1"), &second), None);
+        assert_eq!(find(&first, &built("", "u2", "m", "a2", "s1")), None);
+        let mut unnamed = first.clone();
+        unnamed.unit_id.clear();
+        unnamed.crate_name = "app".to_string();
+        unnamed.key_externs_recorded = false;
+        assert_eq!(find(&unnamed, &second), None, "nothing to compare");
+        let mut other_crate = first.clone();
+        other_crate.crate_name = "lib".to_string();
+        assert_eq!(find(&other_crate, &second), None);
+        // This tree built the unit before with other flags: not a checkout
+        // difference.
+        let events = [first, built("/second", "u3", "m", "a3", "s1"), second];
+        assert_eq!(renamed_unit(&events, 2), None);
+        assert_eq!(renamed_unit(&events, 9), None);
     }
 
     /// A dependency passed as `.rlib` and `.rmeta` changed when either did. A

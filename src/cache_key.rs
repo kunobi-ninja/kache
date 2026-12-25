@@ -998,6 +998,9 @@ pub struct KeyOutputs {
     /// The compiling unit's own identity: its `-C extra-filename`, `None`
     /// when cargo passed none. Set however the computation ends.
     pub unit_id: Option<String>,
+    /// The compile's `-C metadata`, `None` when cargo passed none. For the
+    /// event log only, set with [`KeyOutputs::unit_id`].
+    pub unit_metadata: Option<String>,
     /// The native archives the key hashed, for the wrapper's store-time
     /// bundle audit.
     pub native_archives: Option<KeyedNativeArchives>,
@@ -4384,6 +4387,7 @@ pub fn compute_cache_key_with_outputs(
 ) -> (Result<String>, KeyOutputs) {
     let mut out = KeyOutputs {
         unit_id: args.unit_id(),
+        unit_metadata: args.get_codegen_opt("metadata").map(str::to_string),
         ..KeyOutputs::default()
     };
     let key = compute_key_into(args, file_hasher, path_normalizer, env, &mut out);

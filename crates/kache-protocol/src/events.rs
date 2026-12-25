@@ -451,6 +451,12 @@ pub struct BuildEvent {
     /// wrappers.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit_id: String,
+    /// Cargo's `-C metadata` hash of this compile. Unlike `unit_id` it leaves
+    /// out the rustflags, so two checkouts with this value equal and `unit_id`
+    /// different built one unit with different rustflags. Diagnostic only,
+    /// recorded with `unit_id`. Schema 32.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unit_metadata: String,
     /// Producing unit per extern, as `name the consumer used -> the producer's
     /// unit id` (kunobi-ninja/kache#627).
     ///
@@ -727,6 +733,7 @@ impl BuildEvent {
             path_tainted_fields: Default::default(),
             key_externs_recorded: false,
             unit_id: String::new(),
+            unit_metadata: String::new(),
             extern_units: Default::default(),
             miss_reason: MissReason::None,
             object_output: String::new(),

@@ -4286,6 +4286,7 @@ fn why_miss_diff_messages_cap_feature_and_type_diffs() {
     let (messages, extra) = why_miss_diff_messages(
         &miss,
         others.iter().map(|(key, meta)| (key.as_str(), meta)),
+        false,
         5,
     );
 
@@ -4312,8 +4313,12 @@ fn why_miss_diff_messages_dedupes_same_config_and_empty_other_features() {
         ("same-a", diff_meta("x86_64", "debug", &["feat"], &["lib"])),
         ("same-b", diff_meta("x86_64", "debug", &["feat"], &["lib"])),
     ];
-    let (messages, extra) =
-        why_miss_diff_messages(&miss, others.iter().map(|(key, meta)| (*key, meta)), 5);
+    let (messages, extra) = why_miss_diff_messages(
+        &miss,
+        others.iter().map(|(key, meta)| (*key, meta)),
+        false,
+        5,
+    );
 
     assert_eq!(extra, 0);
     assert!(
@@ -4512,13 +4517,13 @@ fn explain_crate_differences_stop_at_five_and_count_the_rest() {
             })
             .collect()
     };
-    let five = difference_lines(&miss, &others(5));
+    let five = difference_lines(&miss, &others(5), false);
     assert_eq!(five.len(), 5, "{five:?}");
     assert!(
         five[0].starts_with("    - different target vs k0"),
         "{five:?}"
     );
-    let seven = difference_lines(&miss, &others(7));
+    let seven = difference_lines(&miss, &others(7), false);
     assert_eq!(seven.len(), 6, "{seven:?}");
     assert_eq!(seven[5], "    and 2 more");
 }
@@ -6441,6 +6446,7 @@ fn build_event(
         path_tainted_fields: Default::default(),
         key_externs_recorded: false,
         unit_id: String::new(),
+        unit_metadata: String::new(),
         extern_units: Default::default(),
         miss_reason: crate::events::MissReason::None,
         object_output: String::new(),

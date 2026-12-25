@@ -22077,6 +22077,8 @@ fn key_computation_returns_unit_identity() {
         "src/lib.rs",
         "-C",
         "extra-filename=-843f02d6a46ebef1",
+        "-C",
+        "metadata=5a389f3abfd1976d",
         "--extern",
         "foo_old=/w/target/debug/deps/libfoo-0532daf0ee3516f0.rlib",
     ]
@@ -22101,6 +22103,7 @@ fn key_computation_returns_unit_identity() {
         Some("843f02d6a46ebef1"),
         "the compile's own `-C extra-filename`"
     );
+    assert_eq!(outputs.unit_metadata.as_deref(), Some("5a389f3abfd1976d"));
 
     let units = outputs.extern_units.expect("recorded with the digests");
     assert_eq!(

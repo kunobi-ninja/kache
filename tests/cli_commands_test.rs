@@ -4766,6 +4766,38 @@ fn why_miss_reports_key_mismatch_after_source_edit() {
         .stdout(predicates::str::contains("kachediff"));
 }
 
+/// Two checkouts whose rustflags hold their own path: the hint names the flags,
+/// and the diagnosis does not guess at another reason beside it.
+#[test]
+fn explain_does_not_guess_beside_a_known_file_name_difference() {
+    let e = env();
+    std::fs::write(
+        e.cache.join("config.toml"),
+        "[cache]\nexplain_miss = true\nscheduler = false\ndaemon_publish = false\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let project = scaffold_lib("flagpath", "pub fn value() -> u32 { 42 }\n");
+        let native = project.path().join("native");
+        std::fs::create_dir_all(project.path().join(".cargo")).unwrap();
+        let flags = serde_json::json!(["-L", native]);
+        std::fs::write(
+            project.path().join(".cargo/config.toml"),
+            format!("[build]\nrustflags = {flags}\n"),
+        )
+        .unwrap();
+        let built = e.wrapper_build(project.path(), &project.path().join("target"));
+        assert!(built.status.success(), "{built:?}");
+    }
+    e.cmd()
+        .args(["explain", "flagpath"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("    - same config as "))
+        .stdout(predicates::str::contains("Cargo's file-name hash"))
+        .stdout(predicates::str::contains("likely a source").not());
+}
+
 #[test]
 fn why_miss_compares_features_from_a_volume_shard() {
     let e = env();

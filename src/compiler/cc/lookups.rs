@@ -681,14 +681,13 @@ impl IncludeLookups {
             } else {
                 &self.search.prefix_maps
             };
+            let real_cwd = canonicalize_or_self(&self.search.cwd);
+            let cwds = [real_cwd.as_path(), &self.search.cwd];
             let mut leads = BTreeSet::new();
             let mut follow = |list, place, path: &Path| {
                 lookup.cost.resolved += 1;
-                leads.insert((
-                    list,
-                    place,
-                    cc_mapped_path(&canonicalize_or_self(path), maps),
-                ));
+                let led_to = place_led_to(&canonicalize_or_self(path), maps, cwds);
+                leads.insert((list, place, led_to));
             };
             follow(0, 0, &self.search.cwd);
             for (list, dirs) in [(1, &self.search.quote), (2, &self.search.dirs)] {
@@ -696,9 +695,9 @@ impl IncludeLookups {
                     follow(list, dir.place, &dir.path);
                 }
             }
-            for (_, _, path) in leads {
-                hasher.update(path.as_bytes());
-                hasher.update(b"\0");
+            for (_, _, (path, root)) in leads {
+                hasher.update(&path);
+                hasher.update(format!("\0{root:?}\0").as_bytes());
             }
         }
         let mut unread = lookup.unread;
@@ -976,6 +975,32 @@ impl Bases {
     fn path(&self, base: u32) -> &Path {
         &self.paths[base as usize]
     }
+}
+
+/// `path` as the prefix maps name it, and which root gave it that name: the
+/// index of the working directory in `cwds` below that root, and how far below.
+/// Nested roots share a name, and checkouts laid out alike agree on both.
+fn place_led_to(
+    path: &Path,
+    maps: &[CcPrefixMap],
+    cwds: [&Path; 2],
+) -> (Vec<u8>, Option<(usize, usize)>) {
+    let raw = path.as_os_str().as_encoded_bytes();
+    // The maps apply behind the prefix of a Windows real path, too.
+    let plain = raw.strip_prefix(br"\\?\").unwrap_or(raw);
+    let root = [raw, plain].into_iter().find_map(|path| {
+        maps.iter()
+            .map(|map| map.from.as_str())
+            .filter(|from| !from.is_empty() && path.starts_with(from.as_bytes()))
+            .max_by_key(|from| from.len())
+    });
+    let below = root.and_then(|root| {
+        cwds.iter().enumerate().find_map(|(index, cwd)| {
+            let rest = cwd.strip_prefix(root).ok()?;
+            Some((index, rest.components().count()))
+        })
+    });
+    (apply_cc_prefix_maps_to_bytes(raw.to_vec(), maps), below)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

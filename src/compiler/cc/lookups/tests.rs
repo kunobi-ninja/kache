@@ -977,6 +977,48 @@ fn a_computed_include_is_looked_up_where_the_search_leads() {
     }
 }
 
+/// A map for the build directory and one for the checkout give the same name.
+#[test]
+fn a_place_is_told_from_one_below_another_root_of_that_name() {
+    let led = |checkout: &str, link: &str, path: &str| {
+        let maps = ["", "/build", "/build/deep/er"].map(|below| CcPrefixMap {
+            from: format!("{checkout}{below}"),
+            to: "/root".to_owned(),
+        });
+        let link_map = CcPrefixMap {
+            from: link.to_owned(),
+            to: "/root".to_owned(),
+        };
+        let maps = [&maps[..], &[link_map]].concat();
+        let cwds = [checkout, link].map(|root| PathBuf::from(format!("{root}/build")));
+        let path = path.replace('@', checkout).replace('~', link);
+        place_led_to(Path::new(&path), &maps, [&cwds[0], &cwds[1]])
+    };
+    let one = |path| led("/c/one", "/links/way/one", path);
+    let named = |name: &str, root| (name.as_bytes().to_vec(), root);
+    assert_eq!(one("@/v"), named("/root/v", Some((0, 1))));
+    assert_eq!(one("@/build/v"), named("/root/v", Some((0, 0))));
+    assert_eq!(one("~/v"), named("/root/v", Some((1, 1))));
+    // Not above the working directory, and no root at all.
+    assert_eq!(one("@/build/deep/er/v"), named("/root/v", None));
+    assert_eq!(one("/usr/v"), named("/usr/v", None));
+    for path in ["@/v", "@/build/v", "~/v", "/usr/v"] {
+        assert_eq!(led("/d/e/two", "/way/two", path), one(path), "{path}");
+    }
+}
+
+/// Lossy text would give both the same name.
+#[cfg(unix)]
+#[test]
+fn a_place_is_named_by_its_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let led = |name: &[u8]| {
+        let path = Path::new("/c").join(OsStr::from_bytes(name));
+        place_led_to(&path, &[], [Path::new("/c"); 2])
+    };
+    assert_ne!(led(b"v\xff"), led(b"v\xfe"));
+}
+
 /// Each header of a chain through `../` is one more directory, however long
 /// its spelling gets.
 #[test]

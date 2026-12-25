@@ -1181,6 +1181,87 @@ fn a_second_checkout_shares_the_memo_of_a_computed_include() {
     assert_eq!(builds.to_vec(), expected);
 }
 
+/// The same where the build directory, the flags or the environment name the
+/// checkout in other ways. `@` stands for its path. Entered through a link, a
+/// checkout has keys of its own if a flag spells that link.
+#[cfg(unix)]
+#[test]
+fn checkouts_share_the_memo_of_a_computed_include_in_every_layout() {
+    let base = ("KACHE_BASE_DIR", "@");
+    let out = ("OUT_DIR", "@/target/debug/build/x-#/out");
+    type Layout<'a> = (&'a str, &'a str, &'a [&'a str], Option<(&'a str, &'a str)>);
+    let layouts: &[Layout] = &[
+        ("relative", "build", &["-I../c"], None),
+        ("absolute", "build", &["-I@/c"], None),
+        ("system", "build", &["-isystem", "@/c"], None),
+        ("missing", "build", &["-I@/no", "-I../no2", "-I@/c"], None),
+        ("base directory", "build", &["-I@/c"], Some(base)),
+        (
+            "build script",
+            "",
+            &["-I@/target/debug/build/x-#/out", "-Ic"],
+            Some(out),
+        ),
+    ];
+    let mut lost = Vec::new();
+    for (name, cwd, flags, env) in layouts {
+        let spelled = flags.iter().any(|flag| flag.contains('@')) && env != &Some(out);
+        for linked in [false, true] {
+            if linked && spelled {
+                continue;
+            }
+            let mut checkout = Checkout::new(&[]);
+            for (root, hash) in [("one", "0123456789abcdef"), ("two", "fedcba9876543210")] {
+                let real = checkout.path(root);
+                std::fs::create_dir_all(real.join(".git")).unwrap();
+                write(
+                    &real.join("src/unit.c"),
+                    "#define CONFIG <cfg/x.h>\n#include CONFIG\n",
+                );
+                write(&real.join("c/cfg/x.h"), &named("old"));
+                std::fs::create_dir_all(real.join("build")).unwrap();
+                let out = format!("target/debug/build/x-{hash}/out/gen.h");
+                write(&real.join(out), "");
+                let mut path = real;
+                if linked && root == "two" {
+                    path = checkout.root.join("link");
+                    std::os::unix::fs::symlink(checkout.path(root), &path).unwrap();
+                }
+                let fill = |text: &str| {
+                    let text = text.replace('@', path.to_str().unwrap());
+                    text.replace('#', hash)
+                };
+                checkout.env = env
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), fill(value)))
+                    .chain([(
+                        "PWD".to_owned(),
+                        path.join(cwd).to_str().unwrap().to_owned(),
+                    )])
+                    .collect();
+                let source = if cwd.is_empty() {
+                    "src/unit.c"
+                } else {
+                    "../src/unit.c"
+                };
+                let mut args = flags.iter().map(|flag| fill(flag)).collect::<Vec<_>>();
+                args.extend(["-c".to_owned(), source.to_owned()]);
+                let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+                let build = checkout.build_in(&path.join(cwd), &args);
+                if root == "two"
+                    && (build.result.as_str(), build.preprocessor_runs) != ("local_hit", 0)
+                {
+                    lost.push(format!(
+                        "{name}, linked {linked}: {} {}",
+                        build.result, build.preprocessor_runs
+                    ));
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
 /// A `cc` that names every `y.h` in the dependencies through `alias`, a link
 /// to the directory of the checkouts that no prefix map covers. GCC does so
 /// for a system header when that path is shorter: it resolves links, and on
@@ -1338,6 +1419,48 @@ fn a_linked_sdk_belongs_to_its_checkout() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The build directory and the checkout above it get one name, so a link that
+/// moves between them seems to stay where it was.
+#[cfg(unix)]
+#[test]
+fn a_linked_sdk_moved_between_nested_roots_is_compiled() {
+    let Some(gcc) = gcc() else {
+        eprintln!("skipping: no GCC");
+        return;
+    };
+    let mut checkout = Checkout::new(&[]);
+    checkout.compiler = vec![gcc];
+    for root in ["one", "two"] {
+        let root = checkout.path(root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        write(
+            &root.join("build/gen/unit.c"),
+            "#define Y <lib/y.h>\n#include Y\n",
+        );
+        write(&root.join("inc/i.h"), "");
+        write(&root.join("build/v/lib/y.h"), &named("old"));
+        write(&root.join("v/lib/y.h"), &named("new"));
+        std::os::unix::fs::symlink("build/v", root.join("third_party_sdk")).unwrap();
+    }
+    let build = |root: &str| {
+        let root = checkout.path(root);
+        let inc = format!("-I{}/inc", root.display());
+        let sdk = format!("{}/third_party_sdk", root.display());
+        let args = [&inc, "-isystem", &sdk, "-c", "gen/unit.c"];
+        let build = checkout.build_in(&root.join("build"), &args);
+        (build.header, build.result, build.preprocessor_runs)
+    };
+    let hit = |header: &str| (header.to_owned(), "local_hit".to_owned(), 0);
+    assert_eq!(build("one").0, "old");
+    assert_eq!(build("two"), hit("old"), "a second checkout");
+    let link = checkout.path("one/third_party_sdk");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("v", &link).unwrap();
+    assert_eq!(build("one").0, "new", "the link moved");
+    assert_eq!(build("one"), hit("new"));
+    assert_eq!(build("two").0, "old", "its link did not");
 }
 
 /// Eighty headers, each including the next one through its parent directory.

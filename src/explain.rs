@@ -79,7 +79,7 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
                 .to_string()
         }
         Cause::CcInputs => {
-            "Kache does not record which one changed for C and C++; a run with `KACHE_LOG=trace` prints every key input on `[key:...]` lines, to compare between two builds"
+            "Kache does not record which input changed: it can be the source, a header, a flag, the compiler, `KACHE_KEY_SALT` or a variable named in `KACHE_KEY_ENV_VARS`. To find it, compare the `[key:...]` lines of two builds run with `KACHE_LOG=trace`"
                 .to_string()
         }
         Cause::NoRecordedDiff => {
@@ -800,11 +800,10 @@ mod tests {
         assert!(recorded_fix.contains("recorded details"), "{recorded_fix}");
         assert!(!recorded_fix.contains("explain_miss"), "{recorded_fix}");
         assert!(fix(&Cause::Unexplained, max, false).contains("config set cache.explain_miss"));
-        for text in [
-            recorded_fix,
-            fix(&Cause::CcInputs, max, false),
-            fix(&Cause::Unexplained, max, true),
-        ] {
+        let cc = fix(&Cause::CcInputs, max, false);
+        assert!(cc.contains("it can be the source"), "{cc}");
+        assert!(cc.contains("`KACHE_KEY_SALT`"), "{cc}");
+        for text in [recorded_fix, cc, fix(&Cause::Unexplained, max, true)] {
             assert!(!text.contains("config set"), "already on: {text}");
         }
         for (group, words) in [

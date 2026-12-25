@@ -69,14 +69,17 @@ fn race(fail_once: bool) {
     assert!(sysroot.status.success() && rustc.is_file());
     let tree = root.join("source");
     fs::create_dir_all(tree.join("src")).unwrap();
+    // Windows skips user-facing executables by default. Race on the library
+    // and run each consuming binary to check the restored artifact.
     fs::write(
         tree.join("Cargo.toml"),
-        "[package]\nname='cold_probe'\nversion='0.1.0'\nedition='2021'\n",
+        "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n[lib]\nname='cold_probe'\n",
     )
     .unwrap();
+    fs::write(tree.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
     fs::write(
         tree.join("src/main.rs"),
-        "fn main() { println!(\"42\"); }\n",
+        "fn main() { println!(\"{}\", cold_probe::answer()); }\n",
     )
     .unwrap();
     assert!(
@@ -112,7 +115,13 @@ fn race(fail_once: bool) {
         assert!(output.status.success(), "{output:?}");
     };
     git(&["init", "--template="]);
-    git(&["add", "Cargo.toml", "Cargo.lock", "src/main.rs"]);
+    git(&[
+        "add",
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/lib.rs",
+        "src/main.rs",
+    ]);
     git(&["commit", "-m", "fixture"]);
     let mut builds = Vec::new();
     for i in 0..5 {
@@ -173,7 +182,7 @@ fn race(fail_once: bool) {
             failed += 1;
             continue;
         }
-        let output = Command::new(builds[i].1.join(format!("debug/cold_probe{EXE_SUFFIX}")))
+        let output = Command::new(builds[i].1.join(format!("debug/consumer{EXE_SUFFIX}")))
             .output()
             .unwrap();
         assert!(output.status.success());

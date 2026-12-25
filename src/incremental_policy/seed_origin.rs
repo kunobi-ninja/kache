@@ -4,6 +4,10 @@
 //! checkout only makes its next build import the seed again. The unit
 //! therefore remembers its seed for as long as it keeps state derived from
 //! it, and a crash over that state retires the seed for every checkout.
+//!
+//! A failed archive or link step retires it too, but only until the state has
+//! built once here. From then on the imported objects are known to link, and
+//! the edit is at fault.
 
 use super::worktree_seed::{MARKER, canonical_spelling, holds_seed_key, replace_empty_dir};
 use super::*;
@@ -32,6 +36,8 @@ pub(super) struct SeedOrigin {
     /// When the marker was written, in seconds and nanoseconds. A seed
     /// published again for the same key is a different one.
     published: (i64, u32),
+    /// Whether a compile over this state has succeeded here.
+    built: bool,
 }
 
 impl SeedOrigin {
@@ -42,6 +48,7 @@ impl SeedOrigin {
             dir: dir.to_path_buf(),
             key: key.to_owned(),
             published: published_at(dir)?,
+            built: false,
         })
     }
 
@@ -69,6 +76,17 @@ impl SeedOrigin {
             return false;
         };
         file.write_all(&bytes).is_ok() && file.persist(unit.unit_dir.join(ORIGIN)).is_ok()
+    }
+
+    pub(super) fn built(&self) -> bool {
+        self.built
+    }
+
+    pub(super) fn mark_built(mut self, unit: &AdaptiveUnit) {
+        if !self.built {
+            self.built = true;
+            self.store(unit);
+        }
     }
 
     pub(super) fn forget(unit: &AdaptiveUnit) -> bool {
@@ -371,6 +389,42 @@ mod tests {
             assert!(stored(&seeds.profile, &seeds.key).is_some());
             assert!(donor.unit_dir.join(MARKER).is_file());
         }
+    }
+
+    #[test]
+    fn a_link_failure_over_objects_that_never_built_here_retires_the_seed() {
+        // Also after a compile error, which proves nothing about the objects.
+        for compile_error_first in [false, true] {
+            let seeds = Scenario::new();
+            let (unit, mut lease, imported) = seeds.importing("first");
+            assert!(imported);
+            if compile_error_first {
+                assert!(lease.finish(CompileOutcome::CompileError));
+                assert!(stored(&seeds.profile, &seeds.key).is_some());
+                lease = unit.try_immediate().unwrap();
+                lease.seed_store = Some(reading(&seeds.profile));
+            }
+            assert!(!lease.finish(CompileOutcome::LinkError));
+            assert!(!path_exists(&unit.rustc_dir));
+            assert!(stored(&seeds.profile, &seeds.key).is_none());
+        }
+    }
+
+    #[test]
+    fn a_link_failure_over_objects_that_built_here_keeps_state_and_seed() {
+        let seeds = Scenario::new();
+        let (unit, lease, _) = seeds.importing("first");
+        assert!(lease.finish(CompileOutcome::Success));
+        let lease = unit.try_immediate().unwrap();
+        assert!(lease.finish(CompileOutcome::LinkError));
+        assert!(nonempty_real_directory(&unit.rustc_dir));
+        assert!(stored(&seeds.profile, &seeds.key).is_some());
+
+        // State no seed contributed to stays as well.
+        let own = session(&seeds.root.join("own"), b"graph");
+        let lease = own.try_immediate().unwrap();
+        assert!(lease.finish(CompileOutcome::LinkError));
+        assert!(nonempty_real_directory(&own.rustc_dir));
     }
 
     /// A checkout donor keeps its own state and offers its next session.

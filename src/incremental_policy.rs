@@ -19,7 +19,8 @@
 //! data inherited from a finalized session. A crash, a signal, an unknown exit
 //! or an error about rustc's incremental files resets the unit (see
 //! [`compile_outcome`]). A crash over imported state also retires the seed it
-//! came from (see [`seed_origin`]).
+//! came from, as does an archive or link failure before that state has ever
+//! built (see [`seed_origin`]).
 
 use crate::args::RustcArgs;
 use serde::{Deserialize, Serialize};
@@ -148,12 +149,16 @@ pub(crate) enum CompileOutcome {
     /// rustc exited 0.
     Success,
     /// rustc exited 1 without blaming its incremental files: compile or lint
-    /// errors, a linker error, its own Ctrl-C exit, or a Windows forced
-    /// termination. rustc finalizes a session only after codegen succeeds, and
-    /// nothing later in the process changes it. The newest finalized session
-    /// is then the previous one or, after a linker error or a late exit, a new
-    /// and complete one.
+    /// errors, its own Ctrl-C exit, or a Windows forced termination. rustc
+    /// finalizes a session only after codegen succeeds, and nothing later in
+    /// the process changes it. The newest finalized session is then the
+    /// previous one or, after a linker error or a late exit, a new and
+    /// complete one.
     CompileError,
+    /// rustc exited 1 because its archive, LTO or link step failed. The code
+    /// is at fault, as after a [`Self::CompileError`], unless the objects came
+    /// from a seed that has not built here yet.
+    LinkError,
     /// rustc broke: an internal compiler error (101), a fatal signal or
     /// Windows exception, or an error about the incremental files. The state
     /// it read may be the cause.
@@ -169,13 +174,16 @@ pub(crate) fn compile_outcome(exit_code: i32, signal: Option<i32>, stderr: &str)
         (Some(signal), _) if crash_signal(signal) => CompileOutcome::Crash,
         (Some(_), _) => CompileOutcome::Abnormal,
         (None, 0) => CompileOutcome::Success,
-        (None, 1) if !reports_incremental_failure(stderr) => CompileOutcome::CompileError,
-        (None, 1 | 101) => CompileOutcome::Crash,
+        (None, 1) if reports_incremental_failure(stderr) => CompileOutcome::Crash,
+        (None, 1) if stderr.lines().any(reports_link_failure) => CompileOutcome::LinkError,
+        (None, 1) => CompileOutcome::CompileError,
+        (None, 101) => CompileOutcome::Crash,
         (None, code) if windows_exception(code) => CompileOutcome::Crash,
         _ => CompileOutcome::Abnormal,
     };
     match outcome {
         CompileOutcome::Crash if reports_full_disk(stderr) => CompileOutcome::Abnormal,
+        CompileOutcome::LinkError if reports_full_disk(stderr) => CompileOutcome::CompileError,
         outcome => outcome,
     }
 }
@@ -230,6 +238,37 @@ fn blames_incremental_state(line: &str) -> bool {
                 && field("message").is_some_and(names_incremental_state)
         }
         Err(_) => !crate::term::strip_sgr(line).starts_with("warning"),
+    }
+}
+
+/// How rustc starts an error from its archive, LTO and link steps.
+const LINK_FAILURES: [&str; 6] = [
+    "linking with `",
+    "failed to build archive at `",
+    "failed to get bitcode from object file for LTO",
+    "failed to load bitcode of module",
+    "failed to parse bitcode for LTO module",
+    "failed to prepare thin LTO",
+];
+
+/// These errors have neither a code nor a place in the source, unlike the
+/// errors rustc finds in the code, a `compile_error!` that quotes one
+/// included. rustc links only code without such errors.
+fn reports_link_failure(line: &str) -> bool {
+    let link_failure = |text: &str| LINK_FAILURES.iter().any(|start| text.starts_with(start));
+    if !LINK_FAILURES.iter().any(|start| line.contains(start)) {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(line) {
+        Ok(json) => {
+            json["level"] == "error"
+                && json["code"].is_null()
+                && json["spans"].as_array().is_none_or(Vec::is_empty)
+                && json["message"].as_str().is_some_and(link_failure)
+        }
+        Err(_) => crate::term::strip_sgr(line)
+            .strip_prefix("error: ")
+            .is_some_and(link_failure),
     }
 }
 
@@ -1127,6 +1166,12 @@ impl Lease {
     }
 
     fn finish_at(mut self, outcome: CompileOutcome, now: u64) -> bool {
+        let origin = seed_origin::SeedOrigin::load(&self.unit);
+        let outcome = match (outcome, &origin) {
+            // Keeping these objects would fail every later build too.
+            (CompileOutcome::LinkError, Some(origin)) if !origin.built() => CompileOutcome::Crash,
+            _ => outcome,
+        };
         // A marker that may not have reached disk cannot cover this graph.
         let mut promote_to = None;
         if let Some(deferred) = self.deferred_graph.take() {
@@ -1142,12 +1187,12 @@ impl Lease {
             // The newest finalized session is complete whenever rustc exits 1
             // (see `CompileOutcome::CompileError`). An empty directory is kept
             // too: an active lease still requires files.
-            CompileOutcome::CompileError => true,
+            CompileOutcome::CompileError | CompileOutcome::LinkError => true,
             CompileOutcome::Crash | CompileOutcome::Abnormal => false,
         };
         // Before the reset below forgets which seed this state came from.
         if outcome == CompileOutcome::Crash
-            && let Some(origin) = seed_origin::SeedOrigin::load(&self.unit)
+            && let Some(origin) = &origin
         {
             origin.retire(self.seed_store.as_ref().map(|store| store.profile()));
         }
@@ -1218,6 +1263,9 @@ impl Lease {
             }
         };
         if kept && outcome == CompileOutcome::Success {
+            if let Some(origin) = origin {
+                origin.mark_built(&self.unit);
+            }
             worktree_seed::publish(&self.unit, self.worktree_seed_key.as_deref());
             seed_store::publish(
                 &self.unit,
@@ -3474,7 +3522,7 @@ mod tests {
 
     #[test]
     fn compile_outcome_trusts_only_an_ordinary_error() {
-        use CompileOutcome::{Abnormal, CompileError, Crash, Success};
+        use CompileOutcome::{Abnormal, CompileError, Crash, LinkError, Success};
         // rustc 1.99 `--error-format=json` lines, shortened. The type error
         // quotes the phrase outside its message: in source and explanation.
         const TYPE_ERROR: &str = r#"{"$message_type":"diagnostic","message":"mismatched types","code":{"code":"E0308","explanation":"Expected type did not match the received type, with or without incremental compilation.\n"},"level":"error","spans":[],"children":[],"rendered":"error[E0308]: mismatched types\n --> src/lib.rs:1:26\n  |\n1 | pub fn answer() -> u64 { \"incremental compilation\" }\n"}"#;
@@ -3483,6 +3531,14 @@ mod tests {
         const DEP_GRAPH_MOVE_FAILED: &str = r#"{"$message_type":"diagnostic","message":"failed to move dependency graph from `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working/dep-graph.part.bin` to `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working/dep-graph.bin`: No space left on device (os error 28)","code":null,"level":"error","spans":[],"children":[],"rendered":"error: failed to move dependency graph\n\n"}"#;
         // Printed for every session on FAT32, where every type error follows it.
         const NO_HARD_LINKS: &str = r#"{"$message_type":"diagnostic","message":"hard linking files in the incremental compilation cache failed. copying files instead. consider moving the cache directory to a file system which supports hard linking in session dir `/t/debug/incremental.kache-auto/v1/u/rustc/c/s-a-working`","code":null,"level":"warning","spans":[],"children":[],"rendered":"warning: hard linking files in the incremental compilation cache failed\n\n"}"#;
+        // rustc 1.100.1 over a truncated object, and over an undefined symbol.
+        const ARCHIVE_FAILED: &str = r#"{"$message_type":"diagnostic","message":"failed to build archive at `target/debug/deps/libbig.rlib`: LLVM error: truncated or malformed object (reloff field of section 0 in LC_SEGMENT_64 command 0 extends past the end of the file)","code":null,"level":"error","spans":[],"children":[],"rendered":"error: failed to build archive\n\n"}"#;
+        const LINK_FAILED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed: exit status: 1","code":null,"level":"error","spans":[],"children":[],"rendered":"error: linking with `cc` failed: exit status: 1\n\n"}"#;
+        // Text about linking that is not a failed link step.
+        const QUOTED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed: not really","code":null,"level":"error","spans":[{"file_name":"src/lib.rs"}],"children":[],"rendered":""}"#;
+        const CODED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed","code":{"code":"E0000"},"level":"error","spans":[],"children":[],"rendered":""}"#;
+        const WARNED: &str = r#"{"$message_type":"diagnostic","message":"linking with `cc` failed","code":null,"level":"warning","spans":[],"children":[],"rendered":""}"#;
+        const MENTIONED: &str = r#"{"$message_type":"diagnostic","message":"mismatched types","code":null,"level":"error","spans":[],"children":[],"rendered":"linking with `cc` failed"}"#;
         let no_hard_links_then_type_error = format!("{NO_HARD_LINKS}\n{TYPE_ERROR}\n");
 
         for (exit_code, signal, stderr, expected) in [
@@ -3497,6 +3553,38 @@ mod tests {
             // An internal compiler error.
             (101, None, "", Crash),
             (2, None, "", Abnormal),
+            (1, None, ARCHIVE_FAILED, LinkError),
+            (1, None, LINK_FAILED, LinkError),
+            (0, None, LINK_FAILED, Success),
+            (1, None, QUOTED, CompileError),
+            (1, None, CODED, CompileError),
+            (1, None, WARNED, CompileError),
+            (1, None, MENTIONED, CompileError),
+            (
+                1,
+                None,
+                "error: linking with `cc` failed: exit status: 1",
+                LinkError,
+            ),
+            (
+                1,
+                None,
+                "\x1b[1m\x1b[91merror\x1b[0m\x1b[1m: linking with `cc` failed: exit status: 1\x1b[0m",
+                LinkError,
+            ),
+            (
+                1,
+                None,
+                "error: linking with `cc` failed: exit status: 1\n\
+                 = note: ld: write() failed: No space left on device",
+                CompileError,
+            ),
+            (
+                1,
+                None,
+                "3 | // error: linking with `cc` failed",
+                CompileError,
+            ),
             // STATUS_ACCESS_VIOLATION.
             (0xC000_0005_u32 as i32, None, "", Crash),
             // A Windows console Ctrl-C, and codes that are no exception.

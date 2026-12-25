@@ -418,9 +418,13 @@ pub(crate) enum Cause {
     /// dependencies, features, profile or target change, and every crate
     /// built on it gets one too, so there is no earlier compile to diff.
     NewUnit,
-    /// This compile recorded its details and they do not explain the miss: the
-    /// last compile of the unit recorded none or had the same key, or there is
-    /// no unit id or build tree to find it by.
+    /// A C or C++ compile of an object this build tree compiled before, under
+    /// another key. Its events record no key details, so only the candidates
+    /// can be named.
+    CcInputs,
+    /// What was recorded does not explain the miss: the last compile of the
+    /// unit recorded no details or had the same key, or there is no unit id or
+    /// build tree to find it by.
     NoRecordedDiff,
     /// Earlier compiles exist but this one recorded no details to compare:
     /// recording was off, the event predates it, or Kache records none for
@@ -459,6 +463,9 @@ impl Cause {
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
             Cause::NewUnit => {
                 "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
+            }
+            Cause::CcInputs => {
+                "C or C++ compile whose source, headers, flags or compiler changed".to_string()
             }
             Cause::NoRecordedDiff => "no input change found in recorded details".to_string(),
             Cause::Unexplained => "miss details were not recorded".to_string(),
@@ -791,12 +798,14 @@ pub(crate) fn passthrough_fixed_in(reason: &str, version: &str) -> Option<&'stat
 /// What the log knew before each event, built in one pass so every miss is
 /// classified without rescanning the prefix.
 struct History<'a> {
-    /// First compile of each crate in each build tree.
-    first_compile: HashMap<(&'a str, &'a str), usize>,
+    /// First compile of each crate, C or C++ object or build script in each
+    /// build tree ([`compiled_as`]).
+    first_compile: HashMap<(&'a str, &'a str, &'a str), usize>,
     /// First event that stored or served each cache key.
     first_stored: HashMap<&'a str, usize>,
-    /// For each event, the last earlier event of the same Cargo unit in the
-    /// same build tree. `None` when the event carries no unit id.
+    /// For each event, the last earlier event of the same Cargo unit, or of
+    /// the same C or C++ object, in the same build tree. `None` when the event
+    /// names neither.
     previous_unit: Vec<Option<usize>>,
 }
 
@@ -807,18 +816,18 @@ impl<'a> History<'a> {
         let mut last_unit = HashMap::new();
         let mut previous_unit = Vec::with_capacity(events.len());
         for (index, event) in events.iter().enumerate() {
-            let unit = (!event.unit_id.is_empty()).then_some((
-                event.root.as_str(),
-                event.crate_name.as_str(),
-                event.unit_id.as_str(),
-            ));
+            let id = if event.unit_id.is_empty() {
+                event.object_output.as_str()
+            } else {
+                event.unit_id.as_str()
+            };
+            let unit =
+                (!id.is_empty()).then_some((event.root.as_str(), event.crate_name.as_str(), id));
             previous_unit.push(unit.and_then(|unit| last_unit.insert(unit, index)));
             let compiled = is_lookup(event)
                 || (matches!(event.result, EventResult::Passthrough) && !is_probe(event));
             if compiled && !event.root.is_empty() {
-                first_compile
-                    .entry((event.root.as_str(), event.crate_name.as_str()))
-                    .or_insert(index);
+                first_compile.entry(compiled_as(event)).or_insert(index);
             }
             if stored_or_served(event) {
                 first_stored
@@ -841,6 +850,26 @@ impl<'a> History<'a> {
                 .get(key)
                 .is_some_and(|&first| first < index)
     }
+}
+
+/// What an event compiled, for telling a repeat from a first compile: build
+/// tree, crate, and what tells compiles of one crate name apart. A build
+/// script's C and C++ compiles all carry its package's name, and every build
+/// script run carries the same one.
+fn compiled_as(event: &BuildEvent) -> (&str, &str, &str) {
+    let within_crate = if event.crate_name == crate::build_script::CRATE_NAME {
+        &event.package
+    } else {
+        &event.object_output
+    };
+    (&event.root, &event.crate_name, within_crate)
+}
+
+/// Whether the event is a C or C++ compile: it names its object file or, when
+/// the command did not, its source file, whose name has a dot no Rust crate
+/// name can have.
+pub(crate) fn is_c_compile(event: &BuildEvent) -> bool {
+    !event.object_output.is_empty() || event.crate_name.contains('.')
 }
 
 /// A lookup that left its key in the store: a hit, or a miss whose result
@@ -923,10 +952,17 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     }
     let seen_before = history
         .first_compile
-        .get(&(event.root.as_str(), event.crate_name.as_str()))
+        .get(&compiled_as(event))
         .is_some_and(|&first| first < index);
+    let same_key = previous_unit.is_some_and(|before| events[before].cache_key == event.cache_key);
     if !seen_before {
         Cause::NoHistory
+    } else if is_c_compile(event) {
+        if same_key {
+            Cause::NoRecordedDiff
+        } else {
+            Cause::CcInputs
+        }
     } else if event.unit_id.is_empty() || previous_unit.is_some() {
         unexplained_cause(event)
     } else {
@@ -1759,6 +1795,64 @@ mod tests {
         assert_eq!(cause("no_uid"), Cause::Unexplained);
         assert_eq!(cause("no_uid_raw"), Cause::Unexplained);
         assert_eq!(unexplained_misses(&events, &[3, 4, 5, 6, 7]), 5);
+    }
+
+    /// A repeat C or C++ miss says what can have changed. Objects of one build
+    /// script share its package's name, which the Rust crate has too, so only
+    /// an earlier compile of the same object makes a miss a repeat.
+    #[test]
+    fn a_repeat_c_miss_gets_its_own_cause() {
+        let cc = |name: &str, object: &str, session: &str, at: i64, key: &str| {
+            let mut e = event(name, EventResult::Dup, at, "/w", session);
+            e.object_output = object.to_string();
+            e.cache_key = key.to_string();
+            e
+        };
+        let script = |package: &str, session: &str, at: i64, key: &str| {
+            let mut e = event(
+                crate::build_script::CRATE_NAME,
+                EventResult::Dup,
+                at,
+                "/w",
+                session,
+            );
+            e.package = package.to_string();
+            e.cache_key = key.to_string();
+            e
+        };
+        let events = vec![
+            cc("native_sys", "/w/a.o", "before", 0, "a1"),
+            cc("native_sys", "/w/same.o", "before", 1, "s1"),
+            cc("util.c", "", "before", 2, "u1"),
+            script("one", "before", 3, "b1"),
+            cc("native_sys", "/w/a.o", "now", 100, "a2"),
+            cc("native_sys", "/w/new.o", "now", 101, "n1"),
+            cc("native_sys", "/w/same.o", "now", 102, "s1"),
+            cc("util.c", "", "now", 103, "u2"),
+            event("native_sys", EventResult::Miss, 104, "/w", "now"),
+            script("one", "now", 105, "b2"),
+            script("two", "now", 106, "b3"),
+        ];
+        let history = History::of(&events);
+        let causes: Vec<Cause> = (4..events.len())
+            .map(|index| cause_of(&events, index, &history))
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                Cause::CcInputs,
+                Cause::NoHistory,
+                Cause::NoRecordedDiff,
+                Cause::CcInputs,
+                Cause::NoHistory,
+                Cause::Unexplained,
+                Cause::NoHistory,
+            ]
+        );
+        assert_eq!(
+            Cause::CcInputs.describe(),
+            "C or C++ compile whose source, headers, flags or compiler changed"
+        );
     }
 
     /// Groups that only one of two compiles recorded count as changed.

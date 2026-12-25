@@ -50,8 +50,10 @@ impl MissDiagnosis {
             Cause::FirstBuildNowCached
         };
         // `key_externs_recorded` covers a crate with no dependencies, whose
-        // recorded digest map is empty and skipped on the wire.
+        // recorded digest map is empty and skipped on the wire. A C or C++
+        // compile has no dependencies to record.
         let dependency_recording_missing = dependency_chain.is_none()
+            && !crate::tui_sessions::is_c_compile(miss)
             && !explain_miss
             && miss.key_externs.is_empty()
             && !miss.key_externs_recorded;
@@ -198,6 +200,12 @@ mod tests {
             "a dependency-free crate recorded an empty digest map"
         );
         event.key_externs_recorded = false;
+        event.object_output = "a.o".into();
+        assert!(
+            !MissDiagnosis::new(&event, false, 0, false, None, false).dependency_recording_missing,
+            "C and C++ compiles have no dependencies to record"
+        );
+        event.object_output.clear();
         let chain = Chain {
             roots: vec![],
             direct: vec![],

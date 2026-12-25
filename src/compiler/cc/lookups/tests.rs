@@ -32,10 +32,12 @@ impl Tree {
     }
 
     fn prefix_maps(&self) -> Vec<CcPrefixMap> {
-        vec![CcPrefixMap {
-            from: self.root.to_string_lossy().into_owned(),
-            to: "/checkout".to_owned(),
-        }]
+        [self.root.clone(), canonicalize_or_self(&self.root)]
+            .map(|root| CcPrefixMap {
+                from: root.to_string_lossy().into_owned(),
+                to: "/checkout".to_owned(),
+            })
+            .to_vec()
     }
 
     fn write(&self, path: &str, text: &str) {
@@ -931,12 +933,48 @@ fn a_computed_include_of_a_file_elsewhere_stays_in_its_checkout() {
     assert!(same("#include X\n", &["-Ia"], true));
     assert!(same("#include <x.h>\n", &["-Ia"], false));
 
+    // The maps cover all but the file.
+    let sdk = Tree::new(&[("x.h", "")]);
+    let read = sdk.path("x.h").to_str().unwrap().to_owned();
+    let digest = |include| {
+        let tree = Tree::new(&files(include));
+        let mut lookups = tree.lookups(&["-Ia"], &["unit.c", &read]);
+        lookups.search.prefix_maps = tree.prefix_maps();
+        lookups.answers("memo").digest
+    };
+    assert_ne!(digest("#include X\n"), digest("#include X\n"));
+    assert_eq!(digest("#include <x.h>\n"), digest("#include <x.h>\n"));
+
     let tree = Tree::new(&[]);
     let search = tree.search(&["-Ia", "-iquote", "q"]);
     assert!(search.is_elsewhere(&tree.path("sdk")));
     assert!(!search.is_elsewhere(&tree.path("a/sub")));
     assert!(!search.is_elsewhere(&tree.path("q")));
     assert!(!search.is_elsewhere(Path::new("/usr/include")));
+}
+
+/// The memo can name the file by a path that every checkout maps, or that no map
+/// has to cover. Only where the search leads tells two of them apart.
+#[cfg(unix)]
+#[test]
+fn a_computed_include_is_looked_up_where_the_search_leads() {
+    let digest = |unit: &str, args: &[&str], target: &str| {
+        let tree = Tree::new(&[("unit.c", unit), ("v1/x.h", ""), ("v2/x.h", "")]);
+        std::os::unix::fs::symlink(target, tree.path("sdk")).unwrap();
+        let mut lookups = tree.lookups(args, &["unit.c"]);
+        lookups.search.prefix_maps = tree.prefix_maps();
+        let answers = lookups.answers("memo");
+        (answers.digest, answers.cost.resolved)
+    };
+    for args in [["-I", "sdk"], ["-iquote", "sdk"]] {
+        let computed = |target| digest("#include X\n", &args, target);
+        assert_eq!(computed("v1"), computed("v1"), "{args:?}");
+        assert_ne!(computed("v1").0, computed("v2").0, "{args:?}");
+        assert_eq!(computed("v1").1, 2, "the working directory, too");
+        let plain = |target| digest("#include <no.h>\n", &args, target);
+        assert_eq!(plain("v1"), plain("v2"), "{args:?}");
+        assert_eq!(plain("v1").1, 0, "{args:?}");
+    }
 }
 
 /// Each header of a chain through `../` is one more directory, however long

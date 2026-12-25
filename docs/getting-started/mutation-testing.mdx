@@ -78,6 +78,13 @@ import is copying is never replaced or removed. `kache explain --all` names
 that directory as the donor. `kache clean --cache` removes it too, except a
 session a running compile is using, and says how much it holds before it asks.
 Other cleanups, such as `--stale` or `--crate`, leave it alone.
+Kache stores a digest with each session it keeps there and checks every copy
+against it, which takes about 0.3 s for 1 GiB. A session damaged there is
+removed instead of imported, and one kept by an older Kache is replaced after
+the next successful compile. A session imported directly from another checkout
+has no digest and is not checked. If rustc crashes over imported state, or
+cannot archive or link its objects in the first build, Kache also drops the
+session it came from.
 `seed_incremental = false` turns off seeding, but sessions already kept stay
 until `kache clean --cache`.
 

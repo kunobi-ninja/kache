@@ -13,6 +13,8 @@ struct Checkout {
     root: PathBuf,
     compiler: Vec<String>,
     env: Vec<(String, String)>,
+    /// Let the daemon store a compile, and write its event, after the build.
+    daemon_publishes: bool,
     _daemon: common::DaemonGuard,
     _scratch: tempfile::TempDir,
 }
@@ -39,6 +41,7 @@ impl Checkout {
             _daemon: common::DaemonGuard::new(kache_binary(), root.join("cache")),
             compiler: vec![common::selected_cc_compiler()],
             env: Vec::new(),
+            daemon_publishes: false,
             root,
             _scratch: scratch,
         };
@@ -96,6 +99,11 @@ impl Checkout {
         (header_in(&object), stderr)
     }
 
+    /// Stops once it has stored what it accepted.
+    fn stop_daemon(&self) {
+        drop(common::DaemonGuard::new(kache_binary(), self.cache()));
+    }
+
     fn is_cl(&self) -> bool {
         self.compiler.iter().any(|arg| arg == "--driver-mode=cl")
     }
@@ -106,16 +114,27 @@ impl Checkout {
 
     fn build_in(&self, cwd: &Path, args: &[&str]) -> Build {
         let cache = self.cache();
-        let mut command =
-            hermetic_command(kache_binary(), &cache, Some(&isolated_config_path(&cache)));
+        // The client would let the daemon compile; its engine, told that the
+        // daemon handed the compile back, does it and offers up the result.
+        let program = match self.daemon_publishes {
+            true => kache_binary().with_file_name("kache-engine"),
+            false => kache_binary(),
+        };
+        let mut command = hermetic_command(program, &cache, Some(&isolated_config_path(&cache)));
         command
             // When the daemon is slow to start, the wrapper compiles itself
             // and hands the store and the event to the daemon, which can write
             // the event after the wrapper exits.
-            .env("KACHE_DAEMON_PUBLISH", "0")
+            .env(
+                "KACHE_DAEMON_PUBLISH",
+                if self.daemon_publishes { "1" } else { "0" },
+            )
             .env("KACHE_LOG_FILE", "kache=debug")
             .env("KACHE_LOG_FILE_PATH", self.log_path());
         let (header, stderr) = self.compile(command, &self.compiler, cwd, args);
+        if self.daemon_publishes {
+            self.stop_daemon();
+        }
         let events = std::fs::read_to_string(cache.join("events.jsonl")).unwrap_or_else(|error| {
             panic!(
                 "{args:?}: no event log after the build: {error}\nstderr:\n{stderr}\nlog:\n{}",
@@ -1522,28 +1541,44 @@ fn a_link_below_a_search_directory_is_followed_again() {
     // Through a header with a macro include of its own, the same in each place.
     let searched = "#define W <lib/w.h>\n#include W\n";
     let beside = "#define W <lib/quoted.h>\n#include W\n";
-    for (name, unit, link, old, new) in [
-        ("directory", direct, "lib", "../p/lib", "../q/lib"),
+    let plain = ("lib", "../p/lib", "../q/lib");
+    for (name, unit, (link, old, new)) in [
+        ("directory", direct, plain),
         (
             "header",
             direct,
-            "lib/y.h",
-            "../../p/lib/y.h",
-            "../../q/lib/y.h",
+            ("lib/y.h", "../../p/lib/y.h", "../../q/lib/y.h"),
         ),
-        ("nested roots", direct, "lib", "../build/v/lib", "../v/lib"),
         (
-            "searched for by a header",
-            searched,
-            "lib",
-            "../p/lib",
-            "../q/lib",
+            "nested roots",
+            direct,
+            ("lib", "../build/v/lib", "../v/lib"),
         ),
-        ("beside a header", beside, "lib", "../p/lib", "../q/lib"),
+        ("searched for by a header", searched, plain),
+        ("beside a header", beside, plain),
+        // The old header stays under its name, now through a link as well.
+        ("old target moved", direct, plain),
+        ("old target moved in another checkout", direct, plain),
+        // Kache knows the checkout by a longer name than the compiler does.
+        ("aliased base", direct, plain),
+        // Not below the checkout, but its name starts like one that is.
+        (
+            "beside an aliased base",
+            direct,
+            ("lib", "../../@-ext/lib", "../q/lib"),
+        ),
     ] {
         let mut checkout = Checkout::new(&[]);
         checkout.compiler = vec![gcc.clone()];
+        let aliases = checkout.root.join("another-name-of-the-checkouts");
+        std::fs::create_dir_all(checkout.path("")).unwrap();
+        std::os::unix::fs::symlink(checkout.path(""), &aliases).unwrap();
         for root in ["one", "two"] {
+            let old = old.replace('@', root);
+            write(
+                &checkout.path(&format!("{root}-ext/lib/y.h")),
+                &named("old"),
+            );
             let root = checkout.path(root);
             std::fs::create_dir_all(root.join(".git")).unwrap();
             write(&root.join("build/gen/unit.c"), unit);
@@ -1558,7 +1593,16 @@ fn a_link_below_a_search_directory_is_followed_again() {
             std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             std::os::unix::fs::symlink(old, link).unwrap();
         }
-        let build = |root: &str| {
+        let (moved, other) = match name.ends_with("another checkout") {
+            true => ("two", "one"),
+            false => ("one", "two"),
+        };
+        let moved_root = checkout.path(moved);
+        let mut build = |root: &str| {
+            if name.ends_with("aliased base") {
+                let base = aliases.join(root).to_str().unwrap().to_owned();
+                checkout.env = vec![("KACHE_BASE_DIR".into(), base)];
+            }
             let root = checkout.path(root);
             let inc = format!("-I{}/inc", root.display());
             let links = format!("{}/a-long-include-directory", root.display());
@@ -1566,11 +1610,17 @@ fn a_link_below_a_search_directory_is_followed_again() {
             let build = checkout.build_in(&root.join("build"), &args);
             (build.header, build.compiler_runs)
         };
-        let before = ["one", "one", "two"].map(build);
-        let link = checkout.path("one/a-long-include-directory").join(link);
+        // The checkout that changes was not built when it is the second one.
+        let before = ["one", "one", other].map(&mut build);
+        let link = moved_root.join("a-long-include-directory").join(link);
         std::fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(new, &link).unwrap();
-        let after = ["one", "one", "two"].map(build);
+        if name.starts_with("old target moved") {
+            let old = moved_root.join("p");
+            std::fs::rename(&old, moved_root.join("p2")).unwrap();
+            std::os::unix::fs::symlink("p2", &old).unwrap();
+        }
+        let after = [moved, moved, other].map(&mut build);
         // The preprocessor finds the entry again; only the first compiles.
         let expected = |headers: [&str; 3]| {
             let runs = [1, 0, 0].into_iter();
@@ -1587,6 +1637,85 @@ fn a_link_below_a_search_directory_is_followed_again() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The daemon stores what a wrapper hands to it, and has to keep what the
+/// wrapper found out about the read set.
+#[cfg(unix)]
+#[test]
+fn a_memo_the_daemon_records_does_not_vouch_for_an_unnamed_link() {
+    let Some(gcc) = gcc() else {
+        eprintln!("skipping: no GCC");
+        return;
+    };
+    let mut log = String::new();
+    // The wrapper keeps the compile when the daemon is slow to answer.
+    for _ in 0..10 {
+        let mut checkout = Checkout::new(&[
+            ("src/unit.c", "#define Y <lib/y.h>\n#include Y\n"),
+            ("p/lib/y.h", &named("old")),
+            ("q/lib/y.h", &named("new")),
+            ("a-long-include-directory/i.h", ""),
+            ("warm.c", &named("warm")),
+        ]);
+        checkout.compiler = vec![gcc.clone()];
+        let link = checkout.path("a-long-include-directory/lib");
+        std::os::unix::fs::symlink("../p/lib", &link).unwrap();
+        // Starts the daemon.
+        checkout.build(&["-c", "warm.c"]);
+        // The wrapper hands over only a memo whose inputs all had settled stamps.
+        let settle = kache_store::file_hash::HASH_SETTLE_NS as u64;
+        std::thread::sleep(std::time::Duration::from_nanos(settle + settle / 10));
+        let links = checkout.path("a-long-include-directory");
+        let args = ["-isystem", links.to_str().unwrap(), "-c", "src/unit.c"];
+        // Compile in the wrapper, as after a daemon that did not answer.
+        checkout.env = vec![(kache_ipc::execution::HANDED_BACK_ENV.into(), "1".into())];
+        checkout.daemon_publishes = true;
+        checkout.build(&args);
+        log = checkout.log();
+        if !log.contains("daemon recorded a cc memo") {
+            continue;
+        }
+        checkout.env.clear();
+        checkout.daemon_publishes = false;
+        let hit = checkout.build(&args);
+        assert_eq!((hit.header.as_str(), hit.compiler_runs), ("old", 0));
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../q/lib", &link).unwrap();
+        std::fs::rename(checkout.path("p"), checkout.path("p2")).unwrap();
+        std::os::unix::fs::symlink("p2", checkout.path("p")).unwrap();
+        assert_eq!(checkout.build(&args).header, "new", "{}", checkout.log());
+        return;
+    }
+    panic!("the daemon took none of ten compiles\n{log}");
+}
+
+/// A memo's names come back below the base directory's other name, so a header
+/// beside the source is not in the source's directory any more.
+#[cfg(unix)]
+#[test]
+fn a_header_beside_the_source_keeps_the_memo_under_an_aliased_base() {
+    let Some(gcc) = gcc() else {
+        eprintln!("skipping: no GCC");
+        return;
+    };
+    let mut checkout = Checkout::new(&[
+        ("unit.c", "#define Y \"y.h\"\n#include Y\n"),
+        ("y.h", &named("old")),
+        ("inc/i.h", ""),
+    ]);
+    checkout.compiler = vec![gcc];
+    let alias = checkout.root.join("another-name-of-the-checkout");
+    std::os::unix::fs::symlink(checkout.path(""), &alias).unwrap();
+    let alias = alias.to_str().unwrap().to_owned();
+    checkout.env = vec![("KACHE_BASE_DIR".into(), alias)];
+    let args = ["-Iinc", "-c", "unit.c"];
+    assert_eq!(checkout.build(&args).result, "miss");
+    for _ in 0..2 {
+        let hit = checkout.build(&args);
+        let found = (hit.result.as_str(), hit.preprocessor_runs);
+        assert_eq!(found, ("local_hit", 0), "{}", checkout.log());
+    }
 }
 
 /// Eighty headers, each including the next one through its parent directory.

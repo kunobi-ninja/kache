@@ -1009,7 +1009,7 @@ fn a_macro_include_through_an_unnamed_link_is_not_settled() {
             lookups.search.real_names = lookups.search.real_names.map(|_| tree.path("tool"));
             lookups.search.cwd = tree.path("work");
             change(&mut lookups.search);
-            lookups.answers("memo")
+            lookups.recorded("memo")
         };
     let gcc = "gcc-13 (Debian 13.2.0-4) 13.2.0";
     let as_is = |_: &mut IncludeSearch| {};
@@ -1060,6 +1060,13 @@ fn a_macro_include_through_an_unnamed_link_is_not_settled() {
     }]);
     assert!(!mapped.is_toolchain(Path::new("/opt/work/p")));
     assert_eq!(answers(gcc, &inc, &through, &as_is).cost.resolved, 3);
+    // Only the names the compiler gave can be asked.
+    let mut lookups = tree.lookups(&inc, &through);
+    lookups.search = lookups.search.with_compiler(&tree.parse(&inc), gcc);
+    let (later, first) = (lookups.answers("memo"), lookups.recorded("memo"));
+    assert_eq!((later.unsettled, first.unsettled), (false, true));
+    assert_eq!(later.digest, first.digest);
+    assert_eq!((later.cost.resolved, first.cost.resolved), (2, 3));
 }
 
 /// A name guessed from another read can lead to the same file, but nothing says
@@ -1081,7 +1088,7 @@ fn a_guessed_name_does_not_settle_a_read_through_an_unnamed_link() {
         let mut lookups = tree.lookups(&args, &[source, "inc2/lib/y.h", "p/lib/y.h"]);
         lookups.search = lookups.search.with_compiler(&tree.parse(&args), "gcc 13");
         lookups.search.sources = vec![tree.path(source)];
-        lookups.answers("memo").unsettled
+        lookups.recorded("memo").unsettled
     };
     assert!(unsettled("src/unit.c"));
     assert!(!unsettled("src/naming.c"));

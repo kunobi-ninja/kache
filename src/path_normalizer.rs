@@ -1831,6 +1831,7 @@ fn short_path_name(_path: &str) -> Option<String> {
 /// short path, which can differ from `path` in case alone. `None` when
 /// Windows does not say, as for a path that does not exist. Off Windows
 /// there are none.
+#[mutants::skip] // Off Windows it is always empty; `spellings_of_short` stays in scope.
 pub(crate) fn short_spellings(path: &Path) -> Option<Vec<String>> {
     if !cfg!(windows) || path.as_os_str().is_empty() {
         return Some(Vec::new());

@@ -5348,6 +5348,63 @@ fn cc_generated_source_depinfo_rebases_headers_outside_the_build_directory() {
     }
 }
 
+/// clang-cl has no `-MD` of its own, so builds forward one. Ninja and make
+/// drop the headers of an object whose dependency file did not come back.
+#[test]
+fn a_clang_cl_hit_restores_the_forwarded_dependency_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&test_config(dir.path().join("cache"))).unwrap();
+    let (object_hash, dep_hash) = ("ab".repeat(32), "cd".repeat(32));
+    create_blob(&store, &object_hash, b"object");
+    create_blob(&store, &dep_hash, b"a.obj: a.c h.h\n");
+    let object = cached_file("__kache_cc_object.o", &object_hash);
+    let depinfo = cached_file("__kache_cc_depinfo.d", &dep_hash);
+    let object_only = entry_meta("cc-object", vec![object.clone()], &[]);
+    let both = entry_meta("cc-both", vec![object, depinfo], &[]);
+
+    for form in ["driver", "cc1"] {
+        let out = dir.path().join(form);
+        std::fs::create_dir(&out).unwrap();
+        let depfile = out.join("a.obj.d");
+        let path = depfile.to_str().unwrap();
+        let joined = format!("-clang:-MF{path}");
+        let request: &[&str] = match form {
+            "driver" => &["/clang:-MD", &joined],
+            _ => &[
+                "-Xclang",
+                "-dependency-file",
+                "-Xclang",
+                path,
+                "-Xclang",
+                "-MT",
+                "-Xclang",
+                "a.obj",
+            ],
+        };
+        let output = format!("/Fo{}", out.join("a.obj").display());
+        let mut args = vec!["clang-cl", "-c", "a.c", &output];
+        args.extend(request);
+        let parsed = parse_cc(&args);
+        assert!(
+            cc_cache_entry_rejection_reason(&parsed, &object_only).is_some(),
+            "{form}"
+        );
+        assert_eq!(cc_cache_entry_rejection_reason(&parsed, &both), None);
+        restore_cc_from_cache(
+            crate::config::DEFAULT_RESTORE_MAX_SIZE,
+            &store,
+            &parsed,
+            &both,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&depfile).unwrap(),
+            "a.obj: a.c h.h\n",
+            "{form}"
+        );
+    }
+}
+
 #[test]
 fn restore_cc_from_cache_replaces_existing_plain_object() {
     let dir = tempfile::tempdir().unwrap();

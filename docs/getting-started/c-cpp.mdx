@@ -139,6 +139,8 @@ cc -E src/foo.c -o build/foo.i
 clang-cl /c foo.c /Fofoo.obj
 ```
 
+A hit restores the dependency file along with the object. For clang-cl that is the file requested with `/clang:-MD /clang:-MF<file>` or `-Xclang -dependency-file`. Kache does not cache a forwarded `-MD` without `-MF`.
+
 The source can be C, C++, Objective-C, Objective-C++, or assembly that goes through the preprocessor (`.S`, `.sx`).
 
 The key includes the content of the source and of every header the compile reads, the compiler identity, modeled code-generation options, and normalized paths. Header changes therefore invalidate the entry. For GCC-style invocations,

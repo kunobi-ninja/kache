@@ -730,6 +730,31 @@ fn fold_field<H: KeyFold>(hasher: &mut H, label: &[u8], value: &[u8]) {
     hasher.update(value);
 }
 
+/// The entries of `test_paths` that a key holding `keyed_env` does not
+/// settle. Cargo names a binary's file after its variable, so a key with the
+/// path of one binary also settles the others in that directory.
+fn unreported_test_paths<'a>(
+    test_paths: &'a [(String, std::ffi::OsString)],
+    keyed_env: &HashMap<&str, &str>,
+) -> Vec<&'a (String, std::ffi::OsString)> {
+    let keyed_dirs: Vec<_> = test_paths
+        .iter()
+        .filter(|(name, value)| keyed_env.get(name.as_str()).copied() == value.to_str())
+        .map(|(_, value)| Path::new(value).parent())
+        .collect();
+    test_paths
+        .iter()
+        .filter(|(_, value)| !keyed_dirs.contains(&Path::new(value).parent()))
+        .collect()
+}
+
+fn fold_test_paths<H: KeyFold>(hasher: &mut H, paths: &[&(String, std::ffi::OsString)]) {
+    for (name, value) in paths {
+        fold_field(hasher, b"test_path_var:", name.as_bytes());
+        fold_field(hasher, b"test_path_val:", value.as_encoded_bytes());
+    }
+}
+
 fn fold_build_script_artifact_recipe<H: KeyFold>(hasher: &mut H, launcher: bool) {
     if launcher {
         hasher.update(b"build_script_artifact.v2\n");
@@ -875,13 +900,26 @@ impl GroupedHasher {
     /// `shared` into the key, `literal` into the alternate key. The label
     /// keeps entries stored without the output check out of reach.
     fn fold_unproven_path(&mut self, shared: &str, literal: &str) {
-        let mut alternate = self
-            .literal_paths
-            .take()
-            .unwrap_or_else(|| Box::new(self.main.clone()));
+        let mut alternate = self.take_literal_paths();
         fold_field(&mut *alternate, b"env_dep_val:", literal.as_bytes());
         fold_field(self, b"env_dep_unembedded.v1:", shared.as_bytes());
         self.literal_paths = Some(alternate);
+    }
+
+    /// Fold `paths`, which a macro can read without rustc reporting it, into
+    /// the alternate key. The shared key gets a label only, which keeps
+    /// entries stored without the output check out of reach.
+    fn fold_unreported_paths(&mut self, paths: &[&(String, std::ffi::OsString)]) {
+        let mut alternate = self.take_literal_paths();
+        fold_test_paths(&mut *alternate, paths);
+        fold_field(self, b"test_paths_unembedded.v1:", b"");
+        self.literal_paths = Some(alternate);
+    }
+
+    fn take_literal_paths(&mut self) -> Box<blake3::Hasher> {
+        self.literal_paths
+            .take()
+            .unwrap_or_else(|| Box::new(self.main.clone()))
     }
 
     /// Final key digest + the per-group hex prefixes for event persistence.
@@ -910,13 +948,16 @@ impl GroupedHasher {
 pub struct KeyOutputs {
     /// Secondary lookup for a previously verified, loose COFF bundle.
     pub(crate) loose_coff_key: Option<String>,
-    /// The key with [`KeyOutputs::unproven_paths`] as rustc saw them. A
-    /// compile whose outputs name one of them is stored here, not under the
-    /// shared key.
+    /// The key with [`KeyOutputs::unproven_paths`] and
+    /// [`KeyOutputs::unreported_paths`] as rustc saw them. A compile whose
+    /// outputs name one of them is stored here, not under the shared key.
     pub(crate) literal_paths_key: Option<String>,
     /// Env values the shared key holds in normalized form on condition that
     /// no output names them (see [`EnvDepNormalizationDecision`]).
     pub(crate) unproven_paths: Vec<PathBuf>,
+    /// Paths Cargo gave an integration test that the shared key does not
+    /// hold, on condition that no output names them.
+    pub(crate) unreported_paths: Vec<PathBuf>,
     /// Per-group digests of the key, for the event log and `explain_miss`
     /// (kunobi-ninja/kache#131). Set only once the whole key was hashed.
     pub fields: Option<BTreeMap<String, String>>,
@@ -4692,8 +4733,12 @@ fn compute_key_into(
     hash_paths.extend(externs.iter().filter_map(|ext| ext.path.as_deref()));
     file_hasher.prefetch(&hash_paths);
 
+    let outputs_show_paths = !args.skip_path_remap() && !args.may_pack_strings();
+
     // ── Group A: source files + env deps (from dep-info pre-pass) ──
     hasher.set_group("sources");
+    // The reported variables whose value the key holds as rustc saw it.
+    let mut keyed_env = HashMap::new();
     if let Some(dep_info) = &dep_info {
         // A source is identified by its stable normalized path and bytes.
         // Hashing only a sorted content multiset lets swapping modules/assets
@@ -4726,7 +4771,7 @@ fn compute_key_into(
         // Without remapping rustc writes local paths of its own, and a search
         // of the outputs would find those.
         let env_dep_paths = EnvDepPaths::new(out_dir.as_deref(), &dep_info.source_files)
-            .with_checked_outputs(!args.skip_path_remap() && !args.may_pack_strings());
+            .with_checked_outputs(outputs_show_paths);
         let mut bakes_out_dir = false;
         let mut env_fields = BTreeMap::new();
         for (var, val) in &dep_info.env_deps {
@@ -4776,6 +4821,9 @@ fn compute_key_into(
                 );
             }
             hasher.pause_path_scan(false);
+            if normalized_env_dep.value == *val {
+                keyed_env.insert(var.as_str(), val.as_str());
+            }
             // Earlier entries hold this value in their dep-info, and earlier
             // releases cannot write it back.
             if crate::env_values::withheld(var, val, args.invocation_env()) {
@@ -4791,6 +4839,19 @@ fn compute_key_into(
         }
         out.env_deps = Some(env_fields);
         out.bakes_out_dir = bakes_out_dir;
+    }
+
+    // A macro can read a path Cargo gave this test without rustc reporting it.
+    hasher.set_group("env_deps");
+    let unreported = unreported_test_paths(env.test_paths(), &keyed_env);
+    // Optimized code can use a path without holding it in one piece.
+    if !unreported.is_empty() && outputs_show_paths && !args.is_optimized() {
+        hasher.fold_unreported_paths(&unreported);
+        out.unreported_paths = unreported.iter().map(|(_, path)| path.into()).collect();
+    } else {
+        hasher.pause_path_scan(true);
+        fold_test_paths(&mut hasher, &unreported);
+        hasher.pause_path_scan(false);
     }
 
     // ── Group B: extern crate artifacts ──

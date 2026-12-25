@@ -54,9 +54,9 @@ pub(crate) fn embedded_checkout(
     };
     let target = args
         .target_dir()
-        .map(|dir| spellings(&dir))
+        .map(|dir| searched(&spellings(&dir)))
         .unwrap_or_default();
-    let Some(named_by) = first_output_naming(artifacts, &checkout.spellings, &target)
+    let Some(named_by) = first_output_naming(artifacts, &searched(&checkout.spellings), &target)
         .map_err(|error| format!("{error} to check for this checkout's directory"))?
     else {
         return Ok(None);
@@ -79,11 +79,32 @@ pub(crate) fn outputs_name_path(
 ) -> Result<bool, String> {
     let needles: Vec<Vec<u8>> = paths
         .iter()
-        .flat_map(|path| spellings(path))
+        .flat_map(|path| searched(&spellings(path)))
         .map(|mut spelling| {
             spelling.truncate(CONSTANT_PIECE);
             spelling
         })
+        .collect();
+    let named_by = first_output_naming(artifacts, &needles, &[])
+        .map_err(|error| format!("{error} to check for a path a macro read"))?;
+    if let Some(name) = named_by {
+        tracing::debug!("`{name}` names a path a macro read; storing it for that path only");
+    }
+    Ok(named_by.is_some())
+}
+
+/// Whether an output names one of `paths` in full. For paths in the target
+/// directory of an integration test, where the linker records other paths
+/// that only start alike, so a first piece as in [`outputs_name_path`] would
+/// match every test. A value derived from a path, such as its parent, its
+/// length or a hash, is not found.
+pub(crate) fn outputs_name_full_path(
+    artifacts: &ArtifactSet,
+    paths: &[PathBuf],
+) -> Result<bool, String> {
+    let needles: Vec<Vec<u8>> = paths
+        .iter()
+        .flat_map(|path| searched(&spellings(path)))
         .collect();
     let named_by = first_output_naming(artifacts, &needles, &[])
         .map_err(|error| format!("{error} to check for a path a macro read"))?;
@@ -143,7 +164,7 @@ pub(crate) fn incremental_output_names_build_dir(
     let Some(target) = args.target_dir() else {
         return Some("unknown incremental build directory".into());
     };
-    let build_dir = spellings(&target);
+    let build_dir = searched(&spellings(&target));
     let mut checked = false;
     for artifact in artifacts.outputs() {
         match artifact.kind {
@@ -272,6 +293,21 @@ fn spellings(path: &Path) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// `spellings`, and each with its `\` doubled, as JSON text writes it. Apart
+/// from [`spellings`], which also identify a checkout in stored keys.
+fn searched(spellings: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let doubled = spellings
+        .iter()
+        .filter(|spelling| spelling.contains(&b'\\'))
+        .map(|spelling| {
+            spelling
+                .split(|byte| *byte == b'\\')
+                .collect::<Vec<_>>()
+                .join(&br"\\"[..])
+        });
+    spellings.iter().cloned().chain(doubled).collect()
 }
 
 /// Whether the file at `path` names the checkout, read in chunks.
@@ -477,6 +513,19 @@ mod tests {
         assert!(forms.contains(&canonical.as_bytes().to_vec()), "{forms:?}");
     }
 
+    #[test]
+    fn a_path_in_json_text_is_searched_with_doubled_separators() {
+        let forms = searched(&[br"C:\work\a".to_vec(), b"C:/work/a".to_vec()]);
+        assert_eq!(
+            forms,
+            [&br"C:\work\a"[..], b"C:/work/a", br"C:\\work\\a"].map(<[u8]>::to_vec)
+        );
+        let target = searched(&[br"C:\work\a\target".to_vec()]);
+        let named = |text: &[u8]| names_checkout(text, &forms, &target, true, 0);
+        assert!(named(br#"{"dir":"C:\\work\\a\\assets"}"#));
+        assert!(!named(br#"{"dir":"C:\\work\\a\\target\\debug\\x.o"}"#));
+    }
+
     fn artifact(path: &Path, kind: ArtifactKind) -> crate::compiler::Artifact {
         crate::compiler::Artifact {
             path: path.to_path_buf(),
@@ -523,6 +572,32 @@ mod tests {
         let reason = outputs_name_path(&gone, std::slice::from_ref(&path)).unwrap_err();
         assert!(reason.contains("could not be read"), "{reason}");
         assert_eq!(outputs_name_path(&gone, &[]), Ok(false), "nothing to find");
+    }
+
+    #[test]
+    fn a_test_path_counts_only_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("named");
+        let tool = [PathBuf::from("/work/checkout-one/target/debug/tool")];
+        let named = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            let set = ArtifactSet::new(vec![artifact(&file, ArtifactKind::Other("extensionless"))]);
+            outputs_name_full_path(&set, &tool)
+        };
+        assert_eq!(
+            named(b"x\0/work/checkout-one/target/debug/tool\0"),
+            Ok(true)
+        );
+        assert_eq!(
+            named(b"x\0/work/checkout-one/target/debug/deps/named.o\0"),
+            Ok(false)
+        );
+        let gone = ArtifactSet::new(vec![artifact(
+            &dir.path().join("gone.rlib"),
+            ArtifactKind::Library,
+        )]);
+        let reason = outputs_name_full_path(&gone, &tool).unwrap_err();
+        assert!(reason.contains("could not be read"), "{reason}");
     }
 
     #[test]

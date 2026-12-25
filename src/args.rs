@@ -1350,6 +1350,15 @@ impl RustcArgs {
                 .all(|kind| matches!(kind.as_str(), "dep-info" | "metadata" | "link" | "obj"))
     }
 
+    /// Whether the last `-C opt-level` or `-O` asks for any optimization.
+    pub(crate) fn is_optimized(&self) -> bool {
+        self.codegen_opts
+            .iter()
+            .rev()
+            .find(|(key, _)| key.replace('_', "-") == "opt-level")
+            .is_some_and(|(_, level)| level.as_deref() != Some("0"))
+    }
+
     /// Get a codegen option value by key.
     pub fn get_codegen_opt(&self, key: &str) -> Option<&str> {
         self.codegen_opts

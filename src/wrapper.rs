@@ -5275,6 +5275,19 @@ fn run_parsed_rustc(
         }
         Err(reason) => Some(reason),
     };
+    // A proc macro may have copied a path that only Cargo's integration
+    // tests get, which rustc does not report.
+    let mut names_unreported_path = false;
+    let checks_unreported_paths = || match crate::embedded_checkout::outputs_name_full_path(
+        &result.artifacts,
+        &key_outputs.unreported_paths,
+    ) {
+        Ok(named) => {
+            names_unreported_path = named;
+            None
+        }
+        Err(reason) => Some(reason),
+    };
     // A source literal may still contain a build path after remapping.
     let names_build_dir = || {
         precompiled_incremental
@@ -5292,6 +5305,7 @@ fn run_parsed_rustc(
         .or_else(names_build_dir)
         .or_else(names_checkout)
         .or_else(checks_unproven_paths)
+        .or_else(checks_unreported_paths)
     {
         tracing::warn!("not caching {crate_name}: {reason}");
         let elapsed = start.elapsed().as_millis() as u64;
@@ -5315,7 +5329,7 @@ fn run_parsed_rustc(
     let storage_key = key_outputs
         .literal_paths_key
         .as_deref()
-        .filter(|_| names_unproven_path)
+        .filter(|_| names_unproven_path || names_unreported_path)
         .or(key_outputs.loose_coff_key.as_deref().filter(|_| loose_coff))
         .unwrap_or(&cache_key);
     let entry_key = rustc_diagnostics::store_key(args, storage_key, &result.stdout, &result.stderr);

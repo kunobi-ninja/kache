@@ -6365,8 +6365,8 @@ fn held_summary(held: Option<&str>, skipped: &[CleanSkipped]) -> Option<String> 
 }
 
 /// Why clean skips a target now: the commands whose leases cover it, by
-/// name and how long they have run, or a plain reason when none left a
-/// record.
+/// name and how long they have run, or a plain reason when none can be
+/// named.
 fn held_reason(holders: &[crate::target_use::Holder], now: u64) -> String {
     let named: Vec<String> = holders
         .iter()

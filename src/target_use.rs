@@ -375,7 +375,9 @@ fn parse_holder(name: &str, text: &str) -> Option<Holder> {
 }
 
 /// The commands holding shared leases now, oldest first. A record whose
-/// process is gone is removed, even when its number now names another.
+/// process is gone is removed, even when its number now names another. One
+/// without a start, from an older Kache, cannot be told from a stranger that
+/// took its number: it is kept but not returned.
 pub(crate) fn holders(cache_dir: &Path) -> Vec<Holder> {
     let Ok(entries) = std::fs::read_dir(holders_dir(cache_dir)) else {
         return Vec::new();
@@ -389,10 +391,10 @@ pub(crate) fn holders(cache_dir: &Path) -> Vec<Holder> {
         else {
             continue;
         };
-        if holder.process.is_running() {
-            holders.push(holder);
-        } else {
+        if !holder.process.is_running() {
             let _ = std::fs::remove_file(entry.path());
+        } else if holder.process.can_be_named() {
+            holders.push(holder);
         }
     }
     holders.sort_by_key(|holder| (holder.since, holder.process.pid()));
@@ -400,8 +402,8 @@ pub(crate) fn holders(cache_dir: &Path) -> Vec<Holder> {
 }
 
 /// Who keeps cleanup from deleting `target` now: `None` when nothing does,
-/// otherwise the commands whose leases cover it (empty when none left a
-/// record, such as another cleanup or an older Kache). The probe takes the
+/// otherwise the commands whose leases cover it (empty when none can be
+/// named, such as another cleanup or an older Kache). The probe takes the
 /// locks for an instant and records nothing.
 pub(crate) fn blockers(cache_dir: &Path, target: &Path) -> Option<Vec<Holder>> {
     match reserve(cache_dir, target) {
@@ -989,7 +991,7 @@ mod tests {
     /// process, so a record's number can name a live stranger.
     #[cfg(target_os = "linux")]
     #[test]
-    fn reused_numbers_are_pruned_without_discarding_live_legacy_holders() {
+    fn reused_numbers_are_pruned_and_legacy_holders_kept_unnamed() {
         let current = crate::process_identity::ProcessIdentity::current();
         let start = current.start().expect("this process reports its start");
         let (sent_tid, thread_id) = std::sync::mpsc::channel();
@@ -1016,7 +1018,7 @@ mod tests {
         let legacy = records.join(format!("{}-2", current.pid()));
         std::fs::write(&legacy, "5\tlegacy cargo").unwrap();
         let named: Vec<String> = holders(dir.path()).into_iter().map(|h| h.what).collect();
-        assert_eq!(named, ["legacy cargo", "cargo build"]);
+        assert_eq!(named, ["cargo build"], "a legacy holder cannot be named");
         assert!(legacy.exists(), "an active legacy holder lost its record");
         assert!(try_exclusive(dir.path(), dir.path()).unwrap().is_none());
         for name in &reused {
@@ -1047,11 +1049,10 @@ mod tests {
         let fx = Fixture::new();
         let records = holders_dir(&fx.cache);
         std::fs::create_dir_all(&records).unwrap();
-        std::fs::write(
-            records.join(format!("{}-1", std::process::id())),
-            "1\told cargo command",
-        )
-        .unwrap();
+        let current = crate::process_identity::ProcessIdentity::current();
+        let start = current.start().map(|at| format!("-{at}"));
+        let name = format!("{}-1{}", current.pid(), start.unwrap_or_default());
+        std::fs::write(records.join(name), "1\told cargo command").unwrap();
         assert_eq!(holders(&fx.cache).len(), 1);
         assert_eq!(blockers(&fx.cache, &fx.at("ws/target")), None);
         assert!(fx.free("ws/target"));
@@ -1127,7 +1128,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_holder_records_distinguish_starts_and_keep_live_legacy_commands() {
+    fn macos_holder_records_distinguish_starts_and_keep_legacy_ones_unnamed() {
         let dir = tempfile::tempdir().unwrap();
         let _lease = shared(dir.path(), "cargo build", &mut io::sink()).unwrap();
         let current = crate::process_identity::ProcessIdentity::current();
@@ -1138,14 +1139,12 @@ mod tests {
         std::fs::write(&stale, "0\tstale cargo").unwrap();
         std::fs::write(&legacy, "0\tlegacy cargo").unwrap();
 
+        // The number of a record without a start may name another program by
+        // now, so it is kept but not named.
         let named = holders(dir.path());
-        assert_eq!(named.len(), 2);
-        assert!(
-            named
-                .iter()
-                .any(|h| h.what == "cargo build" && h.process == current)
-        );
-        assert!(named.iter().any(|h| h.what == "legacy cargo"));
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].what, "cargo build");
+        assert_eq!(named[0].process, current);
         assert!(legacy.exists());
         assert!(!stale.exists());
     }

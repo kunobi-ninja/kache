@@ -14739,3 +14739,446 @@ fn macos_bare_cc_maps_probed_sdk_and_resource_dir_end_to_end() {
         .expect("captured key succeeds");
     assert!(matches!(keyed, CcKeyOutcome::Key(_)));
 }
+
+/// The key of `cc <args>` run with the real compiler in `dir`.
+#[cfg(unix)]
+fn real_cc_key(dir: &Path, args: &[&str]) -> String {
+    let env = InvocationEnv::from_parts(
+        [("PATH", "/usr/bin:/bin")],
+        Some(dir.to_path_buf()),
+        None,
+        dir.to_path_buf(),
+    );
+    let compiler = CcCompiler::new().with_invocation_env(&env);
+    let parsed = CcArgs::parse_for(&s(&[&["cc"], args].concat()), &env).unwrap();
+    let hasher = crate::cache_key::FileHasher::new_for(&env);
+    let normalizer = crate::path_normalizer::PathNormalizer::empty();
+    let cache = tempfile::tempdir().unwrap();
+    compiler
+        .cache_key(
+            &parsed,
+            &KeyCtx {
+                invocation_env: &env,
+                file_hasher: &hasher,
+                path_normalizer: &normalizer,
+                cache_dir: cache.path(),
+                key_salt: None,
+                key_env_vars: &[],
+                extra_inputs_digest: None,
+                build_script_inputs_digest: None,
+            },
+        )
+        .unwrap()
+}
+
+/// A checkout at `<root>/<name>` with one source and two data directories.
+#[cfg(unix)]
+fn checkout_with(root: &Path, name: &str, source: &str) -> PathBuf {
+    fs::create_dir_all(root).unwrap();
+    let dir = root.canonicalize().unwrap().join("work/tree").join(name);
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::create_dir_all(dir.join("include")).unwrap();
+    fs::write(dir.join("sub/t.c"), source).unwrap();
+    dir
+}
+
+/// The digest of the read set does not see a `-D`, and `-E` does not see the
+/// target of a debug map. The tokens have to carry both.
+#[cfg(unix)]
+#[test]
+fn absolute_path_values_key_the_object_they_reach() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let compile = ["-c", "t.c", "-o", "t.o"];
+    for flags in [
+        ["-DP=/opt/one", "-DP=/opt/two"],
+        ["-D|P=/opt/one", "-D|P=/opt/two"],
+        ["-DP=t.o", "-DP=t.c"],
+        ["-ffile-prefix-map=/a=/one", "-ffile-prefix-map=/a=/two"],
+        ["-ffile-prefix-map=/a=/one", "-ffile-prefix-map=/b=/one"],
+        ["-fmacro-prefix-map=/a=/one", "-fmacro-prefix-map=/a=/two"],
+        ["-fdebug-prefix-map=/a=/one", "-fdebug-prefix-map=/a=/two"],
+    ] {
+        let [one, two] = flags.map(|flag| {
+            let flag: Vec<&str> = flag.split('|').collect();
+            real_cc_key(&dir, &[flag.as_slice(), &compile].concat())
+        });
+        assert_ne!(one, two, "{flags:?}");
+    }
+}
+
+/// A `-D` below the checkout keeps sharing until the unit uses it. Then the
+/// object belongs to one checkout, even if it only holds the length.
+#[cfg(unix)]
+#[test]
+fn a_define_below_the_checkout_shares_until_the_unit_uses_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = |name: &str, source: &str| {
+        let dir = checkout_with(temp.path(), name, source);
+        let define = format!("-DP=\"{}/data\"", dir.display());
+        let map = format!("-ffile-prefix-map={}=/src", dir.display());
+        real_cc_key(
+            &dir.join("sub"),
+            &[&define, &map, "-I../include", "-c", "t.c", "-o", "t.o"],
+        )
+    };
+    let unused = "int value;\n";
+    assert_eq!(key("one", unused), key("second", unused));
+    let measured = "int value = sizeof(P);\n";
+    assert_ne!(key("one", measured), key("second", measured));
+}
+
+/// `sub` and the checkout around it are mapped to one target.
+#[cfg(unix)]
+#[test]
+fn a_define_says_which_root_of_the_checkout_it_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "const char *value = P;\n");
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(dir.join("sub")),
+        None,
+        temp.path().join("elsewhere"),
+    );
+    let program = gcc_like_driver(&dir, true);
+    let args = |data: &str| {
+        let define = format!("-DP=\"{}/{data}\"", dir.display());
+        s(&[
+            program.to_str().unwrap(),
+            &define,
+            "-I../include",
+            &format!("-I{}/include", dir.display()),
+            "-c",
+            "t.c",
+            "-o",
+            "t.o",
+        ])
+    };
+    let memo = |data: &str| {
+        let parsed = CcArgs::parse_for(&args(data), &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        let hasher = crate::cache_key::FileHasher::new_for(&env);
+        cc_preprocess_memo_key(&parsed, &parsed.probe_args(), &maps, "v", None, &hasher).unwrap()
+    };
+    assert_ne!(memo("data"), memo("sub/data"));
+    // With an expansion that ignores the value, only the tokens differ.
+    for source in ["const char *value = P;\n", "int value;\n"] {
+        fs::write(dir.join("sub/t.c"), source).unwrap();
+        let key = |data: &str| {
+            let define = args(data)[1].clone();
+            real_cc_key(
+                &dir.join("sub"),
+                &[&define, "-I../include", "-c", "t.c", "-o", "t.o"],
+            )
+        };
+        assert_ne!(key("data"), key("sub/data"), "{source:?}");
+    }
+}
+
+/// Kache 2.6.0 stored one object for both directories, under the tokens spelled
+/// with one target for every root.
+#[test]
+fn a_token_naming_a_root_does_not_find_a_2_6_0_entry() {
+    let maps = ["/w/tree/sub", "/w/tree"].map(|from| CcPrefixMap {
+        from: from.to_string(),
+        to: CC_ROOT_SENTINEL.to_string(),
+    });
+    let stored = |tokens: &[String]| {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resolved:");
+        for token in tokens {
+            hasher.update(&apply_cc_prefix_maps_to_bytes(token.clone().into(), &maps));
+            hasher.update(b"\x1f");
+        }
+        hasher.update(b"\n");
+        hasher.finalize()
+    };
+    let now = |tokens: &[String]| {
+        let mut hasher = blake3::Hasher::new();
+        cc_fold_resolved_tokens(&mut hasher, tokens, &maps, "t.c");
+        hasher.finalize()
+    };
+    let [outer, inner, other] =
+        ["/w/tree/data", "/w/tree/sub/data", "/opt/data"].map(|p| s(&["-D", &format!("P={p}")]));
+    assert_eq!(stored(&outer), stored(&inner));
+    assert_ne!(now(&outer), stored(&outer));
+    assert_ne!(now(&inner), stored(&inner));
+    assert_ne!(now(&outer), now(&inner));
+    assert_eq!(now(&other), stored(&other));
+}
+
+/// Unquoted, a path is macro-expanded and its spaces collapse, so the
+/// expansion need not show the root the value named.
+#[cfg(unix)]
+#[test]
+fn an_unquoted_root_value_binds_the_unit_that_uses_it() {
+    let text = "#define S(x) #x\n#define X(x) S(x)\n";
+    let used = format!("{text}const char *value = X(P);\n");
+    let called = format!("{text}const char *value = X(P(1));\n");
+    let unused = format!("{text}int value = foo;\n");
+    for (parent, define, source, bound) in [
+        ("foo", "-DP=", &used, true),
+        ("foo", "-DP=", &unused, false),
+        ("two  spaces", "-DP=", &used, true),
+        ("two  spaces", "-DP=", &unused, false),
+        ("foo", "-DP(x)=", &called, true),
+        ("foo", "-DP(x)=", &unused, false),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = checkout_with(&temp.path().join(parent), "one", source).join("sub");
+        let env = InvocationEnv::from_parts(
+            [("PATH", "/usr/bin:/bin")],
+            Some(dir.clone()),
+            None,
+            dir.clone(),
+        );
+        let define = format!("{define}{}/data", dir.display());
+        let args = s(&["cc", "-Dfoo=9", &define, "-c", "t.c", "-o", "t.o"]);
+        let parsed = CcArgs::parse_for(&args, &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        let case = format!("{parent} {define} {source}");
+        assert_eq!(cc_root_value_is_used(&parsed, &maps), bound, "{case}");
+        let hasher = crate::cache_key::FileHasher::new_for(&env);
+        let compiler = CcCompiler::new().with_invocation_env(&env);
+        let (result, inputs) = compiler.execute_capturing_inputs(&parsed, &hasher).unwrap();
+        assert_eq!(result.exit_code, 0, "{}", result.stderr);
+        assert_eq!(inputs.unwrap().path_bound, bound, "{case}");
+        let expansion = run_key_preprocessor(&parsed, &key_preprocess_args(&parsed, &maps));
+        assert!(
+            !hash_cc_expansion(expansion.unwrap().stdout, &maps).path_bound,
+            "the expansion shows the root, so this proves nothing: {case}"
+        );
+    }
+}
+
+/// The key runs the preprocessor first and has to bind the unit as well.
+#[cfg(unix)]
+#[test]
+fn an_unquoted_root_value_keeps_the_key_in_its_checkout() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = |parent: &str, source: &str| {
+        let dir = checkout_with(&temp.path().join(parent), "proj", source);
+        let define = format!("-DP={}/data", dir.display());
+        real_cc_key(
+            &dir.join("sub"),
+            &[
+                "-Dfoo=9",
+                "-Dbar=9",
+                &define,
+                "-I../include",
+                "-c",
+                "t.c",
+                "-o",
+                "t.o",
+            ],
+        )
+    };
+    // Both directories are macros with one value, so the expansions agree.
+    let used = "#define S(x) sizeof #x\n#define X(x) S(x)\nint value = X(P) > 0;\n";
+    assert_ne!(key("foo", used), key("bar", used));
+    let unused = "int value;\n";
+    assert_eq!(key("foo", unused), key("bar", unused));
+}
+
+#[test]
+fn value_maps_keep_the_roots_of_one_target_apart() {
+    let map = |from: &str, to: &str| CcPrefixMap {
+        from: from.to_string(),
+        to: to.to_string(),
+    };
+    let maps = cc_value_maps(&[
+        map("/w/tree/sub", CC_ROOT_SENTINEL),
+        map("/real/w/tree/sub", CC_ROOT_SENTINEL),
+        map("/w/tree", CC_ROOT_SENTINEL),
+        map("/real/w/tree", CC_ROOT_SENTINEL),
+        map("/w/tree2", CC_ROOT_SENTINEL),
+        map("/w/tree/out", CC_BUILD_SENTINEL),
+        map("/base", "/kache/base-dir-0"),
+        map("/real/base", "/kache/base-dir-0"),
+    ]);
+    let mapped =
+        |text: &str| String::from_utf8(apply_cc_prefix_maps_to_bytes(text.into(), &maps)).unwrap();
+    let root = CC_ROOT_SENTINEL;
+    assert_eq!(mapped("P=/w/tree/data"), format!("P={root}/data"));
+    assert_eq!(mapped("P=/w/tree/sub/data"), format!("P={root}/sub/data"));
+    assert_eq!(mapped("P=/w/tree2/data"), format!("P={root}\u{1e}1/data"));
+    assert_eq!(
+        mapped("P=/real/w/tree/data"),
+        format!("P={root}\u{1e}2/data")
+    );
+    assert_eq!(
+        mapped("P=/real/w/tree/sub/data"),
+        format!("P={root}\u{1e}2/sub/data")
+    );
+    assert_eq!(
+        mapped("P=/w/tree/out/data"),
+        format!("P={CC_BUILD_SENTINEL}/data")
+    );
+    // Configured roots still match only where a path can begin.
+    assert_eq!(mapped("/base/a"), "/kache/base-dir-0/a");
+    assert_eq!(mapped("/real/base/a"), "/kache/base-dir-0\u{1e}1/a");
+    assert_eq!(mapped("x/real/base/a"), "x/real/base/a");
+}
+
+#[test]
+fn root_values_are_the_defines_and_map_targets_naming_a_root() {
+    let maps = [CcPrefixMap {
+        from: "/w/one".to_string(),
+        to: CC_ROOT_SENTINEL.to_string(),
+    }];
+    let values = |args: &[&str]| -> Vec<String> {
+        let parsed = CcArgs::parse(&s(&[&["cc", "-c", "t.c"], args].concat())).unwrap();
+        cc_root_values(&parsed, &maps)
+            .into_iter()
+            .map(|value| String::from_utf8(value).unwrap())
+            .collect()
+    };
+    assert_eq!(
+        values(&["-DA=/w/one/a", "-D", "B=\"/w/one/b\"", "-DC", "-DD=/opt"]),
+        [
+            format!("A={CC_ROOT_SENTINEL}/a"),
+            format!("B=\"{CC_ROOT_SENTINEL}/b\"")
+        ]
+    );
+    // The source of a map only says what is rewritten.
+    assert!(
+        values(&[
+            "-ffile-prefix-map=/w/one=/src",
+            "-I/w/one/include",
+            "-fdebug-prefix-map=/a=/w/one"
+        ])
+        .is_empty()
+    );
+    for flag in ["-ffile-prefix-map", "-fmacro-prefix-map"] {
+        assert_eq!(
+            values(&[&format!("{flag}=/w/one/a=/w/one/b")]),
+            [format!("{CC_ROOT_SENTINEL}/a={CC_ROOT_SENTINEL}/b")]
+        );
+    }
+}
+
+/// A compile-first run sees the object and not the expansion, and `sizeof`
+/// leaves no path in the object.
+#[cfg(unix)]
+#[test]
+fn a_compile_first_object_is_bound_by_the_define_it_measures() {
+    let temp = tempfile::tempdir().unwrap();
+    for (source, bound) in [("int value = sizeof(P);\n", true), ("int value;\n", false)] {
+        let dir = checkout_with(temp.path(), "one", source).join("sub");
+        let env = InvocationEnv::from_parts(
+            [("PATH", "/usr/bin:/bin")],
+            Some(dir.clone()),
+            None,
+            dir.clone(),
+        );
+        let compiler = CcCompiler::new().with_invocation_env(&env);
+        let hasher = crate::cache_key::FileHasher::new_for(&env);
+        let run = |define: &str| {
+            let args = s(&["cc", define, "-c", "t.c", "-o", "t.o"]);
+            let parsed = CcArgs::parse_for(&args, &env).unwrap();
+            let (result, inputs) = compiler.execute_capturing_inputs(&parsed, &hasher).unwrap();
+            assert_eq!(result.exit_code, 0, "{}", result.stderr);
+            inputs.unwrap().path_bound
+        };
+        assert_eq!(
+            run(&format!("-DP=\"{}/data\"", dir.display())),
+            bound,
+            "{source:?}"
+        );
+        assert!(!run("-DP=\"/opt/data\""), "{source:?}");
+    }
+}
+
+/// Without an expansion to read, a value naming the checkout binds the object.
+#[cfg(unix)]
+#[test]
+fn an_expansion_that_cannot_be_read_binds_a_root_value() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(dir.clone()),
+        None,
+        dir.clone(),
+    );
+    let program = dir.join("cc");
+    for (body, bound) in [
+        ("echo 'int value;'", false),
+        ("echo 'kache_root_value_in_use/data'", true),
+        ("echo 'int value;'; exit 1", true),
+        ("exit 0", true),
+    ] {
+        kache_fs::testutil::write_executable(&program, format!("#!/bin/sh\n{body}\n"));
+        let define = format!("-DP={}/data", dir.display());
+        let args = s(&[program.to_str().unwrap(), &define, "-c", "t.c"]);
+        let parsed = CcArgs::parse_for(&args, &env).unwrap();
+        let maps = cc_prefix_maps(&parsed, &[]);
+        assert_eq!(cc_root_value_is_used(&parsed, &maps), bound, "{body}");
+    }
+}
+
+/// `/clang:` forwards the same debug flags, and the last directory counts.
+#[test]
+fn forwarded_debug_flags_fold_the_clang_cl_debug_paths() {
+    let paths = |flags: &[&str]| {
+        let args = [&["clang-cl", "-c", "a.c", "-Foa.obj"], flags].concat();
+        cl_debug_path_inputs(&CcArgs::parse(&s(&args)).unwrap())
+    };
+    for prefix in ["/clang:", "-clang:"] {
+        let paths = paths(&[
+            &format!("{prefix}-gdwarf-4"),
+            &format!("{prefix}-fdebug-compilation-dir=/one"),
+            &format!("{prefix}-ffile-compilation-dir=/two"),
+        ]);
+        assert_eq!(paths.unwrap().last().unwrap(), "dir=/two");
+    }
+    assert_eq!(paths(&["/clang:-g0"]), None);
+    assert_eq!(paths(&["/clang:-O2"]), None);
+}
+
+/// The key has no working directory for a unit without debug info, and the
+/// separate spelling is not read.
+#[test]
+fn forwarded_coverage_and_directory_flags_are_refused() {
+    let refused = |flags: &[&str]| {
+        let args = [&["clang-cl", "-c", "a.c", "-Foa.obj"], flags].concat();
+        CcArgs::parse(&s(&args))
+            .unwrap()
+            .refuse_reasons(&[])
+            .iter()
+            .any(|reason| format!("{reason:?}").contains("coverage or directory flag"))
+    };
+    for prefix in ["/clang:", "-clang:"] {
+        for flag in [
+            "-fcoverage-mapping",
+            "-fcoverage-compilation-dir=/one",
+            "--coverage",
+            "-fprofile-arcs",
+            "-ftest-coverage",
+        ] {
+            assert!(refused(&[&format!("{prefix}{flag}")]), "{flag}");
+        }
+        assert!(refused(&[
+            &format!("{prefix}-fdebug-compilation-dir"),
+            &format!("{prefix}/one")
+        ]));
+        assert!(!refused(&[&format!(
+            "{prefix}-fdebug-compilation-dir=/one"
+        )]));
+        assert!(!refused(&[&format!("{prefix}-O2")]));
+    }
+}
+
+/// CodeView holds the path of the object it was written to.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_codeview_object_name_keys_a_gnu_driver_unit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let key =
+        |target: &str, output: &str| real_cc_key(&dir, &[target, "-g", "-c", "t.c", "-o", output]);
+    let windows = "--target=x86_64-pc-windows-msvc";
+    assert_ne!(key(windows, "one.o"), key(windows, "two.o"));
+    let linux = "--target=x86_64-unknown-linux-gnu";
+    assert_eq!(key(linux, "one.o"), key(linux, "two.o"));
+}

@@ -187,6 +187,8 @@ Upgrading from the JSON memo format discards those memos once; units rediscover 
 
 GCC and Clang entries can be reused across worktrees when source and build paths normalize cleanly. On a miss Kache adds `-ffile-prefix-map` rules that map the checkout and Cargo's build directories to fixed names such as `/kache/cc-root`, so debug info and `__FILE__` in those objects name the fixed path.
 
+The compiler does not rewrite the value of a `-D`. When it names a path in the checkout, units that ignore the macro are still shared between worktrees, and units that use it are reused only in their own checkout. To tell them apart, a miss on such a command line can run the preprocessor once more.
+
 When the automatic roots do not cover a container mount or out-of-tree layout, set `KACHE_BASE_DIR` for one extra root, or list roots under `[paths] base_dirs` in the config file so everyone on the project uses the same rules:
 
 ```bash

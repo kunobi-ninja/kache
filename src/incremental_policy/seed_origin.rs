@@ -111,26 +111,19 @@ impl SeedOrigin {
             tracing::debug!(seed = %self.dir.display(), "not a seed of this store or a checkout");
             return false;
         }
-        let mut left = wait;
-        while self.current() {
-            let retired = match (self.home, store) {
-                (SeedHome::Checkout, _) => self.retire_checkout(),
-                (SeedHome::Store, Some(store)) => seed_store::retire_seed(self, store, &self.key),
-                (SeedHome::Store, None) => false,
-            };
-            if retired {
-                tracing::debug!(seed = %self.dir.display(), "retired incremental seed");
-                return true;
-            }
-            // Each turn uses up some of `wait`, so this ends.
-            let Some(rest) = left.checked_sub(RETIRE_RETRY) else {
-                tracing::debug!(seed = %self.dir.display(), "incremental seed is busy, not retired");
-                return false;
-            };
-            left = rest;
-            std::thread::sleep(RETIRE_RETRY);
-        }
-        true
+        let gone = retry_within(wait, || {
+            !self.current()
+                || match (self.home, store) {
+                    (SeedHome::Checkout, _) => self.retire_checkout(),
+                    (SeedHome::Store, Some(store)) => {
+                        seed_store::retire_seed(self, store, &self.key)
+                    }
+                    (SeedHome::Store, None) => false,
+                }
+        });
+        let outcome = if gone { "retired" } else { "busy, not retired" };
+        tracing::debug!(seed = %self.dir.display(), "incremental seed: {outcome}");
+        gone
     }
 
     /// The record is a file that may be wrong, so its path is only believed
@@ -172,6 +165,24 @@ impl SeedOrigin {
         let _lock = UnitLock(file);
         !self.current() || remove_path_safely(&self.dir.join(MARKER))
     }
+}
+
+/// Try until `done`, for about `wait`. Slow tries count by the clock, and each
+/// turn also uses up some of `wait`, so this ends whatever the clock says.
+fn retry_within(wait: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let started = std::time::Instant::now();
+    let mut left = wait;
+    while !done() {
+        let Some(rest) = left.checked_sub(RETIRE_RETRY) else {
+            return false;
+        };
+        if started.elapsed() >= wait {
+            return false;
+        }
+        left = rest;
+        std::thread::sleep(RETIRE_RETRY);
+    }
+    true
 }
 
 fn published_at(dir: &Path) -> Option<(i64, u32)> {
@@ -328,6 +339,24 @@ mod tests {
         copying.join().unwrap();
         assert!(stored(&seeds.profile, &seeds.key).is_none());
         assert!(origin.retire(store), "another build already retired it");
+    }
+
+    /// Counting the pauses alone would allow eleven tries here.
+    #[test]
+    fn slow_tries_use_up_the_wait() {
+        let mut tries = 0;
+        assert!(!retry_within(RETIRE_RETRY * 10, || {
+            tries += 1;
+            std::thread::sleep(RETIRE_RETRY * 4);
+            false
+        }));
+        assert!((1..=3).contains(&tries), "{tries}");
+        let mut tries = 0;
+        assert!(retry_within(RETIRE_WAIT, || {
+            tries += 1;
+            tries == 3
+        }));
+        assert_eq!(tries, 3);
     }
 
     /// Each wrong record differs from a right one in a single part.

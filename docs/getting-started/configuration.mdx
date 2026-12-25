@@ -922,7 +922,7 @@ After rendering the report as usual, it appends one JSON line to `telemetry/sess
 
 To record every report on a host without passing the flag, set `KACHE_RECORD_SESSIONS=1` or `[cache] record_sessions = true`. Recording is off by default: without the setting or `--record`, `kache stats --full` writes nothing.
 
-Every GC driver (the daemon's sweep and its eviction after an upload, the auto-GC worker, and `kache gc`) records its run in `gc_stats.json`. With `record_sessions` on, each run also appends a version 2 line to `telemetry/gc-runs.jsonl` with the driver, outcome, duration, lock failures, stale WAL snapshot failures, and recently accessed entries skipped before metadata reads. `gc_stats.json` keeps only the latest run; the history is what a backend adds up. The bytes each run frees are also added to `savings.json`, the lifetime totals `kache stats` shows. Skip counts are attempts across policy passes, not unique entries.
+Every GC driver (the daemon's sweep and its eviction after an upload, the auto-GC worker, and `kache gc`) records its run in `gc_stats.json`. A run that evicts nothing keeps the previous eviction there as `last_eviction`. With `record_sessions` on, each run also appends a version 2 line to `telemetry/gc-runs.jsonl` with the driver, outcome, duration, lock failures, stale WAL snapshot failures, and recently accessed entries skipped before metadata reads. `gc_stats.json` keeps only the latest run; the history is what a backend adds up. The bytes each run frees are also added to `savings.json`, the lifetime totals `kache stats` shows. Skip counts are attempts across policy passes, not unique entries.
 
 `kache telemetry write` reads index rows and files locally; it sends nothing over the network.
 

@@ -6783,6 +6783,13 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         ))
     }
 
+    /// The bytes a size sweep would find held by live files outside the
+    /// store now, before `max_size` leaves them out or counts them.
+    pub fn held_bytes(&self) -> Result<u64> {
+        let candidates = self.eviction_candidates_for(SweepOrigin::Requested)?;
+        Ok(self.held_by_live_files(&candidates)?.total())
+    }
+
     /// Per entry, the bytes of blobs it holds the last reference to that a
     /// live file outside the store (a clone or hardlink in a target
     /// directory) holds as well. Unlinking those names frees no disk blocks.

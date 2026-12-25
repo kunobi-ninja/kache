@@ -6076,3 +6076,26 @@ fn seed_summary_line_shows_rate_and_both_averages_only() {
         ))
     );
 }
+
+#[test]
+fn a_run_that_evicts_nothing_keeps_the_last_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |entries_evicted: usize| {
+        let stats = crate::store::GcStats {
+            entries_evicted,
+            bytes_freed: entries_evicted as u64 * 100,
+            ..Default::default()
+        };
+        write_last_gc_run(dir.path(), "daemon", &stats).unwrap();
+        read_gc_stats(dir.path()).unwrap()
+    };
+    assert_eq!(run(0).last_eviction, None);
+    let evicted = run(7);
+    assert_eq!(evicted.last_eviction, None, "this run is the last one");
+    for _ in 0..2 {
+        let kept = run(0).last_eviction.expect("kept across measurements");
+        assert_eq!((kept.entries_evicted, kept.bytes_freed), (7, 700));
+        assert_eq!(kept.at, evicted.last_run);
+    }
+    assert_eq!(run(2).last_eviction, None);
+}

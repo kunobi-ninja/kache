@@ -937,6 +937,30 @@ impl CcArgs {
             }
         }
 
+        // The same past clang-cl. Coverage mapping also puts the working
+        // directory in an object without debug info, where the key has no
+        // directory. The separate spelling of the debug directory is not read.
+        if self.family.dialect() == Dialect::Cl
+            && self
+                .rest
+                .iter()
+                .filter_map(|arg| cl_forwarded_driver_flag(arg))
+                .any(|flag| {
+                    flag.starts_with("-fcoverage-")
+                        || matches!(
+                            flag,
+                            "--coverage"
+                                | "-fprofile-arcs"
+                                | "-ftest-coverage"
+                                | "-fdebug-compilation-dir"
+                        )
+                })
+        {
+            reasons.push(RefuseReason::Unsupported(
+                "cc forwarded coverage or directory flag — not yet",
+            ));
+        }
+
         // Split DWARF (separate .dwo file alongside .o).
         if self.rest.iter().any(|a| a == "-gsplit-dwarf") {
             reasons.push(RefuseReason::Unsupported("cc -gsplit-dwarf — not yet"));
@@ -2311,6 +2335,25 @@ impl std::fmt::Display for CcHiddenInput {
 
 impl std::error::Error for CcHiddenInput {}
 
+/// Run the compiler as the preprocessor the key asks.
+fn run_key_preprocessor(parsed: &CcArgs, args: &[String]) -> Result<std::process::Output> {
+    crate::opcounts::record_preprocessor_run();
+    let mut command = parsed.invocation_env.command(&parsed.program)?;
+    command.args(args);
+    // If `program` is a kache shim, this probe must not re-enter the
+    // cache (it would try to key another -E to stdout). The wrapper
+    // passthroughs when this is set.
+    command.env("KACHE_CC_KEY_PROBE", "1");
+    // Pin the build timestamp so `__DATE__` / `__TIME__` expand
+    // deterministically. The real compile uses the same value.
+    if let Some(epoch) = effective_source_date_epoch_for(&parsed.invocation_env) {
+        command.env("SOURCE_DATE_EPOCH", epoch);
+    }
+    command
+        .invocation_output()
+        .with_context(|| format!("running preprocessor `{}`", parsed.program))
+}
+
 fn preprocess_hash(
     parsed: &CcArgs,
     prefix_maps: &[CcPrefixMap],
@@ -2339,23 +2382,7 @@ fn preprocess_hash(
     let pp_args = dep_path.as_deref().map_or(pp_args.clone(), |path| {
         add_preprocess_dep_capture(parsed, pp_args.clone(), path)
     });
-    let run = |args: &[String]| {
-        crate::opcounts::record_preprocessor_run();
-        let mut command = parsed.invocation_env.command(&parsed.program)?;
-        command.args(args);
-        // If `program` is a kache shim, this probe must not re-enter the
-        // cache (it would try to key another -E to stdout). The wrapper
-        // passthroughs when this is set.
-        command.env("KACHE_CC_KEY_PROBE", "1");
-        // Pin the build timestamp so `__DATE__` / `__TIME__` expand
-        // deterministically. The real compile uses the same value.
-        if let Some(epoch) = effective_source_date_epoch_for(&parsed.invocation_env) {
-            command.env("SOURCE_DATE_EPOCH", epoch);
-        }
-        command
-            .invocation_output()
-            .with_context(|| format!("running preprocessor `{}`", parsed.program))
-    };
+    let run = |args: &[String]| run_key_preprocessor(parsed, args);
     let mut output = run(&pp_args)?;
     if !output.status.success() && dep_path.is_some() {
         // An otherwise supported compiler may not implement the private
@@ -2385,6 +2412,11 @@ fn preprocess_hash(
         return Err(CcHiddenInput::AssemblerFile(construct).into());
     }
     let CcExpansionHash { hash, path_bound } = hash_cc_expansion(output.stdout, prefix_maps);
+    let path_bound = path_bound
+        || (cc_unquoted_root_defines(parsed, prefix_maps)
+            .next()
+            .is_some()
+            && cc_root_value_is_used(parsed, prefix_maps));
     // A path-bound expansion is never memoized. The memo is read from other
     // checkouts through mapped names, and a hit skips the probe that would
     // have noticed the root.
@@ -4562,9 +4594,7 @@ fn cc_names_toolchain_root(parsed: &CcArgs) -> bool {
 /// own spellings of the root and of the tools and SDK directories and
 /// versions under one, forwarded past clang-cl.
 fn cc_forwards_toolchain_root(arg: &str) -> bool {
-    arg.strip_prefix("/clang:")
-        .or_else(|| arg.strip_prefix("-clang:"))
-        .is_some_and(|forwarded| forwarded.starts_with("-Xmicrosoft-"))
+    cl_forwarded_driver_flag(arg).is_some_and(|flag| flag.starts_with("-Xmicrosoft-"))
 }
 
 fn cc_flags_need_resolved_invocation(parsed: &CcArgs) -> bool {
@@ -4609,10 +4639,17 @@ const CL_DEBUG_FLAGS: &[&str] = &["/Z7", "/Zi", "/ZI", "/Zd", "-Z7", "-Zi", "-ZI
 fn cl_debug_present(parsed: &CcArgs) -> bool {
     parsed.family.dialect() == Dialect::Cl
         && (parsed.debug_level.is_some_and(|d| d > 0)
-            || parsed
-                .rest
-                .iter()
-                .any(|a| CL_DEBUG_FLAGS.contains(&a.as_str())))
+            || parsed.rest.iter().any(|a| {
+                CL_DEBUG_FLAGS.contains(&a.as_str())
+                    || cl_forwarded_driver_flag(a)
+                        .is_some_and(|flag| flag.starts_with("-g") && flag != "-g0")
+            }))
+}
+
+/// The clang driver flag in a clang-cl `/clang:<flag>` or `-clang:<flag>`.
+fn cl_forwarded_driver_flag(arg: &str) -> Option<&str> {
+    arg.strip_prefix("/clang:")
+        .or_else(|| arg.strip_prefix("-clang:"))
 }
 
 /// The per-TU path inputs a clang-cl debug object embeds in CodeView that
@@ -4697,14 +4734,17 @@ fn cl_debug_path_inputs(parsed: &CcArgs) -> Option<Vec<String>> {
     // NOTE (#312 follow-up): the compilation-dir spellings below are
     // NOT yet modeled in CC_FLAGS, so a clang-cl debug compile that
     // passes one EXPLICITLY currently hits the unmodeled-flag refusal
-    // (passthrough — safe, not a miscache) before reaching this fold.
+    // (passthrough — safe, not a miscache) before reaching this fold,
+    // unless it is forwarded with `/clang:`.
     // The common case (clang auto-injects -fdebug-compilation-dir at
     // -cc1, not on the driver line) is unaffected. Modeling these flags
     // to also cache the explicit-dir case is a deferred follow-up.
     let dir = parsed
         .rest
         .iter()
+        .rev()
         .find_map(|a| {
+            let a = cl_forwarded_driver_flag(a).unwrap_or(a);
             [
                 "-fdebug-compilation-dir=",
                 "-ffile-compilation-dir=",
@@ -5445,6 +5485,10 @@ fn cc_preprocess_memo_key_as(
         let mapped = apply_cc_prefix_maps_to_bytes(arg.into_bytes(), prefix_maps);
         fold_cc_memo_field(&mut hasher, b"arg", &mapped);
     }
+    // `path_bound` in a memo from before these were folded may be wrong.
+    for value in cc_root_values(parsed, prefix_maps) {
+        fold_cc_memo_field(&mut hasher, b"root-value", &value);
+    }
     // A driver asked for this compile alone. The read set stands only while
     // the driver repeats the answer it was recorded under: the directories it
     // chose and every other token it resolved.
@@ -5956,9 +6000,163 @@ fn apply_cc_prefix_maps_to_bytes(bytes: Vec<u8>, prefix_maps: &[CcPrefixMap]) ->
     out
 }
 
+/// Fold the resolved `cc -###` tokens, in order, under the prefix maps.
+fn cc_fold_resolved_tokens(
+    hasher: &mut blake3::Hasher,
+    tokens: &[String],
+    prefix_maps: &[CcPrefixMap],
+    trace_name: &str,
+) {
+    let value_maps = cc_value_maps(prefix_maps);
+    let mut names_root = false;
+    hasher.update(b"resolved:");
+    for tok in tokens {
+        // Resolved `cc -###` tokens carry absolute build paths —
+        // `-I` dirs, `-D NAME="/abs/.../foo.ico"` defines, input /
+        // `-o` paths — that embed the build directory. Hashing them
+        // raw makes the key path-dependent, so two builds of the
+        // same TU at different paths (a teammate's checkout, a CI
+        // runner, the bench's cross-clone warm phase) miss. Run them
+        // through the SAME prefix maps as the preprocessor stdout so
+        // the build root collapses to `<CC_ROOT>`/`<CC_BUILD>` and
+        // the key is path-portable. Mapping only ever merges keys
+        // that differ solely in build path (same object, remapped at
+        // compile time via `-ffile-prefix-map`) — never a miscache.
+        // A `-D` value is not remapped: see `cc_root_values`.
+        let mapped = apply_cc_prefix_maps_to_bytes(tok.clone().into_bytes(), &value_maps);
+        names_root |= mapped != tok.as_bytes();
+        hasher.update(&mapped);
+        hasher.update(b"\x1f");
+        tracing::trace!(
+            target: "kache::cache_key",
+            "[key:{}] resolved_token={}",
+            trace_name,
+            String::from_utf8_lossy(&mapped)
+        );
+    }
+    hasher.update(b"\n");
+    // Kache 2.6.0 mapped every root of a target alike and stored one object
+    // for several values. The outermost root is still spelled that way, so
+    // without this its key would find such an entry.
+    if names_root {
+        hasher.update(b"root_spelling:v2\n");
+    }
+}
+
+/// The prefix maps for a value the compiler does not rewrite, such as a `-D`.
+///
+/// Several roots can share one target (a source directory and the checkout
+/// around it), and a mapped `-D` must still say which one it named. A root
+/// inside another of the same target keeps its path below it. One that is
+/// spelled another way, such as through a symlink, gets a number.
+fn cc_value_maps(prefix_maps: &[CcPrefixMap]) -> Vec<CcPrefixMap> {
+    let mut maps = prefix_maps.to_vec();
+    maps.sort_by(|a, b| (a.from.len(), &a.from).cmp(&(b.from.len(), &b.from)));
+    let mut outer: Vec<CcPrefixMap> = Vec::new();
+    for map in &mut maps {
+        let same_target = || outer.iter().filter(|root| root.to == map.to);
+        let nested = same_target().enumerate().find_map(|(index, root)| {
+            let below = map.from.strip_prefix(root.from.as_str())?;
+            below.starts_with(['/', '\\']).then_some((index, below))
+        });
+        let (index, below) = nested.unwrap_or((same_target().count(), ""));
+        if nested.is_none() {
+            outer.push(map.clone());
+        }
+        let spelling = match index {
+            0 => String::new(),
+            index => format!("{CC_ROOT_SPELLING_MARK}{index}"),
+        };
+        map.to = format!("{}{spelling}{below}", map.to);
+    }
+    maps
+}
+
+/// Separates a prefix-map target from the number of the root's spelling.
+const CC_ROOT_SPELLING_MARK: char = '\u{1e}';
+
+/// The values on the command line that name a mapped root and reach the
+/// preprocessor as written: `-D` values and the targets of the caller's own
+/// prefix maps.
+///
+/// `-ffile-prefix-map` does not rewrite them, so whether the object depends on
+/// the checkout is only known from the expansion. The object alone cannot
+/// tell: `sizeof` of such a string leaves its length and not the path.
+fn cc_root_values(parsed: &CcArgs, prefix_maps: &[CcPrefixMap]) -> Vec<Vec<u8>> {
+    let value_maps = cc_value_maps(prefix_maps);
+    let map = |text: &str| apply_cc_prefix_maps_to_bytes(text.as_bytes().to_vec(), &value_maps);
+    let defines = parsed
+        .defines
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.as_deref()?)));
+    let targets = parsed.rest.iter().filter_map(|arg| {
+        ["-ffile-prefix-map=", "-fmacro-prefix-map="]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))?
+            .split_once('=')
+    });
+    defines
+        .chain(targets)
+        .filter_map(|(name, value)| {
+            let mapped = map(value);
+            (mapped != value.as_bytes()).then(|| [&map(name), b"=".as_slice(), &mapped].concat())
+        })
+        .collect()
+}
+
+/// The `-D` names whose value names a mapped root outside a string literal.
+///
+/// Such a value goes through macro expansion: with a macro `foo`, a use of
+/// `-DP=/work/foo/data` leaves no root in the expansion to look for.
+fn cc_unquoted_root_defines<'a>(
+    parsed: &'a CcArgs,
+    prefix_maps: &'a [CcPrefixMap],
+) -> impl Iterator<Item = &'a str> {
+    parsed.defines.iter().filter_map(|(name, value)| {
+        let value = value.as_deref()?;
+        let literal = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .is_some_and(|text| !text.contains(['"', '\\']));
+        (!literal && bytes_embed_mapped_root(value.as_bytes(), prefix_maps))
+            .then_some(name.as_str())
+    })
+}
+
+/// Stands in for an unquoted root value to see whether the unit uses it.
+const CC_ROOT_VALUE_MARK: &str = "kache_root_value_in_use";
+
+/// Whether the unit uses one of [`cc_root_values`]. Runs the preprocessor with
+/// each unquoted one replaced by a mark and looks for the mark or a root. A
+/// failed run or an empty expansion proves nothing and counts as a use.
+fn cc_root_value_is_used(parsed: &CcArgs, prefix_maps: &[CcPrefixMap]) -> bool {
+    let marks = cc_unquoted_root_defines(parsed, prefix_maps)
+        .flat_map(|name| {
+            let bare = name.split('(').next().unwrap_or(name);
+            [
+                format!("-U{bare}"),
+                format!("-D{name}={CC_ROOT_VALUE_MARK}"),
+            ]
+        })
+        .collect();
+    let args = compose_cc_args(&key_preprocess_args(parsed, prefix_maps), marks);
+    match run_key_preprocessor(parsed, &args) {
+        Ok(output) if output.status.success() && !output.stdout.is_empty() => {
+            memchr::memmem::find(&output.stdout, CC_ROOT_VALUE_MARK.as_bytes()).is_some()
+                || hash_cc_expansion(output.stdout, prefix_maps).path_bound
+        }
+        _ => true,
+    }
+}
+
 fn is_configured_cc_prefix_map(map: &CcPrefixMap) -> bool {
+    // `cc_value_maps` may have added a path or a spelling number.
     map.to
+        .split(CC_ROOT_SPELLING_MARK)
+        .next()
+        .unwrap_or_default()
         .strip_prefix("/kache/base-dir-")
+        .map(|index| index.split(['/', '\\']).next().unwrap_or_default())
         .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
@@ -10388,30 +10586,19 @@ impl CcCompiler {
         // different order) get different keys — a cache miss, never a
         // miscache. That is the safe direction.
         if let Some(tokens) = &resolved_tokens {
-            hasher.update(b"resolved:");
-            for tok in tokens {
-                // Resolved `cc -###` tokens carry absolute build paths —
-                // `-I` dirs, `-D NAME="/abs/.../foo.ico"` defines, input /
-                // `-o` paths — that embed the build directory. Hashing them
-                // raw makes the key path-dependent, so two builds of the
-                // same TU at different paths (a teammate's checkout, a CI
-                // runner, the bench's cross-clone warm phase) miss. Run them
-                // through the SAME prefix maps as the preprocessor stdout so
-                // the build root collapses to `<CC_ROOT>`/`<CC_BUILD>` and
-                // the key is path-portable. Mapping only ever merges keys
-                // that differ solely in build path (same object, remapped at
-                // compile time via `-ffile-prefix-map`) — never a miscache.
-                let mapped = apply_cc_prefix_maps_to_bytes(tok.clone().into_bytes(), &prefix_maps);
-                hasher.update(&mapped);
-                hasher.update(b"\x1f");
-                tracing::trace!(
-                    target: "kache::cache_key",
-                    "[key:{}] resolved_token={}",
-                    trace_name,
-                    String::from_utf8_lossy(&mapped)
-                );
+            cc_fold_resolved_tokens(&mut hasher, tokens, &prefix_maps, &trace_name);
+            // CodeView names the object. The probe record is shared by units
+            // that differ in it, so it comes from this command line.
+            if parsed.family.dialect() == Dialect::Gnu
+                && tokens
+                    .iter()
+                    .any(|token| token.starts_with("-object-file-name="))
+                && let Some(cwd) = parsed.invocation_env.cwd()
+                && let Some(object) = parsed.object_output_path()
+            {
+                let object = cc_mapped_path(&absolutize_path(cwd, &object), &prefix_maps);
+                fold_cc_memo_field(&mut hasher, b"object-file-name", object.as_bytes());
             }
-            hasher.update(b"\n");
         } else if !native_msvc {
             // No `cc1` line to stand for the argv. The read-set digest below
             // cannot see a `-D` value or any other argv-only input, so key the
@@ -11164,6 +11351,12 @@ impl CcCompiler {
             }
             return Ok((result, None));
         }
+        // The object need not spell the value: `sizeof` leaves its length.
+        let path_bound = path_bound || {
+            let prefix_maps = self.prefix_maps(parsed);
+            !cc_root_values(parsed, &prefix_maps).is_empty()
+                && cc_root_value_is_used(parsed, &prefix_maps)
+        };
         let depfile = match (caller_depfile, private_path) {
             (Some(path), _) => path,
             (None, Some(path)) => path,

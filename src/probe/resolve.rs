@@ -34,10 +34,9 @@
 //!    drive (`C:\…` / `C:/…`) or UNC (`\\…`) path. A codegen-semantic
 //!    `-cc1` token is never an absolute path (they are `-flag`,
 //!    `-flag=word`, `+feature`, or short bare words; none start `/`,
-//!    `\\`, or `<letter>:<sep>`), so the pass cannot blank out anything
-//!    that affects the object. And the failure it *could* produce — an
-//!    over- or under-specific path — only ever costs a cache miss,
-//!    never a miscache, because a path string changes no object bytes.
+//!    `\\`, or `<letter>:<sep>`). After `=` a path is blanked only for
+//!    the flags in [`PATH_NOISE_FLAGS`]: the value of a `-D` or a prefix
+//!    map reaches the object, so the caller has to key it.
 //!
 //!    `windows_aware` is **dialect-gated by the caller**: it is off for
 //!    clang-cl, whose objects keep raw native paths (it ignores
@@ -186,11 +185,34 @@ fn is_abs_path_start(s: &str, windows_aware: bool) -> bool {
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
 }
 
+/// The `-flag=<path>` tokens whose path is keyed elsewhere or never reaches
+/// the object. Any other value after `=` stays in the token list: a `-D` or
+/// prefix-map value ends up in the object, and an unknown flag's may.
+const PATH_NOISE_FLAGS: &[&str] = &[
+    // The working directory, which the prefix maps rewrite in the object.
+    // For clang-cl the key folds it when there is debug info.
+    "-fdebug-compilation-dir=",
+    "-fcoverage-compilation-dir=",
+    // The output path. For clang-cl the key folds it with the directory.
+    "-object-file-name=",
+    // An extra line of the dependency file, such as the SDK's settings.
+    "-fdepfile-entry=",
+    // Where gcc looks for plugins.
+    "-iplugindir=",
+];
+
+/// Split a [`PATH_NOISE_FLAGS`] token after its `=`.
+fn path_noise_value(tok: &str) -> Option<(&str, &str)> {
+    let (head, value) = tok.split_at(tok.find('=')? + 1);
+    PATH_NOISE_FLAGS.contains(&head).then_some((head, value))
+}
+
 /// Replace any host-local path inside one token with [`PATH_SENTINEL`].
 ///
 /// A path is recognised only where one can legally begin:
 /// - the whole token is an absolute path (`/Applications/…/clang`);
-/// - an absolute path follows `=` (`-fdebug-compilation-dir=/Users/…`);
+/// - an absolute path is the value of one of [`PATH_NOISE_FLAGS`]
+///   (`-fdebug-compilation-dir=/Users/…`);
 /// - an absolute path follows the `-I` include prefix (`-I/usr/local/include`).
 ///
 /// "Absolute path" includes Windows drive / UNC forms when `windows_aware`
@@ -201,11 +223,10 @@ fn sentinel_token(tok: &str, windows_aware: bool) -> String {
     if is_abs_path_start(tok, windows_aware) {
         return PATH_SENTINEL.to_string();
     }
-    if let Some(eq) = tok.find('=') {
-        let (head, val) = tok.split_at(eq + 1);
-        if is_abs_path_start(val, windows_aware) {
-            return format!("{head}{PATH_SENTINEL}");
-        }
+    if let Some((head, value)) = path_noise_value(tok)
+        && is_abs_path_start(value, windows_aware)
+    {
+        return format!("{head}{PATH_SENTINEL}");
     }
     if let Some(rest) = tok.strip_prefix("-I")
         && is_abs_path_start(rest, windows_aware)
@@ -316,21 +337,18 @@ pub fn driver_include_dirs(cc1_line: &str) -> Option<Vec<String>> {
 }
 
 /// If `tok` is one of the running TU's per-TU paths — either the whole token
-/// or the value of a `flag=value` token — return the head to keep before the
-/// sentinel (`""` for a whole-token match, `"flag="` for the attached form).
+/// or the value of one of [`PATH_NOISE_FLAGS`] — return the head to keep before
+/// the sentinel (`""` for a whole-token match, `"flag="` for the attached form).
+/// A `-D` may name the output file, and that value is object content.
 /// `None` means the token is not a per-TU path and is left to the normal
 /// path-sentinel pass.
 fn per_tu_path_head<'a>(tok: &'a str, per_tu_paths: &[String]) -> Option<&'a str> {
     if per_tu_paths.iter().any(|p| p == tok) {
         return Some("");
     }
-    if let Some(eq) = tok.find('=') {
-        let (head, val) = tok.split_at(eq + 1);
-        if per_tu_paths.iter().any(|p| p == val) {
-            return Some(head);
-        }
-    }
-    None
+    path_noise_value(tok)
+        .filter(|(_, value)| per_tu_paths.iter().any(|path| path == value))
+        .map(|(head, _)| head)
 }
 
 /// Find the gcc/g++ cc1/cc1plus subprocess line in `gcc -###` output.
@@ -729,6 +747,55 @@ mod tests {
             assert_eq!(
                 sentinel_token("-I/usr/local/include", wa),
                 format!("-I{PATH_SENTINEL}")
+            );
+        }
+    }
+
+    /// `-D` and prefix-map values reach the object, and so may those of a
+    /// flag this list has never seen.
+    #[test]
+    fn a_path_that_can_reach_the_object_stays_in_the_tokens() {
+        for tok in [
+            "P=/opt/one",
+            "-DP=/opt/one",
+            "-ffile-prefix-map=/a=/one",
+            "-fmacro-prefix-map=/a=/one",
+            "-fdebug-prefix-map=/a=/one",
+            "-fcoverage-prefix-map=/a=/one",
+            "-frandom-seed=/a",
+            "P=C:\\one",
+        ] {
+            assert_eq!(sentinel_token(tok, true), tok);
+        }
+        let per_tu = ["a.o".to_string()];
+        assert_eq!(per_tu_path_head("P=a.o", &per_tu), None);
+        assert_eq!(per_tu_path_head("-DP=a.o", &per_tu), None);
+    }
+
+    /// Both drivers print a separate `-D X=...` the same way.
+    #[test]
+    fn define_and_map_values_separate_the_token_lists() {
+        let clang = |value: &str| {
+            let line = format!(
+                r#" "clang" "-cc1" "-D" "P={value}" "-fmacro-prefix-map=/a={value}" "a.c""#
+            );
+            semantic_tokens(&line, true, &[])
+        };
+        assert_ne!(clang("/opt/one"), clang("/opt/two"));
+        let gcc = |value: &str| {
+            let line =
+                format!(r#" /usr/lib/cc1 -D "P={value}" a.c "-ffile-prefix-map=/a={value}""#);
+            gnu_semantic_tokens(&line, true, &[])
+        };
+        assert_ne!(gcc("/opt/one"), gcc("/opt/two"));
+    }
+
+    #[test]
+    fn every_noise_flag_loses_its_path() {
+        for flag in PATH_NOISE_FLAGS {
+            assert_eq!(
+                sentinel_token(&format!("{flag}/a/b"), false),
+                format!("{flag}{PATH_SENTINEL}")
             );
         }
     }

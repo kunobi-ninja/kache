@@ -105,6 +105,7 @@ fn record_memo(
     if let Some(lookups) = &memo.lookups {
         cache.set_cc_preprocess_memo_lookups(&memo.memo_key, &memo.preprocessed_hash, lookups)?;
     }
+    tracing::debug!(memo = %memo.preprocessed_hash, "daemon recorded a cc memo");
     Ok(())
 }
 

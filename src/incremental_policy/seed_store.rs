@@ -15,9 +15,9 @@
 //! lock files under `locks/` instead, chosen by the key's first two hex
 //! digits. Those files are never removed.
 
+use super::seed_origin::{SeedHome, SeedOrigin};
 use super::worktree_seed::{
     CopyBudget, MARKER, MAX_COPY_FILES, copy_tree, empty_directory, holds_seed_key, measure_tree,
-    replace_empty_dir,
 };
 use super::*;
 use std::io;
@@ -85,7 +85,7 @@ pub(crate) fn seed_store_profile(cache_dir: &Path) -> Option<PathBuf> {
     Some(fs::canonicalize(cache_dir).ok()?.join(SEED_STORE_DIR))
 }
 
-fn seed_root(profile: &Path) -> PathBuf {
+pub(super) fn seed_root(profile: &Path) -> PathBuf {
     profile.join(AUTO_ROOT).join(POLICY_VERSION)
 }
 
@@ -176,7 +176,7 @@ fn lock_key(profile: &Path, key: &str) -> Option<UnitLock> {
     Some(UnitLock(file))
 }
 
-fn lock_for_import(profile: &Path, key: &str) -> Option<UnitLock> {
+pub(super) fn lock_for_import(profile: &Path, key: &str) -> Option<UnitLock> {
     let file = key_lock_file(profile, key)?;
     file.try_lock_shared().ok()?;
     Some(UnitLock(file))
@@ -211,7 +211,8 @@ pub(super) fn import(
     };
     copy_tree(&rustc, stage.path(), &mut budget, 0).is_ok()
         && !empty_directory(stage.path())
-        && replace_empty_dir(stage.path(), &receiver.rustc_dir)
+        && SeedOrigin::of(SeedHome::Store, &seed, key)
+            .is_some_and(|origin| origin.install(receiver, stage.path()))
 }
 
 /// Keep the unit's newest finalized session as the seed for `key`. The
@@ -225,7 +226,7 @@ pub(super) fn publish(unit: &AdaptiveUnit, key: Option<&str>, store: Option<&See
 /// Returns whether a seed was installed for `key`. The key's lock is held
 /// from the age check to the install, so two publishers never both replace
 /// a seed inside one window.
-fn publish_with(
+pub(super) fn publish_with(
     unit: &AdaptiveUnit,
     key: &str,
     profile: &Path,
@@ -382,6 +383,26 @@ fn evict(profile: &Path, keep: &str, limits: Limits, now: SystemTime) {
     }
 }
 
+/// Remove the seed for `key` if it is still the one an import copied.
+/// Returns `false` while another build holds its lock.
+pub(super) fn retire_seed(origin: &SeedOrigin, profile: &Path, key: &str) -> bool {
+    let root = seed_root(profile);
+    let retired = {
+        let Some(_lock) = lock_key(profile, key) else {
+            return false;
+        };
+        if !origin.current() {
+            return true;
+        }
+        let Some(retired) = retire(&root, &root.join(key)) else {
+            return false;
+        };
+        retired
+    };
+    remove_path_safely(&retired);
+    true
+}
+
 /// Remove the seed for `key` unless an import or a publish holds its lock.
 fn remove_seed(profile: &Path, key: &str) -> bool {
     let root = seed_root(profile);
@@ -417,10 +438,10 @@ fn tree_bytes(path: &Path, depth: usize) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const SMALL: Limits = Limits {
+    pub(in crate::incremental_policy) const SMALL: Limits = Limits {
         min_bytes: 1,
         max_bytes: 1 << 20,
         store_bytes: 1 << 20,
@@ -428,7 +449,7 @@ mod tests {
         republish_after: Duration::from_secs(30 * 60),
     };
 
-    fn unit_at(root: &Path) -> AdaptiveUnit {
+    pub(in crate::incremental_policy) fn unit_at(root: &Path) -> AdaptiveUnit {
         let profile = root.join("target/debug");
         fs::create_dir_all(profile.join("deps")).unwrap();
         let args = RustcArgs::parse(&[
@@ -447,7 +468,7 @@ mod tests {
     }
 
     /// A unit whose newest finalized session holds `graph`.
-    fn session(root: &Path, graph: &[u8]) -> AdaptiveUnit {
+    pub(in crate::incremental_policy) fn session(root: &Path, graph: &[u8]) -> AdaptiveUnit {
         let unit = unit_at(root);
         let lease = unit.try_immediate().unwrap();
         let dir = unit.rustc_dir.join("crate/s-123-finished");
@@ -459,7 +480,7 @@ mod tests {
 
     const GRAPH: &str = "crate/s-123-finished/dep-graph.bin";
 
-    fn stored(profile: &Path, key: &str) -> Option<Vec<u8>> {
+    pub(in crate::incremental_policy) fn stored(profile: &Path, key: &str) -> Option<Vec<u8>> {
         fs::read(seed_root(profile).join(key).join("rustc").join(GRAPH)).ok()
     }
 
@@ -467,7 +488,7 @@ mod tests {
         fs::read(unit.rustc_dir.join(GRAPH)).ok()
     }
 
-    fn set_published(profile: &Path, key: &str, at: SystemTime) {
+    pub(in crate::incremental_policy) fn set_published(profile: &Path, key: &str, at: SystemTime) {
         filetime::set_file_mtime(
             seed_root(profile).join(key).join(MARKER),
             filetime::FileTime::from_system_time(at),
@@ -475,14 +496,14 @@ mod tests {
         .unwrap();
     }
 
-    fn store_in(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
+    pub(in crate::incremental_policy) fn store_in(temp: &tempfile::TempDir) -> (PathBuf, PathBuf) {
         let root = fs::canonicalize(temp.path()).unwrap();
         let cache = root.join("cache");
         fs::create_dir_all(&cache).unwrap();
         (root, seed_store_profile(&cache).unwrap())
     }
 
-    fn reading(profile: &Path) -> SeedStore {
+    pub(in crate::incremental_policy) fn reading(profile: &Path) -> SeedStore {
         SeedStore {
             profile: profile.to_path_buf(),
             limits: SMALL,
@@ -490,7 +511,7 @@ mod tests {
         }
     }
 
-    fn hex_key(prefix: &str, fill: char) -> String {
+    pub(in crate::incremental_policy) fn hex_key(prefix: &str, fill: char) -> String {
         let mut key = prefix.to_owned();
         while key.len() < 64 {
             key.push(fill);

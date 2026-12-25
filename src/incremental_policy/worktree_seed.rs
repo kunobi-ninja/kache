@@ -1,5 +1,6 @@
 //! Import compatible local rustc state without sharing a writable session.
 
+use super::seed_origin::{SeedHome, SeedOrigin};
 use super::*;
 use std::io;
 
@@ -240,6 +241,7 @@ impl Lease {
         marker.write_all(b"source reads RUSTC_BOOTSTRAP\n").is_ok()
             && marker.persist(self.bootstrap_env_marker()).is_ok()
             && remove_path_safely(&self.unit.rustc_dir)
+            && SeedOrigin::forget(&self.unit)
             && ensure_real_directory(&self.unit.rustc_dir)
     }
 }
@@ -469,7 +471,7 @@ fn portable_args(
 }
 
 /// Whether `profile` is its own canonical path: no symlinked ancestor.
-fn canonical_spelling(profile: &Path) -> bool {
+pub(super) fn canonical_spelling(profile: &Path) -> bool {
     fs::canonicalize(profile).is_ok_and(|canonical| same_spelling(&canonical, profile))
 }
 
@@ -587,7 +589,9 @@ fn import_with_budget(
         }
         // The receiver's unit lock has been held since before this method.
         // Rename replaces only its empty graph, never partially imports one.
-        if replace_empty_dir(stage.path(), &receiver.rustc_dir) {
+        if SeedOrigin::of(SeedHome::Checkout, &donor.unit_dir, key)
+            .is_some_and(|origin| origin.install(receiver, stage.path()))
+        {
             return true;
         }
     }

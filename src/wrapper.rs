@@ -1,7 +1,7 @@
 use crate::store::StoreHashExt;
 use anyhow::{Context, Result};
 use bytesize::ByteSize;
-use kache_store::eviction::HeldBytesBudget;
+use kache_store::eviction::{AUTO_GC_SLACK_PERCENT, HeldBytesBudget, auto_gc_threshold};
 pub(crate) use kache_store::markers::*;
 use std::path::{Component, Path, PathBuf};
 
@@ -362,11 +362,6 @@ pub(crate) fn warn_nonlocal_cache_fs_once(config: &Config) {
 /// checks the hot-path cost is a single `stat()` on the stamp file.
 const AUTO_GC_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Slack over `max_size` before a background GC is spawned, in percent.
-/// `evict()` already targets 90% of `max_size`; triggering only above 110%
-/// keeps the two thresholds apart so the store doesn't thrash at the boundary.
-const AUTO_GC_SLACK_PERCENT: u64 = 10;
-
 /// Longest the auto-GC backoff grows. The daemon's periodic sweep runs every
 /// six hours, so a store that stays over budget still sees a sweep this often.
 const AUTO_GC_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
@@ -375,11 +370,6 @@ const AUTO_GC_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(
 /// the store back under the trigger.
 fn auto_gc_backoff_path(cache_dir: &Path) -> PathBuf {
     cache_dir.join("auto-gc-backoff.json")
-}
-
-/// Size above which an automatic sweep starts: `max_size` plus slack.
-fn auto_gc_threshold(max_size: u64) -> u64 {
-    max_size.saturating_add(max_size / 100 * AUTO_GC_SLACK_PERCENT)
 }
 
 /// A sweep ended with the store still over the trigger. Most often the
@@ -398,18 +388,33 @@ struct AutoGcBackoff {
     /// sweep can free (kunobi-ninja/kache#1206).
     #[serde(default)]
     held: u64,
+    /// How long the sweep took.
+    #[serde(default)]
+    took_ms: u64,
 }
 
 /// How long a sweep's `held` figure stands in for a fresh probe. Deleting a
-/// worktree frees what it held without changing the store's size, so after
-/// this the trigger goes back to the full size and the next sweep measures
-/// again. The daemon's periodic sweep runs this often.
-const AUTO_GC_HELD_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+/// worktree makes its bytes the store's own without changing the store's
+/// size, so after this a store whose full size is over the trigger is
+/// measured again by the next sweep, in the daemon or the detached worker.
+/// It is also the shortest time between two probes of a store that is over
+/// only on held bytes; see [`held_ttl_secs`].
+const AUTO_GC_HELD_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The longest a held figure is trusted, however slow the sweep was.
+const AUTO_GC_HELD_MAX_TTL: std::time::Duration = std::time::Duration::from_secs(6 * 3600);
+
+/// How long to trust the held figure of a sweep that took `took_ms`: twenty
+/// times as long, so that a slow disk is not probed back to back. The time
+/// covers the whole sweep, its evictions as well as the probe.
+fn held_ttl_secs(took_ms: u64) -> u64 {
+    (took_ms / 50).clamp(AUTO_GC_HELD_TTL.as_secs(), AUTO_GC_HELD_MAX_TTL.as_secs())
+}
 
 /// The bytes a recorded sweep found held, while that figure is recent.
 fn recent_held_bytes(backoff: Option<AutoGcBackoff>, now: u64) -> u64 {
     backoff
-        .filter(|b| now < b.since.saturating_add(AUTO_GC_HELD_TTL.as_secs()))
+        .filter(|b| now < b.since.saturating_add(held_ttl_secs(b.took_ms)))
         .map_or(0, |b| b.held)
 }
 
@@ -419,7 +424,7 @@ fn read_auto_gc_backoff(cache_dir: &Path) -> Option<AutoGcBackoff> {
 }
 
 /// The record after a sweep that left the store at `size_after`, `held` of
-/// it held by target directories. Back under the trigger once `budget` has
+/// it held by target directories, after `took_ms`. Back under the trigger once `budget` has
 /// left out what it leaves out of `held`, there is no backoff, and a record
 /// remains only to carry `held`. Otherwise the interval doubles, starting
 /// from the check interval, up to [`AUTO_GC_MAX_BACKOFF`].
@@ -427,7 +432,7 @@ fn next_auto_gc_backoff(
     previous: Option<AutoGcBackoff>,
     now: u64,
     size_after: u64,
-    held: u64,
+    (held, took_ms): (u64, u64),
     max_size: u64,
     budget: HeldBytesBudget,
 ) -> Option<AutoGcBackoff> {
@@ -437,6 +442,7 @@ fn next_auto_gc_backoff(
             interval_secs: 0,
             size_after,
             held,
+            took_ms,
         });
     }
     let interval_secs = previous
@@ -449,6 +455,7 @@ fn next_auto_gc_backoff(
         interval_secs,
         size_after,
         held,
+        took_ms,
     })
 }
 
@@ -496,15 +503,19 @@ fn auto_gc_due_at(
 }
 
 /// Called by every automatic driver after a sweep that left the store at
-/// `size_after`, `held` bytes of it held by target directories: store the
+/// `size_after`, with that sweep's `stats`: store the
 /// next backoff, or clear it once the store is back under the trigger.
-pub(crate) fn record_auto_gc_outcome(config: &Config, size_after: u64, held: u64) {
+pub(crate) fn record_auto_gc_outcome(
+    config: &Config,
+    size_after: u64,
+    stats: &crate::store::GcStats,
+) {
     let path = auto_gc_backoff_path(&config.cache_dir);
     let next = next_auto_gc_backoff(
         read_auto_gc_backoff(&config.cache_dir),
         unix_now_secs(),
         size_after,
-        held,
+        (stats.bytes_held, stats.duration_ms),
         config.max_size,
         config.held_bytes_budget,
     );

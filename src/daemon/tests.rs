@@ -4356,8 +4356,8 @@ fn a_gc_hint_leaves_bytes_held_by_target_directories_alone() {
 }
 
 /// An automatic sweep starts from the held figure the last sweep recorded,
-/// or from none: the first sweep, and every one once that figure is six
-/// hours old, is due on the store's full size. Its probe then measures the
+/// or from none: the first sweep, and every one once that figure is ten
+/// minutes old, is due on the store's full size. Its probe then measures the
 /// held bytes again: a store whose own part fits under `max_size` gives
 /// nothing back, however far the full size is over the trigger.
 #[test]
@@ -4386,17 +4386,76 @@ fn a_sweep_due_without_a_recent_held_figure_evicts_nothing_from_a_store_that_fit
     assert!(store.contains("a") && store.contains("b"), "first sweep");
     assert!(!crate::wrapper::auto_gc_sweep_due(&config, size));
 
-    crate::wrapper::age_auto_gc_record_for_test(dir.path(), 6 * 3600 + 1);
+    crate::wrapper::age_auto_gc_record_for_test(dir.path(), 601);
     assert!(
         crate::wrapper::auto_gc_sweep_due(&config, size),
-        "the held figure has expired"
+        "the held figure is too old to trust"
     );
     daemon.sweep_under_size_pressure().unwrap();
     assert!(
         store.contains("a") && store.contains("b"),
-        "after six hours"
+        "after ten minutes"
     );
-    assert!(!crate::wrapper::auto_gc_sweep_due(&config, size));
+    assert!(
+        !crate::wrapper::auto_gc_sweep_due(&config, size),
+        "a store over the limit on held bytes is not measured again at once"
+    );
+}
+
+/// Measuring held bytes every ten minutes must not cost entries: a store
+/// between its limit and the trigger would lose a tenth each time and
+/// compile it again.
+#[test]
+fn a_store_at_105_percent_of_its_own_keeps_its_entries_at_every_measurement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_size = 1000;
+    let store = Store::open(&config).unwrap();
+    put_upload_evict_entry(&store, dir.path(), "held", 300, false);
+    hold_in_target_dir(&store, dir.path(), "held");
+    for i in 0..7 {
+        put_upload_evict_entry(&store, dir.path(), &format!("own_{i}"), 150, false);
+    }
+    let size = store.physical_size().unwrap();
+    assert_eq!(size, 1350, "300 held, 1,050 of its own");
+
+    let daemon = Daemon::new(config.clone());
+    for _ in 0..3 {
+        assert!(crate::wrapper::auto_gc_sweep_due(&config, size));
+        daemon.sweep_under_size_pressure().unwrap();
+        assert_eq!(store.physical_size().unwrap(), size);
+        crate::wrapper::age_auto_gc_record_for_test(dir.path(), 601);
+    }
+}
+
+/// Deleting a worktree makes held bytes the store's own again without
+/// changing its size. The old figure must not keep hiding them.
+#[test]
+fn bytes_a_deleted_target_held_are_swept_ten_minutes_after_they_were_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path());
+    config.max_size = 1000;
+    let store = Store::open(&config).unwrap();
+    for i in 0..6 {
+        let key = format!("held_{i}");
+        put_upload_evict_entry(&store, dir.path(), &key, 200, false);
+        hold_in_target_dir(&store, dir.path(), &key);
+    }
+    let daemon = Daemon::new(config.clone());
+    daemon.sweep_under_size_pressure().unwrap();
+    let size = store.physical_size().unwrap();
+    assert_eq!(size, 1200, "all of it held: nothing to evict");
+
+    for i in 0..6 {
+        std::fs::remove_file(dir.path().join(format!("held_{i}-target.rlib"))).unwrap();
+    }
+    crate::wrapper::age_auto_gc_record_for_test(dir.path(), 590);
+    daemon.sweep_under_size_pressure().unwrap();
+    assert_eq!(store.physical_size().unwrap(), size, "a recent figure");
+
+    crate::wrapper::age_auto_gc_record_for_test(dir.path(), 11);
+    daemon.sweep_under_size_pressure().unwrap();
+    assert!(store.physical_size().unwrap() <= 900, "down to the target");
 }
 
 /// Every upload used to start another full sweep of a store the last
@@ -4639,7 +4698,7 @@ fn upload_triggered_eviction_clears_the_backoff_once_the_store_fits() {
     config.max_size = 1000;
     let store = Store::open(&config).unwrap();
     put_upload_evict_entry(&store, dir.path(), "evictable", 1200, false);
-    crate::wrapper::record_auto_gc_outcome(&config, 1200, 0);
+    crate::wrapper::record_auto_gc_outcome(&config, 1200, &Default::default());
     crate::wrapper::expire_auto_gc_backoff_for_test(dir.path());
 
     Daemon::new(config).sweep_under_size_pressure().unwrap();
@@ -4737,7 +4796,7 @@ fn a_gc_hint_does_nothing_at_the_trigger_and_clears_the_backoff_once_the_store_f
     assert!(store.contains("at_the_trigger"));
 
     put_upload_evict_entry(&store, dir.path(), "x", 1, false);
-    crate::wrapper::record_auto_gc_outcome(&config, 1101, 0);
+    crate::wrapper::record_auto_gc_outcome(&config, 1101, &Default::default());
     crate::wrapper::expire_auto_gc_backoff_for_test(dir.path());
     assert!(daemon.handle_request_sync(&Request::GcHint).ok);
     assert!(!store.contains("at_the_trigger"));
@@ -4838,7 +4897,11 @@ fn periodic_gc_skips_its_size_pass_under_the_backoff_and_still_expires_by_age() 
     let mut config = test_config(dir.path());
     config.max_size = 1000;
     let store = seed_periodic_gc_store(&config, dir.path());
-    crate::wrapper::record_auto_gc_outcome(&config, store.physical_size().unwrap(), 0);
+    crate::wrapper::record_auto_gc_outcome(
+        &config,
+        store.physical_size().unwrap(),
+        &Default::default(),
+    );
 
     let daemon = Daemon::new(config);
     let policy = GcPolicy::Automatic { max_age_hours: 24 };

@@ -6804,7 +6804,7 @@ impl Daemon {
         let mut stats = store.evict_for(crate::store::SweepOrigin::Automatic)?;
         stats.duration_ms = started.elapsed().as_millis() as u64;
         if let Ok(after) = store.physical_size() {
-            crate::wrapper::record_auto_gc_outcome(config, after, stats.bytes_held);
+            crate::wrapper::record_auto_gc_outcome(config, after, &stats);
         }
         Ok(stats)
     }

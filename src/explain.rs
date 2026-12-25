@@ -159,6 +159,10 @@ fn input_words(group: &str) -> &str {
         "sources" => "its source files changed",
         "args" => "compiler flags, profile, features or target changed",
         "diagnostics" => "the requested diagnostic presentation changed",
+        "diagnostic_width" => "the terminal width its warnings were rendered for changed",
+        "diagnostic_presentation" => {
+            "the terminal width, or the diagnostic or lint flags its messages were rendered with, changed"
+        }
         "env_deps" => "an environment variable it reads changed",
         "env_cfg" => "an environment variable in its build configuration changed",
         "externs" => "a dependency it links against changed",
@@ -168,7 +172,7 @@ fn input_words(group: &str) -> &str {
         "crate" => "its name, edition or crate type changed",
         "build_script_inputs" => "a file or variable its build script declared changed",
         SALT_OR_EXTRA_INPUTS => {
-            "every recorded input group matches; the likely cause is the key salt (`KACHE_KEY_SALT`), an extra input (`extra_inputs`) or a variable named in `KACHE_KEY_ENV_VARS`"
+            "every recorded input group matches; it can be the key salt (`KACHE_KEY_SALT`), an extra input (`extra_inputs`) or a variable named in `KACHE_KEY_ENV_VARS`"
         }
         other => other,
     }
@@ -732,6 +736,7 @@ mod tests {
         );
         assert!(salt.contains("the key salt (`KACHE_KEY_SALT`)"), "{salt}");
         assert!(!salt.contains("names the exact input"), "{salt}");
+        assert!(!salt.contains("likely"), "{salt}");
         assert!(fix(&Cause::NoHistory, max, false).starts_with("no earlier compile was retained"));
         let file_name = fix(
             &Cause::OtherFileName {
@@ -809,6 +814,8 @@ mod tests {
         for (group, words) in [
             ("args", "flags"),
             ("diagnostics", "diagnostic presentation"),
+            ("diagnostic_width", "terminal width"),
+            ("diagnostic_presentation", "terminal width, or"),
             ("env_cfg", "build configuration"),
             ("externs", "dependency"),
             ("link", "linker"),

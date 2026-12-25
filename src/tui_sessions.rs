@@ -522,7 +522,7 @@ pub(crate) fn group_names(groups: &[String]) -> String {
     let names: Vec<&str> = groups
         .iter()
         .map(|group| match group.as_str() {
-            SALT_OR_EXTRA_INPUTS => "key salt, extra inputs or key variables",
+            SALT_OR_EXTRA_INPUTS => "an input outside the recorded groups",
             other => other,
         })
         .collect();
@@ -1974,7 +1974,7 @@ mod tests {
 
     /// A changed key salt moves the key and no recorded group.
     #[test]
-    fn a_changed_salt_reads_in_plain_words() {
+    fn a_change_outside_every_group_reads_in_plain_words() {
         let build = |session: &str, at: i64, key: &str| {
             let mut e = with_fields(
                 with_externs(event("a", EventResult::Miss, at, "/w", session), &[]),
@@ -1987,7 +1987,7 @@ mod tests {
         let analysis = analyze_one(&[build("before", 0, "k1"), build("now", 100, "k2")]);
         assert_eq!(
             analysis.causes[0].cause.describe(),
-            "own inputs changed: key salt, extra inputs or key variables"
+            "own inputs changed: an input outside the recorded groups"
         );
     }
 

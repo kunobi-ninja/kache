@@ -74,7 +74,7 @@ impl RustcHitContext<'_> {
             }
         };
         let mut key_record = key_record.clone();
-        key_record.note_entry_key(key);
+        key_record.note_entry_key(key, self.args);
         HitCompletion {
             event_root: self.event_root,
             crate_name: self.crate_name,

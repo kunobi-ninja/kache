@@ -426,9 +426,8 @@ pub(crate) enum Cause {
     /// dependencies, features, profile or target change, and every crate
     /// built on it gets one too, so there is no earlier compile to diff.
     NewUnit,
-    /// A C or C++ compile of an object this build tree compiled before, under
-    /// another key. Its events record no key details, so only the candidates
-    /// can be named.
+    /// A C or C++ compile of an object the same Kache version compiled before
+    /// under another key. Its events do not record which input changed.
     CcInputs,
     /// What was recorded does not explain the miss: the last compile of the
     /// unit recorded no details or had the same key, or there is no unit id or
@@ -490,7 +489,7 @@ impl Cause {
                 "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
             }
             Cause::CcInputs => {
-                "C or C++ compile whose source, headers, flags or compiler changed".to_string()
+                "C or C++ object compiled before under another key".to_string()
             }
             Cause::NoRecordedDiff => "no input change found in recorded details".to_string(),
             Cause::Unexplained => "miss details were not recorded".to_string(),
@@ -828,9 +827,9 @@ struct History<'a> {
     first_compile: HashMap<(&'a str, &'a str, &'a str), usize>,
     /// First event that stored or served each cache key.
     first_stored: HashMap<&'a str, usize>,
-    /// For each event, the last earlier event of the same Cargo unit, or of
-    /// the same C or C++ object, in the same build tree. `None` when the event
-    /// names neither.
+    /// For each event, the last earlier event of the same Cargo unit, or the
+    /// last keyed one of the same C or C++ object, in the same build tree.
+    /// `None` when the event names neither for certain.
     previous_unit: Vec<Option<usize>>,
 }
 
@@ -841,7 +840,11 @@ impl<'a> History<'a> {
         let mut last_unit = HashMap::new();
         let mut previous_unit = Vec::with_capacity(events.len());
         for (index, event) in events.iter().enumerate() {
-            let id = if event.unit_id.is_empty() {
+            // A relative object name can be another object: the event does not
+            // record the directory it is relative to.
+            let object_known = !event.cache_key.is_empty()
+                && std::path::Path::new(&event.object_output).is_absolute();
+            let id = if object_known {
                 event.object_output.as_str()
             } else {
                 event.unit_id.as_str()
@@ -985,14 +988,18 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
         .first_compile
         .get(&compiled_as(event))
         .is_some_and(|&first| first < index);
-    let same_key = previous_unit.is_some_and(|before| events[before].cache_key == event.cache_key);
     if !seen_before {
         Cause::NoHistory
     } else if is_c_compile(event) {
-        if same_key {
-            Cause::NoRecordedDiff
-        } else {
+        // Another Kache version can compute another key from the same inputs.
+        let rekeyed = previous_unit.is_some_and(|before| {
+            let before = &events[before];
+            before.cache_key != event.cache_key && before.version == event.version
+        });
+        if rekeyed {
             Cause::CcInputs
+        } else {
+            Cause::NoRecordedDiff
         }
     } else if event.unit_id.is_empty() || previous_unit.is_some() {
         unexplained_cause(event)
@@ -1840,7 +1847,13 @@ mod tests {
     fn a_repeat_c_miss_gets_its_own_cause() {
         let cc = |name: &str, object: &str, session: &str, at: i64, key: &str| {
             let mut e = event(name, EventResult::Dup, at, "/w", session);
-            e.object_output = object.to_string();
+            // `/w` alone is not absolute on Windows.
+            let drive = if cfg!(windows) && object.starts_with('/') {
+                "C:"
+            } else {
+                ""
+            };
+            e.object_output = format!("{drive}{object}");
             e.cache_key = key.to_string();
             e
         };
@@ -1859,12 +1872,12 @@ mod tests {
         let events = vec![
             cc("native_sys", "/w/a.o", "before", 0, "a1"),
             cc("native_sys", "/w/same.o", "before", 1, "s1"),
-            cc("util.c", "", "before", 2, "u1"),
+            cc("util.c", "util.o", "before", 2, "u1"),
             script("one", "before", 3, "b1"),
             cc("native_sys", "/w/a.o", "now", 100, "a2"),
             cc("native_sys", "/w/new.o", "now", 101, "n1"),
             cc("native_sys", "/w/same.o", "now", 102, "s1"),
-            cc("util.c", "", "now", 103, "u2"),
+            cc("util.c", "util.o", "now", 103, "u2"),
             event("native_sys", EventResult::Miss, 104, "/w", "now"),
             script("one", "now", 105, "b2"),
             script("two", "now", 106, "b3"),
@@ -1879,16 +1892,44 @@ mod tests {
                 Cause::CcInputs,
                 Cause::NoHistory,
                 Cause::NoRecordedDiff,
-                Cause::CcInputs,
+                // A relative name: `cd b2` may have come before it.
+                Cause::NoRecordedDiff,
                 Cause::NoHistory,
                 Cause::Unexplained,
                 Cause::NoHistory,
             ]
         );
+        // What the last compile must be for its key to say anything.
+        let mut now = cc("a.c", "/w/a.o", "now", 100, "a2");
+        now.version = "2.6.0".to_string();
+        let after = |change: &dyn Fn(&mut BuildEvent)| {
+            let mut before = cc("a.c", "/w/a.o", "before", 0, "a1");
+            before.version = "2.6.0".to_string();
+            change(&mut before);
+            let events = [before, now.clone()];
+            cause_of(&events, 1, &History::of(&events))
+        };
+        assert_eq!(after(&|_| {}), Cause::CcInputs);
         assert_eq!(
-            Cause::CcInputs.describe(),
-            "C or C++ compile whose source, headers, flags or compiler changed"
+            after(&|e| {
+                e.result = EventResult::Passthrough;
+                e.cache_key.clear();
+            }),
+            Cause::NoRecordedDiff,
+            "a passthrough computed no key"
         );
+        assert_eq!(
+            after(&|e| e.version = "2.5.1".to_string()),
+            Cause::NoRecordedDiff,
+            "an upgrade can change the key by itself"
+        );
+        // A passthrough in between does not hide the keyed compile.
+        let mut keyed = cc("a.c", "/w/a.o", "before", 0, "a1");
+        keyed.version = "2.6.0".to_string();
+        let mut passed = cc("a.c", "/w/a.o", "before", 1, "");
+        passed.result = EventResult::Passthrough;
+        let events = [keyed, passed, now];
+        assert_eq!(cause_of(&events, 2, &History::of(&events)), Cause::CcInputs);
     }
 
     /// Groups that only one of two compiles recorded count as changed.

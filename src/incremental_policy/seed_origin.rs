@@ -11,12 +11,13 @@
 
 use super::worktree_seed::{MARKER, canonical_spelling, holds_seed_key, replace_empty_dir};
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const ORIGIN: &str = "imported-seed.json";
 /// How long to wait for the builds still copying a seed. They hold its lock
 /// for one copy.
 const RETIRE_WAIT: Duration = Duration::from_secs(5);
+const RETIRE_RETRY: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,7 +111,7 @@ impl SeedOrigin {
             tracing::debug!(seed = %self.dir.display(), "not a seed of this store or a checkout");
             return false;
         }
-        let started = Instant::now();
+        let mut left = wait;
         while self.current() {
             let retired = match (self.home, store) {
                 (SeedHome::Checkout, _) => self.retire_checkout(),
@@ -121,11 +122,13 @@ impl SeedOrigin {
                 tracing::debug!(seed = %self.dir.display(), "retired incremental seed");
                 return true;
             }
-            if started.elapsed() >= wait {
+            // Each turn uses up some of `wait`, so this ends.
+            let Some(rest) = left.checked_sub(RETIRE_RETRY) else {
                 tracing::debug!(seed = %self.dir.display(), "incremental seed is busy, not retired");
                 return false;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+            };
+            left = rest;
+            std::thread::sleep(RETIRE_RETRY);
         }
         true
     }
@@ -325,6 +328,53 @@ mod tests {
         copying.join().unwrap();
         assert!(stored(&seeds.profile, &seeds.key).is_none());
         assert!(origin.retire(store), "another build already retired it");
+    }
+
+    /// Each wrong record differs from a right one in a single part.
+    #[test]
+    fn a_record_names_a_seed_only_when_every_part_is_right() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, store) = store_in(&temp);
+        let key = hex_key("a", 'a');
+        let names = |home, dir: PathBuf, key: &str| {
+            let origin = SeedOrigin {
+                home,
+                dir,
+                key: key.to_owned(),
+                published: (0, 0),
+                built: false,
+            };
+            origin.names_a_seed(Some(&store))
+        };
+        let below = |profile: PathBuf, unit: &str| {
+            let units = profile.join(AUTO_ROOT).join(POLICY_VERSION);
+            units.join(unit)
+        };
+        let profile = root.join("target/debug");
+        fs::create_dir_all(&profile).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&profile, root.join("link")).unwrap();
+        for (right, dir) in [
+            (true, below(profile.clone(), &key)),
+            (false, below(profile.clone(), "unit")),
+            (false, profile.join("other").join(POLICY_VERSION).join(&key)),
+            (false, below(root.join("link"), &key)),
+            (false, below(root.join("target/../target/debug"), &key)),
+        ] {
+            assert_eq!(
+                names(SeedHome::Checkout, dir.clone(), &key),
+                right,
+                "{dir:?}"
+            );
+        }
+        for (right, dir, key) in [
+            (true, below(store.clone(), &key), key.as_str()),
+            (false, below(store.clone(), "unit"), "unit"),
+            (false, below(store.clone(), &hex_key("b", 'b')), &key),
+            (false, below(profile.clone(), &key), &key),
+        ] {
+            assert_eq!(names(SeedHome::Store, dir.clone(), key), right, "{dir:?}");
+        }
     }
 
     /// A record is only a file: whatever it names, a crash deletes nothing

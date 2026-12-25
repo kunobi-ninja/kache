@@ -141,6 +141,8 @@ pub(crate) struct DiscoveryFlight {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static COMPILE_WAIT_OBSERVER: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::Cell::new(None) };
     static DISCOVERY_WAIT_OBSERVER: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -275,6 +277,7 @@ fn acquire_discovery(
     if let Some(lock) = acquire_within(path, Duration::ZERO, Duration::ZERO)? {
         return Ok(Discovery::Held(lock, false));
     }
+    tracing::debug!("waiting for in-flight dependency discovery");
     #[cfg(test)]
     DISCOVERY_WAIT_OBSERVER.with(|observer| {
         if let Some(notify) = observer.borrow_mut().take() {
@@ -702,6 +705,10 @@ impl Scheduler {
             Ok(None) => {
                 tracing::debug!(crate_name = %identity.crate_name, "waiting for in-flight compile");
                 let waited = Instant::now();
+                #[cfg(test)]
+                if let Some(notify) = COMPILE_WAIT_OBSERVER.take() {
+                    let _ = notify.send(());
+                }
                 let _trace_wait = crate::phase_trace::phase("flight_wait");
                 let wait = BudgetWait::start(self.wait_timeout);
                 let outcome = wait_for_lock(&path, wait.timeout, self.poll_interval);

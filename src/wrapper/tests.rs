@@ -13003,6 +13003,72 @@ fn wait_flight_ready(dir: &std::path::Path, child: &mut std::process::Child) {
     assert!(ready.exists(), "scheduler fixture did not become ready");
 }
 
+/// The owner dies before publishing. All four peers must have actually found
+/// the flight held before we kill it. The winner publishes a fixture rlib.
+#[test]
+fn admit_scheduler_miss_recovers_once_after_owner_is_killed() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate_name = "seed";
+    let key = "recovery-key";
+    let mut child = spawn_flight_holder(dir.path(), crate_name, key);
+    wait_flight_ready(dir.path(), &mut child);
+
+    let (waiting, blocked) = std::sync::mpsc::channel();
+    let (done, results) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let cache = dir.path().to_path_buf();
+        let waiting = waiting.clone();
+        let done = done.clone();
+        workers.push(std::thread::spawn(move || {
+            let config = test_config(cache.clone());
+            let store = Store::open(&config).unwrap();
+            let args = rustc_args(&["rustc", "--crate-name", crate_name, "lib.rs"]);
+            scheduler::COMPILE_WAIT_OBSERVER.set(Some(waiting));
+            let (guard, hit) = admit_scheduler_miss_with(
+                &config,
+                key,
+                FlightIdentity::rustc(crate_name, &["lib".into()], false),
+                crate_name,
+                false,
+                || rustc_diagnostics::usable_entry(&store, &args, key, &[]).unwrap(),
+            );
+            // A peer can publish between a failed recheck and admission.
+            // The key claim then finds its entry, just as in the wrapper.
+            let (compiled, meta) = if let Some((_, meta)) = hit {
+                assert!(guard.is_empty());
+                (false, meta)
+            } else {
+                assert!(!guard.is_empty());
+                match claim_rustc_build(&store, &args, key, &[]).unwrap() {
+                    RustcClaim::Acquired(_lock) => (true, seed_store_entry(&cache, key).2),
+                    RustcClaim::Committed(_, meta) => (false, *meta),
+                    RustcClaim::Contended => panic!("two peers admitted at once"),
+                }
+            };
+            assert_eq!(meta.cache_key, key);
+            assert_eq!(meta.stdout, "stdout-diag");
+            done.send(compiled).unwrap();
+        }));
+    }
+    drop(waiting);
+    drop(done);
+    let timeout = std::time::Duration::from_secs(8);
+    let all_blocked = (0..4).all(|_| blocked.recv_timeout(timeout).is_ok());
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+    assert!(all_blocked, "four peers must wait on the original owner");
+
+    let mut compiles = 0;
+    for _ in 0..4 {
+        compiles += usize::from(results.recv_timeout(timeout).expect("peer did not recover"));
+    }
+    for worker in workers {
+        worker.join().unwrap();
+    }
+    assert_eq!(compiles, 1, "one peer must replace the killed owner");
+}
+
 #[test]
 fn admit_scheduler_miss_recheck_returns_accepted_meta() {
     let dir = tempfile::tempdir().unwrap();

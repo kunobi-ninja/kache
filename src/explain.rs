@@ -38,8 +38,9 @@ pub(crate) fn latest_builds<'a>(sessions: &'a [Session], root: Option<&str>) -> 
     Some(Builds { latest, earlier })
 }
 
-/// What would remove a cause, in one line.
-pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
+/// What would remove a cause, in one line. `recording` says that other misses
+/// of the build recorded their details, so `explain_miss` is on already.
+pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
     match cause {
         Cause::StoreDeclined(_) => {
             "`kache explain <crate>` shows why this compile was left out of the cache".to_string()
@@ -77,7 +78,11 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
                 .to_string()
         }
         Cause::NoRecordedDiff => {
-            "details were recorded, but the miss could not be compared with an earlier compile of this unit; `kache explain <crate>` shows what was retained"
+            "details were recorded, but they do not say what changed; `kache explain <crate>` shows its key, its stored entries and its recent compiles"
+                .to_string()
+        }
+        Cause::Unexplained if recording => {
+            "`explain_miss` is on, but these compiles recorded no details; Kache records none for build scripts and rustdoc"
                 .to_string()
         }
         Cause::Unexplained => {
@@ -185,7 +190,7 @@ pub(crate) fn render(
     lines.push(String::new());
 
     let misses = analysis.misses_total;
-    let unexplained = tui_sessions::unexplained_misses(events, &latest.events);
+    let unrecorded = tui_sessions::unrecorded_misses(events, &latest.events);
     let mut rows = vec![(
         "Misses",
         term::count(misses as u64),
@@ -199,10 +204,10 @@ pub(crate) fn render(
             },
         ),
     )];
-    if unexplained > 0 {
+    if unrecorded > 0 {
         rows.push((
             "Details missing",
-            term::percent(percent(unexplained, misses)),
+            term::percent(percent(unrecorded, misses)),
             String::new(),
         ));
     }
@@ -233,7 +238,7 @@ pub(crate) fn render(
         lines.push(term::heading("What would help"));
         let mut seen = Vec::new();
         for group in &causes {
-            let fix = fix(&group.cause, max_size);
+            let fix = fix(&group.cause, max_size, analysis.cascade_recorded);
             if !seen.contains(&fix) {
                 lines.push(format!("  - {}: {fix}", group.cause.describe()));
                 seen.push(fix);
@@ -614,7 +619,7 @@ pub(crate) fn json_body(
             .iter()
             .map(|group| CauseBody {
                 why: group.cause.describe(),
-                fix: fix(&group.cause, max_size),
+                fix: fix(&group.cause, max_size, analysis.cascade_recorded),
                 failure: group.cause.is_failure(),
                 count: group.count,
                 compile_ms: group.compile_ms,
@@ -687,32 +692,40 @@ mod tests {
     #[test]
     fn every_cause_says_what_would_help() {
         let max = 5 << 30;
-        assert!(fix(&Cause::StoreDeclined("x".into()), max).contains("kache explain <crate>"));
-        assert!(fix(&Cause::StoreFailed("x".into()), max).contains("kache doctor"));
-        assert!(fix(&Cause::LookupRejected("x".into()), max).contains("--verify"));
-        assert!(fix(&Cause::Evicted, max).contains("larger than 5.0 GiB"));
+        assert!(
+            fix(&Cause::StoreDeclined("x".into()), max, false).contains("kache explain <crate>")
+        );
+        assert!(fix(&Cause::StoreFailed("x".into()), max, false).contains("kache doctor"));
+        assert!(fix(&Cause::LookupRejected("x".into()), max, false).contains("--verify"));
+        assert!(fix(&Cause::Evicted, max, false).contains("larger than 5.0 GiB"));
         assert!(
             fix(
                 &Cause::Downstream {
                     root: "serde".into(),
                     complete: true
                 },
-                max
+                max,
+                false
             )
             .starts_with("every crate built on serde")
         );
         assert_eq!(
             fix(
                 &Cause::OwnInputs(vec!["sources".into(), "env_deps".into()]),
-                max
+                max,
+                false
             ),
             "its source files changed, an environment variable it reads changed; `kache explain <crate>` names the exact input"
         );
-        let salt = fix(&Cause::OwnInputs(vec!["salt_or_extra_inputs".into()]), max);
+        let salt = fix(
+            &Cause::OwnInputs(vec!["salt_or_extra_inputs".into()]),
+            max,
+            false,
+        );
         assert!(salt.contains("the key salt (`KACHE_KEY_SALT`)"), "{salt}");
         assert!(!salt.contains("names the exact input"), "{salt}");
-        assert!(fix(&Cause::NoHistory, max).starts_with("no earlier compile was retained"));
-        assert!(fix(&Cause::NewUnit, max).starts_with(
+        assert!(fix(&Cause::NoHistory, max, false).starts_with("no earlier compile was retained"));
+        assert!(fix(&Cause::NewUnit, max, false).starts_with(
             "a dependency, feature, profile, version or Cargo command change gives every crate"
         ));
         let checkout = |groups: &[&str]| {
@@ -722,6 +735,7 @@ mod tests {
                     baseline_root: "/a".into(),
                 },
                 max,
+                false,
             )
         };
         // Wording: which advice each differing group earns. Whether a base
@@ -761,13 +775,16 @@ mod tests {
             "{edition}"
         );
         assert!(!edition.contains("KACHE_BASE_DIR"), "{edition}");
-        let recorded_fix = fix(&Cause::NoRecordedDiff, max);
+        let recorded_fix = fix(&Cause::NoRecordedDiff, max, false);
         assert!(
             recorded_fix.contains("details were recorded"),
             "{recorded_fix}"
         );
         assert!(!recorded_fix.contains("explain_miss"), "{recorded_fix}");
-        assert!(fix(&Cause::Unexplained, max).contains("explain_miss"));
+        assert!(fix(&Cause::Unexplained, max, false).contains("config set cache.explain_miss"));
+        for text in [recorded_fix, fix(&Cause::Unexplained, max, true)] {
+            assert!(!text.contains("config set"), "already on: {text}");
+        }
         for (group, words) in [
             ("args", "flags"),
             ("diagnostics", "diagnostic presentation"),
@@ -1148,6 +1165,35 @@ mod tests {
             ),
             "refused: build-script cache bypassed: no such column: other in SELECT other"
         );
+    }
+
+    /// The advice to turn on `explain_miss` is for builds that ran without it.
+    #[test]
+    fn a_build_that_recorded_its_details_gets_no_advice_to_record_them() {
+        let recorded = |session: &str, secs: i64| {
+            let mut e = ev("a", EventResult::Dup, session, secs, "k");
+            e.key_externs_recorded = true;
+            e
+        };
+        let mut events = vec![recorded("s1", 1), recorded("s2", 21)];
+        let (lines, body) = report(&events);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("no input change found in recorded details"),
+            "{text}"
+        );
+        assert!(!text.contains("Details missing"), "{text}");
+        assert!(!text.contains("explain_miss"), "{text}");
+        assert_eq!(body.unexplained, 1);
+
+        // A kind of compile that never records details, in the same build.
+        events.insert(1, ev("docs", EventResult::Miss, "s1", 2, "d1"));
+        events.push(ev("docs", EventResult::Miss, "s2", 22, "d2"));
+        let (lines, _) = report(&events);
+        let text = lines.join("\n");
+        assert!(text.contains("Details missing"), "{text}");
+        assert!(text.contains("`explain_miss` is on"), "{text}");
+        assert!(!text.contains("config set"), "{text}");
     }
 
     #[test]

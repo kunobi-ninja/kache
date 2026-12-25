@@ -418,14 +418,13 @@ pub(crate) enum Cause {
     /// dependencies, features, profile or target change, and every crate
     /// built on it gets one too, so there is no earlier compile to diff.
     NewUnit,
-    /// The event recorded comparison details, so `explain_miss` was on, but
-    /// no differing input group could be found against an earlier compile
-    /// (missing root or unit id, no details on the previous compile, or
-    /// identical recorded groups).
+    /// This compile recorded its details and they do not explain the miss: the
+    /// last compile of the unit recorded none or had the same key, or there is
+    /// no unit id or build tree to find it by.
     NoRecordedDiff,
-    /// Earlier compiles exist but the wrapper recorded nothing that
-    /// explains the change. Recording is off, the event predates it, or the
-    /// root is unknown.
+    /// Earlier compiles exist but this one recorded no details to compare:
+    /// recording was off, the event predates it, or Kache records none for
+    /// this kind of compile.
     Unexplained,
 }
 
@@ -970,15 +969,26 @@ fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> 
     (comparable && before != now).then(|| vec![SALT_OR_EXTRA_INPUTS.to_string()])
 }
 
-/// Misses in `indices` that could not be explained (whether details were
-/// missing or recorded without a differing group).
+/// Misses in `indices` with no known cause, whether or not they recorded
+/// their details.
 pub(crate) fn unexplained_misses(events: &[BuildEvent], indices: &[usize]) -> usize {
+    count_causes(events, indices, Cause::is_unexplained)
+}
+
+/// Misses in `indices` that recorded no details to compare.
+pub(crate) fn unrecorded_misses(events: &[BuildEvent], indices: &[usize]) -> usize {
+    count_causes(events, indices, |cause| *cause == Cause::Unexplained)
+}
+
+fn count_causes(
+    events: &[BuildEvent],
+    indices: &[usize],
+    counted: impl Fn(&Cause) -> bool,
+) -> usize {
     let history = History::of(events);
     indices
         .iter()
-        .filter(|&&index| {
-            is_miss(&events[index]) && cause_of(events, index, &history).is_unexplained()
-        })
+        .filter(|&&index| is_miss(&events[index]) && counted(&cause_of(events, index, &history)))
         .count()
 }
 
@@ -1672,6 +1682,22 @@ mod tests {
         assert_eq!(cause("again"), Cause::Unexplained);
         let now: Vec<usize> = (3..events.len()).collect();
         assert_eq!(unexplained_misses(&events, &now), 1);
+        assert_eq!(unrecorded_misses(&events, &now), 1);
+        // The same compile with its details recorded: recording more would not
+        // help, and it is still without a cause.
+        let mut recorded = events.clone();
+        recorded[5].key_externs_recorded = true;
+        let analysis = analyze_one(&recorded);
+        assert!(
+            analysis
+                .causes
+                .iter()
+                .any(|g| g.cause == Cause::NoRecordedDiff && g.examples == ["again"]),
+            "{:?}",
+            analysis.causes
+        );
+        assert_eq!(unexplained_misses(&recorded, &now), 1);
+        assert_eq!(unrecorded_misses(&recorded, &now), 0);
         assert_eq!(
             Cause::NewUnit.describe(),
             "first compile of this Cargo unit: dependencies, features, profile, version or command differ"

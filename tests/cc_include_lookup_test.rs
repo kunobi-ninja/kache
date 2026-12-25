@@ -1157,6 +1157,30 @@ fn a_second_checkout_shares_the_memo_and_the_entry() {
     }
 }
 
+/// A macro include gives no name to look up, but the search leads to the same
+/// places of each checkout.
+#[test]
+fn a_second_checkout_shares_the_memo_of_a_computed_include() {
+    let checkout = Checkout::new(&[]);
+    for root in ["one", "two"] {
+        let root = checkout.path(root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        write(
+            &root.join("src/unit.c"),
+            "#define CONFIG <cfg/x.h>\n#include CONFIG\n",
+        );
+        write(&root.join("a/a.h"), "");
+        write(&root.join("c/cfg/x.h"), &named("old"));
+    }
+    let args = ["-Ia", "-DA", "-Ic", "-c", "src/unit.c"];
+    let builds = ["one", "two", "one"].map(|root| {
+        let build = checkout.build_in(&checkout.path(root), &args);
+        (build.result, build.preprocessor_runs)
+    });
+    let expected = results(&[("miss", 0), ("local_hit", 0), ("local_hit", 0)]);
+    assert_eq!(builds.to_vec(), expected);
+}
+
 /// A `cc` that names every `y.h` in the dependencies through `alias`, a link
 /// to the directory of the checkouts that no prefix map covers. GCC does so
 /// for a system header when that path is shorter: it resolves links, and on
@@ -1269,39 +1293,48 @@ fn a_linked_sdk_belongs_to_its_checkout() {
     };
     let mut wrong = Vec::new();
     for unit in ["#include <lib/y.h>\n", "#define Y <lib/y.h>\n#include Y\n"] {
-        let mut checkout = Checkout::new(&[]);
-        checkout.compiler = vec![gcc.clone()];
-        for (root, header) in [("one", "old"), ("two", "new")] {
-            let sdk = checkout.root.join(format!("sdk-{root}"));
-            write(&sdk.join("lib/y.h"), &named(header));
-            let root = checkout.path(root);
-            std::fs::create_dir_all(root.join(".git")).unwrap();
-            write(&root.join("src/unit.c"), unit);
-            std::os::unix::fs::symlink(sdk, root.join("third_party_sdk")).unwrap();
-        }
-        let build = |root: &str| {
-            let root = checkout.path(root);
-            let sdk = root.join("third_party_sdk").to_string_lossy().into_owned();
-            let args = ["-isystem", sdk.as_str(), "-c", "src/unit.c"];
-            assert!(!checkout.dependencies_name(&root, &args));
-            let build = checkout.build_in(&root, &args);
-            (build.result, build.header)
-        };
-        let builds = ["one", "two", "two", "one"].map(build);
-        // Now `one` leads to the SDK of `two`.
-        let link = checkout.path("one/third_party_sdk");
-        std::fs::remove_file(&link).unwrap();
-        std::os::unix::fs::symlink(checkout.root.join("sdk-two"), &link).unwrap();
-        let headers = builds
-            .iter()
-            .map(|(_, header)| header.clone())
-            .chain([build("one").1])
-            .collect::<Vec<_>>();
-        if headers != ["old", "new", "new", "old", "new"]
-            || builds[2].0 != "local_hit"
-            || builds[3].0 != "local_hit"
-        {
-            wrong.push(format!("{unit}: {builds:?} {headers:?}"));
+        for place in ["outside", "below the base directory", "searched"] {
+            let mut checkout = Checkout::new(&[]);
+            checkout.compiler = vec![gcc.clone()];
+            let sdks = checkout.root.join("sdks").to_str().unwrap().to_owned();
+            if place == "below the base directory" {
+                checkout.env = vec![("KACHE_BASE_DIR".into(), sdks.clone())];
+            }
+            for (root, header) in [("one", "old"), ("two", "new")] {
+                let sdk = Path::new(&sdks).join(root);
+                write(&sdk.join("lib/y.h"), &named(header));
+                let root = checkout.path(root);
+                std::fs::create_dir_all(root.join(".git")).unwrap();
+                write(&root.join("src/unit.c"), unit);
+                std::os::unix::fs::symlink(sdk, root.join("third_party_sdk")).unwrap();
+            }
+            let build = |root: &str| {
+                let root = checkout.path(root);
+                let sdk = root.join("third_party_sdk").to_str().unwrap().to_owned();
+                let mut args = vec!["-isystem", &sdk, "-c", "src/unit.c"];
+                if place == "searched" {
+                    args.extend(["-isystem", &sdks]);
+                }
+                assert!(!checkout.dependencies_name(&root, &args));
+                let build = checkout.build_in(&root, &args);
+                (build.result, build.header)
+            };
+            let builds = ["one", "two", "two", "one"].map(build);
+            // Now `one` leads to the SDK of `two`.
+            let link = checkout.path("one/third_party_sdk");
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(Path::new(&sdks).join("two"), &link).unwrap();
+            let headers = builds
+                .iter()
+                .map(|(_, header)| header.clone())
+                .chain([build("one").1])
+                .collect::<Vec<_>>();
+            if headers != ["old", "new", "new", "old", "new"]
+                || builds[2].0 != "local_hit"
+                || builds[3].0 != "local_hit"
+            {
+                wrong.push(format!("{place}: {unit}: {builds:?} {headers:?}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

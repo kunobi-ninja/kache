@@ -504,6 +504,8 @@ pub(super) struct Cost {
     pub(super) directories: usize,
     pub(super) listings: usize,
     pub(super) files: usize,
+    /// Directories followed to where they lead.
+    pub(super) resolved: usize,
     /// Names compared in memory.
     pub(super) names: usize,
 }
@@ -657,7 +659,9 @@ impl IncludeLookups {
         }
         walk.search_path(&dirs);
 
-        let Walk { lookup, out, .. } = walk;
+        let Walk {
+            mut lookup, out, ..
+        } = walk;
         let mut hasher = blake3::Hasher::new();
         hasher.update(LOOKUPS_SCHEMA);
         hasher.update(&CC_HEADER_SCAN_VERSION.to_le_bytes());
@@ -665,17 +669,35 @@ impl IncludeLookups {
         hasher.update(memo.as_bytes());
         hasher.update(self.operands_digest.as_bytes());
         hasher.update(&out);
-        // Such a file gives a computed include no name to look up, and may be
-        // another checkout's. GCC names a system header by where its links
-        // lead. The answer then holds only where the search leads now.
-        let mut elsewhere = homes.iter().collect::<BTreeSet<_>>().into_iter();
-        if !computed.homes.is_empty()
-            && elsewhere.any(|home| self.search.is_elsewhere(lookup.bases.path(*home)))
-        {
-            let dirs = self.search.quote.iter().chain(&self.search.dirs);
-            for path in dirs.map(|dir| &dir.path).chain([&self.search.cwd]) {
-                let path = canonicalize_or_self(path);
-                hasher.update(path.as_os_str().as_encoded_bytes());
+        // Nothing names what a computed include asked for, and the file it led
+        // to may be another checkout's: GCC names a system header by where its
+        // links lead. So the answer holds where the search leads now.
+        if !computed.homes.is_empty() {
+            let mut homes = homes.iter().collect::<BTreeSet<_>>().into_iter();
+            // No other checkout may use the memo then.
+            let bound = homes.any(|home| self.search.is_elsewhere(lookup.bases.path(*home)));
+            let maps = if bound {
+                &[][..]
+            } else {
+                &self.search.prefix_maps
+            };
+            let mut leads = BTreeSet::new();
+            let mut follow = |list, place, path: &Path| {
+                lookup.cost.resolved += 1;
+                leads.insert((
+                    list,
+                    place,
+                    cc_mapped_path(&canonicalize_or_self(path), maps),
+                ));
+            };
+            follow(0, 0, &self.search.cwd);
+            for (list, dirs) in [(1, &self.search.quote), (2, &self.search.dirs)] {
+                for dir in dirs {
+                    follow(list, dir.place, &dir.path);
+                }
+            }
+            for (_, _, path) in leads {
+                hasher.update(path.as_bytes());
                 hasher.update(b"\0");
             }
         }

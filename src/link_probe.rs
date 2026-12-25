@@ -349,6 +349,7 @@ const REFLINK_PROBE_LEN: usize = 65_536;
 /// Whether the volume holding `dir` advertises reflinks, `None` if it could
 /// not be queried. Only Windows has such a flag; elsewhere this is
 /// `Some(false)`, which leaves a failed clone to mean "unsupported".
+#[mutants::skip] // Off Windows it is always `Some(false)`; `failed_clone_support` stays in scope.
 fn reflinks_advertised(dir: &Path) -> Option<bool> {
     #[cfg(windows)]
     {

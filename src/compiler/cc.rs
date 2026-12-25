@@ -11034,6 +11034,10 @@ impl CcCompiler {
                     refused("it has no include proof");
                     return Ok(None);
                 };
+                if proof.answers.is_empty() {
+                    refused("a macro include may have followed an unnamed link");
+                    return Ok(None);
+                }
                 let trace_names = crate::phase_trace::phase("cc_shadow_names");
                 let (names, derived) = cc_shadowing_names_reusing(
                     key_parsed,
@@ -11072,9 +11076,7 @@ impl CcCompiler {
                 let hash = hash.to_string();
                 let found = lookups.answers(&memo_hash);
                 let stale = !proof.answers.contains(&found.digest);
-                if found.unsettled {
-                    refused("a macro include may have followed an unnamed link");
-                } else if stale {
+                if stale {
                     refused("an include may now find another file");
                 }
                 let lookups = CcKeyedLookups {
@@ -11082,7 +11084,7 @@ impl CcCompiler {
                     lookups,
                     memo: memo_hash,
                 };
-                if found.unsettled || stale {
+                if stale {
                     accepted = Some((lookups.memo, proof.answers));
                     return Ok(None);
                 }
@@ -11422,7 +11424,7 @@ impl CcCompiler {
             .as_ref()
             .map(|pending| pending.preprocessed_hash.clone())
             .unwrap_or_default();
-        let found = lookups.answers(&memo);
+        let found = lookups.recorded(&memo);
         if !complete(&found.unread) {
             pending.take();
             anyhow::bail!("cc: a header created during the build changes what an include finds");
@@ -11432,10 +11434,16 @@ impl CcCompiler {
                 .filter(|(recorded, _)| *recorded == memo)
                 .map(|(_, answers)| answers)
                 .unwrap_or_default();
+            // The compiler's own names are only known now, so every later
+            // lookup of this read set is refused, whatever the tree becomes.
+            let answers = match found.unsettled {
+                true => Vec::new(),
+                false => lookups::accept(&found.digest, &accepted),
+            };
             let proof = lookups::Proof {
                 operands: lookups.operands().clone(),
                 contents: lookups::contents_digest(&names.contents),
-                answers: lookups::accept(&found.digest, &accepted),
+                answers,
             };
             pending.lookups = Some(proof.encode()?);
         }

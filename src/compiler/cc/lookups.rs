@@ -14,8 +14,9 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Bump when the answers to the same operands change meaning.
-const LOOKUPS_SCHEMA: &[u8] = b"cc-include-lookups.v1\0";
+/// Bump when the answers to the same operands change meaning. Proofs of version
+/// 1 were also kept for a read set that no answers can vouch for.
+const LOOKUPS_SCHEMA: &[u8] = b"cc-include-lookups.v2\0";
 
 /// The include operands of a read set. Depends on the files' bytes alone, so
 /// checkouts share it.
@@ -145,6 +146,7 @@ pub(super) struct Proof {
     /// operands can too.
     pub(super) contents: String,
     /// Digests of the answers under which a compile reads what the memo says.
+    /// None when no answers can say so.
     pub(super) answers: Vec<String>,
 }
 
@@ -529,7 +531,8 @@ pub(super) struct Answers {
     /// Equal digests are equal answers for the same memo.
     pub(super) digest: String,
     /// A macro include may have read a file through a link that nothing names.
-    /// Equal answers then prove nothing.
+    /// Equal answers then prove nothing. Only [`IncludeLookups::recorded`]
+    /// says so.
     pub(super) unsettled: bool,
     /// Files an include would find that are not in the read set: the search
     /// directory or includer's directory, and the operand. Includes no branch
@@ -586,6 +589,17 @@ impl IncludeLookups {
     /// Look every include up. `memo` identifies the read set, so a proof left
     /// on a row that was recorded again proves nothing about it.
     pub(super) fn answers(&self, memo: &str) -> Answers {
+        self.look_up(memo, false)
+    }
+
+    /// [`Self::answers`] for reads the compiler just named, and whether they
+    /// can stand for them. A memo's names cannot be asked that: they come back
+    /// below the roots of this invocation, not as the compiler spelled them.
+    pub(super) fn recorded(&self, memo: &str) -> Answers {
+        self.look_up(memo, true)
+    }
+
+    fn look_up(&self, memo: &str, recording: bool) -> Answers {
         let mut bases = Bases::default();
         let homes = self
             .reads
@@ -740,7 +754,7 @@ impl IncludeLookups {
                 hasher.update(format!("\0{root:?}\0").as_bytes());
             }
         }
-        let unsettled = self.has_unnamed_read(&computed, &homes, &mut lookup);
+        let unsettled = recording && self.has_unnamed_read(&computed, &homes, &mut lookup);
         let mut unread = lookup.unread;
         unread.sort_unstable();
         unread.dedup();

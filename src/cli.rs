@@ -2691,7 +2691,7 @@ fn extern_chain_lines(diagnosis: &MissDiagnosis) -> Vec<String> {
         lines.push(match &root.kind {
             crate::miss_chain::RootKind::Groups(groups) => format!(
                 "  root: {name}{via}, its own inputs changed: {}",
-                groups.join(", ")
+                crate::tui_sessions::group_names(groups)
             ),
             crate::miss_chain::RootKind::PathOnly => format!(
                 "  root: {name}{via}, same key in both build trees but its artifact differs \

@@ -10618,7 +10618,7 @@ fn explain_miss_diff(
     if changed.is_empty() {
         // Final keys differ but no traced group does: the difference sits in
         // the post-hoc folds (key salt / extra inputs).
-        changed.push("salt_or_extra_inputs".to_string());
+        changed.push(crate::tui_sessions::SALT_OR_EXTRA_INPUTS.to_string());
     }
     let ago = jiff::Timestamp::now()
         .duration_since(last_hit.ts)
@@ -10628,7 +10628,7 @@ fn explain_miss_diff(
         "[kache] miss: crate {} (last hit {}m ago; key changed in: {})",
         crate_name,
         ago,
-        changed.join(", ")
+        crate::tui_sessions::group_names(&changed)
     ));
     changed
 }

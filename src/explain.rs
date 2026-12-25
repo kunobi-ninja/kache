@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::events::{self, BuildEvent};
 use crate::term::{self, Align};
-use crate::tui_sessions::{self, Analysis, Cause, Session};
+use crate::tui_sessions::{self, Analysis, Cause, SALT_OR_EXTRA_INPUTS, Session};
 use anyhow::Result;
 use std::path::Path;
 use std::time::Duration;
@@ -60,10 +60,13 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
         ),
         Cause::OwnInputs(groups) => {
             let changed: Vec<&str> = groups.iter().map(|group| input_words(group)).collect();
-            format!(
-                "{}; `kache explain <crate>` names the exact input",
-                changed.join(", ")
-            )
+            let changed = changed.join(", ");
+            // Nothing more is recorded about an input outside every group.
+            if *groups == [SALT_OR_EXTRA_INPUTS] {
+                changed
+            } else {
+                format!("{changed}; `kache explain <crate>` names the exact input")
+            }
         }
         Cause::OtherCheckout { groups, .. } => checkout_fix(groups),
         Cause::NoHistory => {
@@ -151,6 +154,9 @@ fn input_words(group: &str) -> &str {
         "remap" => "its path remapping changed",
         "crate" => "its name, edition or crate type changed",
         "build_script_inputs" => "a file or variable its build script declared changed",
+        SALT_OR_EXTRA_INPUTS => {
+            "every recorded input group matches; the likely cause is the key salt (`KACHE_KEY_SALT`), an extra input (`extra_inputs`) or a variable named in `KACHE_KEY_ENV_VARS`"
+        }
         other => other,
     }
 }
@@ -702,6 +708,9 @@ mod tests {
             ),
             "its source files changed, an environment variable it reads changed; `kache explain <crate>` names the exact input"
         );
+        let salt = fix(&Cause::OwnInputs(vec!["salt_or_extra_inputs".into()]), max);
+        assert!(salt.contains("the key salt (`KACHE_KEY_SALT`)"), "{salt}");
+        assert!(!salt.contains("names the exact input"), "{salt}");
         assert!(fix(&Cause::NoHistory, max).starts_with("no earlier compile was retained"));
         assert!(fix(&Cause::NewUnit, max).starts_with(
             "a dependency, feature, profile, version or Cargo command change gives every crate"

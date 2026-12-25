@@ -10616,21 +10616,7 @@ fn explain_miss_diff(
         ));
         return vec!["none:entry-evicted".to_string()];
     }
-    let mut changed: Vec<String> = key_fields
-        .iter()
-        .filter(|(group, digest)| last_hit.key_fields.get(*group) != Some(digest))
-        .map(|(group, _)| group.clone())
-        .collect();
-    // A group present only in the OLD event also counts as a change.
-    changed.extend(
-        last_hit
-            .key_fields
-            .keys()
-            .filter(|g| !key_fields.contains_key(*g))
-            .cloned(),
-    );
-    changed.sort();
-    changed.dedup();
+    let mut changed = crate::tui_sessions::differing_groups(&last_hit.key_fields, key_fields);
     if changed.is_empty() {
         // Final keys differ but no traced group does: the difference sits in
         // the post-hoc folds (key salt / extra inputs).

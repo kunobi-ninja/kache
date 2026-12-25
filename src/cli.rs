@@ -2284,8 +2284,13 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
                 .as_ref()
                 .map(miss_diagnosis::file_name_hint),
         );
+        if !diagnosis.names_a_cause() {
+            diagnosis.hints.extend(miss_diagnosis::cause_hint(
+                &crate::tui_sessions::miss_cause(&all_events, index),
+            ));
+        }
     }
-    diagnosis.note_known_cause();
+    diagnosis.cause_known = diagnosis.names_a_cause() || crate::tui_sessions::is_c_compile(miss);
     diagnosis
         .hints
         .extend(miss_diagnosis::path_taint_hint(&miss.path_tainted_fields));

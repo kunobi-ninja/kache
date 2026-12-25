@@ -429,6 +429,9 @@ pub(crate) enum Cause {
     /// A C or C++ compile of an object the same Kache version compiled before
     /// under another key. Its events do not record which input changed.
     CcInputs,
+    /// A C or C++ compile of a file compiled before, with no earlier compile
+    /// that is certain to be of the same object by the same Kache version.
+    CcInconclusive,
     /// What was recorded does not explain the miss: the last compile of the
     /// unit recorded no details or had the same key, or there is no unit id or
     /// build tree to find it by.
@@ -486,19 +489,24 @@ impl Cause {
             }
             Cause::NoHistory => "no earlier compile in the loaded history".to_string(),
             Cause::NewUnit => {
-                "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
+                "first compile of this Cargo unit: dependencies, features, profile, version, rustflags or command differ".to_string()
             }
             Cause::CcInputs => {
                 "C or C++ object compiled before under another key".to_string()
             }
-            Cause::NoRecordedDiff => "no input change found in recorded details".to_string(),
+            Cause::NoRecordedDiff | Cause::CcInconclusive => {
+                "no input change found in recorded details".to_string()
+            }
             Cause::Unexplained => "miss details were not recorded".to_string(),
         }
     }
 
     /// Whether the cause leaves the miss without an explanation.
     pub(crate) fn is_unexplained(&self) -> bool {
-        matches!(self, Cause::Unexplained | Cause::NoRecordedDiff)
+        matches!(
+            self,
+            Cause::Unexplained | Cause::NoRecordedDiff | Cause::CcInconclusive
+        )
     }
 
     /// Whether the cause is a caching failure rather than a changed input:
@@ -910,6 +918,11 @@ fn stored_or_served(event: &BuildEvent) -> bool {
     }
 }
 
+/// The cause of one miss, as the build report gives it.
+pub(crate) fn miss_cause(events: &[BuildEvent], index: usize) -> Cause {
+    cause_of(events, index, &History::of(events))
+}
+
 fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     let event = &events[index];
     if event.result == EventResult::Skipped {
@@ -996,10 +1009,14 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
             let before = &events[before];
             before.cache_key != event.cache_key && before.version == event.version
         });
+        let same_key =
+            previous_unit.is_some_and(|before| events[before].cache_key == event.cache_key);
         if rekeyed {
             Cause::CcInputs
-        } else {
+        } else if same_key {
             Cause::NoRecordedDiff
+        } else {
+            Cause::CcInconclusive
         }
     } else if event.unit_id.is_empty() || previous_unit.is_some() {
         unexplained_cause(event)
@@ -1026,6 +1043,28 @@ fn unexplained_cause(event: &BuildEvent) -> Cause {
     }
 }
 
+/// The recorded key groups that differ between two compiles, sorted. A group
+/// only one of them has counts, except the two that say how messages were
+/// rendered: older releases do not record them, and a compile that rendered
+/// nothing has none.
+pub(crate) fn differing_groups(
+    before: &std::collections::BTreeMap<String, String>,
+    now: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    let groups: std::collections::BTreeSet<&String> = before.keys().chain(now.keys()).collect();
+    groups
+        .into_iter()
+        .filter(|group| match (before.get(*group), now.get(*group)) {
+            (Some(before), Some(now)) => before != now,
+            _ => !matches!(
+                group.as_str(),
+                "diagnostic_width" | "diagnostic_presentation"
+            ),
+        })
+        .cloned()
+        .collect()
+}
+
 /// The key groups whose digests differ between two compiles of one unit,
 /// sorted, or [`SALT_OR_EXTRA_INPUTS`] when they all match and the keys do
 /// not. `None` when the keys match too, either compile recorded no groups, or
@@ -1034,14 +1073,9 @@ fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> 
     if before.key_fields.is_empty() || now.key_fields.is_empty() {
         return None;
     }
-    let groups: std::collections::BTreeSet<&String> = before
-        .key_fields
-        .keys()
-        .chain(now.key_fields.keys())
-        .filter(|group| before.key_fields.get(*group) != now.key_fields.get(*group))
-        .collect();
+    let groups = differing_groups(&before.key_fields, &now.key_fields);
     if !groups.is_empty() {
-        return Some(groups.into_iter().cloned().collect());
+        return Some(groups);
     }
     let (before, now) = (&before.cache_key, &now.cache_key);
     let comparable = !before.is_empty()
@@ -1793,13 +1827,14 @@ mod tests {
         assert_eq!(unrecorded_misses(&recorded, &now), 0);
         assert_eq!(
             Cause::NewUnit.describe(),
-            "first compile of this Cargo unit: dependencies, features, profile, version or command differ"
+            "first compile of this Cargo unit: dependencies, features, profile, version, rustflags or command differ"
         );
         assert_eq!(
             Cause::NoRecordedDiff.describe(),
             "no input change found in recorded details"
         );
         assert!(Cause::NoRecordedDiff.is_unexplained());
+        assert!(Cause::CcInconclusive.is_unexplained());
         assert!(Cause::Unexplained.is_unexplained());
         assert!(!Cause::NewUnit.is_unexplained());
     }
@@ -1907,7 +1942,7 @@ mod tests {
                 Cause::NoHistory,
                 Cause::NoRecordedDiff,
                 // A relative name: `cd b2` may have come before it.
-                Cause::NoRecordedDiff,
+                Cause::CcInconclusive,
                 Cause::NoHistory,
                 Cause::Unexplained,
                 Cause::NoHistory,
@@ -1929,12 +1964,12 @@ mod tests {
                 e.result = EventResult::Passthrough;
                 e.cache_key.clear();
             }),
-            Cause::NoRecordedDiff,
+            Cause::CcInconclusive,
             "a passthrough computed no key"
         );
         assert_eq!(
             after(&|e| e.version = "2.5.1".to_string()),
-            Cause::NoRecordedDiff,
+            Cause::CcInconclusive,
             "an upgrade can change the key by itself"
         );
         // A passthrough in between does not hide the keyed compile.
@@ -1984,6 +2019,31 @@ mod tests {
         let unrecorded = event("c", EventResult::Miss, 0, "/w", "a");
         assert_eq!(changed_groups(&unrecorded, &now), None);
         assert_eq!(changed_groups(&before, &unrecorded), None);
+    }
+
+    /// A rendering group on one side only is a compile that did not record it,
+    /// not a change.
+    #[test]
+    fn a_rendering_group_on_one_side_is_not_a_change() {
+        for group in ["diagnostic_presentation", "diagnostic_width"] {
+            let compile = |key: &str, fields: &[(&str, &str)]| {
+                let mut e = with_fields(event("c", EventResult::Miss, 0, "/w", "a"), fields);
+                e.cache_key = key.to_string();
+                e
+            };
+            let with = compile("k1", &[("sources", "1"), (group, "80")]);
+            let without = compile("k2", &[("sources", "1")]);
+            let edited = compile("k3", &[("sources", "2")]);
+            let wider = compile("k4", &[("sources", "1"), (group, "120")]);
+            let changed = |a: &BuildEvent, b: &BuildEvent| changed_groups(a, b).unwrap();
+            for (a, b) in [(&with, &without), (&without, &with)] {
+                assert_eq!(changed(a, b), ["salt_or_extra_inputs"], "{group}");
+            }
+            for (a, b) in [(&with, &edited), (&edited, &with)] {
+                assert_eq!(changed(a, b), ["sources"], "{group}");
+            }
+            assert_eq!(changed(&with, &wider), [group]);
+        }
     }
 
     /// A changed key salt moves the key and no recorded group.

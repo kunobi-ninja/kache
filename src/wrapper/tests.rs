@@ -1958,6 +1958,22 @@ fn explain_miss_diff_names_changed_groups() {
         "changed digest + group missing from the new key both count"
     );
 
+    // The hit has no such group: it did not record one, so nothing changed.
+    let mut rendered = fields_now.clone();
+    rendered.insert("diagnostic_presentation".to_string(), "pppp".to_string());
+    assert_eq!(
+        explain_miss_diff(
+            &config,
+            "/w",
+            "gkrust",
+            "unit",
+            EventResult::Miss,
+            "newkey",
+            &rendered,
+        ),
+        ["args", "link"]
+    );
+
     // Same fields as the hit → the difference must be in post-hoc folds.
     let unchanged: std::collections::BTreeMap<String, String> = [
         ("args".to_string(), "aaaa".to_string()),

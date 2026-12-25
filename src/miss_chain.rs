@@ -761,15 +761,8 @@ fn classify_at(
 /// Key input groups that differ, `externs` excluded: dependency movement is
 /// the walk's business, not the crate's own.
 fn own_groups(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> Vec<String> {
-    let mut out: Vec<String> = after
-        .iter()
-        .filter(|(group, digest)| before.get(*group) != Some(digest))
-        .map(|(group, _)| group.clone())
-        .collect();
-    out.extend(before.keys().filter(|g| !after.contains_key(*g)).cloned());
+    let mut out = crate::tui_sessions::differing_groups(before, after);
     out.retain(|g| g != "externs");
-    out.sort();
-    out.dedup();
     out
 }
 

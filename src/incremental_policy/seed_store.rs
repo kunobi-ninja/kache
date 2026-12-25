@@ -1177,6 +1177,20 @@ pub(super) mod tests {
         }
     }
 
+    /// Its target is as long as a digest, so the length alone would pass.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_digest_is_not_read() {
+        let seed = tempfile::tempdir().unwrap();
+        let digest = hex_key("d", 'd');
+        let (path, elsewhere) = (seed.path().join(DIGEST), hex_key("e", 'e'));
+        fs::write(&path, &digest).unwrap();
+        assert_eq!(stored_digest(seed.path()), Some(digest));
+        fs::rename(&path, seed.path().join(&elsewhere)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert_eq!(stored_digest(seed.path()), None);
+    }
+
     #[test]
     fn a_session_digest_covers_every_name_and_byte() {
         let temp = tempfile::tempdir().unwrap();

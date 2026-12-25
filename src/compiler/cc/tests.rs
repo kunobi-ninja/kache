@@ -14905,6 +14905,8 @@ fn a_token_naming_a_root_does_not_find_a_2_6_0_entry() {
     assert_ne!(now(&inner), stored(&inner));
     assert_ne!(now(&outer), now(&inner));
     assert_eq!(now(&other), stored(&other));
+    let twice = [&outer[..], &outer[..]].concat();
+    assert_ne!(now(&twice), stored(&twice));
 }
 
 /// Unquoted, a path is macro-expanded and its spaces collapse, so the
@@ -14956,9 +14958,9 @@ fn an_unquoted_root_value_binds_the_unit_that_uses_it() {
 #[test]
 fn an_unquoted_root_value_keeps_the_key_in_its_checkout() {
     let temp = tempfile::tempdir().unwrap();
-    let key = |parent: &str, source: &str| {
+    let key = |parent: &str, quotes: &str, source: &str| {
         let dir = checkout_with(&temp.path().join(parent), "proj", source);
-        let define = format!("-DP={}/data", dir.display());
+        let define = format!("-DP={quotes}{}/data{quotes}", dir.display());
         real_cc_key(
             &dir.join("sub"),
             &[
@@ -14975,9 +14977,12 @@ fn an_unquoted_root_value_keeps_the_key_in_its_checkout() {
     };
     // Both directories are macros with one value, so the expansions agree.
     let used = "#define S(x) sizeof #x\n#define X(x) S(x)\nint value = X(P) > 0;\n";
-    assert_ne!(key("foo", used), key("bar", used));
     let unused = "int value;\n";
-    assert_eq!(key("foo", unused), key("bar", unused));
+    // Between two empty strings the path is still not in a string.
+    for quotes in ["", "\"\""] {
+        assert_ne!(key("foo", quotes, used), key("bar", quotes, used));
+        assert_eq!(key("foo", quotes, unused), key("bar", quotes, unused));
+    }
 }
 
 #[test]
@@ -15133,6 +15138,8 @@ fn forwarded_debug_flags_fold_the_clang_cl_debug_paths() {
         assert_eq!(paths.unwrap().last().unwrap(), "dir=/two");
     }
     assert_eq!(paths(&["/clang:-g0"]), None);
+    assert_eq!(paths(&["-g0"]), None);
+    assert!(paths(&["-g1"]).is_some());
     assert_eq!(paths(&["/clang:-O2"]), None);
 }
 
@@ -15181,6 +15188,42 @@ fn a_codeview_object_name_keys_a_gnu_driver_unit() {
     assert_ne!(key(windows, "one.o"), key(windows, "two.o"));
     let linux = "--target=x86_64-unknown-linux-gnu";
     assert_eq!(key(linux, "one.o"), key(linux, "two.o"));
+}
+
+/// The same with a stand-in for clang, which not every platform has. The probe
+/// record is shared and does not hold the name.
+#[cfg(unix)]
+#[test]
+fn a_printed_object_name_keys_a_gnu_driver_unit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = checkout_with(temp.path(), "one", "int value;\n").join("sub");
+    let env = InvocationEnv::from_parts(
+        std::iter::empty::<(&str, &str)>(),
+        Some(dir.clone()),
+        None,
+        temp.path().join("elsewhere"),
+    );
+    for (named, printed) in [(true, r#""-object-file-name=/w/one.o""#), (false, "")] {
+        let program = dir.join("cc");
+        kache_fs::testutil::write_executable(
+            &program,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+    --version) echo 'clang version 16.0.6'; exit 0 ;;
+    -###) echo ' "/bin/clang" "-cc1" {printed} "t.c"' >&2; exit 0 ;;
+esac
+exit 1
+"#
+            ),
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let key = |output: &str| {
+            let args = ["-c", "t.c", "-o", output];
+            captured_key(&program, &env, cache.path(), &args, "t.c")
+        };
+        assert_eq!(key("one.o") != key("two.o"), named, "{printed}");
+    }
 }
 
 fn forwarded_depinfo_of(compiler: &str, flags: &[&str]) -> Option<DepInfoSpec> {
@@ -15307,6 +15350,9 @@ fn a_dependency_request_kache_cannot_place_is_refused() {
         assert!(refused("clang", &[&cc1[..], &[driver]].concat()));
         // For clang-cl these select the C runtime.
         assert!(!refused("clang-cl", &[&cc1[..], &[driver]].concat()));
+    }
+    for flags in [["-clang:-O2"], ["/clang:-gdwarf-4"]] {
+        assert!(!refused("clang-cl", &flags), "{flags:?}");
     }
     assert!(!refused("clang", &cc1));
     assert!(!refused("clang-cl", &["-clang:-MD", "-clang:-MFx.d"]));

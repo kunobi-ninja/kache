@@ -2650,6 +2650,15 @@ mod tests {
         assert_eq!(listed(r"C:\work\CHECKO~1"), None);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn there_are_no_short_spellings_off_windows() {
+        let dir = TempDir::new().unwrap();
+        for path in [dir.path(), &dir.path().join("missing")] {
+            assert_eq!(short_spellings(path), Some(Vec::new()), "{path:?}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn short_spellings_come_from_the_volume() {

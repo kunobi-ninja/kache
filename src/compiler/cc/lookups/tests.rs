@@ -1062,6 +1062,31 @@ fn a_macro_include_through_an_unnamed_link_is_not_settled() {
     assert_eq!(answers(gcc, &inc, &through, &as_is).cost.resolved, 3);
 }
 
+/// A name guessed from another read can lead to the same file, but nothing says
+/// that the include used it. One that is written out does say so.
+#[cfg(unix)]
+#[test]
+fn a_guessed_name_does_not_settle_a_read_through_an_unnamed_link() {
+    let mut tree = Tree::new(&[
+        ("src/unit.c", "#include X\n"),
+        ("src/naming.c", "#include X\n#include <lib/y.h>\n"),
+        ("inc/other.h", ""),
+        ("inc2/lib/y.h", ""),
+        ("p/lib/y.h", ""),
+    ]);
+    tree.root = tree.root.canonicalize().unwrap();
+    std::os::unix::fs::symlink("../p/lib", tree.path("inc/lib")).unwrap();
+    let unsettled = |source: &str| {
+        let args = ["-Iinc", "-Iinc2"];
+        let mut lookups = tree.lookups(&args, &[source, "inc2/lib/y.h", "p/lib/y.h"]);
+        lookups.search = lookups.search.with_compiler(&tree.parse(&args), "gcc 13");
+        lookups.search.sources = vec![tree.path(source)];
+        lookups.answers("memo").unsettled
+    };
+    assert!(unsettled("src/unit.c"));
+    assert!(!unsettled("src/naming.c"));
+}
+
 /// The compiler's directory is the one above its `bin`.
 #[test]
 fn a_compiler_that_names_real_paths_is_found() {

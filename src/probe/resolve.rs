@@ -1471,6 +1471,10 @@ mod tests {
             per_tu_path_head("-object-file-name=build/u00.o", &per),
             Some("-object-file-name=")
         );
+        assert_eq!(
+            per_tu_path_head("-object-file-name=build/u01.o", &per),
+            None
+        );
         assert_eq!(per_tu_path_head("-O2", &per), None);
         assert_eq!(per_tu_path_head("u01.c", &per), None);
     }

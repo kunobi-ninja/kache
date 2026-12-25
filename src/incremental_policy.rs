@@ -172,7 +172,6 @@ pub(crate) enum CompileOutcome {
 pub(crate) fn compile_outcome(exit_code: i32, signal: Option<i32>, stderr: &str) -> CompileOutcome {
     let outcome = match (signal, exit_code) {
         (Some(signal), _) if crash_signal(signal) => CompileOutcome::Crash,
-        (Some(_), _) => CompileOutcome::Abnormal,
         (None, 0) => CompileOutcome::Success,
         (None, 1) if reports_incremental_failure(stderr) => CompileOutcome::Crash,
         (None, 1) if stderr.lines().any(reports_link_failure) => CompileOutcome::LinkError,
@@ -196,17 +195,17 @@ fn reports_full_disk(stderr: &str) -> bool {
 
 /// Signals a process raises by failing. SIGINT, SIGTERM and SIGKILL (also the
 /// kernel's out-of-memory choice) come from outside.
-#[cfg(unix)]
 fn crash_signal(signal: i32) -> bool {
-    matches!(
+    #[cfg(unix)]
+    return matches!(
         signal,
         libc::SIGABRT | libc::SIGBUS | libc::SIGFPE | libc::SIGILL | libc::SIGSEGV | libc::SIGTRAP
-    )
-}
-
-#[cfg(not(unix))]
-fn crash_signal(_signal: i32) -> bool {
-    false
+    );
+    #[cfg(not(unix))]
+    {
+        let _ = signal;
+        false
+    }
 }
 
 /// An NTSTATUS error such as an access violation, except the Ctrl-C exit.

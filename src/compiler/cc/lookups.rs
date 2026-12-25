@@ -1331,11 +1331,12 @@ impl<'a> Lookup<'a> {
     /// Whether `read` is spelled as its links lead.
     fn is_real(&mut self, read: &Path) -> bool {
         self.cost.resolved += 1;
-        let Ok(real) = read.canonicalize() else {
-            return false;
+        let plain = |path: &Path| match path.to_str() {
+            Some(text) => PathBuf::from(&*kache_fs::paths::strip_verbatim_prefix(text)),
+            None => path.to_path_buf(),
         };
-        let plain = real.to_str().and_then(|real| real.strip_prefix(r"\\?\"));
-        real == read || plain.is_some_and(|plain| Path::new(plain) == read)
+        read.canonicalize()
+            .is_ok_and(|real| plain(&real) == plain(read))
     }
 
     /// The names in `grouped` that the listings of `home` and of what is

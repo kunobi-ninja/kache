@@ -10291,6 +10291,7 @@ impl CcCompiler {
         let include_search = || {
             lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack)
                 .map(|search| search.with_prefix_maps(&prefix_maps))
+                .map(|search| search.with_compiler(parsed, &version_line))
         };
 
         hasher.update(b"cc_key_version:");
@@ -10732,12 +10733,13 @@ impl CcCompiler {
                     return Ok(None);
                 };
                 let hash = hash.to_string();
+                let found = lookups.answers(&memo_hash);
                 let lookups = CcKeyedLookups {
-                    answers: lookups.answers(&memo_hash).digest,
+                    answers: found.digest,
                     lookups,
                     memo: memo_hash,
                 };
-                if !proof.answers.contains(&lookups.answers) {
+                if found.unsettled || !proof.answers.contains(&lookups.answers) {
                     tracing::debug!(
                         "cc: {} may now include another file; asking again",
                         cc_trace_name(parsed)

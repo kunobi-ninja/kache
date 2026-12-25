@@ -226,6 +226,11 @@ pub(super) struct IncludeSearch {
     /// included, as MSVC does.
     include_stack: bool,
     prefix_maps: Vec<CcPrefixMap>,
+    sources: Vec<PathBuf>,
+    sysroots: Vec<PathBuf>,
+    /// The compiler's own directory, if it is one that names a system header
+    /// by where its links lead. Empty when it was not found.
+    real_names: Option<PathBuf>,
 }
 
 impl IncludeSearch {
@@ -343,6 +348,9 @@ impl IncludeSearch {
             forced: forced_includes(&parsed.rest, parsed.family.dialect()),
             include_stack,
             prefix_maps: Vec::new(),
+            sources: cc_absolute_sources(parsed, cwd),
+            sysroots,
+            real_names: None,
         })
     }
 
@@ -350,6 +358,36 @@ impl IncludeSearch {
     pub(super) fn with_prefix_maps(mut self, prefix_maps: &[CcPrefixMap]) -> Self {
         self.prefix_maps = prefix_maps.to_vec();
         self
+    }
+
+    /// GCC names a system header by its real path when that is shorter; Clang
+    /// keeps the path it searched.
+    pub(super) fn with_compiler(mut self, parsed: &CcArgs, version_line: &str) -> Self {
+        if parsed.family.dialect() == Dialect::Gnu && !version_line.contains("clang") {
+            let compiler = parsed
+                .invocation_env
+                .resolve_program(Path::new(&parsed.program))
+                .and_then(|program| program.canonicalize().ok());
+            let prefix = compiler.as_deref().and_then(|path| path.parent()?.parent());
+            self.real_names = Some(prefix.unwrap_or(Path::new("")).to_path_buf());
+        }
+        self
+    }
+
+    /// Whether the toolchain owns `home`. Kache does not know all the
+    /// directories a compiler searches by itself.
+    fn is_toolchain(&self, home: &Path) -> bool {
+        let raw = home.to_string_lossy();
+        let compiler = self
+            .real_names
+            .as_ref()
+            .filter(|prefix| !self.cwd.starts_with(prefix));
+        (cc_system_path(&raw) && cc_mapped_path(home, &self.prefix_maps) == raw)
+            || self
+                .sysroots
+                .iter()
+                .chain(compiler)
+                .any(|root| home.starts_with(root))
     }
 
     /// Whether a file read in `home` has no path below a search directory, and
@@ -490,6 +528,9 @@ pub(super) struct IncludeLookups {
 pub(super) struct Answers {
     /// Equal digests are equal answers for the same memo.
     pub(super) digest: String,
+    /// A macro include may have read a file through a link that nothing names.
+    /// Equal answers then prove nothing.
+    pub(super) unsettled: bool,
     /// Files an include would find that are not in the read set: the search
     /// directory or includer's directory, and the operand. Includes no branch
     /// took leave some in most units.
@@ -577,6 +618,9 @@ impl IncludeLookups {
         let computed_names = first_computed..names.names.len();
 
         let mut lookup = Lookup::new(bases, &names);
+        if self.search.real_names.is_some() {
+            lookup.literals = 0..first_computed;
+        }
         for (read, home) in self.reads.iter().zip(&homes) {
             lookup.note_read(*home, read);
         }
@@ -684,33 +728,69 @@ impl IncludeLookups {
             let real_cwd = canonicalize_or_self(&self.search.cwd);
             let cwds = [real_cwd.as_path(), &self.search.cwd];
             let mut leads = BTreeSet::new();
-            let mut follow = |list, place, path: &Path| {
-                lookup.cost.resolved += 1;
-                let led_to = place_led_to(&canonicalize_or_self(path), maps, cwds);
-                leads.insert((list, place, led_to));
-            };
-            follow(0, 0, &self.search.cwd);
-            for (list, dirs) in [(1, &self.search.quote), (2, &self.search.dirs)] {
-                for dir in dirs {
-                    follow(list, dir.place, &dir.path);
-                }
+            leads.insert((0, 0, place_led_to(&real_cwd, maps, cwds)));
+            let quote = self.search.quote.iter().map(|dir| (1, dir.place));
+            let dirs = self.search.dirs.iter().map(|dir| (2, dir.place));
+            for ((list, place), path) in quote.chain(dirs).zip(&computed.leads) {
+                leads.insert((list, place, place_led_to(path, maps, cwds)));
             }
+            lookup.cost.resolved += 1 + computed.leads.len();
             for (_, _, (path, root)) in leads {
                 hasher.update(&path);
                 hasher.update(format!("\0{root:?}\0").as_bytes());
             }
         }
+        let unsettled = self.has_unnamed_read(&computed, &homes, &mut lookup);
         let mut unread = lookup.unread;
         unread.sort_unstable();
         unread.dedup();
         Answers {
             digest: hasher.finalize().to_hex().to_string(),
+            unsettled,
             unread: unread
                 .into_iter()
                 .map(|(base, name)| (lookup.bases.path(base).to_path_buf(), names.path(name)))
                 .collect(),
             cost: lookup.cost,
         }
+    }
+
+    /// Whether a computed include may have read a file through a link below a
+    /// search directory. The compiler then named it by its real path, which no
+    /// search directory has, and no other include leads there.
+    fn has_unnamed_read(
+        &self,
+        computed: &ComputedOperands<'_>,
+        homes: &[u32],
+        lookup: &mut Lookup<'_>,
+    ) -> bool {
+        if self.search.real_names.is_none() || computed.homes.is_empty() {
+            return false;
+        }
+        // A computed include can find a file beside its includer, but only one
+        // that did not come through such a link itself.
+        let mut beside = BTreeSet::new();
+        for ((read, home), header) in self.reads.iter().zip(homes).zip(&self.headers) {
+            if self.operands.headers[*header].computed != Computed::None
+                && (self.search.sources.contains(read) || lookup.found_by_name(*home, read))
+            {
+                beside.insert(*home);
+            }
+        }
+        // Few directories are left, so the files of the others cost nothing.
+        let mut unnamed = foldhash::HashMap::<u32, bool>::default();
+        self.reads.iter().zip(homes).any(|(read, home)| {
+            let unnamed = *unnamed.entry(*home).or_insert_with(|| {
+                let path = lookup.bases.path(*home);
+                !computed.named.contains(home)
+                    && !beside.contains(home)
+                    && !self.search.is_toolchain(path)
+            });
+            unnamed
+                && !self.search.sources.contains(read)
+                && !lookup.found_by_name(*home, read)
+                && lookup.is_real(read)
+        })
     }
 
     /// Names the computed includes can have used. The operand is not known,
@@ -747,12 +827,18 @@ impl IncludeLookups {
             .chain(&self.search.dirs)
             .map(|dir| dir.path.as_path())
             .collect::<HashSet<_>>();
+        let dirs = self.search.quote.iter().chain(&self.search.dirs);
+        let leads = dirs
+            .map(|dir| canonicalize_or_self(&dir.path))
+            .collect::<Vec<_>>();
+        roots.extend(leads.iter().map(PathBuf::as_path));
         if self.search.include_stack {
             roots.extend(inside.values().map(|(home, _)| *home));
         }
-        for (home, files) in inside.values() {
+        for (id, (home, files)) in &inside {
             for root in home.ancestors().filter(|above| roots.contains(above)) {
                 if let Ok(parent) = home.strip_prefix(root) {
+                    operands.named.insert(*id);
                     operands
                         .names
                         .entry(parent.as_os_str())
@@ -761,6 +847,7 @@ impl IncludeLookups {
                 }
             }
         }
+        operands.leads = leads;
         operands
     }
 }
@@ -771,6 +858,10 @@ struct ComputedOperands<'a> {
     names: BTreeMap<&'a OsStr, BTreeSet<&'a OsStr>>,
     /// The directories of the files with such an include.
     homes: Vec<u32>,
+    /// The directories with a file that one of `names` stands for.
+    named: BTreeSet<u32>,
+    /// Where the `-iquote` and the search directories lead, in their order.
+    leads: Vec<PathBuf>,
     /// One of them can continue the search with `#include_next`.
     continues: bool,
 }
@@ -979,6 +1070,7 @@ impl Bases {
 
 /// `path` as the prefix maps name it, and which root gave it that name: the
 /// index of the working directory in `cwds` below that root, and how far below.
+/// `None` when no root matches, or one that is not above a working directory.
 /// Nested roots share a name, and checkouts laid out alike agree on both.
 fn place_led_to(
     path: &Path,
@@ -1138,6 +1230,11 @@ struct Lookup<'a> {
     folded_reads: foldhash::HashSet<(u32, String)>,
     files: foldhash::HashMap<(u32, u32), Found>,
     unread: Vec<(u32, usize)>,
+    /// The operands that are written out in a file or flag. Empty when nothing
+    /// asks what they find.
+    literals: std::ops::Range<usize>,
+    /// The reads one of those finds.
+    found: foldhash::HashSet<(u32, u32)>,
     cost: Cost,
 }
 
@@ -1153,6 +1250,8 @@ impl<'a> Lookup<'a> {
             folded_reads: Default::default(),
             files: Default::default(),
             unread: Vec::new(),
+            literals: 0..0,
+            found: Default::default(),
             cost: Cost::default(),
         }
     }
@@ -1220,6 +1319,25 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    /// Whether an operand that is written out finds `read`.
+    fn found_by_name(&mut self, home: u32, read: &Path) -> bool {
+        let file = read
+            .file_name()
+            .and_then(|name| self.names.file_index.get(name));
+        file.zip(self.directory(home, OperandPaths::NO_PARENT))
+            .is_some_and(|(file, directory)| self.found.contains(&(directory, *file)))
+    }
+
+    /// Whether `read` is spelled as its links lead.
+    fn is_real(&mut self, read: &Path) -> bool {
+        self.cost.resolved += 1;
+        let Ok(real) = read.canonicalize() else {
+            return false;
+        };
+        let plain = real.to_str().and_then(|real| real.strip_prefix(r"\\?\"));
+        real == read || plain.is_some_and(|plain| Path::new(plain) == read)
+    }
+
     /// The names in `grouped` that the listings of `home` and of what is
     /// below it may have.
     fn near(&mut self, home: u32, grouped: &Grouped<'_>) -> Vec<u32> {
@@ -1257,8 +1375,12 @@ impl<'a> Lookup<'a> {
             self.files.insert((directory, file), found);
             found
         };
-        if found == Found::Unread {
-            self.unread.push((base, name));
+        match found {
+            Found::Unread => self.unread.push((base, name)),
+            Found::Read if self.literals.contains(&name) => {
+                self.found.insert((directory, file));
+            }
+            _ => {}
         }
         found
     }

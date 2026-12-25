@@ -14761,11 +14761,22 @@ fn macos_bare_cc_maps_probed_sdk_and_resource_dir_end_to_end() {
     assert!(matches!(keyed, CcKeyOutcome::Key(_)));
 }
 
+/// A `PATH` with the real `cc`. The process `PATH` may put a kache shim first,
+/// so it only serves where the system has no `cc`, as in the Nix sandbox.
+#[cfg(unix)]
+fn real_cc_path() -> std::ffi::OsString {
+    if Path::new("/usr/bin/cc").exists() {
+        "/usr/bin:/bin".into()
+    } else {
+        std::env::var_os("PATH").unwrap_or_default()
+    }
+}
+
 /// The key of `cc <args>` run with the real compiler in `dir`.
 #[cfg(unix)]
 fn real_cc_key(dir: &Path, args: &[&str]) -> String {
     let env = InvocationEnv::from_parts(
-        [("PATH", "/usr/bin:/bin")],
+        [("PATH", real_cc_path())],
         Some(dir.to_path_buf()),
         None,
         dir.to_path_buf(),
@@ -14950,7 +14961,7 @@ fn an_unquoted_root_value_binds_the_unit_that_uses_it() {
         let temp = tempfile::tempdir().unwrap();
         let dir = checkout_with(&temp.path().join(parent), "one", source).join("sub");
         let env = InvocationEnv::from_parts(
-            [("PATH", "/usr/bin:/bin")],
+            [("PATH", real_cc_path())],
             Some(dir.clone()),
             None,
             dir.clone(),
@@ -15092,7 +15103,7 @@ fn a_compile_first_object_is_bound_by_the_define_it_measures() {
     for (source, bound) in [("int value = sizeof(P);\n", true), ("int value;\n", false)] {
         let dir = checkout_with(temp.path(), "one", source).join("sub");
         let env = InvocationEnv::from_parts(
-            [("PATH", "/usr/bin:/bin")],
+            [("PATH", real_cc_path())],
             Some(dir.clone()),
             None,
             dir.clone(),

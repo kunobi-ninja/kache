@@ -4986,6 +4986,27 @@ fn memo_key_follows_the_compiler_bytes_not_its_inode() {
     assert_ne!(installed, key(), "other bytes under the same name");
 }
 
+/// A Windows checkout is mapped under its path and its real one, which has a
+/// `\\?\` prefix and is longer. The compiler and the search directories have
+/// the first, so a source found under the second was not known as the source.
+#[test]
+fn a_mapped_name_is_first_tried_as_windows_compilers_spell_it() {
+    let maps = prefix_maps_from_roots([
+        (PathBuf::from(r"D:\t\w"), CC_ROOT_SENTINEL),
+        (PathBuf::from(r"\\?\D:\t\w"), CC_ROOT_SENTINEL),
+    ]);
+    assert_eq!(maps[0].from, r"\\?\D:\t\w", "the longest is applied first");
+    for file in [r"\unit.c", r"\b/sys/o.h"] {
+        assert_eq!(
+            cc_unmapped_path_candidates(&format!("{CC_ROOT_SENTINEL}{file}"), &maps),
+            [
+                PathBuf::from(format!(r"D:\t\w{file}")),
+                PathBuf::from(format!(r"\\?\D:\t\w{file}")),
+            ]
+        );
+    }
+}
+
 /// A variable that cannot reach the preprocessor must not give every
 /// invocation its own memo, and one that can must still be keyed.
 /// The mapped-content hash is what decides whether two checkouts share an

@@ -6070,7 +6070,11 @@ fn cc_unmapped_path_candidates(mapped: &str, prefix_maps: &[CcPrefixMap]) -> Vec
         .iter()
         .filter(|map| !map.from.is_empty() && !map.to.is_empty())
         .collect();
-    maps.sort_by_key(|map| std::cmp::Reverse(map.to.len()));
+    // A Windows root is mapped under its real path too, whose `\\?\` form no
+    // compiler, source or search directory spells. The checks that compare a
+    // read with those need their spelling, so try the real path last.
+    let verbatim = |map: &CcPrefixMap| map.from.starts_with(r"\\?\");
+    maps.sort_by_key(|map| (std::cmp::Reverse(map.to.len()), verbatim(map)));
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     for map in maps {

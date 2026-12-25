@@ -14,6 +14,12 @@
 //! Every import, publish, eviction and cleanup of a key takes one of 256
 //! lock files under `locks/` instead, chosen by the key's first two hex
 //! digits. Those files are never removed.
+//!
+//! rustc trusts the files it finds in a session, and links an object with
+//! changed bytes without a word. A seed therefore keeps a digest of its files
+//! from when it was stored, and an import checks its own copy against it. A
+//! seed without one, from an older Kache, is never imported and is replaced by
+//! the next publish.
 
 use super::seed_origin::{SeedHome, SeedOrigin};
 use super::worktree_seed::{
@@ -30,6 +36,11 @@ const LOCKS_DIR: &str = "locks";
 /// Prefix of a seed still being written or already retired. Never a valid
 /// seed name, so no lookup finds it.
 const SCRATCH_PREFIX: &str = "seed-";
+/// The file beside a seed's marker that holds the digest of its session.
+const DIGEST: &str = "session-digest-v1";
+/// Threads that hash one session, the caller's included. A session has one or
+/// two files that hold half its bytes, so more threads only wait for those.
+const HASH_WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Limits {
@@ -184,14 +195,15 @@ pub(super) fn lock_for_import(profile: &Path, key: &str) -> Option<UnitLock> {
 
 /// Copy the store's seed for `key` into the receiver's empty graph. The
 /// receiver's unit lock is held; the key's lock is held for the copy, so no
-/// publish, eviction or cleanup changes the seed underneath.
+/// publish, eviction or cleanup changes the seed underneath. A copy that does
+/// not match the seed's digest is dropped and its seed retired.
 pub(super) fn import(
     receiver: &AdaptiveUnit,
     store: &SeedStore,
     key: &str,
     max_bytes: u64,
 ) -> bool {
-    let Some(_lock) = lock_for_import(&store.profile, key) else {
+    let Some(lock) = lock_for_import(&store.profile, key) else {
         return false;
     };
     let seed = seed_root(&store.profile).join(key);
@@ -209,10 +221,112 @@ pub(super) fn import(
         files: MAX_COPY_FILES,
         bytes: max_bytes,
     };
-    copy_tree(&rustc, stage.path(), &mut budget, 0).is_ok()
-        && !empty_directory(stage.path())
-        && SeedOrigin::of(SeedHome::Store, &seed, key)
-            .is_some_and(|origin| origin.install(receiver, stage.path()))
+    let Some(digest) = stored_digest(&seed) else {
+        return false;
+    };
+    let Some(origin) = SeedOrigin::of(SeedHome::Store, &seed, key) else {
+        return false;
+    };
+    if copy_tree(&rustc, stage.path(), &mut budget, 0).is_err() || empty_directory(stage.path()) {
+        return false;
+    }
+    // The copy is private, so other builds need not wait for its check.
+    drop(lock);
+    match session_digest(stage.path()) {
+        Ok(found) if found == digest => {}
+        Ok(_) => {
+            tracing::debug!(seed = %seed.display(), "incremental seed does not match its digest");
+            origin.retire(Some(&store.profile));
+            return false;
+        }
+        Err(_) => return false,
+    }
+    origin.install(receiver, stage.path())
+}
+
+/// The digest a publish recorded for the seed, if it recorded one.
+fn stored_digest(seed: &Path) -> Option<String> {
+    let path = seed.join(DIGEST);
+    fs::symlink_metadata(&path)
+        .ok()
+        .filter(|meta| meta.is_file() && meta.len() == 64)?;
+    fs::read_to_string(path)
+        .ok()
+        .filter(|digest| valid_hex_digest(digest))
+}
+
+/// One digest over the name and content of every file under `root`.
+fn session_digest(root: &Path) -> io::Result<String> {
+    session_digest_with(root, |worker| worker)
+}
+
+/// The calling thread hashes too, so a system that refuses more threads only
+/// makes this slower.
+fn session_digest_with(
+    root: &Path,
+    configure: impl Fn(std::thread::Builder) -> std::thread::Builder,
+) -> io::Result<String> {
+    let mut files = Vec::new();
+    list_files(root, &mut files, 0)?;
+    // Largest first, so no worker starts the longest file last.
+    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let worker = || -> io::Result<Vec<(&Path, blake3::Hash)>> {
+        let mut hashed = Vec::new();
+        while let Some((_, path)) =
+            files.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(File::open(path)?)?;
+            let name = path.strip_prefix(root).map_err(io::Error::other)?;
+            hashed.push((name, hasher.finalize()));
+        }
+        Ok(hashed)
+    };
+    let mut hashed = Vec::with_capacity(files.len());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..HASH_WORKERS.min(files.len()))
+            .map_while(|_| {
+                configure(std::thread::Builder::new())
+                    .spawn_scoped(scope, worker)
+                    .ok()
+            })
+            .collect();
+        hashed.extend(worker()?);
+        for worker in workers {
+            hashed.extend(
+                worker
+                    .join()
+                    .map_err(|_| io::Error::other("hash worker panicked"))??,
+            );
+        }
+        io::Result::Ok(())
+    })?;
+    hashed.sort_by_key(|(name, _)| *name);
+    let mut digest = blake3::Hasher::new();
+    for (name, content) in hashed {
+        fold(&mut digest, name.as_os_str().as_encoded_bytes());
+        fold(&mut digest, content.as_bytes());
+    }
+    Ok(digest.finalize().to_hex().to_string())
+}
+
+/// Every regular file under `dir` with its size, to the depth a session can
+/// have.
+fn list_files(dir: &Path, files: &mut Vec<(u64, PathBuf)>, depth: usize) -> io::Result<()> {
+    if depth > 8 {
+        return Err(io::Error::other("incremental tree too deep"));
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if meta.is_dir() {
+            list_files(&entry.path(), files, depth + 1)?;
+        } else {
+            files.push((meta.len(), entry.path()));
+        }
+    }
+    Ok(())
 }
 
 /// Keep the unit's newest finalized session as the seed for `key`. The
@@ -240,7 +354,7 @@ pub(super) fn publish_with(
         let Some(_lock) = lock_key(profile, key) else {
             return false;
         };
-        if published_since(&dest, now, limits.republish_after) {
+        if stored_digest(&dest).is_some() && published_since(&dest, now, limits.republish_after) {
             return false;
         }
         let Some((stage, bytes)) = stage_seed(unit, key, &root, limits) else {
@@ -262,8 +376,8 @@ pub(super) fn publish_with(
     installed
 }
 
-/// Copy the unit's newest finalized session and the key's marker into
-/// scratch under `root`, within the store's size limits. Returns the scratch
+/// Copy the unit's newest finalized session, its digest and the key's marker
+/// into scratch under `root`, within the store's size limits. Returns the scratch
 /// and the bytes copied. A session outside the limits is measured, never
 /// copied.
 fn stage_seed(
@@ -290,6 +404,11 @@ fn stage_seed(
     if fs::create_dir(&rustc).is_err()
         || copy_tree(&unit.rustc_dir, &rustc, &mut budget, 0).is_err()
         || limits.max_bytes - budget.bytes < limits.min_bytes
+    {
+        return None;
+    }
+    let digest = session_digest(&rustc).ok()?;
+    if fs::write(stage.path().join(DIGEST), digest).is_err()
         || fs::write(stage.path().join(MARKER), key).is_err()
     {
         return None;
@@ -704,18 +823,18 @@ pub(super) mod tests {
             SMALL,
             SystemTime::now()
         ));
-        // The graph and the 64-byte marker.
-        assert_eq!(seed_store_bytes(&cache), Some(72));
+        // The graph, the 64-byte marker and the 64-byte digest.
+        assert_eq!(seed_store_bytes(&cache), Some(136));
         let scratch = seed_root(&profile).join(format!("{SCRATCH_PREFIX}interrupted"));
         fs::create_dir(&scratch).unwrap();
         fs::write(scratch.join("partial"), b"12345").unwrap();
-        assert_eq!(seed_store_bytes(&cache), Some(77));
+        assert_eq!(seed_store_bytes(&cache), Some(141));
         // Only what a clean removes: not the locks, an older layout or a stray file.
         fs::write(profile.join(LOCKS_DIR).join("aa.lock"), b"held").unwrap();
         fs::create_dir_all(profile.join(AUTO_ROOT).join("v1/old")).unwrap();
         fs::write(profile.join(AUTO_ROOT).join("v1/old/graph"), b"old").unwrap();
         fs::write(seed_root(&profile).join("stray"), b"stray").unwrap();
-        assert_eq!(seed_store_bytes(&cache), Some(77));
+        assert_eq!(seed_store_bytes(&cache), Some(141));
     }
 
     #[cfg(unix)]
@@ -986,6 +1105,112 @@ pub(super) mod tests {
         assert_eq!(fs::read_dir(root.join("elsewhere")).unwrap().count(), 0);
     }
 
+    /// The object rustc would link as it is, a truncated one, a lost one and
+    /// one that was never there.
+    #[test]
+    fn a_damaged_seed_is_never_imported_and_is_retired() {
+        type Damage = fn(&Path);
+        let damages: [(&str, Damage); 4] = [
+            ("changed", |dir| {
+                fs::write(dir.join("unit.o"), b"objecT").unwrap()
+            }),
+            ("truncated", |dir| {
+                fs::write(dir.join("unit.o"), b"").unwrap()
+            }),
+            ("lost", |dir| fs::remove_file(dir.join("unit.o")).unwrap()),
+            ("renamed", |dir| {
+                fs::rename(dir.join("unit.o"), dir.join("tinu.o")).unwrap()
+            }),
+        ];
+        for (name, damage) in damages {
+            let temp = tempfile::tempdir().unwrap();
+            let (root, profile) = store_in(&temp);
+            let unit = session(&root.join("unit"), b"graph");
+            let finished = "crate/s-123-finished";
+            fs::write(unit.rustc_dir.join(finished).join("unit.o"), b"object").unwrap();
+            let key = hex_key("a", 'a');
+            let now = SystemTime::now();
+            assert!(publish_with(&unit, &key, &profile, SMALL, now));
+            let first = unit_at(&root.join("first"));
+            let _first_lease = first.try_immediate().unwrap();
+            assert!(import(&first, &reading(&profile), &key, 1 << 20));
+
+            damage(&seed_root(&profile).join(&key).join("rustc").join(finished));
+            let second = unit_at(&root.join("second"));
+            let _second_lease = second.try_immediate().unwrap();
+            assert!(
+                !import(&second, &reading(&profile), &key, 1 << 20),
+                "{name}"
+            );
+            assert!(empty_directory(&second.rustc_dir), "{name}");
+            assert_eq!(SeedOrigin::load(&second), None, "{name}");
+            assert!(!seed_root(&profile).join(&key).exists(), "{name}");
+            assert!(publish_with(&unit, &key, &profile, SMALL, now), "{name}");
+            assert!(import(&second, &reading(&profile), &key, 1 << 20), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_seed_without_a_usable_digest_is_ignored_and_replaced() {
+        for digest in [None, Some("short".to_owned()), Some("z".repeat(64))] {
+            let temp = tempfile::tempdir().unwrap();
+            let (root, profile) = store_in(&temp);
+            let unit = session(&root.join("unit"), b"graph");
+            let key = hex_key("a", 'a');
+            let now = SystemTime::now();
+            assert!(publish_with(&unit, &key, &profile, SMALL, now));
+            let path = seed_root(&profile).join(&key).join(DIGEST);
+            match &digest {
+                None => fs::remove_file(&path).unwrap(),
+                Some(text) => fs::write(&path, text).unwrap(),
+            }
+            let receiver = unit_at(&root.join("receiver"));
+            let _lease = receiver.try_immediate().unwrap();
+            assert!(!import(&receiver, &reading(&profile), &key, 1 << 20));
+            assert!(
+                stored(&profile, &key).is_some(),
+                "an older Kache may use it"
+            );
+            // Inside the window that keeps a complete seed.
+            assert!(publish_with(&unit, &key, &profile, SMALL, now));
+            assert!(import(&receiver, &reading(&profile), &key, 1 << 20));
+        }
+    }
+
+    #[test]
+    fn a_session_digest_covers_every_name_and_byte() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("rustc");
+        let dir = root.join("crate/s-1-a-b");
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..2 * HASH_WORKERS {
+            fs::write(dir.join(format!("{index}.o")), [index as u8]).unwrap();
+        }
+        let whole = session_digest(&root).unwrap();
+        assert_eq!(session_digest(&root).unwrap(), whole);
+        for index in 0..2 * HASH_WORKERS {
+            let path = dir.join(format!("{index}.o"));
+            fs::write(&path, b"?").unwrap();
+            assert_ne!(session_digest(&root).unwrap(), whole, "{index}");
+            fs::write(&path, [index as u8]).unwrap();
+        }
+        assert_eq!(session_digest(&root).unwrap(), whole);
+        assert!(session_digest(&temp.path().join("missing")).is_err());
+        // No system grants a stack this large.
+        let refused = |worker: std::thread::Builder| worker.stack_size(1 << 60);
+        assert!(refused(std::thread::Builder::new()).spawn(|| ()).is_err());
+        assert_eq!(session_digest_with(&root, refused).unwrap(), whole);
+
+        let deep = |levels: usize| {
+            let root = temp.path().join(format!("deep-{levels}"));
+            let dir = (0..levels).fold(root.clone(), |dir, _| dir.join("d"));
+            fs::create_dir_all(dir).unwrap();
+            session_digest(&root).is_ok()
+        };
+        assert!(deep(8));
+        assert!(!deep(9));
+    }
+
     #[test]
     fn eviction_keeps_the_newest_seeds_within_count_and_bytes() {
         let temp = tempfile::tempdir().unwrap();
@@ -1006,8 +1231,8 @@ pub(super) mod tests {
                 .count()
         };
         let seed_bytes = tree_bytes(&seed_root(&profile).join(&keys[3]), 0);
-        // 8 graph bytes and the 64-byte marker.
-        assert_eq!(seed_bytes, 72);
+        // 8 graph bytes, the 64-byte marker and the 64-byte digest.
+        assert_eq!(seed_bytes, 136);
 
         evict(&profile, &keys[0], Limits { seeds: 3, ..SMALL }, now);
         assert_eq!(present(), 4, "the seed being published always stays");
@@ -1061,7 +1286,7 @@ pub(super) mod tests {
             );
         }
         let budget = Limits {
-            store_bytes: 150,
+            store_bytes: 300,
             ..SMALL
         };
         evict(&profile, &hex_key("", 'c'), budget, now);

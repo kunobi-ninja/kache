@@ -1086,7 +1086,7 @@ fn bucket_marker(base: &Path, bucket: &str) -> std::path::PathBuf {
 /// asking the volume directly, rather than inferring "no CoW" from one failed
 /// clone of one file (#508).
 #[cfg(windows)]
-fn windows_volume_supports_block_clone(path: &Path) -> Option<bool> {
+pub fn windows_volume_supports_block_clone(path: &Path) -> Option<bool> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
     use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
@@ -1185,6 +1185,10 @@ fn set_executable_permissions(path: &Path) -> Result<()> {
 }
 
 /// Clone a file using the shared filesystem implementation.
+///
+/// An error does not mean the volume lacks reflinks: ReFS cannot clone a file
+/// smaller than one cluster. Before blaming the filesystem on Windows, ask
+/// `windows_volume_supports_block_clone`.
 pub fn try_reflink(src: &Path, dst: &Path) -> Result<()> {
     if let Some(result) = crate::workspace::dispatch(crate::workspace::Operation::Reflink(src, dst))
     {

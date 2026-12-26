@@ -79,15 +79,11 @@ pub(crate) fn prune(cache_dir: &Path, target_dir: &Path, workspace_root: &Path) 
         return pruned;
     };
     let profiles = unit_prune::profiles(target_dir);
-    let mut held = Vec::with_capacity(profiles.len());
-    for profile in &profiles {
-        let Some(locks) = unit_prune::hold(profile) else {
-            return pruned;
-        };
-        held.push(locks);
-    }
     // Judged only once every profile is held: a dependency edge can cross
     // profiles, as a cross build's units use host build scripts.
+    let Some(_held) = hold(&profiles) else {
+        return pruned;
+    };
     let Some((judged_by, units)) = outdated(&profiles, &lockfile) else {
         return pruned;
     };
@@ -105,7 +101,17 @@ pub(crate) fn prune(cache_dir: &Path, target_dir: &Path, workspace_root: &Path) 
     pruned
 }
 
-/// What [`prune`] would remove. Reads only, and takes no lock.
+/// Cargo's locks on every one of `profiles`, `None` while a build holds one.
+fn hold(profiles: &[PathBuf]) -> Option<Vec<unit_prune::Held>> {
+    profiles
+        .iter()
+        .map(|profile| unit_prune::hold(profile))
+        .collect()
+}
+
+/// What [`prune`] would remove, which is nothing while a build holds a
+/// profile. Removes nothing, but takes Cargo's locks as `prune` does:
+/// [`read_unseen`] could undo a build's read otherwise.
 pub(crate) fn preview(target_dir: &Path, workspace_root: &Path) -> Pruned {
     let mut pruned = Pruned::default();
     let Some(lockfile) = own_lockfile(target_dir, workspace_root) else {
@@ -114,7 +120,11 @@ pub(crate) fn preview(target_dir: &Path, workspace_root: &Path) -> Pruned {
     if crate::target_processes::ActivePrograms::default().uses(target_dir) {
         return pruned;
     }
-    let units = outdated(&unit_prune::profiles(target_dir), &lockfile).map(|(_, units)| units);
+    let profiles = unit_prune::profiles(target_dir);
+    let Some(_held) = hold(&profiles) else {
+        return pruned;
+    };
+    let units = outdated(&profiles, &lockfile).map(|(_, units)| units);
     for (_, bytes) in units.into_iter().flatten() {
         pruned.units += 1;
         pruned.bytes += bytes;
@@ -296,6 +306,17 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
     Some((stamp, units))
 }
 
+/// Read a fingerprint file and put its access time back: a moved one tells
+/// [`crate::unit_prune`] that a build used the unit. Only for files whose
+/// profile is held, so no build reads them meanwhile.
+fn read_unseen(file: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(file).ok()?;
+    let text = std::fs::read_to_string(file).ok();
+    let accessed = filetime::FileTime::from_last_access_time(&metadata);
+    let _ = filetime::set_file_atime(file, accessed);
+    text
+}
+
 /// Read `unit`'s fingerprint: each target it records, and when Cargo last
 /// wrote a hash file there. An unreadable file adds nothing.
 fn judge(unit: Unit) -> Judged {
@@ -308,7 +329,7 @@ fn judge(unit: Unit) -> Judged {
             continue;
         };
         let hash_file = fingerprint.join(stem);
-        let hash = std::fs::read_to_string(&hash_file).ok().and_then(|hash| {
+        let hash = read_unseen(&hash_file).and_then(|hash| {
             let hash = hash.trim();
             (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
                 .then(|| hash.to_ascii_lowercase())
@@ -316,9 +337,8 @@ fn judge(unit: Unit) -> Judged {
         if hash.is_some() {
             built = built.max(modified(&hash_file));
         }
-        let deps = std::fs::read(&file)
-            .ok()
-            .and_then(|json| serde_json::from_slice::<serde_json::Value>(&json).ok())
+        let deps = read_unseen(&file)
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
             .map(|value| {
                 value["deps"]
                     .as_array()

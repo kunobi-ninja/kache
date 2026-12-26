@@ -298,6 +298,27 @@ pub(crate) fn profiles(target_dir: &Path) -> Vec<PathBuf> {
     profiles
 }
 
+/// The target directories directly inside `target_dir` that kache armed on
+/// their own, as a build with `CARGO_TARGET_DIR=target/wasm` leaves. Their
+/// units go by their own record: judging or arming them by the outer one too
+/// would hide the reads the other goes by.
+fn nested_targets(cache_dir: &Path, target_dir: &Path) -> Vec<PathBuf> {
+    subdirectories(target_dir)
+        .into_iter()
+        .filter(|dir| read_armed(&armed_record(cache_dir, dir)).is_some())
+        .collect()
+}
+
+/// The [`profiles`] of `target_dir` that go by its own record: all but those
+/// of its [`nested_targets`].
+fn own_profiles(cache_dir: &Path, target_dir: &Path) -> Vec<PathBuf> {
+    let nested = nested_targets(cache_dir, target_dir);
+    profiles(target_dir)
+        .into_iter()
+        .filter(|profile| !nested.iter().any(|dir| profile.parent() == Some(dir)))
+        .collect()
+}
+
 /// Whether a profile of `target_dir` links part of its layout to another
 /// directory. Other targets may build there, and this target's locks do not
 /// cover them, so nothing in it may be removed.
@@ -313,18 +334,28 @@ pub(crate) fn links_elsewhere(target_dir: &Path) -> bool {
 /// moment [`watch`] or [`prune`] last armed it, when no unit's fingerprint has
 /// been read or written since. Cargo reads the fingerprint of every unit a
 /// build uses, even one that compiles nothing. `None` when it was never
-/// armed, holds no unit, or a unit was used since. Reads only.
+/// armed, holds no unit, or a unit was used since. A target directory inside
+/// it counts by its own arming, and the latest one is returned. Reads only.
 pub(crate) fn unused_since(cache_dir: &Path, target_dir: &Path) -> Option<SystemTime> {
     let armed = read_armed(&armed_record(cache_dir, target_dir))?;
-    let units: Vec<Unit> = profiles(target_dir)
+    let mut found = false;
+    let mut since = armed;
+    for nested in nested_targets(cache_dir, target_dir) {
+        if !profiles(&nested).is_empty() {
+            since = since.max(unused_since(cache_dir, &nested)?);
+            found = true;
+        }
+    }
+    for unit in own_profiles(cache_dir, target_dir)
         .iter()
         .flat_map(|profile| units(profile))
-        .collect();
-    let unused = !units.is_empty()
-        && !units
-            .iter()
-            .any(|unit| used_since(&unit.fingerprint(), armed));
-    unused.then_some(armed)
+    {
+        if used_since(&unit.fingerprint(), armed) {
+            return None;
+        }
+        found = true;
+    }
+    found.then_some(since)
 }
 
 /// Watch `target_dir` so a later [`unused_since`] shows whether a build used
@@ -367,7 +398,7 @@ fn watch_with(
         return;
     }
     let mut held = Vec::new();
-    for profile in profiles(target_dir) {
+    for profile in own_profiles(cache_dir, target_dir) {
         let Some(locks) = hold(&profile) else {
             return;
         };
@@ -382,10 +413,7 @@ fn watch_with(
         }
     }
     if let Err(error) = write(&record, now.max(not_before)) {
-        tracing::debug!(
-            "could not record when {} was armed: {error:#}",
-            target_dir.display()
-        );
+        unrecorded(cache_dir, target_dir, &error);
     }
 }
 
@@ -426,6 +454,19 @@ fn forget_armed(record: &Path) -> bool {
             tracing::debug!("cannot replace {}: {error}", record.display());
             false
         }
+    }
+}
+
+/// After arming `target_dir` without a record of it: a target directory
+/// around it would now judge these units by its own, older record, so that
+/// one goes too.
+fn unrecorded(cache_dir: &Path, target_dir: &Path, error: &anyhow::Error) {
+    tracing::debug!(
+        "could not record when {} was armed: {error:#}",
+        target_dir.display()
+    );
+    if let Some(outer) = target_dir.parent() {
+        forget_armed(&armed_record(cache_dir, outer));
     }
 }
 
@@ -600,16 +641,15 @@ fn judge_with(
     // held was neither judged nor armed, and with an old record that would
     // not go, nothing was armed: recording now would vouch for units never
     // armed, so the next check tries again.
-    let (pruned, complete) = sweep(target_dir, armed, || forget_armed(&record));
+    let (pruned, complete) = sweep(own_profiles(cache_dir, target_dir), armed, || {
+        forget_armed(&record)
+    });
     if !complete {
         return pruned;
     }
     // On failure no record is left, and the next check arms from scratch.
     if let Err(error) = write(&record, now) {
-        tracing::debug!(
-            "could not record when {} was armed: {error:#}",
-            target_dir.display()
-        );
+        unrecorded(cache_dir, target_dir, &error);
     }
     pruned
 }
@@ -635,7 +675,7 @@ pub(crate) fn preview(
         return Pruned::default();
     };
     let mut unused = Pruned::default();
-    for profile in profiles(target_dir) {
+    for profile in own_profiles(cache_dir, target_dir) {
         let outputs = outputs(&profile);
         for unit in units(&profile) {
             if let Some((_, bytes)) = stale(&unit, &outputs, armed) {
@@ -659,19 +699,20 @@ fn stale(unit: &Unit, outputs: &Outputs, armed: SystemTime) -> Option<(Vec<PathB
     Some((parts, bytes))
 }
 
-/// Hold every profile before removing or re-arming units. A partial pass must
-/// not reset a used unit's access time while keeping the old arming record.
+/// Hold every one of `profiles` before removing or re-arming units. A partial
+/// pass must not reset a used unit's access time while keeping the old arming
+/// record.
 /// `false` when any profile is busy, with every unit left untouched. The
 /// unused units go next; then `before_arming` decides whether the rest are
 /// armed again, and `false` from it leaves them as they are.
 fn sweep(
-    target_dir: &Path,
+    profiles: Vec<PathBuf>,
     armed: Option<SystemTime>,
     before_arming: impl FnOnce() -> bool,
 ) -> (Pruned, bool) {
     let mut pruned = Pruned::default();
     let mut held = Vec::new();
-    for profile in profiles(target_dir) {
+    for profile in profiles {
         let Some(locks) = hold(&profile) else {
             return (pruned, false);
         };
@@ -1021,7 +1062,7 @@ mod tests {
 
             set_times(&target, ago(40));
             let armed = SystemTime::now() - Duration::from_secs(3);
-            sweep(&target, None, || true);
+            sweep(profiles(&target), None, || true);
             write_armed(&armed_record(cache.path(), &target), armed).unwrap();
             let since = unused_since(cache.path(), &target).unwrap();
             assert!(
@@ -1776,11 +1817,11 @@ mod tests {
         let profile = target.join("debug");
         per_unit_profile(&profile);
         set_times(&target, ago(60));
-        sweep(&target, None, || true);
+        sweep(profiles(&target), None, || true);
         let used = unit_named(&profile, NEW);
         read_now(&used);
         let armed = ago(40);
-        let (pruned, complete) = sweep(&target, Some(armed), || false);
+        let (pruned, complete) = sweep(profiles(&target), Some(armed), || false);
         assert_eq!((pruned.units, pruned.used, complete), (1, 1, false));
         assert!(
             used_since(&used.fingerprint(), armed),
@@ -1842,14 +1883,14 @@ mod tests {
                 .open(profile.join(name))
                 .unwrap();
             lock.lock().unwrap();
-            let (pruned, complete) = sweep(dir.path(), Some(ago(5)), || true);
+            let (pruned, complete) = sweep(profiles(dir.path()), Some(ago(5)), || true);
             assert_eq!(pruned, Pruned::default(), "{name}");
             assert!(!complete, "a held profile is reported: {name}");
             assert_eq!(units(&profile).len(), 2);
             // A fork elsewhere in the suite can hold a duplicate past the drop.
             lock.unlock().unwrap();
         }
-        let (pruned, complete) = sweep(dir.path(), Some(ago(5)), || true);
+        let (pruned, complete) = sweep(profiles(dir.path()), Some(ago(5)), || true);
         assert_eq!((pruned.units, complete), (2, true));
     }
 
@@ -1902,6 +1943,107 @@ mod tests {
             assert_eq!(units(&ordered[0]), vec![used]);
             assert!(units(&ordered[1]).is_empty());
         }
+    }
+
+    /// `target` with units in `debug`, and `target/wasm` with units in
+    /// `debug` and `<triple>/debug`, both armed 40 days ago.
+    fn nested_targets_armed(cache: &Path, target: &Path) -> (PathBuf, [PathBuf; 3]) {
+        let wasm = target.join("wasm");
+        let profiles = [
+            target.join("debug"),
+            wasm.join("debug"),
+            wasm.join("wasm32-unknown-unknown/debug"),
+        ];
+        for profile in &profiles {
+            per_unit_profile(profile);
+        }
+        set_times(target, ago(60));
+        let window = Duration::from_secs(30 * DAY);
+        judge(cache, target, window, ago(40));
+        judge(cache, &wasm, window, ago(40));
+        (wasm, profiles)
+    }
+
+    #[test]
+    fn a_target_inside_another_is_judged_once_by_its_own_record() {
+        for outer_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = dir.path().join("cache");
+            let target = dir.path().join("target");
+            let (wasm, profiles) = nested_targets_armed(&cache, &target);
+            for profile in &profiles {
+                read_now(&unit_named(profile, NEW));
+            }
+            let order = if outer_first {
+                [(&target, 1), (&wasm, 2)]
+            } else {
+                [(&wasm, 2), (&target, 1)]
+            };
+            let window = Duration::from_secs(30 * DAY);
+            let now = SystemTime::now();
+            for (judged, units) in order {
+                let expected = preview(&cache, judged, window, now);
+                assert_eq!((expected.units, expected.used), (units, units));
+                assert_eq!(judge(&cache, judged, window, now), expected);
+            }
+            for profile in &profiles {
+                assert_eq!(units(profile), vec![unit_named(profile, NEW)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_is_unused_only_while_the_ones_inside_it_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("target");
+        let (wasm, profiles) = nested_targets_armed(&cache, &target);
+        // One armed on its own that holds no unit says nothing.
+        std::fs::create_dir_all(target.join("empty")).unwrap();
+        write_armed(&armed_record(&cache, &target.join("empty")), ago(1)).unwrap();
+        let outer = read_armed(&armed_record(&cache, &target));
+        assert_eq!(unused_since(&cache, &target), outer);
+
+        // Three levels down, only the inner target sees this one.
+        read_now(&unit_named(&profiles[2], NEW));
+        assert_eq!(unused_since(&cache, &target), None);
+        read_now(&unit_named(&profiles[1], NEW));
+
+        // Judging the inner target arms it again: used at some point before.
+        judge(&cache, &wasm, Duration::from_secs(30 * DAY), ago(5));
+        let inner = read_armed(&armed_record(&cache, &wasm));
+        assert!(inner > outer);
+        assert_eq!(unused_since(&cache, &target), inner);
+
+        // Watching the outer one leaves the inner one's reads alone.
+        read_now(&unit_named(&profiles[1], NEW));
+        let shows = |_: &Path| -> std::io::Result<bool> { Ok(true) };
+        watch_with(&cache, &target, ago(3), ago(4), shows, write_armed);
+        assert_eq!(read_armed(&armed_record(&cache, &wasm)), inner);
+        assert_eq!(unused_since(&cache, &wasm), None);
+
+        // The outer target may hold no unit of its own.
+        judge(&cache, &wasm, Duration::from_secs(DAY), ago(1));
+        std::fs::remove_dir_all(&profiles[0]).unwrap();
+        assert_eq!(
+            unused_since(&cache, &target),
+            read_armed(&armed_record(&cache, &wasm))
+        );
+    }
+
+    #[test]
+    fn an_unrecorded_arming_leaves_no_older_record_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let target = dir.path().join("target");
+        let (wasm, profiles) = nested_targets_armed(&cache, &target);
+        let used = unit_named(&profiles[1], NEW);
+        read_now(&used);
+        let window = Duration::from_secs(30 * DAY);
+        let now = SystemTime::now();
+        judge_with(&cache, &wasm, window, now, write_nothing);
+        assert_eq!(judge(&cache, &target, window, now), Pruned::default());
+        assert_eq!(units(&profiles[1]), vec![used]);
     }
 
     #[cfg(unix)]

@@ -727,7 +727,7 @@ fn recover_under_pressure(
     let mut candidates = Vec::new();
     for tracked in store.tracked_target_roots(0)? {
         let since = unused.get(&tracked.path).copied().flatten();
-        if used.contains(&tracked.path)
+        if used.iter().any(|path| path.starts_with(&tracked.path))
             || !pressure_eligible_with(config, &tracked, now, since)
             || programs.uses(&tracked.path)
         {
@@ -2083,6 +2083,57 @@ mod tests {
         let removed: Vec<_> = swept.removed.iter().map(|(path, _)| path.clone()).collect();
         assert_eq!(removed, vec![unused.clone()], "{swept:?}");
         assert!(used.join("debug").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_survives_disk_pressure_while_one_inside_it_is_used() {
+        let root = tempfile::tempdir().unwrap();
+        if !reads_show(root.path()) {
+            return;
+        }
+        let cache = tempfile::tempdir().unwrap();
+        let mut policy = config(cache.path(), false, 0);
+        let store = Store::open(&policy).unwrap();
+        let (workspace, target) = tracked_target(&store, root.path(), "live");
+        let wasm = target.join("wasm");
+        std::fs::create_dir_all(wasm.join("debug")).unwrap();
+        std::fs::copy(target.join("CACHEDIR.TAG"), wasm.join("CACHEDIR.TAG")).unwrap();
+        store.remember_target_root(&wasm, &workspace).unwrap();
+        old_unit(&target, "0123456789abcdef");
+        let used = old_unit(&wasm, "fedcba9876543210");
+        std::fs::write(target.join("debug/artifact"), vec![7; 64 * 1024]).unwrap();
+        age(&store, 2 * DAY_SECS);
+        policy.auto_recover_min_free_bytes = kache_fs::volume_usage(&target).unwrap().total - 1;
+        policy.auto_recover_targets = true;
+        let now = unix_now_secs();
+        assert_eq!(
+            sweep(&policy, now - 2 * DAY_SECS).unwrap(),
+            Swept::default()
+        );
+        let read = filetime::FileTime::from_unix_time(now as i64, 0);
+        filetime::set_file_atime(used.join("fingerprint/lib-dep"), read).unwrap();
+        let swept = sweep(&policy, now).unwrap();
+        assert!(swept.removed.is_empty(), "{swept:?}");
+        assert!(used.exists() && target.exists());
+
+        // The same when only pruning the inner target saw the use.
+        let long_ago = SystemTime::now() - Duration::from_secs(9 * DAY_SECS);
+        old_unit(&target, "0123456789abcdef");
+        let unused = [&target, &wasm].map(|path| (path.clone(), Some(long_ago)));
+        let mut swept = Swept::default();
+        recover_under_pressure(
+            &policy,
+            &store,
+            now as i64,
+            &unused.into(),
+            &[wasm.clone()].into(),
+            &mut swept,
+            &crate::target_processes::ActivePrograms::default(),
+        )
+        .unwrap();
+        assert_eq!(swept, Swept::default());
+        assert!(used.exists());
     }
 
     #[cfg(unix)]

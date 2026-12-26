@@ -7017,7 +7017,9 @@ impl Daemon {
                 }
 
                 let incremental_cleaned = if self.config.clean_incremental {
-                    store.clean_registered_incremental_dirs().unwrap_or(0)
+                    store
+                        .clean_registered_incremental_dirs(crate::unit_prune::hold_incremental)
+                        .unwrap_or(0)
                 } else {
                     0
                 };

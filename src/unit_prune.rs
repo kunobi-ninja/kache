@@ -44,7 +44,7 @@ use std::time::{Duration, SystemTime};
 
 /// The locks Cargo takes in a profile directory: `.cargo-lock` in every
 /// version, and the build and artifact locks from 1.100.
-const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+pub(crate) const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
 /// Name of the file [`probe_reads`] reads.
 const PROBE: &str = ".kache-atime-probe";

@@ -304,6 +304,19 @@ fn units(profile: &Path, layout: Layout, packages: &BTreeSet<String>) -> Vec<Uni
     units
 }
 
+/// Those of `units` of the donor's `profile` that a build against `lockfile`
+/// can use. A unit of another version of its package, or one built on such a
+/// unit, has a unit hash no build of this lockfile asks for: copied, it would
+/// sit unused until cleanup found it outdated. None once `deadline` passes:
+/// there is no time left to copy them.
+fn usable(mut units: Vec<Unit>, profile: &Path, lockfile: &str, deadline: Instant) -> Vec<Unit> {
+    let Some(unusable) = crate::unit_outdated::unusable(profile, lockfile, deadline) else {
+        return Vec::new();
+    };
+    units.retain(|unit| !unusable.contains(&(unit.package.clone(), unit.hash.clone())));
+    units
+}
+
 /// The unit's directory or fingerprint in a profile: what, once present,
 /// makes Cargo consider the unit built.
 fn marker(profile: &Path, layout: Layout, unit: &Unit) -> PathBuf {
@@ -823,7 +836,7 @@ fn seed_lane(directory: &Path) -> &str {
     }
 }
 
-/// Copy the registry units `target` needs from the first donor, most recent
+/// Copy the registry units `target` can use from the first donor, most recent
 /// first, built by the `rustc -vV` in `rustc_version` that has any. A link
 /// to a hermetic run is linked again only into `cache_dir`. Stops at
 /// `deadline`.
@@ -870,14 +883,14 @@ pub(crate) fn seed(
         let Some(layout) = layout(&from) else {
             continue;
         };
-        let Some(_theirs) = try_read_lock(&from.join(".cargo-lock")) else {
+        let Some(_theirs) = try_read_locks(&from) else {
             continue;
         };
         let deps = match layout {
             Layout::Shared => deps_by_hash(&from.join("deps")),
             Layout::PerUnit => HashMap::new(),
         };
-        let units = units(&from, layout, &packages);
+        let units = usable(units(&from, layout, &packages), &from, &lockfile, deadline);
         let next = AtomicUsize::new(0);
         let copied = AtomicUsize::new(0);
         let cancellation = crate::invocation::process::current();
@@ -1054,6 +1067,16 @@ fn try_read_lock(path: &Path) -> Option<Held> {
     let file = open_lock_file(path)?;
     file.try_lock_shared().ok()?;
     Some(Held(file))
+}
+
+/// [`try_read_lock`] on every lock Cargo takes in the donor's `profile`. From
+/// 1.100 a build holds `.cargo-lock` only shared, and its build and artifact
+/// locks exclusively, so `.cargo-lock` alone no longer keeps a build out.
+fn try_read_locks(profile: &Path) -> Option<Vec<Held>> {
+    crate::unit_prune::LOCKS
+        .iter()
+        .map(|name| try_read_lock(&profile.join(name)))
+        .collect()
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -1530,6 +1553,83 @@ source = "git+https://example.com/gitdep#abc"
         assert!(registry_packages("not toml [").is_empty());
         assert!(registry_packages("version = 3\n").is_empty());
         assert!(registry_packages("[[package]]\nsource = \"x\"\n").is_empty());
+    }
+
+    /// A unit of a version the checkout's lockfile does not list is not
+    /// copied, nor is one built on it. Units of the locked version, and those
+    /// built on them, are.
+    #[test]
+    fn seeds_only_units_of_the_versions_the_checkout_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = checkout(dir.path(), "b");
+        let from = donor(dir.path(), "a", Layout::PerUnit);
+        let build = from.target_dir.join(PROFILE).join("build");
+        let registry = "/home/u/.cargo/registry/src/index.crates.io-0000000000000000";
+        let (old, on_old, on_locked) = ("1111111111111111", "2222222222222222", "3333333333333333");
+        // Cargo writes a fingerprint hash least significant byte first:
+        // 11 is `0b00…`, 12 is `0c00…`.
+        for (package, hash, fingerprint, deps, source) in [
+            ("dep", HASH, "0c00000000000000", "", "dep-1.0.0"),
+            ("dep", old, "0b00000000000000", "", "dep-0.9.0"),
+            (
+                "gitdep",
+                on_old,
+                "1600000000000000",
+                "[1,\"dep\",false,11]",
+                "gitdep",
+            ),
+            (
+                "gitdep",
+                on_locked,
+                "1700000000000000",
+                "[1,\"dep\",false,12]",
+                "gitdep",
+            ),
+        ] {
+            let unit = build.join(package).join(hash);
+            write(
+                &unit.join(format!("fingerprint/lib-{package}.json")),
+                &format!("{{\"deps\":[{deps}]}}"),
+            );
+            write(
+                &unit.join(format!("fingerprint/lib-{package}")),
+                fingerprint,
+            );
+            let rlib = unit.join("out/lib.rlib");
+            write(&rlib, "rlib");
+            write(
+                &unit.join(format!("out/{package}-{hash}.d")),
+                &format!("{}: {registry}/{source}/src/lib.rs\n", rlib.display()),
+            );
+        }
+
+        let seeded = seed(
+            &new,
+            VERSION,
+            std::slice::from_ref(&from),
+            no_runs().path(),
+            later(),
+        );
+        assert_eq!(seeded.units, 2);
+        let to = new.target_dir.join(PROFILE).join("build");
+        assert!(to.join("dep").join(HASH).is_dir());
+        assert!(to.join("gitdep").join(on_locked).is_dir());
+        assert!(!to.join("dep").join(old).exists(), "another version");
+        assert!(!to.join("gitdep").join(on_old).exists(), "built on it");
+    }
+
+    /// A unit whose dep-info names no version stays, and so does every unit
+    /// under a lockfile that cannot be read. None stays past the deadline.
+    #[test]
+    fn usable_keeps_what_it_cannot_judge() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = donor(dir.path(), "a", Layout::PerUnit);
+        let profile = from.target_dir.join(PROFILE);
+        let all = units(&profile, Layout::PerUnit, &registry_packages(LOCK));
+        assert_eq!(all, vec![unit("dep", HASH)]);
+        assert_eq!(usable(all.clone(), &profile, LOCK, later()), all);
+        assert_eq!(usable(all.clone(), &profile, "not toml [", later()), all);
+        assert!(usable(all, &profile, LOCK, Instant::now()).is_empty());
     }
 
     #[test]
@@ -3611,6 +3711,16 @@ source = "git+https://example.com/gitdep#abc"
         let writer = try_lock(&path).unwrap();
         assert_eq!(copy_from_donor(), Seeded::default());
         drop(writer);
+        // A build from Cargo 1.100 shares `.cargo-lock`.
+        let profile = donor.target_dir.join(PROFILE);
+        for lock in [".cargo-build-lock", ".cargo-artifact-lock"] {
+            let build = (
+                try_read_lock(&path).unwrap(),
+                try_lock(&profile.join(lock)).unwrap(),
+            );
+            assert_eq!(copy_from_donor(), Seeded::default(), "{lock}");
+            drop(build);
+        }
 
         let reader = try_read_lock(&path).unwrap();
         assert_eq!(copy_from_donor().units, 1);

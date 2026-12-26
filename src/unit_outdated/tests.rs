@@ -168,6 +168,44 @@ fn a_bumped_version_and_what_was_built_on_it_go() {
     }
 }
 
+/// Another checkout's lockfile judges a profile without a build against it:
+/// what it cannot use is named by package and unit hash, in either layout,
+/// until the deadline passes.
+#[test]
+fn a_lockfile_names_the_units_it_cannot_use() {
+    for layout in [Layout::Shared, Layout::PerUnit] {
+        let (dir, _, _) = bumped_workspace(layout);
+        let profile = dir.path().join("target/debug");
+        let named = |pairs: &[(&str, &str)]| -> BTreeSet<(String, String)> {
+            pairs
+                .iter()
+                .map(|(package, hash)| (package.to_string(), hash.to_string()))
+                .collect()
+        };
+        let later = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            unusable(&profile, LOCK, later),
+            Some(named(&[
+                ("demo", "2f3010ede414d20b"),
+                ("itoa", "b5ae4afc3f33b411")
+            ]))
+        );
+        let older = LOCK.replace("1.0.11", "1.0.10");
+        assert_eq!(
+            unusable(&profile, &older, later),
+            Some(named(&[
+                ("demo", "7f1b377035c53bc0"),
+                ("itoa", "ccb7daa3428d6a0d")
+            ]))
+        );
+        assert_eq!(
+            unusable(&profile, "version = 4\n", later),
+            Some(BTreeSet::new())
+        );
+        assert_eq!(unusable(&profile, LOCK, Instant::now()), None);
+    }
+}
+
 #[test]
 fn nothing_goes_before_a_build_against_the_current_lockfile() {
     let cache = tempfile::tempdir().unwrap();

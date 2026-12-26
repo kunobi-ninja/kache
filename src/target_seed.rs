@@ -650,7 +650,8 @@ fn copy_unit(
             Layout::PerUnit => out.join(crate::build_script::LAUNCH_RECORD),
             Layout::Shared => out.with_file_name(crate::build_script::LAUNCH_RECORD),
         };
-        pin_launcher(from, to, &record, deadline)?;
+        let engines = crate::build_script::shared_engines(cache_dir);
+        pin_launcher(from, to, &record, Some(&engines), deadline)?;
     }
     match layout {
         Layout::PerUnit => {
@@ -949,8 +950,18 @@ pub(crate) fn seed(
 }
 
 /// Copy the executable this unit's launcher needs before publishing the unit.
-/// Each profile owns its inode, including pins inherited from older donors.
-fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std::io::Result<()> {
+/// Each profile owns its inode, including pins inherited from older donors,
+/// except a link to a shared copy in `engines`
+/// (see [`crate::build_script::stage_pin`]). Only a copy a kache made of
+/// itself, holding the donor's bytes, is linked; seeding never makes one, as
+/// one made from a donor's bytes would reach every target.
+fn pin_launcher(
+    from: &Path,
+    to: &Path,
+    record: &Path,
+    engines: Option<&Path>,
+    deadline: Instant,
+) -> std::io::Result<()> {
     use std::path::Component;
 
     let record = match std::fs::read(record) {
@@ -966,18 +977,26 @@ fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std
     let relative = record.split(|&byte| byte == 0).nth(1).ok_or_else(invalid)?;
     let relative = Path::new(pin_path(relative).ok_or_else(invalid)?);
     let mut parts = relative.components();
-    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+    let identity = match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (
             Some(Component::Normal(shims)),
-            Some(Component::Normal(_)),
+            Some(Component::Normal(identity)),
             Some(Component::Normal(name)),
             None,
         ) if shims == crate::build_script::SHIM_DIR
-            && name == crate::build_script::PINNED_KACHE => {}
+            && name == crate::build_script::PINNED_KACHE =>
+        {
+            identity
+        }
         _ => return Err(invalid()),
-    }
+    };
     let pinned = to.join(relative);
-    if crate::build_script::independent_file(&pinned) {
+    let engine = engines.map(|engines| {
+        engines
+            .join(identity)
+            .join(crate::build_script::PINNED_KACHE)
+    });
+    if crate::build_script::pin_in_place(&pinned, engine.as_deref()) {
         return Ok(());
     }
     let source = from.join(relative).canonicalize()?;
@@ -985,10 +1004,7 @@ fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std
     std::fs::create_dir_all(directory)?;
     let temporary = tempfile::TempDir::new_in(directory)?;
     let staged = temporary.path().join(crate::build_script::PINNED_KACHE);
-    if kache_fs::try_reflink(&source, &staged).is_err() {
-        kache_fs::copy_writable(&source, &staged, true)?;
-    }
-    kache_fs::set_writable_permissions(&staged, true)?;
+    crate::build_script::stage_pin(&source, &staged, engine.as_deref(), false)?;
     crate::build_script::publish_pin(&staged, &pinned)
 }
 
@@ -1816,7 +1832,7 @@ source = "git+https://example.com/gitdep#abc"
                 &script,
                 "#!/bin/sh\nprintf 'uncached fallback\\n'\n",
             );
-            crate::build_script::install(&script).unwrap();
+            crate::build_script::install(&script, None).unwrap();
             let record = std::fs::read(script_directory.join(".kache-launch")).unwrap();
             let relative =
                 std::ffi::OsStr::from_bytes(record.split(|&byte| byte == 0).nth(1).unwrap());
@@ -1913,7 +1929,7 @@ source = "git+https://example.com/gitdep#abc"
         write(&shared, "previous executable");
         std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
         std::fs::hard_link(&shared, &copied).unwrap();
-        pin_launcher(&from, &to, &record, later()).unwrap();
+        pin_launcher(&from, &to, &record, None, later()).unwrap();
         assert_eq!(std::fs::read(&shared).unwrap(), b"previous executable");
         assert!(crate::build_script::independent_file(&copied));
         assert_eq!(std::fs::read(&copied).unwrap(), b"donor executable");
@@ -1934,7 +1950,7 @@ source = "git+https://example.com/gitdep#abc"
         write(&to.join(shims).join("pin/kache"), "ours");
         let record = launcher_record(&from, Layout::Shared, &format!("{shims}/pin/kache"));
         let original = kache_fs::file_identity(&to.join(shims).join("pin/kache")).unwrap();
-        pin_launcher(&from, &to, &record, later()).unwrap();
+        pin_launcher(&from, &to, &record, None, later()).unwrap();
         assert_eq!(
             std::fs::read_to_string(to.join(shims).join("pin/kache")).unwrap(),
             "ours"
@@ -1958,7 +1974,7 @@ source = "git+https://example.com/gitdep#abc"
         std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
         std::fs::hard_link(&source, &copied).unwrap();
         let record = launcher_record(&from, Layout::Shared, &relative);
-        pin_launcher(&from, &to, &record, later()).unwrap();
+        pin_launcher(&from, &to, &record, None, later()).unwrap();
         assert_ne!(
             kache_fs::file_identity(&source).unwrap(),
             kache_fs::file_identity(&copied).unwrap()
@@ -1968,9 +1984,57 @@ source = "git+https://example.com/gitdep#abc"
         write(&source.with_file_name("real"), "symlink executable");
         std::os::unix::fs::symlink("real", &source).unwrap();
         std::fs::remove_file(&copied).unwrap();
-        pin_launcher(&from, &to, &record, later()).unwrap();
+        pin_launcher(&from, &to, &record, None, later()).unwrap();
         assert!(std::fs::symlink_metadata(&copied).unwrap().is_file());
         assert_eq!(std::fs::read(copied).unwrap(), b"symlink executable");
+    }
+
+    /// Without clones a seeded pin links the cache's shared engine for its
+    /// identity rather than copying the donor's, and stays linked. Seeding
+    /// never makes that engine from the donor's bytes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seeded_pin_without_clones_links_only_an_existing_shared_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        let engines = dir.path().join("engines");
+        let relative = format!("{}/pin/kache", crate::build_script::SHIM_DIR);
+        let source = from.join(&relative);
+        let copied = to.join(&relative);
+        write(&source, "donor executable");
+        if kache_fs::try_reflink(&source, &dir.path().join("probe")).is_ok() {
+            eprintln!("reflink available; seeded pins are clones here");
+            return;
+        }
+        let record = launcher_record(&from, Layout::Shared, &relative);
+        let identity = |path: &Path| kache_fs::file_identity(path).unwrap();
+        let engine = engines.join("pin/kache");
+
+        pin_launcher(&from, &to, &record, Some(&engines), later()).unwrap();
+        assert!(!engine.exists(), "seeding made an engine from donor bytes");
+        assert_ne!(identity(&copied), identity(&source));
+        std::fs::remove_file(&copied).unwrap();
+
+        write(&engine, "other executable");
+        pin_launcher(&from, &to, &record, Some(&engines), later()).unwrap();
+        assert_ne!(
+            identity(&copied),
+            identity(&engine),
+            "an engine with other bytes"
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"donor executable");
+        std::fs::remove_file(&copied).unwrap();
+
+        write(&engine, "donor executable");
+        pin_launcher(&from, &to, &record, Some(&engines), later()).unwrap();
+        assert_eq!(identity(&copied), identity(&engine));
+        assert_ne!(identity(&copied), identity(&source));
+        assert_eq!(std::fs::read(&copied).unwrap(), b"donor executable");
+
+        let linked = identity(&copied);
+        pin_launcher(&from, &to, &record, Some(&engines), later()).unwrap();
+        assert_eq!(identity(&copied), linked, "a linked pin stays in place");
     }
 
     #[cfg(unix)]
@@ -1983,7 +2047,7 @@ source = "git+https://example.com/gitdep#abc"
         write(&from.join(&relative), "kache");
         let record = launcher_record(&from, Layout::Shared, &relative);
         assert_eq!(
-            pin_launcher(&from, &to, &record, Instant::now())
+            pin_launcher(&from, &to, &record, None, Instant::now())
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::TimedOut
@@ -1999,7 +2063,7 @@ source = "git+https://example.com/gitdep#abc"
         ] {
             let record = launcher_record(&from, Layout::Shared, relative);
             assert_eq!(
-                pin_launcher(&from, &to, &record, later())
+                pin_launcher(&from, &to, &record, None, later())
                     .unwrap_err()
                     .kind(),
                 std::io::ErrorKind::InvalidData,
@@ -2009,16 +2073,16 @@ source = "git+https://example.com/gitdep#abc"
         }
         std::fs::write(&record, "no fields").unwrap();
         assert_eq!(
-            pin_launcher(&from, &to, &record, later())
+            pin_launcher(&from, &to, &record, None, later())
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::InvalidData
         );
         std::fs::remove_file(&record).unwrap();
-        pin_launcher(&from, &to, &record, later()).unwrap();
+        pin_launcher(&from, &to, &record, None, later()).unwrap();
         assert!(!to.exists());
         std::fs::create_dir(&record).unwrap();
-        assert!(pin_launcher(&from, &to, &record, later()).is_err());
+        assert!(pin_launcher(&from, &to, &record, None, later()).is_err());
     }
 
     #[test]

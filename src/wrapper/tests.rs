@@ -104,7 +104,7 @@ fn build_script_store_inputs_are_frozen_before_another_install_replaces_them() {
     )
     .unwrap();
     assert_ne!(prepared.files[0].0, executable);
-    crate::build_script::install(&executable).unwrap();
+    crate::build_script::install(&executable, None).unwrap();
     assert_eq!(
         std::fs::read(&prepared.files[0].0).unwrap(),
         b"#!/bin/sh\necho real\n"

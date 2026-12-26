@@ -6276,7 +6276,7 @@ fn remember_prestaged_executables(
     for file in &meta.files {
         let kind = compiler.classify_output(args, &file.name);
         if file.size >= crate::prestage::MIN_BYTES
-            && restore_link_strategy(kind, file.executable, shared_loadable)
+            && restore_link_strategy(kind, &file.name, file.executable, shared_loadable, false)
                 == link::LinkStrategy::Copy
         {
             let Some(dest) =
@@ -6307,18 +6307,47 @@ fn remember_prestaged_executables(
 /// The exception is `shared_loadable`, the executable kind of this compile
 /// that nothing rewrites in place (see [`shared_inode_loadable`]). It may
 /// share the blob's inode like an rlib.
+///
+/// A library's `.rlib`, named `name`, never takes a stamp on an inode another
+/// target directory shares. `restores_metadata` says the same restore writes
+/// the unit's `.rmeta`, a private file it stamps. Cargo judges a unit by its
+/// newest output, so the `.rlib` beside it needs no stamp of its own and every
+/// target directory may share its blob ([`link::LinkStrategy::SharedHardlink`]).
+/// A lone `.rlib` is the file that gets stamped, so it is a private copy. A
+/// static library keeps its strategy: tools outside Cargo judge it by its own
+/// time.
 fn restore_link_strategy(
     kind: ArtifactKind,
+    name: &str,
     executable: bool,
     shared_loadable: Option<ArtifactKind>,
+    restores_metadata: bool,
 ) -> link::LinkStrategy {
     if shared_loadable == Some(kind) {
         link::LinkStrategy::ExecutableHardlink
     } else if executable {
         link::LinkStrategy::Copy
+    } else if kind == ArtifactKind::Library && name.ends_with(".rlib") {
+        if restores_metadata {
+            link::LinkStrategy::SharedHardlink
+        } else {
+            link::LinkStrategy::WritableCopy
+        }
     } else {
         kind.link_strategy()
     }
+}
+
+/// Whether a Rust entry holds the unit's `.rmeta`, which every restore
+/// writes as a private, freshly stamped file.
+fn restores_metadata(
+    compiler: &RustcCompiler,
+    args: &RustcArgs,
+    meta: &crate::store::EntryMeta,
+) -> bool {
+    meta.files
+        .iter()
+        .any(|file| compiler.classify_output(args, &file.name) == ArtifactKind::Metadata)
 }
 
 /// The executable output of this compile that nothing rewrites in place after
@@ -6395,6 +6424,7 @@ fn materialize_cached_artifact(
     target_path: &Path,
     kind: ArtifactKind,
     shared_loadable: Option<ArtifactKind>,
+    restores_metadata: bool,
     depinfo_anchor: &Path,
     depinfo_working_dir: &Path,
     depinfo_workspace_dir: Option<&Path>,
@@ -6465,7 +6495,13 @@ fn materialize_cached_artifact(
         }
     };
 
-    let strategy = restore_link_strategy(kind, cached_file.executable, shared_loadable);
+    let strategy = restore_link_strategy(
+        kind,
+        &cached_file.name,
+        cached_file.executable,
+        shared_loadable,
+        restores_metadata,
+    );
     // A fresh transformed file can keep its original mode. Only the blob path
     // needs a private inode when it belongs to another process's store.
     let blob_strategy =
@@ -6486,7 +6522,12 @@ fn materialize_cached_artifact(
         None => {
             // A large executable may already sit beside its destination,
             // copied by the daemon while the build ran (crate::prestage).
-            if store.is_read_only() && blob_strategy == link::LinkStrategy::Hardlink {
+            if store.is_read_only()
+                && matches!(
+                    blob_strategy,
+                    link::LinkStrategy::Hardlink | link::LinkStrategy::SharedHardlink
+                )
+            {
                 link::prepare_writable_target_from_file(&store_path, target_path)?
                     .publish_replacing()
                     .with_context(|| format!("{context}: copying {}", target_path.display()))?;
@@ -6522,8 +6563,14 @@ fn materialize_cached_artifact(
             // not affect SQLite `last_accessed` eviction ranking, though it can
             // conservatively delay the later orphan-blob age sweep. The Windows
             // hardlink opt-in deliberately retains its documented legacy risk.
-            link::touch_mtime_write_clock(target_path)
-                .with_context(|| format!("{context}: touching {}", target_path.display()))?;
+            //
+            // A `SharedHardlink` rlib is never stamped: its `.rmeta`, restored
+            // privately beside it, carries the unit's time, and every other
+            // target directory may link the same inode.
+            if blob_strategy != link::LinkStrategy::SharedHardlink {
+                link::touch_mtime_write_clock(target_path)
+                    .with_context(|| format!("{context}: touching {}", target_path.display()))?;
+            }
         }
     }
 
@@ -8672,6 +8719,7 @@ fn restore_from_cache_with_memo_store(
         platform.name()
     );
     let shared_loadable = shared_inode_loadable(args, platform.may_share_restored_loadables());
+    let restores_metadata = restores_metadata(compiler, args, meta);
     remember_prestaged_executables(config, compiler, args, &output_dir, shared_loadable, meta);
 
     // Artifacts that came back as verbatim blob copies, each paired with the
@@ -8735,6 +8783,7 @@ fn restore_from_cache_with_memo_store(
             &target_path,
             kind,
             shared_loadable,
+            restores_metadata,
             &depinfo_anchor,
             &depinfo_working_dir,
             depinfo_workspace_dir,

@@ -1,13 +1,15 @@
 #!/bin/sh
-# Cross-tree active-reader isolation contract (kunobi-ninja/kache#794).
+# Cross-tree active-reader contract (kunobi-ninja/kache#794).
 #
-# On a non-CoW filesystem the first target may share an immutable artifact
-# with its store blob. A later restore must get a private inode before its
-# write-clock stamp: otherwise the stamp changes the first target while a
-# linker such as Wild is reading it. This script holds tree A's rlib open
-# while tree B restores and asserts both metadata stability and immediate
-# Cargo convergence. It is self-contained and idempotent so every harness
-# phase (cold / warm / noop / relocate) can run it as `build`.
+# On a non-CoW filesystem every target links a library's rlib to its one
+# store blob, and no restore re-dates it: the private rmeta beside it takes
+# the stamp Cargo compares. A restore in tree B must therefore leave the rlib
+# a linker such as Wild is reading in tree A unchanged, while sharing its
+# bytes. This script holds tree A's rlib open while tree B restores and
+# asserts that tree B shares the inode, that its metadata did not move, and
+# immediate Cargo convergence in both trees. It is self-contained and
+# idempotent so every harness phase (cold / warm / noop / relocate) can run
+# it as `build`.
 #
 # On filesystems where reflink wins (APFS), restores do not share inodes
 # and the contract holds trivially; the hardlink case engages on ext4
@@ -55,7 +57,7 @@ if [ ! -d tb ]; then
     tree_b_needs_restore=1
 fi
 
-# Substrate proof (Linux only): tree A is the initial hardlink carrier. Prove
+# Substrate proof (Linux only): tree A links its rlib to the store blob. Prove
 # that it shares its inode with an actual content blob (nlink alone can also
 # come from Cargo's profile-level uplift), then hold that exact inode open
 # across tree B's restore just as Wild does. Linux hosts with reflink may set
@@ -117,8 +119,8 @@ if [ -n "$carrier" ]; then
         echo "cross-tree: tree B did not restore matching carrier $carrier_relative"
         exit 1
     fi
-    if [ "$(stat -Lc '%d:%i' "/proc/$$/fd/3")" = "$(stat -Lc '%d:%i' "$tree_b_carrier")" ]; then
-        echo "cross-tree: trees A and B share the active rlib inode"
+    if [ "$(stat -Lc '%d:%i' "/proc/$$/fd/3")" != "$(stat -Lc '%d:%i' "$tree_b_carrier")" ]; then
+        echo "cross-tree: tree B holds a private copy of the rlib tree A shares with the store"
         exit 1
     fi
     exec 3<&-

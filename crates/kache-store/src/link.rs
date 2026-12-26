@@ -418,6 +418,13 @@ pub(crate) fn warn_hardlink_fallback_once(
 ///   copies so their required mtime stamp cannot mutate a still-linked artifact
 ///   another process is reading (#794). This is for immutable artifacts like
 ///   `.rlib` / object files where the build won't modify the content in place.
+/// - `SharedHardlink`: like `Hardlink`, but every target directory may link
+///   the blob, because the caller never re-dates the result. For an artifact
+///   whose own time Cargo never needs: a library's `.rlib` restored beside a
+///   private `.rmeta`, which takes the stamp. Cargo judges a unit by its
+///   newest output, so a shared `.rlib` keeps the blob's time in every tree
+///   and a restore in one tree cannot make another tree's dependents look
+///   stale or change a file a linker there is reading (#794).
 /// - `WritableCopy`: use a private stage with compiler-style creation permissions.
 ///   Rust metadata may be rewritten by `cargo fix` without the wrapper.
 /// - `Copy`: fall back to a plain byte copy (independent file). For
@@ -432,6 +439,7 @@ pub(crate) fn warn_hardlink_fallback_once(
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LinkStrategy {
     Hardlink,
+    SharedHardlink,
     WritableCopy,
     Copy,
     ExecutableHardlink,
@@ -503,7 +511,10 @@ fn link_to_target_via(
         // block-clone" from "this one file couldn't be cloned" (#508).
         let reflink_err = match reflink(store_path, target_path) {
             Ok(()) => {
-                if strategy == LinkStrategy::Hardlink {
+                if matches!(
+                    strategy,
+                    LinkStrategy::Hardlink | LinkStrategy::SharedHardlink
+                ) {
                     set_owner_write_permission(target_path)?;
                 } else {
                     // Executables and loadable libraries also need execute bits.
@@ -523,7 +534,10 @@ fn link_to_target_via(
         let _ = &reflink_err;
 
         // Reflink unsupported on this filesystem — strategy-specific fallback.
-        if strategy == LinkStrategy::Hardlink {
+        if matches!(
+            strategy,
+            LinkStrategy::Hardlink | LinkStrategy::SharedHardlink
+        ) {
             // NTFS shares the read-only attribute across hardlinks. Unless the
             // caller opted in, give its build a writable independent file.
             #[cfg(windows)]
@@ -537,7 +551,11 @@ fn link_to_target_via(
                 return Ok(());
             }
             #[cfg(not(windows))]
-            return hardlink_or_copy(store_path, target_path, bytes);
+            return if strategy == LinkStrategy::SharedHardlink {
+                shared_hardlink_or_copy(store_path, target_path, bytes)
+            } else {
+                hardlink_or_copy(store_path, target_path, bytes)
+            };
         }
         // Share the inode only when the blob can already run as it is:
         // changing permissions on the link would change the blob too.
@@ -590,14 +608,32 @@ fn link_to_target_via(
 /// unsafe for concurrent builds sharing a store as well as for consumers that
 /// delete or rewrite restored outputs (#429, #794). The default copies.
 fn hardlink_or_copy(store_path: &Path, target_path: &Path, bytes: u64) -> Result<()> {
-    hardlink_or_copy_with_prelink_hook(store_path, target_path, bytes, false, || {})
+    hardlink_or_copy_with_prelink_hook(store_path, target_path, bytes, false, Consumers::One, || {})
+}
+
+/// Hardlink fallback for the `SharedHardlink` strategy: link the blob into
+/// this target whatever other targets already link it. The caller never
+/// stamps the result, so the shared inode keeps its time in every tree.
+#[cfg(unix)]
+fn shared_hardlink_or_copy(store_path: &Path, target_path: &Path, bytes: u64) -> Result<()> {
+    hardlink_or_copy_with_prelink_hook(store_path, target_path, bytes, false, Consumers::Any, || {})
 }
 
 /// [`hardlink_or_copy`] for an executable blob: the same one-consumer rule and
 /// post-link check, with a copy fallback that stays runnable (`0o755`).
 #[cfg(unix)]
 fn executable_hardlink_or_copy(store_path: &Path, target_path: &Path, bytes: u64) -> Result<()> {
-    hardlink_or_copy_with_prelink_hook(store_path, target_path, bytes, true, || {})
+    hardlink_or_copy_with_prelink_hook(store_path, target_path, bytes, true, Consumers::One, || {})
+}
+
+/// How many target directories may link one store blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Consumers {
+    /// One target, because the caller stamps its restore and a stamp on a
+    /// shared inode would re-date the others (#794).
+    One,
+    /// Any number, because the caller never stamps the restore.
+    Any,
 }
 
 /// Whether an `ExecutableHardlink` restore may share the blob's inode. The
@@ -624,15 +660,16 @@ fn hardlink_or_copy_with_prelink_hook(
     target_path: &Path,
     bytes: u64,
     executable: bool,
+    consumers: Consumers,
     prelink_hook: impl FnOnce(),
 ) -> Result<()> {
-    // A restore is stamped after this function returns. On Unix that stamp is
-    // inode metadata, so it is safe to hardlink only when the blob has no
-    // existing target consumer. Metadata failure is handled conservatively:
-    // a copy preserves isolation and lets the ordinary read report any real
-    // source failure.
+    // A `Consumers::One` restore is stamped after this function returns. On
+    // Unix that stamp is inode metadata, so it is safe to hardlink only when
+    // the blob has no existing target consumer. Metadata failure is handled
+    // conservatively: a copy preserves isolation and lets the ordinary read
+    // report any real source failure.
     #[cfg_attr(not(unix), allow(unused_variables))]
-    let shared = shared_hardlink_restores_enabled();
+    let shared = consumers == Consumers::Any || shared_hardlink_restores_enabled();
     // Every fallback below copies the same way, so an executable stays
     // runnable whichever check sends it there.
     let copy_instead = || copy_hardlink_fallback(store_path, target_path, bytes, executable);
@@ -3329,17 +3366,31 @@ mod tests {
             let blob_a = &blob;
             let target_a = &tree_a;
             let first = scope.spawn(move || {
-                hardlink_or_copy_with_prelink_hook(blob_a, target_a, bytes, false, || {
-                    barrier_a.wait();
-                })
+                hardlink_or_copy_with_prelink_hook(
+                    blob_a,
+                    target_a,
+                    bytes,
+                    false,
+                    Consumers::One,
+                    || {
+                        barrier_a.wait();
+                    },
+                )
             });
             let barrier_b = Arc::clone(&barrier);
             let blob_b = &blob;
             let target_b = &tree_b;
             let second = scope.spawn(move || {
-                hardlink_or_copy_with_prelink_hook(blob_b, target_b, bytes, false, || {
-                    barrier_b.wait();
-                })
+                hardlink_or_copy_with_prelink_hook(
+                    blob_b,
+                    target_b,
+                    bytes,
+                    false,
+                    Consumers::One,
+                    || {
+                        barrier_b.wait();
+                    },
+                )
             });
             first.join().unwrap().unwrap();
             second.join().unwrap().unwrap();
@@ -5765,6 +5816,57 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
         );
     }
 
+    /// Without reflink and without the `shared_hardlink_restores` opt-in,
+    /// `SharedHardlink` links the blob into every tree; `Hardlink` keeps the
+    /// one-consumer rule and copies for the second tree.
+    #[test]
+    #[cfg(unix)]
+    fn shared_hardlink_links_every_tree_and_hardlink_only_the_first() {
+        let _guard = SHARED_TEST_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for (strategy, second_shares) in [
+            (LinkStrategy::SharedHardlink, true),
+            (LinkStrategy::Hardlink, false),
+        ] {
+            let blob = dir.path().join(format!("{strategy:?}.rlib"));
+            fs::write(&blob, b"cached rlib").unwrap();
+            let first = dir.path().join(format!("a-{strategy:?}.rlib"));
+            let second = dir.path().join(format!("b-{strategy:?}.rlib"));
+            link_to_target_via(&blob, &first, strategy, no_reflink).unwrap();
+            link_to_target_via(&blob, &second, strategy, no_reflink).unwrap();
+            assert_eq!(ino_of(&first), ino_of(&blob), "{strategy:?}");
+            assert_eq!(
+                ino_of(&second) == ino_of(&blob),
+                second_shares,
+                "{strategy:?}"
+            );
+            assert_eq!(fs::read(&second).unwrap(), b"cached rlib");
+        }
+    }
+
+    /// A reflinked `SharedHardlink` restore is a private file, writable by
+    /// its owner like a `Hardlink` clone, and never executable.
+    #[cfg(unix)]
+    #[test]
+    fn shared_hardlink_clone_is_owner_writable_and_not_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        fn clone_by_copy(src: &Path, dst: &Path) -> Result<()> {
+            fs::copy(src, dst)?;
+            Ok(())
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let blob = dir.path().join("blob.rlib");
+        let target = dir.path().join("libfoo-1.rlib");
+        fs::write(&blob, b"cached rlib").unwrap();
+        fs::set_permissions(&blob, fs::Permissions::from_mode(0o444)).unwrap();
+
+        link_to_target_via(&blob, &target, LinkStrategy::SharedHardlink, clone_by_copy).unwrap();
+
+        assert_ne!(ino_of(&target), ino_of(&blob));
+        assert_eq!(mode_of(&target), 0o644);
+        assert_eq!(mode_of(&blob), 0o444);
+    }
+
     #[test]
     #[cfg(unix)]
     fn exclusive_precheck_restore_records_exclusive_reason() {
@@ -6231,7 +6333,7 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
         fs::set_permissions(&blob, fs::Permissions::from_mode(0o555)).unwrap();
         let bytes = fs::metadata(&blob).unwrap().len();
 
-        hardlink_or_copy_with_prelink_hook(&blob, &target, bytes, true, || {
+        hardlink_or_copy_with_prelink_hook(&blob, &target, bytes, true, Consumers::One, || {
             fs::hard_link(&blob, &other).unwrap();
         })
         .unwrap();

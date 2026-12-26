@@ -1,10 +1,10 @@
-# kache-e2e fixture: cross-tree active-reader isolation (#794).
+# kache-e2e fixture: cross-tree active-reader contract (#794).
 #
-# Two target dirs share one cache. The first target may be the blob's single
-# hardlink carrier on a non-CoW filesystem; later restores must be private
-# before their write-clock stamp. The contract in cross-tree.sh holds tree
-# A's rlib open across tree B's restore and requires stable metadata,
-# distinct consumer inodes, and immediate zero-dispatch convergence.
+# Two target dirs share one cache. On a non-CoW filesystem both link a
+# library's rlib to its store blob, and no restore re-dates it. The contract
+# in cross-tree.sh holds tree A's rlib open across tree B's restore and
+# requires stable metadata, one shared inode, and immediate zero-dispatch
+# convergence.
 #
 # The hardlink case engages where reflink is unavailable (ext4: e2e-docker
 # and Linux CI). APFS restores reflink to fresh inodes, so the fixture still

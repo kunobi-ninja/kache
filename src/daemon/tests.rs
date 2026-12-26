@@ -5240,12 +5240,32 @@ fn test_run_gc_cleans_registered_incremental_dirs_once() {
     let incremental_dir = dir.path().join("workspace/target/debug/incremental");
     std::fs::create_dir_all(&incremental_dir).unwrap();
     std::fs::write(incremental_dir.join("junk"), b"tmp").unwrap();
+    let cargo_lock = dir.path().join("workspace/target/debug/.cargo-lock");
+    std::fs::write(&cargo_lock, b"").unwrap();
 
     let store = Store::open(&config).unwrap();
     store.remember_incremental_dir(&incremental_dir).unwrap();
     drop(store);
 
     let daemon = Daemon::new(config.clone());
+    // A build without kache holds the profile and writes there.
+    let build = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&cargo_lock)
+        .unwrap();
+    build.lock().unwrap();
+    daemon
+        .run_gc(
+            GcPolicy::Automatic {
+                max_age_hours: daemon.config.gc_max_age_hours,
+            },
+            GcDriver::Requested,
+        )
+        .unwrap();
+    assert!(incremental_dir.join("junk").is_file(), "a busy dir stays");
+    build.unlock().unwrap();
+    drop(build);
+
     let stats = daemon
         .run_gc(
             GcPolicy::Automatic {

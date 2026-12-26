@@ -179,20 +179,22 @@ fn build_script_output_for(args: &RustcArgs, cargo_bin: bool) -> Option<PathBuf>
 ///
 /// Best-effort: any failure leaves the real binary where Cargo expects it and
 /// the script simply runs uncached.
-pub fn install_shim(args: &RustcArgs) {
+pub fn install_shim(args: &RustcArgs, cache_dir: &Path) {
     if !enabled() || !cfg!(unix) {
         return;
     }
     let Some(executable) = compiled_build_script(args) else {
         return;
     };
-    if let Err(error) = install(&executable) {
+    if let Err(error) = install(&executable, Some(&shared_engines(cache_dir))) {
         log_bypass(&error.context("installing the build-script launcher"));
     }
 }
 
+/// `engines` is [`shared_engines`] for the cache, where a profile that cannot
+/// clone links its pinned kache (see [`stage_pin`]); `None` copies.
 #[cfg(unix)]
-pub(crate) fn install(executable: &Path) -> Result<()> {
+pub(crate) fn install(executable: &Path, engines: Option<&Path>) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
 
@@ -226,7 +228,7 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
     let to_profile = relative_to_ancestor(directory, profile)
         .context("build script is not below its profile directory")?;
     let kache = std::env::current_exe().context("locating the kache executable")?;
-    let pinned = pin_kache(&kache, profile)?;
+    let pinned = pin_kache(&kache, profile, engines)?;
     let relative = pinned
         .strip_prefix(profile)
         .context("pinned kache is outside the profile directory")?;
@@ -334,7 +336,7 @@ fn is_launcher(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn install(_executable: &Path) -> Result<()> {
+fn install(_executable: &Path, _engines: Option<&Path>) -> Result<()> {
     anyhow::bail!("build-script launchers are only installed on Unix")
 }
 
@@ -345,13 +347,13 @@ fn relative_to_ancestor(directory: &Path, ancestor: &Path) -> Option<String> {
     Some("../".repeat(depth))
 }
 
-/// One independent copy of the running kache per profile directory, addressed
-/// by the binary's identity so an upgrade pins a new copy and old launchers keep
-/// working until the target directory is cleaned.
+/// One copy of the running kache per profile directory, addressed by the
+/// binary's identity so an upgrade pins a new copy and old launchers keep
+/// working until the target directory is cleaned. Each profile owns its inode,
+/// except that a filesystem without clones on Linux links the one copy in
+/// `engines` (see [`stage_pin`]).
 #[cfg(unix)]
-fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
+fn pin_kache(kache: &Path, profile: &Path, engines: Option<&Path>) -> Result<PathBuf> {
     // macOS current_exe can name a relative symlink. Copy its target.
     let kache = kache
         .canonicalize()
@@ -366,26 +368,126 @@ fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
     identity.update(kache.as_os_str().as_encoded_bytes());
     identity.update(&metadata.len().to_le_bytes());
     identity.update(&modified.to_le_bytes());
-    let directory = profile
-        .join(SHIM_DIR)
-        .join(&identity.finalize().to_hex()[..32]);
+    let hex = identity.finalize().to_hex();
+    let identity = &hex[..32];
+    let directory = profile.join(SHIM_DIR).join(identity);
     let pinned = directory.join("kache");
-    if std::fs::symlink_metadata(&pinned)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
-    {
+    let engine = engines.map(|engines| engines.join(identity).join("kache"));
+    if pin_in_place(&pinned, engine.as_deref()) {
         return Ok(pinned);
     }
     std::fs::create_dir_all(&directory)?;
     let temporary = tempfile::TempDir::new_in(&directory)?;
     let staged = temporary.path().join("kache");
-    if kache_fs::try_reflink(&kache, &staged).is_err() {
-        kache_fs::copy_writable(&kache, &staged, true)?;
-    }
-    kache_fs::set_writable_permissions(&staged, true)?;
+    stage_pin(&kache, &staged, engine.as_deref(), true)?;
     wait_for_no_writers(&staged);
     // Replace old symlink pins atomically. Concurrent installers pin the same bytes.
     std::fs::rename(&staged, &pinned)?;
     Ok(pinned)
+}
+
+/// Where build-script pins on a filesystem without clones share one copy of
+/// each kache engine: `<engines>/<identity>/kache`.
+pub(crate) fn shared_engines(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("build-script-engines")
+}
+
+/// Whether the pin at `pinned` may stay: a regular file with its own inode,
+/// or a link to `engine`, the shared copy for its identity.
+#[cfg(unix)]
+pub(crate) fn pin_in_place(pinned: &Path, engine: Option<&Path>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::symlink_metadata(pinned).is_ok_and(|metadata| {
+        metadata.is_file()
+            && (metadata.nlink() == 1
+                || engine.is_some_and(|engine| {
+                    kache_fs::file_identity(engine)
+                        .is_ok_and(|shared| kache_fs::file_identity(pinned).ok() == Some(shared))
+                }))
+    })
+}
+
+/// Put a runnable copy of `source` at `staged`, a new name in a private
+/// directory. A clone gives the profile its own inode and shares the blocks.
+/// Without clones, on Linux, link `engine`, the read-only copy every profile
+/// of this identity shares, when it holds the bytes of `source`; with
+/// `make_engine`, make it from `source` first if it is missing. Linux reports
+/// the path a program was started from, so a build script running from one
+/// target does not show another as in use (#1602). Otherwise copy.
+#[cfg(unix)]
+pub(crate) fn stage_pin(
+    source: &Path,
+    staged: &Path,
+    engine: Option<&Path>,
+    make_engine: bool,
+) -> std::io::Result<()> {
+    if kache_fs::try_reflink(source, staged).is_ok() {
+        return kache_fs::set_writable_permissions(staged, true);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(engine) = engine
+        && (!make_engine || shared_engine(source, engine).is_ok())
+        && link_engine(source, engine, staged)
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (engine, make_engine);
+    kache_fs::copy_writable(source, staged, true).map(drop)
+}
+
+/// Link `staged` to `engine` and keep the link only if it is a regular file
+/// with the bytes of `source`. The check reads the new link, so `engine`
+/// replaced in the meantime, or a symbolic link, cannot slip through.
+/// Whether it linked.
+#[cfg(target_os = "linux")]
+fn link_engine(source: &Path, engine: &Path, staged: &Path) -> bool {
+    use kache_store::file_hash::hash_file;
+
+    if std::fs::hard_link(engine, staged).is_err() {
+        return false;
+    }
+    let same = std::fs::symlink_metadata(staged).is_ok_and(|metadata| metadata.is_file())
+        && hash_file(staged).is_ok_and(|linked| hash_file(source).is_ok_and(|own| own == linked));
+    if !same {
+        let _ = std::fs::remove_file(staged);
+    }
+    same
+}
+
+/// Make sure `engine` holds a read-only, runnable copy of `source`. Creating
+/// it removes the copies of other identities that no pin links any more.
+#[cfg(target_os = "linux")]
+fn shared_engine(source: &Path, engine: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if std::fs::symlink_metadata(engine).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(());
+    }
+    let directory = engine.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    std::fs::create_dir_all(directory)?;
+    let temporary = tempfile::TempDir::new_in(directory)?;
+    let staged = temporary.path().join("kache");
+    kache_fs::copy_writable(source, &staged, true)?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o555))?;
+    wait_for_no_writers(&staged);
+    std::fs::rename(&staged, engine)?;
+    let others = directory
+        .parent()
+        .and_then(|engines| std::fs::read_dir(engines).ok());
+    for other in others.into_iter().flatten().flatten() {
+        let path = other.path();
+        if path != directory
+            && other.file_type().is_ok_and(|kind| kind.is_dir())
+            && std::fs::symlink_metadata(path.join("kache"))
+                .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
+        {
+            let _ = std::fs::remove_file(path.join("kache"));
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+    Ok(())
 }
 
 /// Longest [`wait_for_no_writers`] waits for children to drop a file.
@@ -4611,7 +4713,7 @@ mod tests {
         let symlink = bin.join("kache");
         std::os::unix::fs::symlink("../Cellar/kache/1/bin/kache", &symlink).unwrap();
         let profile = dir.path().join("target/debug");
-        let pinned = pin_kache(&symlink, &profile).unwrap();
+        let pinned = pin_kache(&symlink, &profile, None).unwrap();
         assert!(std::fs::symlink_metadata(&pinned).unwrap().is_file());
         assert_eq!(
             std::fs::metadata(&pinned).unwrap().permissions().mode() & 0o777,
@@ -4623,7 +4725,7 @@ mod tests {
             crate::test_support::output_retrying_etxtbsy(&mut Command::new(&pinned)).unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"pinned\n");
-        assert_eq!(pin_kache(&executable, &profile).unwrap(), pinned);
+        assert_eq!(pin_kache(&executable, &profile, None).unwrap(), pinned);
         assert_eq!(kache_fs::file_identity(&pinned).unwrap(), identity);
     }
 
@@ -4634,13 +4736,13 @@ mod tests {
         let executable = dir.path().join("kache");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho pinned\n");
         let profile = dir.path().join("target/debug");
-        let pinned = pin_kache(&executable, &profile).unwrap();
+        let pinned = pin_kache(&executable, &profile, None).unwrap();
         std::fs::remove_file(&pinned).unwrap();
         std::fs::hard_link(&executable, &pinned).unwrap();
         let original = kache_fs::file_identity(&executable).unwrap();
         assert_eq!(kache_fs::file_identity(&pinned).unwrap(), original);
 
-        assert_eq!(pin_kache(&executable, &profile).unwrap(), pinned);
+        assert_eq!(pin_kache(&executable, &profile, None).unwrap(), pinned);
         assert_ne!(kache_fs::file_identity(&pinned).unwrap(), original);
         assert_eq!(kache_fs::file_identity(&executable).unwrap(), original);
         let output =
@@ -4657,15 +4759,15 @@ mod tests {
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho pinned\n");
         let first_profile = dir.path().join("first/debug");
         let second_profile = dir.path().join("second/debug");
-        let first = pin_kache(&executable, &first_profile).unwrap();
-        let second = pin_kache(&executable, &second_profile).unwrap();
+        let first = pin_kache(&executable, &first_profile, None).unwrap();
+        let second = pin_kache(&executable, &second_profile, None).unwrap();
         std::fs::remove_file(&second).unwrap();
         std::fs::hard_link(&first, &second).unwrap();
         let shared = kache_fs::file_identity(&first).unwrap();
         let source = kache_fs::file_identity(&executable).unwrap();
         assert_ne!(shared, source);
 
-        assert_eq!(pin_kache(&executable, &first_profile).unwrap(), first);
+        assert_eq!(pin_kache(&executable, &first_profile, None).unwrap(), first);
         let detached = kache_fs::file_identity(&first).unwrap();
         assert_ne!(detached, shared);
         assert_ne!(detached, source);
@@ -4675,8 +4777,160 @@ mod tests {
             std::fs::read(&first).unwrap(),
             std::fs::read(&second).unwrap()
         );
-        assert_eq!(pin_kache(&executable, &first_profile).unwrap(), first);
+        assert_eq!(pin_kache(&executable, &first_profile, None).unwrap(), first);
         assert_eq!(kache_fs::file_identity(&first).unwrap(), detached);
+    }
+
+    #[test]
+    fn shared_engines_live_in_the_cache_dir() {
+        assert_eq!(
+            shared_engines(Path::new("/cache")),
+            Path::new("/cache/build-script-engines")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_private_pin_or_a_link_to_its_engine_stays_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dir.path().join("engine");
+        let private = dir.path().join("private");
+        let linked = dir.path().join("linked");
+        let aliased = dir.path().join("aliased");
+        let alias = dir.path().join("alias");
+        let symlink = dir.path().join("symlink");
+        for path in [&engine, &private, &aliased] {
+            kache_fs::testutil::write_executable(path, "#!/bin/sh\n");
+        }
+        std::fs::hard_link(&engine, &linked).unwrap();
+        std::fs::hard_link(&aliased, &alias).unwrap();
+        std::os::unix::fs::symlink(&private, &symlink).unwrap();
+
+        assert!(pin_in_place(&private, None));
+        assert!(pin_in_place(&private, Some(&engine)));
+        assert!(pin_in_place(&linked, Some(&engine)));
+        assert!(!pin_in_place(&linked, None));
+        assert!(!pin_in_place(&aliased, Some(&engine)));
+        assert!(!pin_in_place(&aliased, Some(&dir.path().join("missing"))));
+        assert!(!pin_in_place(&symlink, Some(&engine)));
+        assert!(!pin_in_place(&dir.path().join("absent"), Some(&engine)));
+    }
+
+    /// Without clones, a pin links the shared engine only when it is a
+    /// regular file with the pin's bytes, and makes the engine only when told
+    /// to; anything else is a private copy of the source.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pin_links_only_an_engine_holding_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("kache");
+        kache_fs::testutil::write_executable(&source, "#!/bin/sh\necho pinned\n");
+        if kache_fs::try_reflink(&source, &dir.path().join("probe")).is_ok() {
+            eprintln!("reflink available; pins are clones here");
+            return;
+        }
+        let identity = |path: &Path| kache_fs::file_identity(path).unwrap();
+        let stage = |name: &str, engine: &Path, make_engine: bool| {
+            let staged = dir.path().join(name);
+            stage_pin(&source, &staged, Some(engine), make_engine).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&staged).unwrap().is_file(),
+                "{name}"
+            );
+            assert_eq!(
+                std::fs::read(&staged).unwrap(),
+                b"#!/bin/sh\necho pinned\n",
+                "{name}"
+            );
+            staged
+        };
+
+        let same = dir.path().join("same");
+        kache_fs::testutil::write_executable(&same, "#!/bin/sh\necho pinned\n");
+        assert_eq!(identity(&stage("linked", &same, false)), identity(&same));
+
+        let other = dir.path().join("other");
+        kache_fs::testutil::write_executable(&other, "#!/bin/sh\necho other\n");
+        assert_ne!(
+            identity(&stage("not-other", &other, true)),
+            identity(&other)
+        );
+        assert_eq!(std::fs::read(&other).unwrap(), b"#!/bin/sh\necho other\n");
+
+        let symlink = dir.path().join("symlink");
+        std::os::unix::fs::symlink(&same, &symlink).unwrap();
+        assert_ne!(
+            identity(&stage("not-symlink", &symlink, true)),
+            identity(&same)
+        );
+
+        let missing = dir.path().join("missing/kache");
+        stage("not-made", &missing, false);
+        assert!(!missing.exists(), "only the installer makes an engine");
+        let made = stage("made", &missing, true);
+        assert_eq!(identity(&made), identity(&missing));
+        assert_ne!(identity(&made), identity(&source));
+    }
+
+    /// Without clones, every profile links one read-only engine for the
+    /// running kache instead of holding its own copy, and making that engine
+    /// removes the engines no pin links any more.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pins_without_clones_share_one_engine_and_retire_unlinked_ones() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("kache");
+        kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho pinned\n");
+        if kache_fs::try_reflink(&executable, &dir.path().join("probe")).is_ok() {
+            eprintln!("reflink available; pins are clones here");
+            return;
+        }
+        let engines = dir.path().join("engines");
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            kache_fs::testutil::write_executable(path, "#!/bin/sh\necho old\n");
+        };
+        let unlinked = engines.join("unlinked/kache");
+        let still_linked = engines.join("linked/kache");
+        let outside = dir.path().join("outside/kache");
+        write(&unlinked);
+        write(&still_linked);
+        write(&outside);
+        std::fs::hard_link(&still_linked, dir.path().join("old-pin")).unwrap();
+        std::os::unix::fs::symlink(outside.parent().unwrap(), engines.join("symlink")).unwrap();
+
+        let first = pin_kache(&executable, &dir.path().join("a/debug"), Some(&engines)).unwrap();
+        let second = pin_kache(&executable, &dir.path().join("b/debug"), Some(&engines)).unwrap();
+
+        let identity = kache_fs::file_identity(&first).unwrap();
+        assert_eq!(kache_fs::file_identity(&second).unwrap(), identity);
+        let engine = engines
+            .join(first.parent().unwrap().file_name().unwrap())
+            .join("kache");
+        assert_eq!(kache_fs::file_identity(&engine).unwrap(), identity);
+        assert_ne!(kache_fs::file_identity(&executable).unwrap(), identity);
+        assert_eq!(
+            std::fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+        let output =
+            crate::test_support::output_retrying_etxtbsy(&mut Command::new(&second)).unwrap();
+        assert_eq!(output.stdout, b"pinned\n");
+        assert_eq!(
+            pin_kache(&executable, &dir.path().join("a/debug"), Some(&engines)).unwrap(),
+            first
+        );
+        assert_eq!(kache_fs::file_identity(&first).unwrap(), identity);
+
+        assert!(!unlinked.exists(), "an engine no pin links is removed");
+        assert!(!unlinked.parent().unwrap().exists());
+        assert!(still_linked.is_file(), "a linked engine is kept");
+        assert!(
+            outside.is_file(),
+            "a link out of the engines is not followed"
+        );
     }
 
     #[cfg(unix)]
@@ -4686,11 +4940,11 @@ mod tests {
         let executable = dir.path().join("kache");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho pinned\n");
         let profile = dir.path().join("target/debug");
-        let pinned = pin_kache(&executable, &profile).unwrap();
+        let pinned = pin_kache(&executable, &profile, None).unwrap();
         for target in [&dir.path().join("missing"), &executable] {
             std::fs::remove_file(&pinned).unwrap();
             std::os::unix::fs::symlink(target, &pinned).unwrap();
-            assert_eq!(pin_kache(&executable, &profile).unwrap(), pinned);
+            assert_eq!(pin_kache(&executable, &profile, None).unwrap(), pinned);
             assert!(std::fs::symlink_metadata(&pinned).unwrap().is_file());
             let output =
                 crate::test_support::output_retrying_etxtbsy(&mut Command::new(&pinned)).unwrap();
@@ -4716,7 +4970,7 @@ mod tests {
         let executable = source.path().join("kache");
         std::fs::write(&executable, "#!/bin/sh\necho pinned\n").unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let pinned = pin_kache(&executable, &target.path().join("debug")).unwrap();
+        let pinned = pin_kache(&executable, &target.path().join("debug"), None).unwrap();
         let metadata = std::fs::symlink_metadata(&pinned).unwrap();
         assert!(metadata.is_file());
         assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
@@ -4753,7 +5007,7 @@ mod tests {
         .unwrap();
         // SAFETY: the process-state lock serialises environment edits.
         unsafe { std::env::set_var(ENABLE_ENV, "0") };
-        install_shim(&args);
+        install_shim(&args, &dir.path().join("cache"));
         unsafe { std::env::remove_var(ENABLE_ENV) };
         assert_eq!(
             std::fs::read_to_string(&executable).unwrap(),
@@ -4761,7 +5015,7 @@ mod tests {
             "the binary is left alone"
         );
         assert!(!with_suffix(&executable, REAL_SUFFIX).exists());
-        install_shim(&args);
+        install_shim(&args, &dir.path().join("cache"));
         assert!(
             with_suffix(&executable, REAL_SUFFIX).is_file(),
             "the same invocation installs once the switch is back on"
@@ -8562,7 +8816,7 @@ mod tests {
             &executable,
             "#!/bin/sh\necho written > \"$OUT_DIR/gen.rs\"\n",
         );
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         std::fs::remove_dir_all(dir.path().join("debug").join(SHIM_DIR)).unwrap();
         let shared = dir.path().join("shared");
         std::fs::create_dir(&shared).unwrap();
@@ -8619,7 +8873,7 @@ mod tests {
         std::fs::create_dir_all(&unit).unwrap();
         let executable = unit.join("build_script_build-1");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         let real = with_suffix(&executable, REAL_SUFFIX);
         assert_eq!(
             std::fs::read_to_string(&real).unwrap(),
@@ -8673,7 +8927,7 @@ mod tests {
             // A restore replaces whatever the path holds with a link.
             let _ = std::fs::remove_file(&executable);
             std::fs::hard_link(&blob, &executable).unwrap();
-            install(&executable).unwrap();
+            install(&executable, None).unwrap();
 
             assert_eq!(ino(&real), ino(&blob));
             assert_ne!(ino(&executable), ino(&blob));
@@ -8711,7 +8965,7 @@ mod tests {
         std::fs::create_dir_all(&unit).unwrap();
         let executable = unit.join("build_script_build-1");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         let real = with_suffix(&executable, REAL_SUFFIX);
         let hardlink = unit.join("build-script-build");
         std::fs::hard_link(&executable, &hardlink).unwrap();
@@ -8747,8 +9001,8 @@ mod tests {
         std::fs::create_dir_all(&unit).unwrap();
         let executable = unit.join("build_script_build-1");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
-        install(&executable).unwrap();
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
+        install(&executable, None).unwrap();
 
         let real = with_suffix(&executable, REAL_SUFFIX);
         assert!(
@@ -8915,7 +9169,7 @@ mod tests {
         std::fs::create_dir_all(unit.join(INSTALL_LOCK)).unwrap();
         let executable = unit.join("build_script_build-1");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
-        let error = install(&executable).unwrap_err();
+        let error = install(&executable, None).unwrap_err();
         assert!(format!("{error:#}").contains("locking the build-script launcher"));
         assert_eq!(
             std::fs::read(&executable).unwrap(),
@@ -8940,7 +9194,7 @@ mod tests {
             std::fs::metadata(&snapshot).unwrap().permissions().mode() & 0o777,
             0o700
         );
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         assert!(is_launcher(&executable));
         assert_eq!(std::fs::read(&snapshot).unwrap(), b"#!/bin/sh\necho real\n");
         let error = stage_compiled_script(&executable, dir.path()).unwrap_err();
@@ -8986,7 +9240,7 @@ mod tests {
         std::fs::create_dir_all(&unit).unwrap();
         let executable = unit.join("build_script_build-1");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         std::fs::copy(&executable, with_suffix(&executable, REAL_SUFFIX)).unwrap();
         std::fs::remove_dir_all(dir.path().join("debug").join(SHIM_DIR)).unwrap();
         let output = bounded_launcher_output(&executable);
@@ -9004,7 +9258,7 @@ mod tests {
         std::fs::create_dir_all(&unit).unwrap();
         let executable = unit.join("build_script_build-1");
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         std::fs::remove_dir_all(dir.path().join("debug").join(SHIM_DIR)).unwrap();
         let record_path = unit.join(LAUNCH_RECORD);
         let record = std::fs::read(&record_path).unwrap();
@@ -9043,7 +9297,7 @@ mod tests {
                     .map(|_| {
                         scope.spawn(|| {
                             barrier.wait();
-                            install(&executable).map_err(|error| format!("{error:#}"))
+                            install(&executable, None).map_err(|error| format!("{error:#}"))
                         })
                     })
                     .collect();
@@ -9110,7 +9364,7 @@ mod tests {
         let printer = std::env::current_exe().unwrap();
         let executable = unit.join("build_script_build-1");
         std::os::unix::fs::symlink(&printer, &executable).unwrap();
-        install(&executable).unwrap();
+        install(&executable, None).unwrap();
         let (_, pinned) = launch_record(&unit);
         std::fs::remove_file(&pinned).unwrap();
         std::os::unix::fs::symlink(&printer, &pinned).unwrap();
@@ -9188,7 +9442,7 @@ mod tests {
             std::fs::create_dir_all(unit).unwrap();
             let executable = unit.join(name);
             std::os::unix::fs::symlink(&printer, &executable).unwrap();
-            install(&executable).unwrap();
+            install(&executable, None).unwrap();
             let (_, pinned) = launch_record(unit);
             std::fs::remove_file(&pinned).unwrap();
             std::os::unix::fs::symlink(&printer, &pinned).unwrap();

@@ -235,6 +235,49 @@ fn a_busy_profile_keeps_every_unit() {
     assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
 }
 
+/// Unused-unit cleanup and pressure recovery take a moved access time for a
+/// build's read.
+#[test]
+fn judging_units_does_not_count_as_a_build_using_them() {
+    for layout in [Layout::Shared, Layout::PerUnit] {
+        let cache = tempfile::tempdir().unwrap();
+        let (dir, gone, stay) = bumped_workspace(layout);
+        if !unit_prune::reads_visible(dir.path()) {
+            return;
+        }
+        let target = dir.path().join("target");
+        let armed = SystemTime::now() - Duration::from_secs(60);
+        for file in stay.iter().flat_map(|unit| unit_prune::entries(unit)) {
+            set_mtime(&file, armed - Duration::from_secs(60));
+        }
+        unit_prune::watch(cache.path(), &target, armed, armed);
+        let since = unit_prune::unused_since(cache.path(), &target);
+        assert!(since.is_some(), "armed, and no build since");
+
+        assert_eq!(preview(&target, dir.path()).units, 2);
+        assert_eq!(unit_prune::unused_since(cache.path(), &target), since);
+        assert_eq!(prune(cache.path(), &target, dir.path()).units, 2);
+        assert!(gone.iter().all(|fingerprint| !fingerprint.exists()));
+        assert_eq!(unit_prune::unused_since(cache.path(), &target), since);
+
+        // What a build read stays read.
+        let read = unit_prune::entries(&stay[0]).remove(0);
+        filetime::set_file_atime(&read, filetime::FileTime::now()).unwrap();
+        prune(cache.path(), &target, dir.path());
+        assert_eq!(unit_prune::unused_since(cache.path(), &target), None);
+    }
+}
+
+#[test]
+fn a_preview_leaves_a_busy_profile_unread() {
+    let (dir, _, _) = bumped_workspace(Layout::Shared);
+    let target = dir.path().join("target");
+    let build = unit_prune::hold(&target.join("debug")).unwrap();
+    assert_eq!(preview(&target, dir.path()), Pruned::default());
+    drop(build);
+    assert_eq!(preview(&target, dir.path()).units, 2);
+}
+
 #[test]
 fn a_version_comes_only_from_a_registry_source_of_the_same_package() {
     let version = |path: &str, package| registry_source_version(Path::new(path), package);

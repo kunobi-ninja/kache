@@ -482,6 +482,7 @@ Cargo's first call through `RUSTC_WRAPPER` for a target directory it has never b
 What is copied:
 
 - Units of registry and git packages in the new checkout's `Cargo.lock`. Workspace members and path dependencies are never copied: Cargo trusts their sources' modification times, so a copy from a checkout with different sources could pass as fresh.
+- Only units of the versions that `Cargo.lock` lists. A unit compiled from another version of a package, or built on such a unit, has a unit hash no build of this lockfile asks for, so it is not copied. Kache reads the version from the registry source path in the unit's compiler dep-info, as [outdated dependency units](#outdated-dependency-units) are found. A unit of a listed version built with other features than this checkout enables is still copied, and [unused-unit cleanup](#unused-build-units) removes it later.
 - A unit's library and metadata artifacts must match blobs already in the local cache. Kache leaves other units for Cargo to build through the wrapper, so seeded dependencies do not change the cache keys of their dependents.
 - The host `debug` profile, the one `cargo build`, `check`, `test` and `clippy` use. Both Cargo layouts are handled, the per-unit directories of Cargo 1.100 and later and the shared `deps/` layout before it.
 - Files are cloned where the filesystem supports it and copied otherwise, with their modification times. Each unit's fingerprint is put in place last.

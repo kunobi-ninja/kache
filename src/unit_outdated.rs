@@ -44,7 +44,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use crate::unit_prune::{self, Outputs, Pruned, Unit};
 
@@ -227,6 +227,40 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
     if !built_since {
         return None;
     }
+    let stale = stale(&judged, &outputs, &locked, None)?;
+    // A unit that stays but belongs to a package the lockfile does not name
+    // came from another lockfile, as a crate with its own `Cargo.lock` built
+    // into this directory does. Its registry units would look outdated here.
+    let names: BTreeSet<&str> = locked.iter().map(|(name, _)| name.as_str()).collect();
+    let foreign = judged
+        .iter()
+        .zip(&stale)
+        .any(|((unit, _), stale)| !stale && !names.contains(package(&unit.unit).as_str()));
+    if foreign {
+        return None;
+    }
+    let units = judged
+        .iter()
+        .zip(stale)
+        .filter(|(_, stale)| *stale)
+        .map(|((unit, profile), _)| {
+            let parts = unit.unit.parts(&outputs[*profile]);
+            let bytes = parts.iter().map(|part| unit_prune::size(part)).sum();
+            (parts, bytes)
+        })
+        .collect();
+    Some((stamp, units))
+}
+
+/// For each of `judged`, whether no build against `locked` can use it: a
+/// registry unit of a version `locked` does not list, or a unit built on one.
+/// `None` once `deadline` passes.
+fn stale(
+    judged: &[(Judged, usize)],
+    outputs: &[Outputs],
+    locked: &BTreeSet<(String, String)>,
+    deadline: Option<Instant>,
+) -> Option<Vec<bool>> {
     let mut by_hash: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, (unit, _)) in judged.iter().enumerate() {
         for hash in unit
@@ -240,11 +274,16 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
     let mut stale: Vec<bool> = judged
         .iter()
         .map(|(unit, profile)| {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return None;
+            }
             let name = package(&unit.unit);
-            registry_version(&unit.unit, &outputs[*profile], &name)
-                .is_some_and(|version| !locked.contains(&(name, version)))
+            Some(
+                registry_version(&unit.unit, &outputs[*profile], &name)
+                    .is_some_and(|version| !locked.contains(&(name, version))),
+            )
         })
-        .collect();
+        .collect::<Option<_>>()?;
     // Everything built on an outdated unit is outdated too: a unit goes when
     // each target it records was built on one. A hash several units hold is
     // outdated only when all of them are.
@@ -272,28 +311,37 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
             break;
         }
     }
-    // A unit that stays but belongs to a package the lockfile does not name
-    // came from another lockfile, as a crate with its own `Cargo.lock` built
-    // into this directory does. Its registry units would look outdated here.
-    let names: BTreeSet<&str> = locked.iter().map(|(name, _)| name.as_str()).collect();
-    let foreign = judged
-        .iter()
-        .zip(&stale)
-        .any(|((unit, _), stale)| !stale && !names.contains(package(&unit.unit).as_str()));
-    if foreign {
-        return None;
+    Some(stale)
+}
+
+/// The units of `profile` that no build against `lockfile` can use, named by
+/// package and unit hash; see [`stale`]. Nothing when the lockfile lists no
+/// package, and `None` once `deadline` passes. Reads only, and takes no lock.
+pub(crate) fn unusable(
+    profile: &Path,
+    lockfile: &str,
+    deadline: Instant,
+) -> Option<BTreeSet<(String, String)>> {
+    let Some(locked) = locked_packages(lockfile) else {
+        return Some(BTreeSet::new());
+    };
+    let outputs = [unit_prune::outputs(profile)];
+    let mut judged = Vec::new();
+    for unit in unit_prune::units(profile) {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        judged.push((judge(unit), 0));
     }
-    let units = judged
-        .iter()
-        .zip(stale)
-        .filter(|(_, stale)| *stale)
-        .map(|((unit, profile), _)| {
-            let parts = unit.unit.parts(&outputs[*profile]);
-            let bytes = parts.iter().map(|part| unit_prune::size(part)).sum();
-            (parts, bytes)
-        })
-        .collect();
-    Some((stamp, units))
+    let stale = stale(&judged, &outputs, &locked, Some(deadline))?;
+    Some(
+        stale
+            .into_iter()
+            .zip(&judged)
+            .filter(|(stale, _)| *stale)
+            .map(|(_, (judged, _))| named(&judged.unit))
+            .collect(),
+    )
 }
 
 /// Read `unit`'s fingerprint: each target it records, and when Cargo last
@@ -445,6 +493,15 @@ fn registry_source_version(path: &Path, package: &str) -> Option<String> {
         semver::Version::parse(version).ok()?;
         Some(version.to_owned())
     })
+}
+
+/// The package that built `unit` and its unit hash, as its directory names
+/// them.
+fn named(unit: &Unit) -> (String, String) {
+    match unit {
+        Unit::Shared { hash, .. } => (package(unit), hash.clone()),
+        Unit::PerUnit { dir } => (package(unit), file_name(dir)),
+    }
 }
 
 /// The package that built `unit`, as its directory names it.

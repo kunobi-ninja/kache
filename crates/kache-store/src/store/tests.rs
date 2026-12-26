@@ -7460,7 +7460,9 @@ fn test_incremental_dir_registry_deduplicates_and_cleans() {
         .unwrap();
     assert_eq!(count_before, 2);
 
-    let cleaned = store.clean_registered_incremental_dirs().unwrap();
+    let cleaned = store
+        .clean_registered_incremental_dirs(|_| Some(()))
+        .unwrap();
     assert_eq!(cleaned, 1);
     assert!(!incremental_dir.exists());
 
@@ -7838,7 +7840,9 @@ fn clean_registered_incremental_dirs_prunes_a_non_directory_path() {
     std::fs::write(&bogus, b"i am a file").unwrap();
     store.remember_incremental_dir(&bogus).unwrap();
 
-    let cleaned = store.clean_registered_incremental_dirs().unwrap();
+    let cleaned = store
+        .clean_registered_incremental_dirs(|_| Some(()))
+        .unwrap();
     assert_eq!(cleaned, 0, "a non-directory is pruned, not cleaned");
     // The file is left in place (we only remove directories), but its row is gone.
     assert!(bogus.exists(), "the non-directory file is not deleted");
@@ -7849,6 +7853,54 @@ fn clean_registered_incremental_dirs_prunes_a_non_directory_path() {
         })
         .unwrap();
     assert_eq!(remaining, 0, "the bogus registration was pruned");
+}
+
+/// A directory a build may be using is left in place and stays registered,
+/// so a later pass that can hold it removes it.
+#[test]
+fn clean_registered_incremental_dirs_spares_a_directory_it_cannot_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let store = Store::open(&config).unwrap();
+    let busy = dir.path().join("busy/debug/incremental");
+    let idle = dir.path().join("idle/debug/incremental");
+    for incremental in [&busy, &idle] {
+        std::fs::create_dir_all(incremental.join("s-session-working")).unwrap();
+        store.remember_incremental_dir(incremental).unwrap();
+    }
+    let registered = || -> i64 {
+        store
+            .db
+            .query_row("SELECT COUNT(*) FROM incremental_dirs", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+
+    let held = std::cell::RefCell::new(Vec::new());
+    let cleaned = store
+        .clean_registered_incremental_dirs(|path| {
+            held.borrow_mut().push(path.to_path_buf());
+            (path != busy).then_some(())
+        })
+        .unwrap();
+    assert_eq!(cleaned, 1);
+    assert!(
+        busy.join("s-session-working").is_dir(),
+        "a busy dir is kept"
+    );
+    assert!(!idle.exists());
+    assert_eq!(registered(), 1, "the busy dir stays registered");
+    assert_eq!(held.borrow().len(), 2, "each existing dir is asked about");
+
+    assert_eq!(
+        store
+            .clean_registered_incremental_dirs(|_| Some(()))
+            .unwrap(),
+        1
+    );
+    assert!(!busy.exists());
+    assert_eq!(registered(), 0);
 }
 
 #[cfg(unix)]
@@ -7868,7 +7920,9 @@ fn clean_registered_incremental_dirs_keeps_row_when_remove_fails() {
     store.remember_incremental_dir(&incremental_dir).unwrap();
 
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    let cleaned = store.clean_registered_incremental_dirs().unwrap();
+    let cleaned = store
+        .clean_registered_incremental_dirs(|_| Some(()))
+        .unwrap();
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     assert_eq!(cleaned, 0, "failed removals are not counted as cleaned");
@@ -17050,7 +17104,7 @@ fn read_only_store_serves_hits_and_writes_nothing() {
         "forget_target_root_with_identity must be refused on a read-only store: {refused:#}"
     );
     assert!(
-        ro.clean_registered_incremental_dirs().is_err(),
+        ro.clean_registered_incremental_dirs(|_| Some(())).is_err(),
         "clean_registered_incremental_dirs must be refused on a read-only store"
     );
     // The file-hash memo writers are best-effort; on a read-only connection
@@ -17393,7 +17447,7 @@ fn read_only_maintenance_preserves_files_and_registered_incremental_directories(
     let before = ro_tree_snapshot(dir.path());
     let ro = Store::open_read_only(&config).unwrap();
 
-    assert!(ro.clean_registered_incremental_dirs().is_err());
+    assert!(ro.clean_registered_incremental_dirs(|_| Some(())).is_err());
     assert_eq!(fs::read(&state).unwrap(), b"incremental state");
     let registry_count: i64 = owner
         .db

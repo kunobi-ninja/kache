@@ -880,6 +880,18 @@ pub(crate) fn hold(profile: &Path) -> Option<Held> {
     Some(held)
 }
 
+/// Cargo's locks on the profile of `incremental`, the `<profile>/incremental`
+/// directory Cargo passes to rustc, while no build holds one. A directory
+/// without Cargo's `.cargo-lock` beside it is no profile Cargo locks, and is
+/// never held.
+pub(crate) fn hold_incremental(incremental: &Path) -> Option<Held> {
+    let profile = incremental.parent()?;
+    if !profile.join(".cargo-lock").is_file() {
+        return None;
+    }
+    hold(profile)
+}
+
 /// Remove `parts` in order, stopping at the first failure.
 pub(crate) fn remove(parts: &[PathBuf]) -> std::io::Result<()> {
     for part in parts {
@@ -1826,6 +1838,39 @@ mod tests {
         let pruned = judge(&cache, &target, window, now + Duration::from_secs(3600));
         assert_eq!((pruned.units, pruned.used), (0, 1));
         assert_eq!(units(&profile), vec![used]);
+    }
+
+    /// The incremental directory of a profile any build holds is never held,
+    /// and neither is one outside a Cargo profile, which gets no lock files.
+    #[test]
+    fn only_an_idle_cargo_profiles_incremental_directory_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("elsewhere");
+        std::fs::create_dir_all(outside.join("incremental")).unwrap();
+        assert!(hold_incremental(&outside.join("incremental")).is_none());
+        assert!(!outside.join(".cargo-lock").exists());
+        assert!(hold_incremental(Path::new("/")).is_none());
+
+        let profile = dir.path().join("debug");
+        let incremental = profile.join("incremental");
+        std::fs::create_dir_all(&incremental).unwrap();
+        std::fs::write(profile.join(".cargo-lock"), "").unwrap();
+        for name in LOCKS {
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(profile.join(name))
+                .unwrap();
+            lock.lock().unwrap();
+            assert!(hold_incremental(&incremental).is_none(), "{name}");
+            // A fork elsewhere in the suite can hold a duplicate past the drop.
+            lock.unlock().unwrap();
+        }
+        let held = hold_incremental(&incremental).expect("an idle profile is held");
+        assert!(hold(&profile).is_none(), "the guard holds Cargo's locks");
+        drop(held);
+        assert!(hold(&profile).is_some());
     }
 
     #[test]

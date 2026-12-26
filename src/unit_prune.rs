@@ -923,11 +923,12 @@ pub(crate) fn hold(profile: &Path) -> Option<Held> {
 
 /// Cargo's locks on the profile of `incremental`, the `<profile>/incremental`
 /// directory Cargo passes to rustc, while no build holds one. A directory
-/// without Cargo's `.cargo-lock` beside it is no profile Cargo locks, and is
-/// never held.
+/// with none of [`LOCKS`] beside it is no profile Cargo locks, and is never
+/// held. With a separate build directory, Cargo 1.100 puts only
+/// `.cargo-build-lock` there.
 pub(crate) fn hold_incremental(incremental: &Path) -> Option<Held> {
     let profile = incremental.parent()?;
-    if !profile.join(".cargo-lock").is_file() {
+    if !LOCKS.iter().any(|name| profile.join(name).is_file()) {
         return None;
     }
     hold(profile)
@@ -1912,6 +1913,19 @@ mod tests {
         assert!(hold(&profile).is_none(), "the guard holds Cargo's locks");
         drop(held);
         assert!(hold(&profile).is_some());
+    }
+
+    #[test]
+    fn an_incremental_directory_in_a_separate_build_directory_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("debug");
+        let incremental = profile.join("incremental");
+        std::fs::create_dir_all(&incremental).unwrap();
+        let build = std::fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        build.lock().unwrap();
+        assert!(hold_incremental(&incremental).is_none(), "a build runs");
+        build.unlock().unwrap();
+        assert!(hold_incremental(&incremental).is_some());
     }
 
     #[test]

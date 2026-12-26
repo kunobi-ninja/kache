@@ -1,6 +1,5 @@
-//! Build-script launchers must work when kache is installed through a symlink.
-
-#![cfg(unix)]
+//! Build-script launchers as the rustc wrapper installs them, run the way
+//! Cargo runs a build script.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,7 +44,10 @@ impl Fixture {
             .env("KACHE_SOCKET_PATH", self.path().join("k.sock"))
             .env("CARGO_MANIFEST_DIR", self.path())
             .env("CARGO_PKG_NAME", "pkg")
-            .env("KACHE_DAEMON_PUBLISH", "0");
+            .env("KACHE_DAEMON_PUBLISH", "0")
+            // Off by default on Windows, and a launcher is installed only
+            // for a script whose binary is cached.
+            .env("KACHE_CACHE_EXECUTABLES", "1");
         command
     }
 
@@ -64,6 +66,14 @@ impl Fixture {
             .args(["-C", "extra-filename=-1"])
             .output()
             .unwrap()
+    }
+
+    /// The path Cargo runs after [`Self::compile`].
+    fn script(&self) -> PathBuf {
+        self.unit().join(format!(
+            "build_script_build-1{}",
+            std::env::consts::EXE_SUFFIX
+        ))
     }
 
     fn assert_stopped(self) {
@@ -90,6 +100,68 @@ impl Drop for Fixture {
     }
 }
 
+/// Cargo's run of a compiled build script goes through the launcher into
+/// kache: the first run is recorded and the second is restored without
+/// running the script. On Windows this is the only test that starts the
+/// launcher Cargo would start.
+#[test]
+fn a_launched_build_script_run_is_recorded_then_restored() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.path().join("build.rs"),
+        r#"fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let runs = out.parent().unwrap().join("runs");
+    let count = std::fs::read_to_string(&runs).map_or(0, |text| text.len());
+    std::fs::write(&runs, "x".repeat(count + 1)).unwrap();
+    std::fs::write(out.join("generated.rs"), "pub const N: u32 = 7;").unwrap();
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-cfg=ran");
+    assert_eq!(std::env::args().nth(1).as_deref(), Some("an argument"));
+}
+"#,
+    )
+    .unwrap();
+    let output = fixture.compile(Path::new(env!("CARGO_BIN_EXE_kache")));
+    assert!(output.status.success(), "{output:?}");
+    assert!(fixture.unit().join(".kache-launch").is_file());
+
+    let run_dir = fixture.profile().join("build/pkg-2");
+    let out_dir = run_dir.join("out");
+    for _ in 0..2 {
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+        let output = fixture
+            .command(&fixture.script())
+            .arg("an argument")
+            .env("OUT_DIR", &out_dir)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("cargo:rustc-cfg=ran"), "{stdout}");
+        assert_eq!(
+            fs::read_to_string(out_dir.join("generated.rs")).unwrap(),
+            "pub const N: u32 = 7;"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(run_dir.join("runs")).unwrap(),
+        "x",
+        "the second run is restored, not run"
+    );
+    let log = fs::read_to_string(fixture.cache().join("events.jsonl")).unwrap();
+    let results: Vec<String> = log
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["crate_name"] == "build_script_run")
+        .map(|event| event["result"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(results, ["miss", "local_hit"]);
+    fixture.assert_stopped();
+}
+
+#[cfg(unix)]
 #[test]
 fn a_relative_kache_symlink_installs_an_executable_pin() {
     let fixture = Fixture::new();
@@ -128,8 +200,7 @@ fn an_install_failure_records_why_the_script_will_run_uncached() {
     let output = fixture.compile(Path::new(env!("CARGO_BIN_EXE_kache")));
     assert!(output.status.success(), "{output:?}");
     assert!(!fixture.unit().join(".kache-launch").exists());
-    let script = fixture.unit().join("build_script_build-1");
-    let output = fixture.command(&script).output().unwrap();
+    let output = fixture.command(&fixture.script()).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let log = fs::read_to_string(fixture.cache().join("events.jsonl")).unwrap();
     let events: Vec<serde_json::Value> = log

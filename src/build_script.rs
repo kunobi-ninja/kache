@@ -88,16 +88,18 @@ const ACTION_SUFFIX: &str = ".kache-real.action";
 /// up to the profile directory (`../../`, or `../../../../` in Cargo's
 /// per-unit layout), each NUL-terminated. The launcher reads it instead of
 /// listing the directory.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const LAUNCH_RECORD: &str = ".kache-launch";
 /// Beside the launcher: held while one install runs, so two wrappers that
 /// restore the same build script at once install its launcher one at a time.
-#[cfg(unix)]
 const INSTALL_LOCK: &str = ".kache-launch.lock";
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const SHIM_DIR: &str = ".kache-build-script-shims";
-/// The launcher binary for this target, built from `launcher/build_script.rs`.
-#[cfg(unix)]
+/// The pinned kache's file name in its directory under [`SHIM_DIR`].
+#[cfg(windows)]
+pub(crate) const PINNED_KACHE: &str = "kache.exe";
+#[cfg(not(windows))]
+pub(crate) const PINNED_KACHE: &str = "kache";
+/// The launcher binary for this target, built from `launcher/build_script.rs`
+/// or, for Windows, `launcher/build_script_windows.rs`.
 const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/build-script-launcher"));
 // Version 1 could omit whitespace-padded Cargo declarations. Version 2 could
 // call a run portable whose output named the checkout beside the package, or
@@ -147,12 +149,11 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
 /// Build-script outputs that can receive a native launcher on this host.
 /// Recognition uses the invocation snapshot and does not require an output yet.
 pub(crate) fn is_launcher_compilation(args: &RustcArgs) -> bool {
-    cfg!(unix)
-        && build_script_output_for(
-            args,
-            args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
-        )
-        .is_some()
+    build_script_output_for(
+        args,
+        args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
+    )
+    .is_some()
 }
 
 /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
@@ -172,15 +173,20 @@ fn build_script_output_for(args: &RustcArgs, cargo_bin: bool) -> Option<PathBuf>
         crate_name,
         args.extra_filename.as_deref().unwrap_or(""),
     );
-    Some(out_dir.join(stem))
+    Some(out_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)))
 }
 
 /// Replace a freshly produced build-script binary with the launcher.
 ///
+/// Only where `cache_executables` has the binary cached: a run is stored
+/// under its script's hash, and a script linked again in every target
+/// directory never has the same one, so each run would be recorded and none
+/// found.
+///
 /// Best-effort: any failure leaves the real binary where Cargo expects it and
 /// the script simply runs uncached.
-pub fn install_shim(args: &RustcArgs) {
-    if !enabled() || !cfg!(unix) {
+pub fn install_shim(args: &RustcArgs, cache_executables: bool) {
+    if !enabled() || !cache_executables {
         return;
     }
     let Some(executable) = compiled_build_script(args) else {
@@ -191,11 +197,7 @@ pub fn install_shim(args: &RustcArgs) {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn install(executable: &Path) -> Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-
     let directory = executable
         .parent()
         .context("build script has no parent directory")?;
@@ -238,9 +240,9 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
         std::fs::write(
             &record,
             [
-                real_name.as_bytes(),
+                launch_record_field(real_name)?,
                 b"\0",
-                relative.as_os_str().as_bytes(),
+                launch_record_field(relative.as_os_str())?,
                 b"\0",
                 to_profile.as_bytes(),
                 b"\0",
@@ -249,7 +251,7 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
         )?;
         let temporary = with_suffix(executable, ".kache-launcher");
         std::fs::write(&temporary, LAUNCHER)?;
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755))?;
+        kache_fs::set_writable_permissions(&temporary, true)?;
         // Cargo compares this path's mtime with its inputs when deciding
         // whether the compilation is fresh; keep the binary's.
         std::fs::OpenOptions::new()
@@ -269,9 +271,20 @@ pub(crate) fn install(executable: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A name or path as the launcher reads it from its record. The Unix launcher
+/// takes any bytes; the Windows one reads text.
+fn launch_record_field(field: &OsStr) -> Result<&[u8]> {
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStrExt::as_bytes(field));
+    #[cfg(not(unix))]
+    field
+        .to_str()
+        .map(str::as_bytes)
+        .context("the build-script launcher cannot read a path that is not Unicode")
+}
+
 /// Serialize installs before reading or replacing either executable.
 /// An unavailable lock leaves the compiler's output untouched.
-#[cfg(unix)]
 fn lock_unit_directory(directory: &Path) -> std::io::Result<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -321,25 +334,11 @@ pub(crate) fn stage_compiled_script(
 /// Whether `path` holds this kache's launcher. The length is checked first,
 /// so a build script, usually far larger, is never read.
 fn is_launcher(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == LAUNCHER.len() as u64)
-            && std::fs::read(path).is_ok_and(|bytes| bytes == LAUNCHER)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
-    }
-}
-
-#[cfg(not(unix))]
-fn install(_executable: &Path) -> Result<()> {
-    anyhow::bail!("build-script launchers are only installed on Unix")
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.len() == LAUNCHER.len() as u64)
+        && std::fs::read(path).is_ok_and(|bytes| bytes == LAUNCHER)
 }
 
 /// `../` once for each level `ancestor` sits above `directory`.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn relative_to_ancestor(directory: &Path, ancestor: &Path) -> Option<String> {
     let depth = directory.strip_prefix(ancestor).ok()?.components().count();
     Some("../".repeat(depth))
@@ -348,10 +347,7 @@ fn relative_to_ancestor(directory: &Path, ancestor: &Path) -> Option<String> {
 /// One independent copy of the running kache per profile directory, addressed
 /// by the binary's identity so an upgrade pins a new copy and old launchers keep
 /// working until the target directory is cleaned.
-#[cfg(unix)]
 fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
     // macOS current_exe can name a relative symlink. Copy its target.
     let kache = kache
         .canonicalize()
@@ -369,23 +365,47 @@ fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
     let directory = profile
         .join(SHIM_DIR)
         .join(&identity.finalize().to_hex()[..32]);
-    let pinned = directory.join("kache");
-    if std::fs::symlink_metadata(&pinned)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
-    {
+    let pinned = directory.join(PINNED_KACHE);
+    if std::fs::symlink_metadata(&pinned).is_ok_and(|metadata| independent_file(&metadata)) {
         return Ok(pinned);
     }
     std::fs::create_dir_all(&directory)?;
     let temporary = tempfile::TempDir::new_in(&directory)?;
-    let staged = temporary.path().join("kache");
+    let staged = temporary.path().join(PINNED_KACHE);
     if kache_fs::try_reflink(&kache, &staged).is_err() {
         kache_fs::copy_writable(&kache, &staged, true)?;
     }
     kache_fs::set_writable_permissions(&staged, true)?;
     wait_for_no_writers(&staged);
     // Replace old symlink pins atomically. Concurrent installers pin the same bytes.
-    std::fs::rename(&staged, &pinned)?;
+    publish_pin(&staged, &pinned)?;
     Ok(pinned)
+}
+
+/// Move a staged pin into place.
+#[cfg(not(windows))]
+pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
+    std::fs::rename(staged, pinned)
+}
+
+/// Move a staged pin into place. Windows refuses to replace an executable
+/// that is running, which is the pin of an installer that got here first.
+#[cfg(windows)]
+#[mutants::skip] // Compiled for Windows only; the mutation lane runs on Linux.
+pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
+    match std::fs::rename(staged, pinned) {
+        Err(_) if pinned.is_file() => Ok(()),
+        result => result,
+    }
+}
+
+/// A regular file that is no other name's hardlink.
+pub(crate) fn independent_file(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    let single = std::os::unix::fs::MetadataExt::nlink(metadata) == 1;
+    #[cfg(not(unix))]
+    let single = true;
+    metadata.is_file() && single
 }
 
 /// Longest [`wait_for_no_writers`] waits for children to drop a file.
@@ -476,7 +496,7 @@ fn wait_for_read_lease(
 }
 
 /// No leases outside Linux; macOS has no ETXTBSY for these files.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn wait_for_no_writers(_path: &Path) {}
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -3735,10 +3755,11 @@ mod tests {
             None,
             "the binary has to exist before it can be shimmed"
         );
-        let binary = unit.join(crate::args::format_crate_output_stem(
-            "build_script_build",
-            "-1",
-        ));
+        let binary = unit.join(if cfg!(windows) {
+            "build_script_build-1.exe"
+        } else {
+            "build_script_build-1"
+        });
         std::fs::write(&binary, "elf").unwrap();
         assert_eq!(compiled_build_script(&good), Some(binary));
         let deps = dir.path().join("debug").join("deps");
@@ -3819,7 +3840,11 @@ mod tests {
         ]);
         assert_eq!(
             build_script_output(&args),
-            Some(unit.join("build_script_build-1"))
+            Some(unit.join(if cfg!(windows) {
+                "build_script_build-1.exe"
+            } else {
+                "build_script_build-1"
+            }))
         );
         assert_eq!(compiled_build_script(&args), None);
 
@@ -3837,7 +3862,11 @@ mod tests {
         ]);
         assert_eq!(
             build_script_output_for(&args, false),
-            Some(out.join("build_script_build"))
+            Some(out.join(if cfg!(windows) {
+                "build_script_build.exe"
+            } else {
+                "build_script_build"
+            }))
         );
         assert_eq!(
             build_script_output_for(&args, true),
@@ -4726,14 +4755,17 @@ mod tests {
         assert_eq!(output.stdout, b"pinned\n");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn the_launcher_is_not_installed_while_the_switch_is_off() {
+    fn the_launcher_is_installed_only_for_a_cached_script_with_the_switch_on() {
         let _lock = crate::test_support::process_state_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let unit = dir.path().join("debug/build/pkg-1");
         std::fs::create_dir_all(&unit).unwrap();
-        let executable = unit.join("build_script_build-1");
+        let executable = unit.join(if cfg!(windows) {
+            "build_script_build-1.exe"
+        } else {
+            "build_script_build-1"
+        });
         kache_fs::testutil::write_executable(&executable, "#!/bin/sh\necho real\n");
         let args = RustcArgs::parse(
             &[
@@ -4753,7 +4785,7 @@ mod tests {
         .unwrap();
         // SAFETY: the process-state lock serialises environment edits.
         unsafe { std::env::set_var(ENABLE_ENV, "0") };
-        install_shim(&args);
+        install_shim(&args, true);
         unsafe { std::env::remove_var(ENABLE_ENV) };
         assert_eq!(
             std::fs::read_to_string(&executable).unwrap(),
@@ -4761,7 +4793,12 @@ mod tests {
             "the binary is left alone"
         );
         assert!(!with_suffix(&executable, REAL_SUFFIX).exists());
-        install_shim(&args);
+        install_shim(&args, false);
+        assert!(
+            !with_suffix(&executable, REAL_SUFFIX).exists(),
+            "a script whose binary is not cached keeps running as it is"
+        );
+        install_shim(&args, true);
         assert!(
             with_suffix(&executable, REAL_SUFFIX).is_file(),
             "the same invocation installs once the switch is back on"
@@ -8703,7 +8740,6 @@ mod tests {
     /// The state two overlapping installs left behind in kunobi-ninja/kache#1808:
     /// the launcher preserved as the script. kache must not run it, from the
     /// compiled binary's path or from Cargo's `build-script-build` hardlink.
-    #[cfg(unix)]
     #[test]
     fn find_real_never_returns_a_launcher_preserved_as_the_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -8726,7 +8762,6 @@ mod tests {
 
     /// A launcher Cargo started through a preserved script's name, even one
     /// whose bytes are not this kache's launcher, names no script to run.
-    #[cfg(unix)]
     #[test]
     fn find_real_refuses_a_path_that_is_itself_a_preserved_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -8739,7 +8774,6 @@ mod tests {
 
     /// The second of two installs for one build script finds the launcher
     /// and keeps the script the first one preserved.
-    #[cfg(unix)]
     #[test]
     fn installing_the_launcher_twice_keeps_the_preserved_script() {
         let dir = tempfile::tempdir().unwrap();
@@ -8767,7 +8801,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn is_launcher_compares_length_and_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -8793,7 +8826,6 @@ mod tests {
         assert!(!is_launcher(&dir.path().join("missing")));
     }
 
-    #[cfg(unix)]
     #[test]
     fn launcher_compilation_recognition_uses_the_invocation_before_outputs_exist() {
         let dir = tempfile::tempdir().unwrap();
@@ -8907,7 +8939,6 @@ mod tests {
         probe(false);
     }
 
-    #[cfg(unix)]
     #[test]
     fn install_leaves_the_script_untouched_when_the_lock_cannot_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -9025,7 +9056,6 @@ mod tests {
     /// Two wrappers that restored the same build script install its launcher
     /// at the same moment, as in kunobi-ninja/kache#1808. Whichever goes
     /// second, the script stays preserved.
-    #[cfg(unix)]
     #[test]
     fn overlapping_installs_keep_the_preserved_script() {
         let dir = tempfile::tempdir().unwrap();

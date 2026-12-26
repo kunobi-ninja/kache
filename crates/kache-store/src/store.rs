@@ -6266,7 +6266,15 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     }
 
     /// Remove registered incremental directories and prune stale registry rows.
-    pub fn clean_registered_incremental_dirs(&self) -> Result<usize> {
+    ///
+    /// `hold(dir)` gives a guard kept while `dir` is removed, or `None` while
+    /// a build may be using it. A build without Kache in the same target
+    /// writes there, so such a directory stays, still registered, until a
+    /// later pass can hold it.
+    pub fn clean_registered_incremental_dirs<G>(
+        &self,
+        hold: impl Fn(&Path) -> Option<G>,
+    ) -> Result<usize> {
         self.refuse_write("clean incremental directories")?;
         let paths: Vec<String> = {
             let mut stmt = self
@@ -6299,6 +6307,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
                 continue;
             }
 
+            let Some(_held) = hold(&path) else {
+                continue;
+            };
             match fs::remove_dir_all(&path) {
                 Ok(()) => {
                     self.db.execute(

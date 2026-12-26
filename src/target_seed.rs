@@ -631,7 +631,6 @@ fn copy_unit(
     deadline: Instant,
 ) -> std::io::Result<()> {
     let relocation = relocation::Relocation::for_unit(from, to, layout, unit, deadline)?;
-    #[cfg(unix)]
     {
         let out = build_script_out_dir(from, layout, unit);
         let record = match layout {
@@ -931,10 +930,7 @@ pub(crate) fn seed(
 
 /// Copy the executable this unit's launcher needs before publishing the unit.
 /// Each profile owns its inode, including pins inherited from older donors.
-#[cfg(unix)]
 fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std::io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     use std::path::Component;
 
     let record = match std::fs::read(record) {
@@ -948,7 +944,7 @@ fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std
     let invalid =
         || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid launcher pin path");
     let relative = record.split(|&byte| byte == 0).nth(1).ok_or_else(invalid)?;
-    let relative = Path::new(OsStr::from_bytes(relative));
+    let relative = Path::new(pin_path(relative).ok_or_else(invalid)?);
     let mut parts = relative.components();
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (
@@ -956,12 +952,13 @@ fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std
             Some(Component::Normal(_)),
             Some(Component::Normal(name)),
             None,
-        ) if shims == crate::build_script::SHIM_DIR && name == "kache" => {}
+        ) if shims == crate::build_script::SHIM_DIR
+            && name == crate::build_script::PINNED_KACHE => {}
         _ => return Err(invalid()),
     }
     let pinned = to.join(relative);
     if std::fs::symlink_metadata(&pinned)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
+        .is_ok_and(|metadata| crate::build_script::independent_file(&metadata))
     {
         return Ok(());
     }
@@ -969,12 +966,21 @@ fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std
     let directory = pinned.parent().ok_or_else(invalid)?;
     std::fs::create_dir_all(directory)?;
     let temporary = tempfile::TempDir::new_in(directory)?;
-    let staged = temporary.path().join("kache");
+    let staged = temporary.path().join(crate::build_script::PINNED_KACHE);
     if kache_fs::try_reflink(&source, &staged).is_err() {
         kache_fs::copy_writable(&source, &staged, true)?;
     }
     kache_fs::set_writable_permissions(&staged, true)?;
-    std::fs::rename(staged, pinned)
+    crate::build_script::publish_pin(&staged, &pinned)
+}
+
+/// The pinned kache's path as a launch record holds it: any bytes on Unix,
+/// text on Windows.
+fn pin_path(recorded: &[u8]) -> Option<&OsStr> {
+    #[cfg(unix)]
+    return Some(std::os::unix::ffi::OsStrExt::from_bytes(recorded));
+    #[cfg(not(unix))]
+    std::str::from_utf8(recorded).ok().map(OsStr::new)
 }
 
 /// What Cargo writes to `CACHEDIR.TAG` in a target directory it creates.
@@ -1609,7 +1615,6 @@ source = "git+https://example.com/gitdep#abc"
         }
     }
 
-    #[cfg(unix)]
     fn launcher_record(profile: &Path, layout: Layout, relative: &str) -> PathBuf {
         let record = match layout {
             Layout::PerUnit => profile.join("build/dep/0123456789abcdef/out/.kache-launch"),
@@ -1722,6 +1727,31 @@ source = "git+https://example.com/gitdep#abc"
         );
         assert_eq!(seeded, Seeded::default());
         assert!(!new.target_dir.join(PROFILE).join(shims).exists());
+    }
+
+    /// The pin's file name is the platform's (`kache.exe` on Windows), and
+    /// its recorded path uses the platform's separator.
+    #[test]
+    fn a_seeded_pin_is_copied_under_the_name_the_launcher_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        let relative = Path::new(crate::build_script::SHIM_DIR)
+            .join("pin")
+            .join(crate::build_script::PINNED_KACHE);
+        write(&from.join(&relative), "donor executable");
+        let record = launcher_record(&from, Layout::Shared, relative.to_str().unwrap());
+        pin_launcher(&from, &to, &record, later()).unwrap();
+        let name = if cfg!(windows) { "kache.exe" } else { "kache" };
+        let copied = to
+            .join(crate::build_script::SHIM_DIR)
+            .join("pin")
+            .join(name);
+        assert_eq!(std::fs::read(&copied).unwrap(), b"donor executable");
+        assert_ne!(
+            kache_fs::file_identity(&copied).unwrap(),
+            kache_fs::file_identity(&from.join(&relative)).unwrap()
+        );
     }
 
     #[cfg(unix)]

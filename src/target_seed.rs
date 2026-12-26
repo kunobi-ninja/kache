@@ -747,21 +747,33 @@ fn copy_tree(
         .map(|relocation| relocation.contents(from, deadline))
         .transpose()?
         .flatten();
-    copy_file(from, to, &metadata, contents.as_deref())
+    copy_file(
+        from,
+        to,
+        &metadata,
+        contents.as_deref(),
+        Some(tree.cache_dir),
+    )
 }
 
 /// Copy the file `from` to `to`, giving it `metadata`'s permissions and
 /// modification time. A Linux reflink creates `to` with the default mode, so
 /// without the permissions a seeded build script is one Cargo cannot execute.
+/// Where there is no reflink, an `.rlib` the store at `cache_dir` holds may be
+/// linked instead (see [`link_stored_rlib`]).
 fn copy_file(
     from: &Path,
     to: &Path,
     metadata: &std::fs::Metadata,
     contents: Option<&[u8]>,
+    cache_dir: Option<&Path>,
 ) -> std::io::Result<()> {
     if let Some(contents) = contents {
         std::fs::write(to, contents)?;
     } else if kache_store::link::try_reflink(from, to).is_err() {
+        if cache_dir.is_some_and(|cache_dir| link_stored_rlib(from, to, metadata, cache_dir)) {
+            return Ok(());
+        }
         std::fs::copy(from, to)?;
     }
     filetime::set_file_mtime(
@@ -769,6 +781,33 @@ fn copy_file(
         filetime::FileTime::from_last_modification_time(metadata),
     )?;
     std::fs::set_permissions(to, metadata.permissions())
+}
+
+/// Link `to` to the blob in the store at `cache_dir` that holds the `.rlib`
+/// at `from`, whose metadata is `metadata`, so every target seeded with the
+/// unit shares one copy of it. Whether it linked.
+///
+/// The link keeps the blob's own time and mode; neither is changed, since
+/// other targets share them. Cargo dates a unit by its newest output, and the
+/// `.rmeta` it keeps beside the `.rlib` is copied with the donor's time, so
+/// a blob no newer than `from` leaves the unit exactly as fresh as a copy
+/// would. A lone `.rlib`, or one whose blob is newer, is copied.
+fn link_stored_rlib(
+    from: &Path,
+    to: &Path,
+    metadata: &std::fs::Metadata,
+    cache_dir: &Path,
+) -> bool {
+    cfg!(unix)
+        && from.extension() == Some(OsStr::new("rlib"))
+        && from.with_extension("rmeta").is_file()
+        && kache_store::file_hash::hash_file(from).is_ok_and(|hash| {
+            let blob = kache_store::blob_path_in_store_dir(&cache_dir.join("store"), &hash);
+            std::fs::metadata(&blob)
+                .and_then(|blob| Ok(blob.modified()? <= metadata.modified()?))
+                .unwrap_or(false)
+                && std::fs::hard_link(&blob, to).is_ok()
+        })
 }
 
 /// What a seeding did.
@@ -1957,6 +1996,145 @@ source = "git+https://example.com/gitdep#abc"
                 Seeded::default(),
                 "{layout:?}"
             );
+        }
+    }
+
+    /// Without reflinks, a seeded `.rlib` beside its `.rmeta` shares the
+    /// store's blob, every other file is a private copy with the donor's
+    /// time, and the blob keeps its own time and mode.
+    #[cfg(unix)]
+    #[test]
+    fn without_clones_a_seed_links_each_stored_rlib_beside_its_rmeta() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        for layout in [Layout::PerUnit, Layout::Shared] {
+            let dir = tempfile::tempdir().unwrap();
+            let probe = dir.path().join("probe");
+            write(&probe, "probe");
+            if kache_store::link::try_reflink(&probe, &dir.path().join("clone")).is_ok() {
+                eprintln!("reflink available; seeded files are clones here");
+                return;
+            }
+            let donor = donor(dir.path(), "a", layout);
+            let from = donor.target_dir.join(PROFILE);
+            let (rlib, rmeta) = match layout {
+                Layout::PerUnit => {
+                    let out = Path::new("build/dep").join(HASH).join("out");
+                    (out.join("lib.rlib"), out.join("lib.rmeta"))
+                }
+                Layout::Shared => (
+                    PathBuf::from(format!("deps/libdep-{HASH}.rlib")),
+                    PathBuf::from(format!("deps/libdep-{HASH}.rmeta")),
+                ),
+            };
+            write(&from.join(&rmeta), "rmeta");
+            let cache = cache_storing(&dir.path().join("cache"), &["rlib", "rmeta"]);
+            let blob = |content: &str| {
+                kache_store::blob_path_in_store_dir(
+                    &cache.join("store"),
+                    blake3::hash(content.as_bytes()).to_hex().as_str(),
+                )
+            };
+            let (old, donor_time) = (
+                filetime::FileTime::from_unix_time(1_000_000_000, 0),
+                filetime::FileTime::from_unix_time(1_100_000_000, 0),
+            );
+            for content in ["rlib", "rmeta"] {
+                filetime::set_file_mtime(blob(content), old).unwrap();
+                std::fs::set_permissions(blob(content), std::fs::Permissions::from_mode(0o444))
+                    .unwrap();
+            }
+            for file in walk(&from) {
+                filetime::set_file_mtime(&file, donor_time).unwrap();
+            }
+
+            let new = checkout(dir.path(), "b");
+            let seeded = seed(&new, VERSION, std::slice::from_ref(&donor), &cache, later());
+            assert_eq!(seeded.units, 1, "{layout:?}");
+            let to = new.target_dir.join(PROFILE);
+            let metadata = |path: &Path| std::fs::metadata(path).unwrap();
+            let mtime =
+                |path: &Path| filetime::FileTime::from_last_modification_time(&metadata(path));
+            assert_eq!(
+                metadata(&to.join(&rlib)).ino(),
+                metadata(&blob("rlib")).ino(),
+                "{layout:?}"
+            );
+            assert_eq!(metadata(&blob("rlib")).nlink(), 2, "{layout:?}");
+            assert_eq!(mtime(&blob("rlib")), old, "{layout:?}");
+            assert_eq!(metadata(&blob("rlib")).permissions().mode() & 0o777, 0o444);
+            assert_ne!(
+                metadata(&to.join(&rmeta)).ino(),
+                metadata(&blob("rmeta")).ino()
+            );
+            assert_eq!(mtime(&to.join(&rmeta)), donor_time, "{layout:?}");
+            assert_eq!(std::fs::read(to.join(&rlib)).unwrap(), b"rlib");
+        }
+    }
+
+    /// Only an `.rlib` with its `.rmeta` beside it, held by the store in a
+    /// blob no newer than the donor's file, is linked; anything else is a
+    /// private copy with the donor's time and mode.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_stored_rlib_beside_its_rmeta_and_no_newer_than_it_is_linked() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join("probe");
+        write(&probe, "probe");
+        if kache_store::link::try_reflink(&probe, &dir.path().join("clone")).is_ok() {
+            eprintln!("reflink available; copied files are clones here");
+            return;
+        }
+        let cache = cache_storing(&dir.path().join("cache"), &["stored"]);
+        let blob = kache_store::blob_path_in_store_dir(
+            &cache.join("store"),
+            blake3::hash(b"stored").to_hex().as_str(),
+        );
+        std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let time = |seconds| filetime::FileTime::from_unix_time(seconds, 0);
+        let donor = dir.path().join("donor");
+        // (file, its contents, whether to write an .rmeta beside it, blob
+        // time, whether it links). The .rmeta is its own neighbour.
+        let cases = [
+            ("older.rlib", "stored", true, 1_000_000_000, true),
+            ("same.rlib", "stored", true, 1_100_000_000, true),
+            ("newer.rlib", "stored", true, 1_200_000_000, false),
+            ("lone.rlib", "stored", false, 1_000_000_000, false),
+            ("other.rlib", "not stored", true, 1_000_000_000, false),
+            ("meta.rmeta", "stored", false, 1_000_000_000, false),
+        ];
+        for (name, contents, rmeta, blob_time, links) in cases {
+            let from = donor.join(name);
+            write(&from, contents);
+            if rmeta {
+                write(&from.with_extension("rmeta"), "rmeta");
+            }
+            std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o640)).unwrap();
+            filetime::set_file_mtime(&from, time(1_100_000_000)).unwrap();
+            filetime::set_file_mtime(&blob, time(blob_time)).unwrap();
+            let metadata = std::fs::metadata(&from).unwrap();
+            for cache_dir in [None, Some(cache.as_path())] {
+                let to = dir.path().join(format!("{name}-{}", cache_dir.is_some()));
+                copy_file(&from, &to, &metadata, None, cache_dir).unwrap();
+                let copied = std::fs::metadata(&to).unwrap();
+                let blob_metadata = std::fs::metadata(&blob).unwrap();
+                assert_eq!(std::fs::read_to_string(&to).unwrap(), contents);
+                if links && cache_dir.is_some() {
+                    assert_eq!(copied.ino(), blob_metadata.ino(), "{name}");
+                    assert_eq!(copied.mtime(), blob_time, "{name} keeps the blob's time");
+                    assert_eq!(copied.permissions().mode() & 0o777, 0o444, "{name}");
+                    assert_eq!(blob_metadata.nlink(), 2, "{name}");
+                    std::fs::remove_file(&to).unwrap();
+                } else {
+                    assert_ne!(copied.ino(), blob_metadata.ino(), "{name}");
+                    assert_eq!(copied.mtime(), 1_100_000_000, "{name}");
+                    assert_eq!(copied.permissions().mode() & 0o777, 0o640, "{name}");
+                    assert_eq!(blob_metadata.nlink(), 1, "{name}");
+                }
+                assert_eq!(blob_metadata.mtime(), blob_time, "{name}");
+            }
         }
     }
 
@@ -3416,7 +3594,14 @@ source = "git+https://example.com/gitdep#abc"
         write(&recorded, "");
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o751)).unwrap();
         let to = dir.path().join("copy");
-        copy_file(&from, &to, &std::fs::metadata(&recorded).unwrap(), None).unwrap();
+        copy_file(
+            &from,
+            &to,
+            &std::fs::metadata(&recorded).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
         let mode = std::fs::metadata(&to).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o751);
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "binary");
@@ -3434,7 +3619,14 @@ source = "git+https://example.com/gitdep#abc"
         permissions.set_readonly(true);
         std::fs::set_permissions(&recorded, permissions).unwrap();
         let to = dir.path().join("copy");
-        copy_file(&from, &to, &std::fs::metadata(&recorded).unwrap(), None).unwrap();
+        copy_file(
+            &from,
+            &to,
+            &std::fs::metadata(&recorded).unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(std::fs::metadata(&to).unwrap().permissions().readonly());
         assert_eq!(std::fs::read_to_string(&to).unwrap(), "binary");
     }

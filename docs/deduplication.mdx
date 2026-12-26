@@ -29,6 +29,8 @@ Other executable and loadable outputs use clone or copy, never the hardlink fall
 
 Restored reflinks and copies are writable by their owner, so a later compiler invocation can overwrite them after you remove the Kache wrapper. Immutable Rust reflinks gain owner write access while retaining their other permissions and leaving the cache blob read-only. A hardlink carrier shares permissions with the blob and stays read-only; rebuilding those outputs without Kache can require removing them first.
 
+[Seeding](/docs/getting-started/configuration#new-checkouts) a new target directory from another checkout clones files where it can. Without clones, on Unix, every seeded target hardlinks a library's `.rlib` that has its `.rmeta` beside it to the blob in the store, and copies everything else.
+
 Upgrading does not rewrite outputs Cargo already considers fresh. If older read-only metadata blocks `cargo fix`, [rebuild the affected package's outputs](/docs/getting-started/troubleshooting#cargo-fix-cannot-write-old-metadata). The shared artifact cache can stay in place.
 
 Reflinks have independent inodes. A later write copies changed blocks instead of modifying the store blob.

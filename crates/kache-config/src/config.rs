@@ -566,7 +566,9 @@ pub struct Config {
     /// reflink). Off, at most one target directory shares a blob's inode and
     /// later consumers get a private copy, because the restore-time mtime
     /// stamp on a shared inode re-dates the artifact in the other tree and
-    /// can make that tree's dependents look stale (#794). Turn this on when
+    /// can make that tree's dependents look stale (#794). A library's `.rlib`
+    /// restored with its `.rmeta` is never stamped, so every target directory
+    /// shares it with or without this setting. Turn this on when
     /// target directories are single-use — a CI job's tree that no later
     /// `cargo` will examine — and restores of already-cached artifacts cost
     /// a link instead of a copy. Set via `KACHE_SHARED_HARDLINK_RESTORES=1`

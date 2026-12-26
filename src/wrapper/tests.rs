@@ -2406,6 +2406,7 @@ fn restore_failure_reasons_flatten_archive_text() {
         &deps.join("foo.dsym.tar"),
         ArtifactKind::DebugBundle,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -5648,6 +5649,7 @@ fn materialize_cached_artifact_reports_missing_blob_as_cache_miss() {
         &target,
         ArtifactKind::Library,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -5692,6 +5694,7 @@ fn materialize_cached_artifact_expands_depinfo_blob_without_rewriting_store_blob
         &target,
         ArtifactKind::DepInfo,
         None,
+        false,
         &anchor,
         dir.path(),
         None,
@@ -5740,6 +5743,7 @@ fn materialize_refuses_dep_info_that_lacks_environment_values() {
         &target,
         ArtifactKind::DepInfo,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -5773,6 +5777,7 @@ fn materialize_non_utf8_dep_info_requires_extra_inputs_to_be_inactive() {
             &target,
             ArtifactKind::DepInfo,
             None,
+            false,
             dir.path(),
             dir.path(),
             None,
@@ -5826,6 +5831,7 @@ fn materialize_cached_artifact_writes_the_validated_dep_info_bytes() {
         &target,
         ArtifactKind::DepInfo,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -5880,6 +5886,7 @@ fn materialize_cached_artifact_restores_executable_bit_recorded_at_insert() {
         &target,
         ArtifactKind::Other("rustc:unknown"),
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -5922,6 +5929,7 @@ fn materialize_cached_artifact_leaves_non_executable_artifacts_unexecutable() {
         &target,
         ArtifactKind::Library,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -5946,45 +5954,138 @@ fn materialize_cached_artifact_leaves_non_executable_artifacts_unexecutable() {
 fn restore_link_strategy_shares_only_the_named_loadable_kind() {
     use link::LinkStrategy::{Copy, ExecutableHardlink, Hardlink, WritableCopy};
     assert_eq!(
-        restore_link_strategy(ArtifactKind::Metadata, false, None),
+        restore_link_strategy(ArtifactKind::Metadata, "libfoo.rmeta", false, None, false),
         WritableCopy
     );
     assert_eq!(
-        restore_link_strategy(ArtifactKind::Metadata, true, None),
+        restore_link_strategy(ArtifactKind::Metadata, "libfoo.rmeta", true, None, false),
         Copy
     );
     let proc_macro = Some(ArtifactKind::DynamicLibrary);
     let build_script = Some(ArtifactKind::Executable);
     assert_eq!(
-        restore_link_strategy(ArtifactKind::DynamicLibrary, true, proc_macro),
+        restore_link_strategy(
+            ArtifactKind::DynamicLibrary,
+            "libfoo.so",
+            true,
+            proc_macro,
+            false
+        ),
         ExecutableHardlink
     );
     assert_eq!(
-        restore_link_strategy(ArtifactKind::Executable, true, build_script),
+        restore_link_strategy(
+            ArtifactKind::Executable,
+            "build_script_build",
+            true,
+            build_script,
+            false
+        ),
         ExecutableHardlink
     );
     // The rest of the same compile keeps its ordinary strategy.
     assert_eq!(
-        restore_link_strategy(ArtifactKind::DepInfo, false, proc_macro),
+        restore_link_strategy(ArtifactKind::DepInfo, "foo.d", false, proc_macro, false),
         Hardlink
     );
     assert_eq!(
-        restore_link_strategy(ArtifactKind::Executable, true, proc_macro),
+        restore_link_strategy(
+            ArtifactKind::Executable,
+            "build_script_build",
+            true,
+            proc_macro,
+            false
+        ),
         Copy
     );
     // Without the gate every executable is a private copy.
     assert_eq!(
-        restore_link_strategy(ArtifactKind::DynamicLibrary, true, None),
+        restore_link_strategy(ArtifactKind::DynamicLibrary, "libfoo.so", true, None, false),
         Copy
     );
     assert_eq!(
-        restore_link_strategy(ArtifactKind::Other("rustc:unknown"), true, None),
+        restore_link_strategy(
+            ArtifactKind::Other("rustc:unknown"),
+            "foo",
+            true,
+            None,
+            false
+        ),
         Copy
     );
     assert_eq!(
-        restore_link_strategy(ArtifactKind::Library, false, None),
+        restore_link_strategy(ArtifactKind::Library, "libfoo.a", false, None, false),
         Hardlink
     );
+}
+
+#[test]
+fn only_an_rlib_beside_its_rmeta_shares_its_blob_with_every_target() {
+    use link::LinkStrategy::{Copy, ExecutableHardlink, Hardlink, SharedHardlink, WritableCopy};
+    assert_eq!(
+        restore_link_strategy(ArtifactKind::Library, "libfoo.rlib", false, None, true),
+        SharedHardlink
+    );
+    // A lone `.rlib` takes the stamp itself, so it is private.
+    assert_eq!(
+        restore_link_strategy(ArtifactKind::Library, "libfoo.rlib", false, None, false),
+        WritableCopy
+    );
+    // A static library beside the `.rmeta` keeps its own time: tools outside
+    // Cargo decide by it whether to link again.
+    assert_eq!(
+        restore_link_strategy(ArtifactKind::Library, "libfoo.a", false, None, true),
+        Hardlink
+    );
+    // The `.rmeta` stays private, because it takes the unit's stamp, and other
+    // kinds keep their strategy.
+    assert_eq!(
+        restore_link_strategy(ArtifactKind::Metadata, "libfoo.rmeta", false, None, true),
+        WritableCopy
+    );
+    assert_eq!(
+        restore_link_strategy(ArtifactKind::Object, "foo.o", false, None, true),
+        Hardlink
+    );
+    // An execute bit and the compile's shared loadable still decide first.
+    assert_eq!(
+        restore_link_strategy(ArtifactKind::Library, "libfoo.rlib", true, None, true),
+        Copy
+    );
+    assert_eq!(
+        restore_link_strategy(
+            ArtifactKind::Library,
+            "libfoo.rlib",
+            false,
+            Some(ArtifactKind::Library),
+            true
+        ),
+        ExecutableHardlink
+    );
+}
+
+#[test]
+fn only_an_entry_holding_an_rmeta_restores_metadata() {
+    let args = rustc_args(&[
+        "rustc",
+        "--crate-name",
+        "foo",
+        "--crate-type",
+        "lib",
+        "src/lib.rs",
+        "--emit",
+        "metadata,link",
+        "--out-dir",
+        "/target/debug/deps",
+        "-C",
+        "extra-filename=-1",
+    ]);
+    let compiler = RustcCompiler::new();
+    let restores =
+        |names: &[&str]| restores_metadata(&compiler, &args, &entry_meta_with_files(names));
+    assert!(restores(&["libfoo-1.rlib", "libfoo-1.rmeta", "foo-1.d"]));
+    assert!(restores(&["libfoo-1.rmeta"]));
+    assert!(!restores(&["libfoo-1.rlib", "foo-1.d"]));
 }
 
 #[test]
@@ -6062,6 +6163,7 @@ fn materialize_shared_loadable_restores_a_loadable_file_and_leaves_the_blob() {
         &target,
         ArtifactKind::DynamicLibrary,
         Some(ArtifactKind::DynamicLibrary),
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -6144,6 +6246,101 @@ fn restore_from_cache_shares_a_proc_macro_inode_but_copies_a_user_binary() {
     assert_eq!(mode & 0o777, 0o755);
 }
 
+/// Without reflink, every target directory links a library's `.rlib` to the
+/// one blob and none re-dates it, so a restore in tree B cannot change tree
+/// A's file (#794). The `.rmeta` beside it is private in each tree and takes
+/// the stamp Cargo compares. An entry with no `.rmeta` restores its `.rlib`
+/// as a private copy in every tree, because that file gets the stamp.
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_from_cache_shares_an_rlib_across_targets_without_redating_it() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let store = Store::open(&config).unwrap();
+    let blob_time = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+    let blob = |hash: &str, content: &[u8]| {
+        create_blob(&store, hash, content);
+        let path = store.blob_path(hash);
+        filetime::set_file_mtime(&path, blob_time).unwrap();
+        path
+    };
+    let rlib = blob(&"a".repeat(64), b"rlib with metadata");
+    let rmeta = blob(&"b".repeat(64), b"rmeta");
+    let lone_rlib = blob(&"c".repeat(64), b"rlib alone");
+    if crate::link::try_reflink(&rlib, &dir.path().join("probe")).is_ok() {
+        eprintln!("reflink available; the no-CoW restore path is not reachable here");
+        return;
+    }
+    let restore = |tree: &str, crate_name: &str, files: Vec<crate::store::CachedFile>| {
+        let out_dir = dir.path().join(tree).join("debug/deps");
+        let emit = if files.len() > 1 {
+            "metadata,link"
+        } else {
+            "link"
+        };
+        let args = rustc_args(&[
+            "rustc",
+            "--crate-name",
+            crate_name,
+            "--crate-type",
+            "lib",
+            "src/lib.rs",
+            "--emit",
+            emit,
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "-C",
+            "extra-filename=-1",
+        ]);
+        let kinds: Vec<&str> = emit.split(',').collect();
+        let meta = entry_meta(crate_name, files, &kinds);
+        restore_from_cache(&config, &RustcCompiler::new(), &store, &args, &meta, None).unwrap();
+        out_dir
+    };
+    let with_metadata = || {
+        vec![
+            cached_file("libfoo-1.rlib", &"a".repeat(64)),
+            cached_file("libfoo-1.rmeta", &"b".repeat(64)),
+        ]
+    };
+    let ino = |path: &Path| std::fs::metadata(path).unwrap().ino();
+    let mtime = |path: &Path| {
+        filetime::FileTime::from_last_modification_time(&std::fs::metadata(path).unwrap())
+    };
+
+    let tree_a = restore("a", "foo", with_metadata());
+    let tree_b = restore("b", "foo", with_metadata());
+    for tree in [&tree_a, &tree_b] {
+        let restored = tree.join("libfoo-1.rlib");
+        assert_eq!(ino(&restored), ino(&rlib), "{}", restored.display());
+        assert_eq!(mtime(&restored), blob_time, "{}", restored.display());
+        let metadata = tree.join("libfoo-1.rmeta");
+        assert_ne!(ino(&metadata), ino(&rmeta), "{}", metadata.display());
+        assert!(mtime(&metadata) > blob_time, "{}", metadata.display());
+    }
+    assert_eq!(std::fs::metadata(&rlib).unwrap().nlink(), 3);
+
+    let alone = |tree: &str| {
+        restore(
+            tree,
+            "bar",
+            vec![cached_file("libbar-1.rlib", &"c".repeat(64))],
+        )
+    };
+    for tree in ["c", "d"] {
+        let restored = alone(tree).join("libbar-1.rlib");
+        assert_ne!(ino(&restored), ino(&lone_rlib), "{tree}");
+        assert!(
+            mtime(&restored) > blob_time,
+            "the lone rlib carries the stamp"
+        );
+    }
+    assert_eq!(std::fs::metadata(&lone_rlib).unwrap().nlink(), 1);
+    assert_eq!(mtime(&lone_rlib), blob_time);
+}
+
 // ── restored-blob digest reuse (kunobi-ninja/kache#540) ──────────
 
 /// A plain library restore is a verbatim blob copy, so the entry's recorded
@@ -6166,6 +6363,7 @@ fn materialize_reports_a_plain_library_restore_as_an_exact_blob_copy() {
         &target,
         ArtifactKind::Library,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -6204,6 +6402,7 @@ fn materialize_reports_a_rewritten_depinfo_restore_as_not_exact() {
         &target,
         ArtifactKind::DepInfo,
         None,
+        false,
         &dir.path().join("target"),
         dir.path(),
         None,
@@ -6240,6 +6439,7 @@ fn materialize_reports_an_untouched_external_action_as_an_exact_blob_copy() {
         &target,
         ArtifactKind::DynamicLibrary,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -6282,6 +6482,7 @@ fn seeding_does_not_attach_the_blobs_digest_to_a_file_overwritten_since_restore(
         &target,
         ArtifactKind::Library,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -6361,6 +6562,7 @@ fn materialize_reports_a_mutating_external_action_as_not_exact() {
         &target,
         ArtifactKind::DynamicLibrary,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -6398,6 +6600,7 @@ fn restore_loadable(
         target,
         ArtifactKind::DynamicLibrary,
         None,
+        false,
         anchor,
         anchor,
         None,
@@ -6784,6 +6987,7 @@ fn materialize_cached_artifact_unpacks_debug_bundle_beside_binary() {
         &target,
         ArtifactKind::DebugBundle,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -13777,7 +13981,7 @@ fn a_read_only_store_restores_by_copy() {
     let readonly = Store::open_read_only(&config).unwrap();
     let cached = cached_file("libfoo.rlib", hash);
     let platform = platform::current();
-    let restore = |store: &Store, target: &Path| {
+    let restore = |store: &Store, target: &Path, restores_metadata: bool| {
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         materialize_cached_artifact(
             crate::config::DEFAULT_RESTORE_MAX_SIZE,
@@ -13786,6 +13990,7 @@ fn a_read_only_store_restores_by_copy() {
             target,
             ArtifactKind::Library,
             None,
+            restores_metadata,
             dir.path(),
             dir.path(),
             None,
@@ -13798,23 +14003,30 @@ fn a_read_only_store_restores_by_copy() {
     };
     let blob = owner.blob_path(hash);
 
-    let from_readonly = dir.path().join("t1").join("libfoo.rlib");
-    restore(&readonly, &from_readonly);
-    assert_eq!(std::fs::read(&from_readonly).unwrap(), b"rlib bytes");
-    assert_ne!(
-        std::fs::metadata(&from_readonly).unwrap().ino(),
-        std::fs::metadata(&blob).unwrap().ino(),
-        "a read-only store's blob is never hardlinked into a target"
-    );
-    assert_eq!(std::fs::metadata(&blob).unwrap().nlink(), 1);
-    let mode = std::fs::metadata(&from_readonly)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o111, 0, "an rlib must not become executable");
-    assert_ne!(mode & 0o200, 0, "a private copy must be writable");
-    std::fs::write(&from_readonly, b"changed target").unwrap();
-    assert_eq!(std::fs::read(&blob).unwrap(), b"rlib bytes");
+    // Beside an `.rmeta` an rlib may share its blob with every target, but
+    // only the blob of this process's own store.
+    for restores_metadata in [false, true] {
+        let from_readonly = dir
+            .path()
+            .join(format!("t-{restores_metadata}"))
+            .join("libfoo.rlib");
+        restore(&readonly, &from_readonly, restores_metadata);
+        assert_eq!(std::fs::read(&from_readonly).unwrap(), b"rlib bytes");
+        assert_ne!(
+            std::fs::metadata(&from_readonly).unwrap().ino(),
+            std::fs::metadata(&blob).unwrap().ino(),
+            "a read-only store's blob is never hardlinked into a target"
+        );
+        assert_eq!(std::fs::metadata(&blob).unwrap().nlink(), 1);
+        let mode = std::fs::metadata(&from_readonly)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0, "an rlib must not become executable");
+        assert_ne!(mode & 0o200, 0, "a private copy must be writable");
+        std::fs::write(&from_readonly, b"changed target").unwrap();
+        assert_eq!(std::fs::read(&blob).unwrap(), b"rlib bytes");
+    }
 }
 
 #[cfg(unix)]
@@ -13865,6 +14077,7 @@ fn readonly_metadata_restores_honor_private_creation_permissions() {
         &target,
         ArtifactKind::Metadata,
         None,
+        false,
         dir.path(),
         dir.path(),
         None,
@@ -13936,6 +14149,7 @@ fn readonly_restore_keeps_executable_and_transformed_file_modes() {
             &target,
             kind,
             shared_loadable,
+            false,
             dir.path(),
             dir.path(),
             None,
@@ -15172,6 +15386,7 @@ fn restore_paths_honor_configured_debug_bundle_budget() {
             &target,
             ArtifactKind::DebugBundle,
             None,
+            false,
             root.path(),
             root.path(),
             None,

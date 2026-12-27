@@ -12423,10 +12423,10 @@ fn an_archive_linked_through_a_sealed_out_dir_counts_as_under_the_root() {
 
 /// `cc` writes the directory it built an MSVC library in into the library,
 /// at a length that moves every offset after it. A unit that links the
-/// library, or only names it in a check, keys it without that directory; a
-/// unit whose output copies its members stays bound to the path.
+/// library keys it without that directory; a unit whose output copies its
+/// members stays bound to the path.
 #[test]
-fn a_linked_or_checked_msvc_library_keys_the_same_in_any_build_directory() {
+fn a_linked_msvc_library_keys_the_same_in_any_build_directory() {
     let dir = tempfile::tempdir().unwrap();
     let fh = FileHasher::new();
     let build = |checkout: &str, code: &[u8]| {
@@ -12448,11 +12448,9 @@ fn a_linked_or_checked_msvc_library_keys_the_same_in_any_build_directory() {
         std::fs::metadata(&long).unwrap().len()
     );
     let hash = |lib: &Path, usage| fh.hash_static_lib_for(lib, usage).unwrap();
-    for usage in [StaticLibUse::Linked, StaticLibUse::Metadata] {
-        let digest = hash(&short, usage);
-        assert!(digest.starts_with("coff-ar-v1:"), "{usage:?}: {digest}");
-        assert_eq!(digest, hash(&long, usage), "{usage:?}");
-    }
+    let digest = hash(&short, StaticLibUse::Linked);
+    assert!(digest.starts_with("coff-ar-v1:"), "{digest}");
+    assert_eq!(digest, hash(&long, StaticLibUse::Linked));
     // An rlib or staticlib copies the members, paths included.
     for usage in [
         StaticLibUse::Rlib,
@@ -12461,23 +12459,105 @@ fn a_linked_or_checked_msvc_library_keys_the_same_in_any_build_directory() {
     ] {
         assert_ne!(hash(&short, usage), hash(&long, usage), "{usage:?}");
     }
-    // An archive kache cannot read keeps its path in a check too.
-    let opaque = short.with_file_name("opaque.lib");
-    std::fs::write(&opaque, b"not an archive kache can read").unwrap();
-    assert!(hash(&opaque, StaticLibUse::Metadata).starts_with("path-ar-v1:"));
     // Changed content keys differently, and so does another file name.
     let changed = build("c", b"other code");
     let renamed = short.with_file_name("ring_core_other.lib");
     std::fs::copy(&short, &renamed).unwrap();
-    for usage in [StaticLibUse::Linked, StaticLibUse::Metadata] {
-        assert_ne!(hash(&short, usage), hash(&changed, usage), "{usage:?}");
-        assert_ne!(hash(&short, usage), hash(&renamed, usage), "{usage:?}");
-    }
+    assert_ne!(
+        hash(&short, StaticLibUse::Linked),
+        hash(&changed, StaticLibUse::Linked)
+    );
+    assert_ne!(
+        hash(&short, StaticLibUse::Linked),
+        hash(&renamed, StaticLibUse::Linked)
+    );
 }
 
-/// A metadata-only compile of a library or staticlib only names the archive;
-/// one of a bin or test names it the way its link would. A unit that links
-/// the archive and also writes an rlib or staticlib copies it.
+/// Metadata-only compiles (`cargo check`, `cargo clippy`) never open static
+/// archives, so opaque or differing archives in separate target directories
+/// produce the same key while the `-l` spec stays keyed and unmodeled
+/// modifiers still fail closed.
+#[test]
+fn metadata_only_compile_skips_static_archive_content_and_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("t1");
+    let second = dir.path().join("t2");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let first_lib = first.join("libopaque.a");
+    let second_lib = second.join("libopaque.a");
+    std::fs::write(&first_lib, b"not an archive kache can read (one)").unwrap();
+    std::fs::write(&second_lib, b"not an archive kache can read (two)").unwrap();
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("x86_64-pc-windows-msvc", &normalizer);
+    let fold_check = |crate_type: &str, test: bool, lib_spec: &str, native_dir: &Path| {
+        let mut argv = vec![
+            "rustc".to_string(),
+            "src/lib.rs".to_string(),
+            "--crate-type".to_string(),
+            crate_type.to_string(),
+            "--emit=dep-info,metadata".to_string(),
+            "-l".to_string(),
+            lib_spec.to_string(),
+        ];
+        if test {
+            argv.push("--test".to_string());
+        }
+        fold_inputs(&argv, &[native_dir.to_path_buf()], &[], &context)
+    };
+    for (crate_type, test) in [
+        ("lib", false),
+        ("staticlib", false),
+        ("bin", false),
+        ("cdylib", false),
+        ("lib,cdylib", false),
+        ("lib", true),
+    ] {
+        let one = fold_check(crate_type, test, "static=opaque", &first)
+            .unwrap()
+            .0;
+        let two = fold_check(crate_type, test, "static=opaque", &second)
+            .unwrap()
+            .0;
+        let missing = fold_check(
+            crate_type,
+            test,
+            "static=opaque",
+            &dir.path().join("absent"),
+        )
+        .unwrap()
+        .0;
+        assert_eq!(one, two, "{crate_type} test={test}");
+        assert_eq!(one, missing, "{crate_type} test={test}");
+        let renamed_spec = fold_check(crate_type, test, "static=other", &first)
+            .unwrap()
+            .0;
+        assert_ne!(one, renamed_spec, "{crate_type} test={test}");
+        assert!(
+            fold_check(crate_type, test, "static=opaque:bar", &first).is_err(),
+            "{crate_type} test={test} must reject unmodeled modifiers"
+        );
+    }
+    // Positive control: a linking compile still binds the archive.
+    let link_argv = vec![
+        "rustc".to_string(),
+        "src/lib.rs".to_string(),
+        "--crate-type".to_string(),
+        "bin".to_string(),
+        "--emit=dep-info,metadata,link".to_string(),
+        "-l".to_string(),
+        "static=opaque".to_string(),
+    ];
+    let linked_one = fold_inputs(&link_argv, std::slice::from_ref(&first), &[], &context)
+        .unwrap()
+        .0;
+    let linked_two = fold_inputs(&link_argv, std::slice::from_ref(&second), &[], &context)
+        .unwrap()
+        .0;
+    assert_ne!(linked_one, linked_two);
+}
+
+/// A unit that links the archive and also writes an rlib or staticlib copies it.
 #[test]
 fn an_archive_use_follows_what_the_unit_writes() {
     let archive = Path::new("/w/target/debug/build/s-1/out/libfoo.a");
@@ -12492,15 +12572,9 @@ fn an_archive_use_follows_what_the_unit_writes() {
         }
         linked_archive_use(&RustcArgs::parse(&argv).unwrap(), archive, None)
     };
-    let check = "dep-info,metadata";
     let build = "dep-info,metadata,link";
     for (crate_types, test, emit, expected) in [
-        (&["lib"][..], false, check, StaticLibUse::Metadata),
-        (&["staticlib"], false, check, StaticLibUse::Metadata),
-        (&["lib"], true, check, StaticLibUse::Linked),
-        (&["bin"], false, check, StaticLibUse::Linked),
-        (&["lib", "cdylib"], false, check, StaticLibUse::Linked),
-        (&["lib"], false, build, StaticLibUse::Rlib),
+        (&["lib"][..], false, build, StaticLibUse::Rlib),
         (&["staticlib"], false, build, StaticLibUse::Bundled),
         (&["bin"], false, "link", StaticLibUse::Linked),
         (&["cdylib"], false, build, StaticLibUse::Linked),

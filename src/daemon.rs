@@ -70,6 +70,19 @@ const REMOTE_CHECK_SINGLEFLIGHT_MAX_KEYS: usize = 4096;
 const REMOTE_CHECK_LEGACY_BUDGET_MS: u64 = 3_000;
 const UPLOAD_SPOOL_MAX_BYTES: u64 = 65_536;
 const UPLOAD_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// Expected transfer size represented by one S3 semaphore permit.
+const S3_PERMIT_BYTES: u64 = 16 << 20;
+
+/// Permits to acquire from `s3_semaphore` for a restore of `expected_bytes`
+/// in a pool of `pool_size` permits. Unknown and small sizes take 1 permit;
+/// larger packs scale proportionally and stay strictly below `pool_size`
+/// (minimum 1 when `pool_size <= 1`) so a large restore cannot starve small
+/// HEAD/LIST operations or deadlock itself.
+fn s3_permit_weight(expected_bytes: Option<u64>, pool_size: usize) -> u32 {
+    let cap = pool_size.saturating_sub(1).max(1) as u64;
+    let weight = expected_bytes.map_or(1, |bytes| bytes.div_ceil(S3_PERMIT_BYTES).max(1));
+    weight.min(cap) as u32
+}
 #[path = "daemon_capacity.rs"]
 mod capacity;
 use capacity::DaemonCapacity;
@@ -4870,6 +4883,7 @@ impl Daemon {
         v3: &crate::cache_remote::V3Remote,
         key: &str,
         max_bytes: u64,
+        expected_bytes: Option<u64>,
         stage: &'static str,
         receipt: &mut PrefetchReceipt,
     ) -> Result<Option<crate::remote_backend::GetObject>> {
@@ -4887,10 +4901,11 @@ impl Daemon {
                     .map_err(|_| anyhow::anyhow!("prefetch gate closed"))
             })
             .await?;
+        let weight = s3_permit_weight(expected_bytes, self.config.s3_concurrency as usize);
         let semaphore = deadline
             .run("packed-prefetch GET queue", async {
                 self.s3_semaphore
-                    .acquire()
+                    .acquire_many(weight)
                     .await
                     .map_err(|_| anyhow::anyhow!("remote semaphore closed"))
             })
@@ -4959,6 +4974,7 @@ impl Daemon {
                     v3,
                     &key,
                     crate::remote_pack::MAX_CATALOG_HEAD_BYTES,
+                    None,
                     "packed-prefetch catalog pointer GET",
                     &mut receipt,
                 )
@@ -5055,6 +5071,7 @@ impl Daemon {
                 v3.as_ref(),
                 &catalog_ref.object_key,
                 crate::remote_pack::MAX_CATALOG_BYTES as u64,
+                None,
                 "packed-prefetch catalog GET",
                 &mut catalog_receipt,
             )
@@ -5171,6 +5188,7 @@ impl Daemon {
                         v3.as_ref(),
                         &key,
                         pack_ref.pack_bytes,
+                        Some(pack_ref.pack_bytes),
                         "packed-prefetch pack GET",
                         &mut receipt,
                     )

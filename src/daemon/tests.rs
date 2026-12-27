@@ -8872,7 +8872,7 @@ async fn packed_receipt_distinguishes_queued_and_inflight_cancellation() {
             );
             ready.send(()).unwrap();
             let _ = worker
-                .packed_prefetch_get(&v3, key, 1024, "test GET", &mut receipt)
+                .packed_prefetch_get(&v3, key, 1024, None, "test GET", &mut receipt)
                 .await;
         });
         entered.await.unwrap();
@@ -15811,6 +15811,81 @@ fn test_semaphore_created_with_config() {
 
     let daemon = Daemon::new(config);
     assert_eq!(daemon.s3_semaphore.available_permits(), 4);
+
+    let mib = 1024 * 1024;
+    assert_eq!(s3_permit_weight(None, 4), 1);
+    assert_eq!(s3_permit_weight(Some(0), 4), 1);
+    assert_eq!(s3_permit_weight(Some(1), 4), 1);
+    assert_eq!(s3_permit_weight(Some(16 * mib), 4), 1);
+    assert_eq!(s3_permit_weight(Some(16 * mib + 1), 4), 2);
+    assert_eq!(s3_permit_weight(Some(32 * mib), 4), 2);
+    assert_eq!(s3_permit_weight(Some(32 * mib + 1), 16), 3);
+    // Capped strictly below pool size (minimum 1 when pool <= 1).
+    assert_eq!(s3_permit_weight(Some(100 * mib), 4), 3);
+    assert_eq!(s3_permit_weight(Some(u64::MAX), 4), 3);
+    assert_eq!(s3_permit_weight(Some(100 * mib), 2), 1);
+    assert_eq!(s3_permit_weight(Some(100 * mib), 1), 1);
+    assert_eq!(s3_permit_weight(Some(100 * mib), 0), 1);
+}
+
+#[tokio::test]
+async fn packed_prefetch_get_weights_permits_and_leaves_room_for_small_ops() {
+    let mib = 1024 * 1024;
+    for (expected, held) in [(Some(100 * mib), 3), (Some(32 * mib), 2), (None, 1)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config(dir.path());
+        config.remote = Some(test_remote_config());
+        config.s3_concurrency = 4;
+        let daemon = Arc::new(Daemon::new(config));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        assert!(
+            daemon
+                .remote_backend
+                .set(Arc::new(BlockingPackBackend {
+                    inner: test_remote_backend(),
+                    pack_started: started.clone(),
+                    release_pack: release.clone(),
+                    v3_get_started: None,
+                }))
+                .is_ok()
+        );
+        let v3 = daemon.v3_remote().await.unwrap().clone();
+        let entered = started.notified();
+        tokio::pin!(entered);
+        entered.as_mut().enable();
+        let worker = daemon.clone();
+        let task = tokio::spawn(async move {
+            let key = "prefix/v4/prefetch/packs/weighted";
+            let mut receipt = PrefetchReceipt::new(
+                worker.prefetch_receipts.clone(),
+                PrefetchOrigin::default(),
+                key,
+                "pack",
+                PrefetchOperation::Get,
+            );
+            let _ = worker
+                .packed_prefetch_get(&v3, key, 1024, expected, "weighted GET", &mut receipt)
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered)
+            .await
+            .expect("weighted GET must start even when expected size exceeds pool cap");
+        assert_eq!(
+            daemon.s3_semaphore.available_permits(),
+            4 - held,
+            "expected={expected:?}"
+        );
+        // A small operation can still acquire a permit while the pack runs.
+        let small = daemon
+            .s3_semaphore
+            .try_acquire()
+            .expect("small operation must not be starved behind a large pack");
+        drop(small);
+        release.add_permits(1);
+        task.await.unwrap();
+        assert_eq!(daemon.s3_semaphore.available_permits(), 4);
+    }
 }
 
 #[test]

@@ -3555,8 +3555,8 @@ fn a_build_directory_outside_the_checkout_seeds_like_one_inside_it() {
     let (attempt, seed, _) = inside.compile(&config);
     assert_eq!(
         (attempt, seed),
-        (SeedAttempt::NoDonor, None),
-        "a build directory inside the checkout keys its operands as relative paths"
+        (SeedAttempt::Imported, Some(receiver.profile)),
+        "a build directory inside the checkout shares the target-relative seed key with one outside it"
     );
 }
 

@@ -52,7 +52,12 @@ hardlinks to the donor. Compiler feature probing and bootstrap behavior are
 documented in
 [Incremental seeds between worktrees](/docs/getting-started/mutation-testing#incremental-seeds-between-worktrees).
 `kache explain --all` and `kache report` name the Cargo profile directory
-each seeded compile imported from.
+each seeded compile imported from. A donor whose `CARGO_TARGET_DIR` differs from
+`target/` (either outside the checkout or inside it, such as `target/b`) shares
+the same seed key with a receiver using `target/`. Cache-restored upstream
+workspace crates do not carry the portable `-Zremap-cwd-prefix` flag used by
+managed incremental compiles, so seeded downstream units can still redo more
+work than a tree with its own incremental state.
 
 These settings have separate purposes. Disabling `seed_incremental` stops donor
 imports but keeps target-local adaptive compilation. Disabling

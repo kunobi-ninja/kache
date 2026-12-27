@@ -73,6 +73,10 @@ pub(crate) fn fix(cause: &Cause, max_size: u64) -> String {
             "a dependency, feature, profile, version or Cargo command change gives every crate built on it a new unit; later builds of the same unit reuse the result"
                 .to_string()
         }
+        Cause::NoRecordedDiff => {
+            "details were recorded, but the miss could not be compared with an earlier compile of this unit; `kache explain <crate>` shows what was retained"
+                .to_string()
+        }
         Cause::Unexplained => {
             "`kache config set cache.explain_miss true` records details for future builds; earlier details cannot be reconstructed"
                 .to_string()
@@ -748,6 +752,12 @@ mod tests {
             "{edition}"
         );
         assert!(!edition.contains("KACHE_BASE_DIR"), "{edition}");
+        let recorded_fix = fix(&Cause::NoRecordedDiff, max);
+        assert!(
+            recorded_fix.contains("details were recorded"),
+            "{recorded_fix}"
+        );
+        assert!(!recorded_fix.contains("explain_miss"), "{recorded_fix}");
         assert!(fix(&Cause::Unexplained, max).contains("explain_miss"));
         for (group, words) in [
             ("args", "flags"),
@@ -1129,6 +1139,27 @@ mod tests {
             ),
             "refused: build-script cache bypassed: no such column: other in SELECT other"
         );
+    }
+
+    #[test]
+    fn recorded_details_without_diff_never_suggest_enabling_explain_miss() {
+        let mut before = ev("a", EventResult::Miss, "s1", 1, "old");
+        before.unit_id = "u1".into();
+        let mut after = ev("a", EventResult::Miss, "s2", 21, "new");
+        after.unit_id = "u1".into();
+        after.key_externs_recorded = true;
+        let (lines, body) = report(&[before, after]);
+        let text = lines.join("\n");
+        assert!(
+            text.contains("no input change found in recorded details"),
+            "{text}"
+        );
+        assert!(!text.contains("miss details were not recorded"), "{text}");
+        assert!(
+            !text.contains("kache config set cache.explain_miss true"),
+            "{text}"
+        );
+        assert_eq!(body.unexplained, 1);
     }
 
     #[test]

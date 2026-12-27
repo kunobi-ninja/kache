@@ -3133,7 +3133,7 @@ fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
     for group in &analysis.causes {
         let color = if group.cause.is_failure() {
             Color::Red
-        } else if matches!(group.cause, Cause::Unexplained) {
+        } else if group.cause.is_unexplained() {
             Color::DarkGray
         } else {
             Color::Yellow

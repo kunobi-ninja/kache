@@ -309,8 +309,9 @@ fn portable_key(
 }
 
 /// The target directory whose operands a seed key may name relative to it:
-/// one outside `cwd` and never an ancestor of it, so never a filesystem root.
-/// Inside `cwd`, its operands are already relative.
+/// absolute, without `..`, never a filesystem root, and never `cwd` or an
+/// ancestor of it. A target inside `cwd` such as `target/b` is anchored too
+/// so it matches a donor or receiver using `target/`.
 fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Path> {
     target.filter(|target| {
         target.is_absolute()
@@ -318,28 +319,31 @@ fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Pa
             && !target
                 .components()
                 .any(|part| part == std::path::Component::ParentDir)
-            && !target.starts_with(cwd)
             && !cwd.starts_with(target)
     })
 }
 
 fn relative(value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     let path = Path::new(value);
+    if let Some(target) = target {
+        let tail = path.strip_prefix(target).ok().or_else(|| {
+            let rel_target = target.strip_prefix(cwd).ok()?;
+            path.strip_prefix(rel_target).ok()
+        });
+        if let Some(tail) = tail {
+            if tail
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            {
+                return None;
+            }
+            return Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?));
+        }
+    }
     match path.strip_prefix(cwd) {
         Ok(tail) if !tail.as_os_str().is_empty() => Some(tail.to_str()?.to_owned()),
         Ok(_) => Some(".".into()),
-        Err(_) => match target.map(|target| path.strip_prefix(target)) {
-            Some(Ok(tail)) => {
-                if tail
-                    .components()
-                    .any(|part| part == std::path::Component::ParentDir)
-                {
-                    return None;
-                }
-                Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?))
-            }
-            _ => Some(value.to_owned()),
-        },
+        Err(_) => Some(value.to_owned()),
     }
 }
 
@@ -1190,16 +1194,20 @@ mod tests {
     }
 
     #[test]
-    fn only_a_target_outside_the_checkout_anchors_a_seed_key() {
+    fn target_anchor_accepts_inner_and_outside_targets_and_refuses_cwd() {
         let root = if cfg!(windows) { r"C:\" } else { "/" };
         let work = Path::new(root).join("work").join("one");
         let outside = Path::new(root).join("build").join("one");
-        assert_eq!(
-            seed_target_anchor(Some(&outside), &work),
-            Some(outside.as_path())
-        );
+        let default_inner = work.join("target");
+        let nested_inner = default_inner.join("b");
+        for accepted in [&outside, &default_inner, &nested_inner] {
+            assert_eq!(
+                seed_target_anchor(Some(accepted), &work),
+                Some(accepted.as_path()),
+                "{accepted:?}"
+            );
+        }
         for refused in [
-            work.join("target"),
             work.clone(),
             Path::new(root).join("work"),
             PathBuf::from(root),
@@ -1213,6 +1221,65 @@ mod tests {
             );
         }
         assert_eq!(seed_target_anchor(None, &work), None);
+    }
+
+    /// A non-default target inside the checkout (`target/b`) matches the
+    /// default `target/` and an outside target directory for both relative
+    /// and absolute operands.
+    #[test]
+    fn operands_under_inner_targets_share_a_seed_key_with_default_and_outside_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let remap = format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}");
+        let source = Some(Path::new("src/lib.rs"));
+        let keyed = |checkout: &str, rel_target: Option<&str>, rlib: &str| {
+            let cwd = temp.path().join(checkout);
+            let target =
+                rel_target.map_or_else(|| temp.path().join("outside-build"), |rel| cwd.join(rel));
+            let rel_deps = rel_target.map_or_else(
+                || target.join("release").join("deps"),
+                |rel| Path::new(rel).join("release").join("deps"),
+            );
+            let abs_deps = target.join("release").join("deps");
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", rel_deps.display()),
+                "--extern".into(),
+                format!("dep={}", abs_deps.join(rlib).display()),
+                format!("-Ldependency={}", rel_deps.display()),
+                "-L".into(),
+                format!("native={}", target.display()),
+                remap.clone(),
+            ];
+            portable_args(&args, source, &cwd, Some(&target)).unwrap()
+        };
+        let default = keyed("one", Some("target"), "libdep.rlib");
+        let nested = keyed("two", Some("target/b"), "libdep.rlib");
+        let outside = keyed("three", None, "libdep.rlib");
+        assert_eq!(default, nested);
+        assert_eq!(default, outside);
+        assert_eq!(
+            nested[1],
+            format!(
+                "--out-dir={TARGET_TOKEN}/{}",
+                Path::new("release").join("deps").display()
+            )
+        );
+        // Component-wise matching does not rewrite a sibling prefix, and
+        // relative parent traversal still declines the seed.
+        let cwd = temp.path().join("two");
+        let nested_target = cwd.join("target/b");
+        assert_eq!(
+            relative("target/build/foo.rlib", &cwd, Some(&nested_target)),
+            Some("target/build/foo.rlib".into())
+        );
+        assert_eq!(
+            relative("target/b/../escaped.rlib", &cwd, Some(&nested_target)),
+            None
+        );
+        assert_eq!(
+            relative("src/lib.rs", &cwd, Some(&nested_target)),
+            Some("src/lib.rs".into())
+        );
     }
 
     /// A build directory outside the checkout keys as the same operands in

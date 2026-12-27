@@ -1,7 +1,8 @@
 //! Target directories the daemon removes without being asked.
 //!
 //! Builds through kache record the target directories they use. On a quiet
-//! machine, at most once an hour, the daemon removes the ones whose
+//! machine, or at daemon shutdown when overdue and no build holds a permit,
+//! at most once an hour, the daemon removes the ones whose
 //! workspace has been deleted (`[cache] auto_clean_orphaned_targets`, on by
 //! default) and, when `[cache] auto_clean_idle_targets_days` is set, the ones
 //! no build has used for that many days. A directory goes only after the
@@ -143,8 +144,19 @@ fn since_run(tracked: &TrackedTargetRoot, idle: i64, now: i64) -> i64 {
     crate::target_runs::idle_since_run(idle, crate::target_runs::last_run(&tracked.path), now)
 }
 
-/// Whether a periodic check at `now` should run: cleanup is on, an hour has
-/// passed since `last`, and the machine is quiet.
+/// Whether any automatic target cleanup rule or free-space recovery is on.
+pub(crate) fn enabled(config: &Config) -> bool {
+    config.auto_clean_orphaned_targets
+        || config.auto_clean_idle_targets_days > 0
+        || config.auto_clean_unused_units_days > 0
+        || config.auto_clean_superseded_executables > 0
+        || config.auto_clean_outdated_units
+        || recovers_free_space(config)
+}
+
+/// Whether a check at `now` should run: cleanup is on, an hour has passed
+/// since `last`, and the machine is quiet. Shutdown waives request age but
+/// still requires no active permits and the hourly record.
 pub(crate) fn due(
     config: &Config,
     trigger: Trigger<'_>,
@@ -152,16 +164,18 @@ pub(crate) fn due(
     last: u64,
     now: u64,
 ) -> bool {
-    let enabled = config.auto_clean_orphaned_targets
-        || config.auto_clean_idle_targets_days > 0
-        || config.auto_clean_unused_units_days > 0
-        || config.auto_clean_superseded_executables > 0
-        || config.auto_clean_outdated_units
-        || recovers_free_space(config);
-    enabled
-        && matches!(trigger, Trigger::Periodic(_))
-        && waited(last, now)
-        && is_quiet(permits, trigger.idle_for())
+    enabled(config) && waited(last, now) && is_quiet(permits, trigger.idle_for())
+}
+
+/// The shutdown target-cleanup pass for short-lived daemons: runs only when
+/// overdue and no active compile or test lease holds a permit.
+pub(crate) async fn run_at_shutdown(config: Config) {
+    let task = tokio::task::spawn_blocking(move || {
+        run(&config, Trigger::Shutdown);
+    });
+    if let Err(error) = task.await {
+        tracing::warn!("target cleanup task panicked: {error}");
+    }
 }
 
 /// Whether an hour has passed since a check at `last`, `0` for none. A clock
@@ -1653,7 +1667,12 @@ mod tests {
         pressure_only.auto_recover_targets = true;
         assert!(due(&pressure_only, periodic, Some(0), 0, now));
         assert!(!due(&off, periodic, Some(0), 0, now));
-        assert!(!due(&on, Trigger::Shutdown, Some(0), 0, now));
+        assert!(due(&on, Trigger::Shutdown, Some(0), 0, now));
+        assert!(due(&on, Trigger::Shutdown, Some(0), now - 3_600, now));
+        assert!(!due(&on, Trigger::Shutdown, Some(0), now - 3_599, now));
+        assert!(!due(&on, Trigger::Shutdown, Some(1), 0, now));
+        assert!(!due(&on, Trigger::Shutdown, None, 0, now));
+        assert!(!due(&off, Trigger::Shutdown, Some(0), 0, now));
         assert!(!due(&on, Trigger::Periodic(&busy), Some(0), 0, now));
         assert!(!due(&on, periodic, Some(1), 0, now));
         assert!(!due(&on, periodic, None, 0, now));
@@ -1662,6 +1681,59 @@ mod tests {
         assert!(!due(&on, periodic, Some(0), now, now));
         // The clock went back behind the record.
         assert!(due(&on, periodic, Some(0), now + 1, now));
+    }
+
+    #[test]
+    fn enabled_reports_each_rule_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = config(dir.path(), false, 0);
+        base.auto_clean_unused_units_days = 0;
+        base.auto_clean_superseded_executables = 0;
+        base.auto_clean_outdated_units = false;
+        base.auto_recover_targets = false;
+        base.auto_recover_min_free_bytes = 0;
+        assert!(!enabled(&base));
+
+        let mut c = base.clone();
+        c.auto_clean_orphaned_targets = true;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_idle_targets_days = 1;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_unused_units_days = 1;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_superseded_executables = 1;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_outdated_units = true;
+        assert!(enabled(&c));
+
+        let mut c = base;
+        c.auto_recover_targets = true;
+        c.auto_recover_min_free_bytes = 1;
+        assert!(enabled(&c));
+    }
+
+    #[tokio::test]
+    async fn run_at_shutdown_runs_overdue_check_and_records_timestamp() {
+        let cache = tempfile::tempdir().unwrap();
+        let cfg = config(cache.path(), true, 0);
+        let record = cache.path().join(LAST_CHECK_FILE);
+        assert!(!record.exists());
+        let before = unix_now_secs();
+        run_at_shutdown(cfg).await;
+        let recorded: u64 = std::fs::read_to_string(&record)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(recorded >= before);
     }
 
     #[test]

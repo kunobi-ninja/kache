@@ -8069,6 +8069,8 @@ async fn server_main(
     // large store or live index is skipped, so shutdown stays short.
     if config.index_auto_compact {
         crate::maintenance::run_at_shutdown(config.clone()).await;
+    } else if crate::target_cleanup::enabled(config) {
+        crate::target_cleanup::run_at_shutdown(config.clone()).await;
     }
 
     control.finish().await;

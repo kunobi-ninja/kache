@@ -6007,11 +6007,6 @@ pub enum StaticLibUse {
     Rlib,
     /// Probe the member-wise digest of an unpacked MSVC archive.
     LooseCoff,
-    /// A metadata-only compile (`--emit=metadata`, a check) of a unit that
-    /// would otherwise bundle the archive. It neither bundles nor links it.
-    /// Hashed as [`Self::Bundled`], except that a recognized MSVC library
-    /// keys without the directory it was built in.
-    Metadata,
     /// The archive's path never reaches the output: rustc bundles it into its
     /// rlib (or staticlib) output, or ld64 strips it through the
     /// `-oso_prefix` kache injects. A later cached debug link names rlib
@@ -6036,7 +6031,6 @@ impl StaticLibUse {
         match self {
             Self::Rlib => "static-ar-v1-rlib",
             Self::LooseCoff => "static-ar-v2-loose-coff",
-            Self::Metadata => "static-ar-v2-metadata",
             Self::Bundled => "static-ar-v8-bundled",
             Self::Linked => "static-ar-v10",
             Self::LinkedAndBundled => "static-ar-v9-linked-bundled",
@@ -6085,21 +6079,17 @@ fn oso_archive_use(
     }
 }
 
-/// How this invocation uses `archive`. A unit that does not link bundles it,
-/// or only names it when it emits no linked output. A link keeps the
-/// archive's path in its debug map unless the `-oso_prefix` kache injects
-/// (`oso_root`, from [`crate::compiler::rustc::oso_prefix_root_for_key`])
-/// strips it.
+/// How this invocation uses `archive`. Called only when the unit emits
+/// `link`; metadata-only compiles do not open static archives. A unit that
+/// does not link bundles it. A link keeps the archive's path in its debug map
+/// unless the `-oso_prefix` kache injects (`oso_root`, from
+/// [`crate::compiler::rustc::oso_prefix_root_for_key`]) strips it.
 fn linked_archive_use(args: &RustcArgs, archive: &Path, oso_root: Option<&Path>) -> StaticLibUse {
     if !args.is_test && args.emits_rlib() && !args.links_native_closure() {
         StaticLibUse::Rlib
     } else if !args.is_executable_output() || oso_root.is_some_and(|root| archive.starts_with(root))
     {
-        if args.emits_link() {
-            StaticLibUse::Bundled
-        } else {
-            StaticLibUse::Metadata
-        }
+        StaticLibUse::Bundled
     } else if !args.is_test
         && (args.emits_rlib()
             || (args.emits_link() && args.has_crate_type(|kind| kind == "staticlib")))
@@ -6810,7 +6800,8 @@ fn fold_native_link_inputs<H: KeyFold>(
     loose_coff: bool,
 ) -> Result<KeyedNativeArchives> {
     let crate_name = args.crate_name.as_deref().unwrap_or("unknown");
-    let links = args.invokes_linker();
+    let emits_link = args.emits_link();
+    let links = emits_link && args.invokes_linker();
     let unix_link = links && !context.native_windows_msvc;
     let mut link_arguments = if unix_link {
         unix_link_arguments(args)?
@@ -6957,7 +6948,16 @@ fn fold_native_link_inputs<H: KeyFold>(
 
         let dirs = if unix_link { &lib_dirs } else { search.native };
         let spec = static_lib_spec(lib);
-        let mut resolved = resolve_native_static_lib(lib, dirs, file_hasher, links, archive_use)?;
+        // Metadata-only compiles (--emit=dep-info,metadata) never open static
+        // archives; the -l spec and normalized -L native= dirs are already in
+        // the key. Still reject unmodeled modifiers so invalid specs fail closed.
+        let mut resolved = if emits_link {
+            resolve_native_static_lib(lib, dirs, file_hasher, links, archive_use)?
+        } else if matches!(spec, StaticLibSpec::Unmodeled(_)) {
+            anyhow::bail!("native static library spec {lib:?} is not cacheable");
+        } else {
+            None
+        };
         let is_static = matches!(spec, StaticLibSpec::Archive { .. });
         if resolved.is_none()
             && is_static
@@ -8259,13 +8259,13 @@ fn compute_static_lib_hash_for(
         return Ok(identity.digest);
     }
 
-    // LINK reads an MSVC library's members, not its path, and a metadata-only
-    // compile reads neither. `cc` writes the directory it built the objects
-    // in into them, so the digest leaves that directory out. An rlib or
-    // staticlib copies those members, paths included, into its output, so a
-    // unit that writes one stays bound to them; an rlib that unpacks them gets
-    // the directory-free digest only as its certified loose variant (below).
-    if matches!(usage, StaticLibUse::Linked | StaticLibUse::Metadata)
+    // LINK reads an MSVC library's members, not its path. `cc` writes the
+    // directory it built the objects in into them, so the digest leaves that
+    // directory out. An rlib or staticlib copies those members, paths included,
+    // into its output, so a unit that writes one stays bound to them; an rlib
+    // that unpacks them gets the directory-free digest only as its certified
+    // loose variant (below).
+    if usage == StaticLibUse::Linked
         && let Some(dir) = path.parent()
         && let Some(digest) = crate::native_archive::portable_coff_archive_digest(
             &bytes,

@@ -235,6 +235,28 @@ fn a_busy_profile_keeps_every_unit() {
     assert!(gone.iter().all(|fingerprint| fingerprint.exists()));
 }
 
+/// Tested directly: on Linux the open lock files already make the target look
+/// used by a program, so a busy target never gets as far as the locks.
+#[test]
+fn every_profile_is_held_or_none_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = ["debug", "release"].map(|name| dir.path().join(name));
+    for profile in &profiles {
+        std::fs::create_dir(profile).unwrap();
+    }
+    let held = hold(&profiles).expect("no build holds a profile");
+    for profile in &profiles {
+        assert!(unit_prune::hold(profile).is_none());
+    }
+    drop(held);
+
+    let build = unit_prune::hold(&profiles[1]).unwrap();
+    assert!(hold(&profiles).is_none());
+    assert!(unit_prune::hold(&profiles[0]).is_some(), "let go again");
+    drop(build);
+    assert!(hold(&profiles).is_some());
+}
+
 /// Unused-unit cleanup and pressure recovery take a moved access time for a
 /// build's read.
 #[test]

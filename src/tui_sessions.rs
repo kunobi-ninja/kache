@@ -915,13 +915,11 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     }
 }
 
-/// Whether `event` carried miss-comparison details of its own.
-fn has_recorded_details(event: &BuildEvent) -> bool {
-    event.key_externs_recorded || !event.key_fields.is_empty()
-}
-
+/// The cause of a miss nothing recorded explains. Whether recording more would
+/// have helped depends on this compile. Its key groups do not tell: Kache
+/// records them with `explain_miss` off too.
 fn unexplained_cause(event: &BuildEvent) -> Cause {
-    if has_recorded_details(event) {
+    if event.key_externs_recorded {
         Cause::NoRecordedDiff
     } else {
         Cause::Unexplained
@@ -1643,7 +1641,7 @@ mod tests {
         };
         assert_eq!(cause("edited"), Cause::OwnInputs(vec!["sources".into()]));
         assert_eq!(cause("rewired"), Cause::NewUnit);
-        assert_eq!(cause("again"), Cause::NoRecordedDiff);
+        assert_eq!(cause("again"), Cause::Unexplained);
         let now: Vec<usize> = (3..events.len()).collect();
         assert_eq!(unexplained_misses(&events, &now), 1);
         assert_eq!(
@@ -1703,7 +1701,8 @@ mod tests {
         assert_eq!(cause("nr_rec"), Cause::NoRecordedDiff);
         assert_eq!(cause("nr_raw"), Cause::Unexplained);
         assert_eq!(cause("prev_empty"), Cause::NoRecordedDiff);
-        assert_eq!(cause("no_uid"), Cause::NoRecordedDiff);
+        // Key groups alone are what a build without `explain_miss` records.
+        assert_eq!(cause("no_uid"), Cause::Unexplained);
         assert_eq!(cause("no_uid_raw"), Cause::Unexplained);
         assert_eq!(unexplained_misses(&events, &[3, 4, 5, 6, 7]), 5);
     }

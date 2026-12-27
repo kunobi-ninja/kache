@@ -1057,6 +1057,34 @@ fn why_tab_says_when_it_cannot_explain_and_how_to_fix_that() {
 }
 
 #[test]
+fn why_tab_renders_recorded_misses_without_diff_in_dark_gray_without_hint() {
+    let mut s = test_state();
+    let mut before = session_event("x", EventResult::Miss, "/w", "before", 500);
+    before.unit_id = "u1".into();
+    let mut after = session_event("x", EventResult::Miss, "/w", "now", 5);
+    after.unit_id = "u1".into();
+    after.key_externs_recorded = true;
+    s.events = vec![before, after];
+    s.refresh_sessions(jiff::Timestamp::now());
+    let lines = why_lines(&mut s, 100);
+    let text = lines
+        .iter()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        lines.iter().any(|line| {
+            line.to_string()
+                .contains("no input change found in recorded details")
+                && line.style.fg == Some(Color::DarkGray)
+        }),
+        "{lines:?}"
+    );
+    assert!(!text.contains("miss details were not recorded"), "{text}");
+    assert!(!text.contains("explain_miss = true"), "{text}");
+}
+
+#[test]
 fn why_tab_without_builds_says_so() {
     let mut s = test_state();
     let screen = rendered_tab(&mut s, Tab::Why);

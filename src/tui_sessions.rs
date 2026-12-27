@@ -418,6 +418,11 @@ pub(crate) enum Cause {
     /// dependencies, features, profile or target change, and every crate
     /// built on it gets one too, so there is no earlier compile to diff.
     NewUnit,
+    /// The event recorded comparison details, so `explain_miss` was on, but
+    /// no differing input group could be found against an earlier compile
+    /// (missing root or unit id, no details on the previous compile, or
+    /// identical recorded groups).
+    NoRecordedDiff,
     /// Earlier compiles exist but the wrapper recorded nothing that
     /// explains the change. Recording is off, the event predates it, or the
     /// root is unknown.
@@ -454,8 +459,14 @@ impl Cause {
             Cause::NewUnit => {
                 "first compile of this Cargo unit: dependencies, features, profile, version or command differ".to_string()
             }
+            Cause::NoRecordedDiff => "no input change found in recorded details".to_string(),
             Cause::Unexplained => "miss details were not recorded".to_string(),
         }
+    }
+
+    /// Whether the cause leaves the miss without an explanation.
+    pub(crate) fn is_unexplained(&self) -> bool {
+        matches!(self, Cause::Unexplained | Cause::NoRecordedDiff)
     }
 
     /// Whether the cause is a caching failure rather than a changed input:
@@ -889,7 +900,7 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     if event.root.is_empty() {
         // "Here" has no identity; two unknown-root events with one crate
         // name may be unrelated workspaces.
-        return Cause::Unexplained;
+        return unexplained_cause(event);
     }
     let seen_before = history
         .first_compile
@@ -898,9 +909,22 @@ fn cause_of(events: &[BuildEvent], index: usize, history: &History) -> Cause {
     if !seen_before {
         Cause::NoHistory
     } else if event.unit_id.is_empty() || previous_unit.is_some() {
-        Cause::Unexplained
+        unexplained_cause(event)
     } else {
         Cause::NewUnit
+    }
+}
+
+/// Whether `event` carried miss-comparison details of its own.
+fn has_recorded_details(event: &BuildEvent) -> bool {
+    event.key_externs_recorded || !event.key_fields.is_empty()
+}
+
+fn unexplained_cause(event: &BuildEvent) -> Cause {
+    if has_recorded_details(event) {
+        Cause::NoRecordedDiff
+    } else {
+        Cause::Unexplained
     }
 }
 
@@ -920,13 +944,14 @@ fn changed_groups(before: &BuildEvent, now: &BuildEvent) -> Option<Vec<String>> 
     (!groups.is_empty()).then(|| groups.into_iter().cloned().collect())
 }
 
-/// Misses in `indices` whose cause is [`Cause::Unexplained`].
+/// Misses in `indices` that could not be explained (whether details were
+/// missing or recorded without a differing group).
 pub(crate) fn unexplained_misses(events: &[BuildEvent], indices: &[usize]) -> usize {
     let history = History::of(events);
     indices
         .iter()
         .filter(|&&index| {
-            is_miss(&events[index]) && cause_of(events, index, &history) == Cause::Unexplained
+            is_miss(&events[index]) && cause_of(events, index, &history).is_unexplained()
         })
         .count()
 }
@@ -1618,13 +1643,69 @@ mod tests {
         };
         assert_eq!(cause("edited"), Cause::OwnInputs(vec!["sources".into()]));
         assert_eq!(cause("rewired"), Cause::NewUnit);
-        assert_eq!(cause("again"), Cause::Unexplained);
+        assert_eq!(cause("again"), Cause::NoRecordedDiff);
         let now: Vec<usize> = (3..events.len()).collect();
         assert_eq!(unexplained_misses(&events, &now), 1);
         assert_eq!(
             Cause::NewUnit.describe(),
             "first compile of this Cargo unit: dependencies, features, profile, version or command differ"
         );
+        assert_eq!(
+            Cause::NoRecordedDiff.describe(),
+            "no input change found in recorded details"
+        );
+        assert!(Cause::NoRecordedDiff.is_unexplained());
+        assert!(Cause::Unexplained.is_unexplained());
+        assert!(!Cause::NewUnit.is_unexplained());
+    }
+
+    /// Misses that recorded their own details do not report missing recording
+    /// when no comparison can be made.
+    #[test]
+    fn recorded_misses_without_a_diff_do_not_report_missing_details() {
+        let mut no_root_recorded = event("nr_rec", EventResult::Miss, 10, "", "now");
+        no_root_recorded.key_externs_recorded = true;
+        let no_root_unrecorded = event("nr_raw", EventResult::Miss, 10, "", "now");
+
+        let before_no_fields = event("prev_empty", EventResult::Miss, 0, "/w", "before");
+        let mut after_externs_only = event("prev_empty", EventResult::Miss, 10, "/w", "now");
+        after_externs_only.key_externs_recorded = true;
+
+        let mut before_unit_empty = event("no_uid", EventResult::Miss, 0, "/w", "before");
+        before_unit_empty.unit_id.clear();
+        let after_fields_only = with_fields(
+            event("no_uid", EventResult::Miss, 10, "/w", "now"),
+            &[("args", "a1")],
+        );
+
+        let before_unit_empty_raw = event("no_uid_raw", EventResult::Miss, 0, "/w", "before");
+        let after_unit_empty_raw = event("no_uid_raw", EventResult::Miss, 10, "/w", "now");
+
+        let events = vec![
+            before_no_fields,
+            before_unit_empty,
+            before_unit_empty_raw,
+            no_root_recorded,
+            no_root_unrecorded,
+            after_externs_only,
+            after_fields_only,
+            after_unit_empty_raw,
+        ];
+        let analysis = analyze_one(&events);
+        let cause = |name: &str| -> Cause {
+            analysis
+                .causes
+                .iter()
+                .find(|g| g.examples.iter().any(|e| e == name))
+                .map(|g| g.cause.clone())
+                .unwrap()
+        };
+        assert_eq!(cause("nr_rec"), Cause::NoRecordedDiff);
+        assert_eq!(cause("nr_raw"), Cause::Unexplained);
+        assert_eq!(cause("prev_empty"), Cause::NoRecordedDiff);
+        assert_eq!(cause("no_uid"), Cause::NoRecordedDiff);
+        assert_eq!(cause("no_uid_raw"), Cause::Unexplained);
+        assert_eq!(unexplained_misses(&events, &[3, 4, 5, 6, 7]), 5);
     }
 
     /// Groups that only one of two compiles recorded count as changed.

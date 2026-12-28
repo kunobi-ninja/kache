@@ -300,23 +300,41 @@ pub fn read_events(event_log_path: &Path) -> Result<Vec<BuildEvent>> {
     Ok(read_events_and(event_log_path, || ())?.0)
 }
 
-/// Read all events from the event log, and call `also` under the same shared
+/// Snapshot the event log and call `also` under the same shared
 /// lock. A rotation replaces the log under the exclusive lock before it folds
 /// the dropped events into the savings ledger, so reading the ledger in
 /// `also` never sees an event in both.
-pub fn read_events_and<T>(
+fn event_snapshot<T>(
     event_log_path: &Path,
     also: impl FnOnce() -> T,
-) -> Result<(Vec<BuildEvent>, T)> {
+) -> Result<(Option<std::io::Take<File>>, T)> {
     if !event_log_path.exists() {
-        return Ok((Vec::new(), also()));
+        return Ok((None, also()));
     }
 
     let lock = open_log_lock(event_log_path).context("opening event log lock")?;
     lock.lock_shared().context("locking event log for read")?;
 
     let file = File::open(event_log_path).context("opening event log")?;
-    let reader = BufReader::new(&file);
+    // Rotation replaces the file atomically. Its handle pins the old file,
+    // and the length excludes later appends once the lock is released.
+    let length = file.metadata().context("reading event log metadata")?.len();
+    let extra = also();
+    lock.unlock().context("unlocking event log")?;
+    Ok((Some(file.take(length)), extra))
+}
+
+/// Capture the log and run `also` under one shared lock, then release it
+/// before decoding so compilers can publish events throughout parsing.
+pub fn read_events_and<T>(
+    event_log_path: &Path,
+    also: impl FnOnce() -> T,
+) -> Result<(Vec<BuildEvent>, T)> {
+    let (snapshot, extra) = event_snapshot(event_log_path, also)?;
+    let Some(file) = snapshot else {
+        return Ok((Vec::new(), extra));
+    };
+    let reader = BufReader::new(file);
     let mut events = Vec::new();
 
     for line in reader.split(b'\n') {
@@ -329,8 +347,6 @@ pub fn read_events_and<T>(
         }
     }
 
-    let extra = also();
-    lock.unlock().context("unlocking event log")?;
     Ok((events, extra))
 }
 
@@ -1562,6 +1578,34 @@ fn add_waited_other_elapsed(stats: &mut EventStats, event: &BuildEvent) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reading_the_snapshot_does_not_block_append_or_follow_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        fs::write(&path, b"before\n").unwrap();
+        let writer = open_log_lock(&path).unwrap();
+        let (snapshot, ledger) = event_snapshot(&path, || {
+            assert!(matches!(
+                writer.try_lock(),
+                Err(std::fs::TryLockError::WouldBlock)
+            ));
+            42
+        })
+        .unwrap();
+        writer.try_lock().unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"after\n")
+            .unwrap();
+        crate::atomic::atomic_replace(&path, b"rotated\n").unwrap();
+        let mut bytes = Vec::new();
+        snapshot.unwrap().read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"before\n");
+        assert_eq!(ledger, 42);
+    }
 
     // Linux rejects fsync on a FIFO; macOS accepts it without an error.
     #[cfg(target_os = "linux")]

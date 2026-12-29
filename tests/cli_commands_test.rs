@@ -5849,6 +5849,90 @@ fn daemon_start_needs_no_more_path_than_its_own_socket() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cargo_metadata_leaves_the_first_seed_for_build() {
+    let e = env();
+    let shim = e.home.join("cargo");
+    std::os::unix::fs::symlink(KACHE_BIN, &shim).unwrap();
+    let cargo = |program: &Path, dir: &Path| {
+        let mut command = kache_as(program, &e.home, &e.cache);
+        command
+            .current_dir(dir)
+            .env("KACHE_SOCKET_PATH", e.socket())
+            .env("KACHE_REAL_CARGO", env!("CARGO"))
+            .env("RUSTC_WRAPPER", KACHE_BIN)
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("CARGO_CACHE_RUSTC_INFO");
+        command
+    };
+    // A local directory source keeps the registry dependency offline.
+    let dep = e.home.join("vendor/dep");
+    std::fs::create_dir_all(dep.join("src")).unwrap();
+    std::fs::write(dep.join("src/lib.rs"), "pub fn f() {}").unwrap();
+    std::fs::write(
+        dep.join("Cargo.toml"),
+        "[package]\nname='dep'\nversion='1.0.0'\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join(".cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(e.home.join(".cargo")).unwrap();
+    std::fs::write(
+        e.home.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+    )
+    .unwrap();
+    let checkout = |name: &str| {
+        let dir = e.home.join(name);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\ndep='1'\n",
+        )
+        .unwrap();
+        dir
+    };
+    let donor = checkout("donor");
+    cargo(&shim, &donor).arg("build").assert().success();
+    let fingerprint = common::cargo_fingerprints(&donor.join("target/debug"), "dep")
+        .next()
+        .unwrap();
+    std::fs::write(fingerprint.join("from-donor"), "").unwrap();
+
+    let fresh = checkout("fresh");
+    std::fs::copy(donor.join("Cargo.lock"), fresh.join("Cargo.lock")).unwrap();
+    // Cargo can save a probe in an existing empty directory.
+    let target = fresh.join("target");
+    std::fs::create_dir(&target).unwrap();
+    cargo(Path::new(KACHE_BIN), &fresh)
+        .args(["cargo", "--", "tree"])
+        .assert()
+        .success();
+    assert!(!target.join("debug").exists());
+    assert!(!target.join(".rustc_info.json").exists());
+    cargo(&shim, &fresh)
+        .args(["metadata", "--format-version=1"])
+        .assert()
+        .success();
+    assert!(!target.join("debug").exists());
+    assert!(!target.join(".rustc_info.json").exists());
+    // Simulate a nested launch with the parent command's empty override.
+    cargo(&shim, &fresh)
+        .env("KACHE_CARGO_SEED_TARGET_DIR", "")
+        .arg("build")
+        .assert()
+        .success();
+    assert!(
+        common::cargo_fingerprints(&target.join("debug"), "dep")
+            .any(|dir| dir.join("from-donor").is_file())
+    );
+}
+
 /// Cargo's first call for a target directory it has not built is its
 /// target-info probe. Sent through the wrapper, it has the daemon copy the
 /// registry units another checkout built (see `src/target_seed.rs`) before

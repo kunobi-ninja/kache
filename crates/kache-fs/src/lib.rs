@@ -1,6 +1,7 @@
 //! Portable file operations and allocation measurements.
 //!
 //! Clone and copy helpers keep native filesystem calls behind one API.
+//! The atomic module replaces files and can flush them for durability.
 //! Measurements distinguish logical length, allocated bytes and private
 //! extents. Unknown private allocation stays `None`; directory totals carry
 //! a confidence level and account for hardlinks through an inode ledger.
@@ -9,6 +10,7 @@
 use std::io;
 use std::path::Path;
 
+pub mod atomic;
 pub mod paths;
 #[cfg(feature = "testing")]
 pub mod process_state_test;

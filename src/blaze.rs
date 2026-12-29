@@ -166,7 +166,11 @@ fn event_root(env: &InvocationEnv, args: &[OsString]) -> Option<PathBuf> {
     if let Some(root) = env.var_os("KACHE_EVENT_ROOT") {
         return env.resolve(Path::new(&root));
     }
-    let mut location = env.cwd()?.to_path_buf();
+    workspace_for_args(env.cwd()?, args)
+}
+
+pub(crate) fn workspace_for_args(cwd: &Path, args: &[OsString]) -> Option<PathBuf> {
+    let mut location = cwd.to_path_buf();
     let mut args = args.iter().take_while(|arg| *arg != "--");
     while let Some(arg) = args.next() {
         let manifest = if arg == "--manifest-path" {
@@ -177,7 +181,7 @@ fn event_root(env: &InvocationEnv, args: &[OsString]) -> Option<PathBuf> {
                 .map(PathBuf::from)
         };
         if let Some(manifest) = manifest {
-            location = env.resolve(&manifest)?.parent()?.to_path_buf();
+            location = cwd.join(manifest).parent()?.to_path_buf();
         }
     }
     crate::cli::cargo_workspace_root(&location)

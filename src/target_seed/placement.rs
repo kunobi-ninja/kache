@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const OVERRIDE: &str = "KACHE_CARGO_SEED_TARGET_DIR";
+pub(super) const OVERRIDE: &str = "KACHE_CARGO_SEED_TARGET_DIR";
 const BUILD_OVERRIDE: &str = "KACHE_CARGO_SEED_BUILD_DIR";
 /// Cargo does not specify this hash, so only Cargo expands it.
 const PATH_HASH: &str = "{workspace-path-hash}";

@@ -59,7 +59,7 @@ mod relocation;
 
 use crate::invocation::process::CommandExt as _;
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -1117,10 +1117,51 @@ fn file_name(path: &Path) -> String {
 /// Pass Cargo's explicit target selection to its compiler wrappers.
 pub(crate) fn configure_cargo_seed(
     command: &mut std::process::Command,
-    args: &[std::ffi::OsString],
+    args: &[OsString],
+    label: &str,
+    env: &crate::invocation::InvocationEnv,
     isolated_build_dir: bool,
 ) {
     placement::configure(command, args, isolated_build_dir);
+    // Only built-ins that inspect or edit packages without compiling them.
+    if !matches!(
+        label,
+        "cargo metadata"
+            | "cargo tree"
+            | "cargo fetch"
+            | "cargo update"
+            | "cargo generate-lockfile"
+            | "cargo add"
+            | "cargo remove"
+            | "cargo search"
+            | "cargo clean"
+            | "cargo locate-project"
+            | "cargo pkgid"
+    ) {
+        return;
+    }
+    // The empty override disables seeding. configure clears it on each launch.
+    command.env(placement::OVERRIDE, "");
+    // Leave the first probe for the build, even if Cargo has no lockfile yet.
+    const CACHE: &str = "CARGO_CACHE_RUSTC_INFO";
+    if env.var_os(CACHE).is_none() && !cached_probe(env, args, isolated_build_dir) {
+        command.env(CACHE, "0");
+    }
+}
+
+fn cached_probe(env: &crate::invocation::InvocationEnv, args: &[OsString], isolated: bool) -> bool {
+    let Some(mut cwd) = env.cwd().map(Path::to_owned) else {
+        return false;
+    };
+    if let Some(dir) = args.windows(2).find(|pair| pair[0] == "-C") {
+        cwd.push(&dir[1]);
+    }
+    let Some(root) = crate::blaze::workspace_for_args(&cwd, args) else {
+        return false;
+    };
+    let build = isolated.then(|| OsString::from("{workspace-root}/target"));
+    output_dir(env, &cwd, &root, None, build)
+        .is_some_and(|dir| dir.join(".rustc_info.json").is_file())
 }
 
 /// Whether this rustc invocation should ask for a seed: seeding is on and
@@ -1139,27 +1180,43 @@ fn probe_seed(
     }
     let cwd = env.cwd()?;
     let workspace = workspace_root(cwd)?;
-    let target_env = placement::override_target(env)
+    let directory = output_dir(
+        env,
+        cwd,
+        workspace,
+        placement::override_target(env),
+        placement::override_build(env),
+    )?;
+    let target = new_target(cwd, Some(directory.as_os_str()), false)?;
+    let version = rustc_version_for(args.first().map(String::as_str), env)?;
+    Some((target, version))
+}
+
+fn output_dir(
+    env: &crate::invocation::InvocationEnv,
+    cwd: &Path,
+    workspace: &Path,
+    target: Option<OsString>,
+    build: Option<OsString>,
+) -> Option<PathBuf> {
+    let target_env = target
         .or_else(|| env.var_os("CARGO_TARGET_DIR"))
         .or_else(|| env.var_os("CARGO_BUILD_TARGET_DIR"));
-    let build_env = placement::override_build(env).or_else(|| env.var_os("CARGO_BUILD_BUILD_DIR"));
+    let build_env = build.or_else(|| env.var_os("CARGO_BUILD_BUILD_DIR"));
     let cargo_home = env
         .var_os("CARGO_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .or_else(|| env.home_dir().map(|home| home.join(".cargo")))
         .and_then(|path| env.resolve(&path))?;
-    let directory = configured_output_dir(
+    configured_output_dir(
         cwd,
         workspace,
         &cargo_home,
         target_env.as_deref(),
         build_env.as_deref(),
         env,
-    )?;
-    let target = new_target(cwd, Some(directory.as_os_str()), false)?;
-    let version = rustc_version_for(args.first().map(String::as_str), env)?;
-    Some((target, version))
+    )
 }
 
 // Keep unusual probes, including response files and redirected --print

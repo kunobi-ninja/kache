@@ -130,7 +130,7 @@ pub(crate) fn run_shim(shim: &OsStr, cargo_args: Vec<OsString>) -> Result<()> {
     command.args(&cargo_args);
     command.env(CARGO_SHIM_DEPTH_ENV, depth);
     check_targets::configure(&mut command, &cargo, &config, &env);
-    crate::target_seed::configure_cargo_seed(&mut command, &cargo_args, false);
+    crate::target_seed::configure_cargo_seed(&mut command, &cargo_args, &what, &env, false);
     run_cargo_and_exit(command, &cargo, lease, &config)
 }
 
@@ -354,6 +354,8 @@ fn run_with_source(cargo_args: Vec<OsString>) -> Result<()> {
     crate::target_seed::configure_cargo_seed(
         &mut command,
         &cargo_args,
+        &what,
+        &env,
         overrides
             .config
             .iter()
@@ -381,7 +383,10 @@ fn cargo_command_label<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> String 
     let mut subcommand = None;
     while let Some(arg) = args.next() {
         // Cargo's global options that take a separate value.
-        if matches!(&*arg, "--config" | "-Z" | "-C" | "--color" | "--explain") {
+        if matches!(
+            &*arg,
+            "--config" | "-Z" | "-C" | "--color" | "--explain" | "--manifest-path"
+        ) {
             args.next();
         } else if !arg.starts_with('-') && !arg.starts_with('+') {
             subcommand = Some(arg);
@@ -1328,6 +1333,101 @@ mod tests {
             );
             assert_eq!(recorded_command(&env).is_some(), valid, "{argv:?}");
         }
+    }
+
+    #[test]
+    fn cargo_seed_policy_follows_the_subcommand() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let configure = |args: &[&str], vars: &[(&str, &str)], isolated| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                vars.iter().copied(),
+                Some(root.into()),
+                Some(root.into()),
+                root.into(),
+            );
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            let label = cargo_command_label(args.iter().map(OsString::as_os_str));
+            let mut command = Command::new("cargo");
+            crate::target_seed::configure_cargo_seed(&mut command, &args, &label, &env, isolated);
+            let setting = |key: &str| {
+                command
+                    .get_envs()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| value.map(OsStr::to_owned))
+            };
+            (
+                setting("KACHE_CARGO_SEED_TARGET_DIR"),
+                setting("CARGO_CACHE_RUSTC_INFO"),
+            )
+        };
+        let skip = Some(Some(OsString::new()));
+        let uncached = Some(Some(OsString::from("0")));
+        for name in [
+            "metadata",
+            "tree",
+            "fetch",
+            "update",
+            "generate-lockfile",
+            "add",
+            "remove",
+            "search",
+            "clean",
+            "locate-project",
+            "pkgid",
+        ] {
+            assert_eq!(
+                configure(&[name], &[], false),
+                (skip.clone(), uncached.clone()),
+                "{name}"
+            );
+        }
+        for name in [
+            "build", "check", "test", "b", "my-alias", "external", "package", "publish",
+        ] {
+            assert_eq!(
+                configure(
+                    &[name, "metadata"],
+                    &[("KACHE_CARGO_SEED_TARGET_DIR", "")],
+                    false
+                ),
+                (Some(None), None),
+                "{name}"
+            );
+        }
+        let args = [
+            "+stable",
+            "--config",
+            "x",
+            "-C",
+            "dir",
+            "--manifest-path",
+            "member/Cargo.toml",
+            "tree",
+        ];
+        assert_eq!(configure(&args, &[], false).1, uncached);
+        for value in ["0", "1", ""] {
+            assert_eq!(
+                configure(&["metadata"], &[("CARGO_CACHE_RUSTC_INFO", value)], false),
+                (skip.clone(), None)
+            );
+        }
+        let cached = root.join("dir/member/target");
+        std::fs::create_dir_all(&cached).unwrap();
+        std::fs::write(cached.join(".rustc_info.json"), "{}").unwrap();
+        assert_eq!(configure(&args, &[], false), (skip.clone(), None));
+        let vars = [("CARGO_TARGET_DIR", "dir/member/target")];
+        assert_eq!(configure(&["metadata"], &vars, false), (skip, None));
+        assert_eq!(configure(&["metadata"], &vars, true).1, uncached);
+        assert_eq!(
+            configure(
+                &["tree"],
+                &[("CARGO_BUILD_BUILD_DIR", "dir/member/target")],
+                false
+            )
+            .1,
+            None
+        );
     }
 
     #[test]

@@ -477,6 +477,8 @@ The cleanup follows the configuration of the daemon that serves the cache direct
 
 The first build in a new checkout or worktree starts with an empty target directory. Kache fills it before Cargo decides what to build, so Cargo skips the dependencies another checkout already built instead of restoring each one from the cache.
 
+Through the Cargo shim or proxy, commands such as `cargo metadata`, `cargo tree` and `cargo fetch` skip seeding and leave the first probe for the build unless you set `CARGO_CACHE_RUSTC_INFO`. With only `RUSTC_WRAPPER`, Kache cannot tell which Cargo command sent the probe and may seed during those commands.
+
 Cargo's first call through `RUSTC_WRAPPER` for a target directory it has never built is a probe of the compiler, made before it checks any unit. When it sees that probe, the wrapper asks the daemon to copy the matching units from the most recently used target directory built by the same `rustc`, and waits up to 3 seconds. Cargo then builds whatever was not copied. The daemon log names the checkout the units came from.
 
 What is copied:

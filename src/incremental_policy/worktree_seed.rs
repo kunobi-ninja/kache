@@ -100,9 +100,9 @@ impl Lease {
         else {
             return isolated;
         };
-        // A build directory outside the checkout (`build.build-dir`) is a
-        // different absolute path in every checkout. Key its operands
-        // relative to it; rustc still receives them as they are.
+        // The target directory can have another name in every checkout
+        // (`target/b`), or lie outside it (`build.build-dir`). Key its
+        // operands relative to it; rustc still receives them as they are.
         let target = args.target_dir();
         let mut keyed = if let Some(anchor) = seed_target_anchor(target.as_deref(), &cwd) {
             let Some(values) =
@@ -323,21 +323,28 @@ fn seed_target_anchor<'a>(target: Option<&'a Path>, cwd: &Path) -> Option<&'a Pa
     })
 }
 
+/// The spelling of a path operand in a seed key: relative to `target` under
+/// [`TARGET_TOKEN`], else relative to `cwd`, else as it is. A path that climbs
+/// with `..` may leave the target directory, so it never gets the token. Under
+/// a target inside `cwd` it is spelled relative to `cwd`, which names the same
+/// place in every checkout and holds no NUL byte to be taken for the token.
+/// Under one outside, it has no portable spelling: `None` declines the seed.
 fn relative(value: &str, cwd: &Path, target: Option<&Path>) -> Option<String> {
     let path = Path::new(value);
     if let Some(target) = target {
-        let tail = path.strip_prefix(target).ok().or_else(|| {
-            let rel_target = target.strip_prefix(cwd).ok()?;
-            path.strip_prefix(rel_target).ok()
-        });
+        let inner = target.strip_prefix(cwd).ok();
+        let tail = path
+            .strip_prefix(target)
+            .ok()
+            .or_else(|| path.strip_prefix(inner?).ok());
         if let Some(tail) = tail {
-            if tail
+            let climbs = tail
                 .components()
-                .any(|part| part == std::path::Component::ParentDir)
-            {
-                return None;
+                .any(|part| part == std::path::Component::ParentDir);
+            if !climbs {
+                return Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?));
             }
-            return Some(format!("{TARGET_TOKEN}/{}", tail.to_str()?));
+            inner?;
         }
     }
     match path.strip_prefix(cwd) {
@@ -1264,8 +1271,7 @@ mod tests {
                 Path::new("release").join("deps").display()
             )
         );
-        // Component-wise matching does not rewrite a sibling prefix, and
-        // relative parent traversal still declines the seed.
+        // Component-wise matching does not rewrite a sibling prefix.
         let cwd = temp.path().join("two");
         let nested_target = cwd.join("target/b");
         assert_eq!(
@@ -1273,13 +1279,74 @@ mod tests {
             Some("target/build/foo.rlib".into())
         );
         assert_eq!(
-            relative("target/b/../escaped.rlib", &cwd, Some(&nested_target)),
-            None
-        );
-        assert_eq!(
             relative("src/lib.rs", &cwd, Some(&nested_target)),
             Some("src/lib.rs".into())
         );
+    }
+
+    /// A build script can print `$OUT_DIR/../lib`. Under a target inside the
+    /// checkout such an operand keys by its place in the checkout, never as a
+    /// place under the target directory, which it may leave.
+    #[test]
+    fn a_climbing_operand_under_an_inner_target_keys_relative_to_the_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let spelled = |checkout: &str, target: &str, operand: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = cwd.join(target);
+            let absolute = cwd.join(operand);
+            let spelling = relative(operand, &cwd, Some(&target));
+            assert_eq!(
+                spelling,
+                relative(absolute.to_str().unwrap(), &cwd, Some(&target)),
+                "{operand}: relative and absolute operands agree"
+            );
+            spelling.unwrap()
+        };
+        let climbing = "target/debug/build/dep-1/out/../lib";
+        let one = spelled("one", "target", climbing);
+        assert_eq!(one, climbing);
+        assert_eq!(one, spelled("two", "target", climbing));
+        // The same place under another target directory is another place in
+        // the checkout, and so another key.
+        let nested = spelled("two", "target/b", "target/b/debug/build/dep-1/out/../lib");
+        assert_ne!(one, nested);
+        // One that leaves the target directory names what it leads to, not a
+        // directory under the target.
+        assert_eq!(
+            spelled("two", "target/b", "target/b/../lib"),
+            "target/b/../lib"
+        );
+        assert_ne!(
+            spelled("two", "target/b", "target/b/../lib"),
+            spelled("one", "target", "target/lib")
+        );
+    }
+
+    /// One climbing operand does not cost a unit its seed: it matches a
+    /// checkout with the same layout, and none whose target has another name.
+    #[test]
+    fn a_unit_with_a_climbing_search_path_still_has_a_seed_key() {
+        let temp = tempfile::tempdir().unwrap();
+        let keyed = |checkout: &str, target: &str| {
+            let cwd = temp.path().join(checkout);
+            let target = cwd.join(target);
+            let args: Vec<String> = vec![
+                "src/lib.rs".into(),
+                format!("--out-dir={}", target.join("debug/deps").display()),
+                "-L".into(),
+                format!(
+                    "native={}",
+                    target.join("debug/build/dep-1/out/../lib").display()
+                ),
+                format!("-Zremap-cwd-prefix={VIRTUAL_PREFIX}"),
+            ];
+            portable_args(&args, Some(Path::new("src/lib.rs")), &cwd, Some(&target)).unwrap()
+        };
+        let one = keyed("one", "target");
+        assert_eq!(one, keyed("two/deeper", "target"));
+        let nested = keyed("three", "target/b");
+        assert_eq!(one[1], nested[1]);
+        assert_ne!(one[3], nested[3]);
     }
 
     /// A build directory outside the checkout keys as the same operands in

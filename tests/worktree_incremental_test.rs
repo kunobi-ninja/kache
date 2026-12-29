@@ -1229,3 +1229,111 @@ fn managed_diagnostics_name_generated_files_on_disk() {
     assert_real(&generated(false), "ordinary dependent");
     assert_real(&generated(true), "ordinary dependent");
 }
+
+/// A crate that reports the values its target directory decides: the generated
+/// file's `file!()`, `OUT_DIR`, and `file!()` of its own source.
+fn located_project(root: &Path, answer: u64) {
+    project(root, answer);
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main() {
+        let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        std::fs::copy("gen.txt", out.join("gen.rs")).unwrap();
+        println!("cargo:rerun-if-changed=gen.txt");
+    }"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("gen.txt"),
+        format!(
+            "#[inline(never)] pub fn generated() -> (u64, &'static str) {{ ({answer}, file!()) }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.rs"),
+        r#"include!(concat!(env!("OUT_DIR"), "/gen.rs"));
+fn main() {
+    let (answer, file) = generated();
+    println!("{answer}\n{file}\n{}\n{}", env!("OUT_DIR"), file!());
+}
+"#,
+    )
+    .unwrap();
+}
+
+/// State built in `target/b` seeds a checkout that builds in `target/`. The
+/// receiver's binary must still hold the receiver's own paths and generated
+/// code, whether or not its sources match the donor's.
+#[test]
+fn a_seed_from_another_inner_target_keeps_the_receivers_own_locations() {
+    if !supports_cwd_remap() {
+        eprintln!("skipping worktree seed test: rustc lacks remap-cwd-prefix");
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let donor = root.join("donor");
+    let donor_profile = donor.join("target/b/debug");
+    let compile = |checkout: &Path, target: &str| {
+        let target = checkout.join(target);
+        let output = automatic_command(checkout, "true", Some("1"))
+            .env("CARGO_TARGET_DIR", &target)
+            .env("CARGO_BUILD_BUILD_DIR", &target)
+            .env("KACHE_INCREMENTAL_SEED_FROM", &donor_profile)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        fs::read_to_string(checkout.join("cache/events.jsonl"))
+            .unwrap()
+            .lines()
+            .rev()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|event| event["crate_name"] == "worktree_probe")
+            .expect("worktree probe compile event")
+    };
+    let check = |checkout: &Path, target: &str, answer: u64| {
+        let profile = checkout.join(target).join("debug");
+        let result = std::process::Command::new(profile.join("worktree-probe"))
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let text = String::from_utf8(result.stdout).unwrap();
+        let [found, file, out_dir, source] = text.lines().collect::<Vec<_>>()[..] else {
+            panic!("{text}");
+        };
+        assert_eq!(found, answer.to_string());
+        // Only this checkout's own OUT_DIR lies under its profile directory.
+        let unit = Path::new(out_dir).strip_prefix(&profile).expect(out_dir);
+        assert!(Path::new(out_dir).join("gen.rs").is_file(), "{out_dir}");
+        // The checkout is remapped, the target directory inside it is not.
+        let generated = Path::new(target).join("debug").join(unit).join("gen.rs");
+        assert!(Path::new(file).ends_with(&generated), "{file}");
+        assert_eq!(source, "src/main.rs");
+    };
+
+    let _donor_daemon = common::DaemonGuard::new(common::kache_binary(), donor.join("cache"));
+    located_project(&donor, 1);
+    assert!(compile(&donor, "target/b")["incremental_seed"].is_null());
+    check(&donor, "target/b", 1);
+    let state = donor_profile.join("incremental.kache-auto");
+    let before = graph_contents(&state);
+
+    for (name, answer) in [("same-sources", 1), ("other-sources", 2)] {
+        let receiver = root.join(name);
+        let _daemon = common::DaemonGuard::new(common::kache_binary(), receiver.join("cache"));
+        located_project(&receiver, answer);
+        let event = compile(&receiver, "target");
+        assert_eq!(
+            event["incremental_seed"],
+            donor_profile.to_str().unwrap(),
+            "{name}: {event}"
+        );
+        check(&receiver, "target", answer);
+    }
+    assert_eq!(graph_contents(&state), before);
+}

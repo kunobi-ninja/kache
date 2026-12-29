@@ -803,12 +803,24 @@ impl EventTailer {
         // landing between the rotation check and the read.
         let lock = open_log_lock(&self.path).context("opening event log lock")?;
         lock.lock_shared().context("locking event log for poll")?;
-        let res = self.poll_records_locked();
+        let bytes = self.poll_bytes_locked();
         let _ = lock.unlock();
-        res
+        let mut records = Vec::new();
+        for chunk in bytes?.split_inclusive(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(chunk);
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match parse_event_line(line) {
+                Some(record) => records.push(record),
+                None => tracing::debug!("skipping invalid event line: {line}"),
+            }
+        }
+        Ok(records)
     }
 
-    fn poll_records_locked(&mut self) -> Result<Vec<EventRecord>> {
+    fn poll_bytes_locked(&mut self) -> Result<Vec<u8>> {
         if self.file.is_none() {
             match File::open(&self.path) {
                 Ok(file) => self.file = Some(file),
@@ -898,31 +910,11 @@ impl EventTailer {
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
 
-        let mut records = Vec::new();
-        let mut consumed = 0usize;
-        for chunk in buf.split_inclusive(|&b| b == b'\n') {
-            if chunk.last() != Some(&b'\n') {
-                // Unterminated tail: a short write the writer never completed.
-                // Leave the cursor before it — consuming it here would lose
-                // the event permanently if the line is completed later (#528).
-                break;
-            }
-            consumed += chunk.len();
-            // trim() drops the terminating newline along with any other
-            // whitespace, so the chunk can be parsed as-is.
-            let line = String::from_utf8_lossy(chunk);
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            match parse_event_line(line) {
-                Some(record) => records.push(record),
-                None => tracing::debug!("skipping invalid event line: {line}"),
-            }
-        }
-
+        // Leave an unfinished line for the next poll.
+        let consumed = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        buf.truncate(consumed);
         self.position += consumed as u64;
-        Ok(records)
+        Ok(buf)
     }
 }
 
@@ -1212,14 +1204,11 @@ fn append_summary(summary_log_path: &Path, event: &BuildSummaryEvent, durable: b
 /// Read all build summaries from the summary log. Invalid lines are skipped
 /// (schema evolution / partial writes must not poison reporting).
 pub fn read_summaries(summary_log_path: &Path) -> Result<Vec<BuildSummaryEvent>> {
-    if !summary_log_path.exists() {
+    let (snapshot, ()) = event_snapshot(summary_log_path, || ()).context("reading summary log")?;
+    let Some(file) = snapshot else {
         return Ok(Vec::new());
-    }
-    let lock = open_log_lock(summary_log_path).context("opening summary log lock")?;
-    lock.lock_shared().context("locking summary log for read")?;
-
-    let file = File::open(summary_log_path).context("opening summary log")?;
-    let reader = BufReader::new(&file);
+    };
+    let reader = BufReader::new(file);
     let mut events = Vec::new();
     for line in reader.lines() {
         let line = line?;
@@ -1234,7 +1223,6 @@ pub fn read_summaries(summary_log_path: &Path) -> Result<Vec<BuildSummaryEvent>>
         }
     }
 
-    lock.unlock().context("unlocking summary log")?;
     Ok(events)
 }
 
@@ -1266,15 +1254,12 @@ pub fn log_transfer(transfer_log_path: &Path, event: &TransferEvent) -> Result<(
 
 /// Read all transfer events from the transfer log.
 pub fn read_transfers(transfer_log_path: &Path) -> Result<Vec<TransferEvent>> {
-    if !transfer_log_path.exists() {
+    let (snapshot, ()) =
+        event_snapshot(transfer_log_path, || ()).context("reading transfer log")?;
+    let Some(file) = snapshot else {
         return Ok(Vec::new());
-    }
-    let lock = open_log_lock(transfer_log_path).context("opening transfer log lock")?;
-    lock.lock_shared()
-        .context("locking transfer log for read")?;
-
-    let file = File::open(transfer_log_path).context("opening transfer log")?;
-    let reader = BufReader::new(&file);
+    };
+    let reader = BufReader::new(file);
     let mut events = Vec::new();
     for line in reader.lines() {
         let line = line?;
@@ -1288,7 +1273,6 @@ pub fn read_transfers(transfer_log_path: &Path) -> Result<Vec<TransferEvent>> {
             }
         }
     }
-    lock.unlock().context("unlocking transfer log")?;
     Ok(events)
 }
 

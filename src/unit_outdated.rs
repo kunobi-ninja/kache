@@ -237,7 +237,7 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
     if !built_since {
         return None;
     }
-    let stale = stale(&judged, &outputs, &locked, None)?;
+    let stale = stale(&judged, &outputs, &locked, || Some(()))?;
     // A unit that stays but belongs to a package the lockfile does not name
     // came from another lockfile, as a crate with its own `Cargo.lock` built
     // into this directory does. Its registry units would look outdated here.
@@ -264,15 +264,16 @@ fn outdated(profiles: &[PathBuf], lockfile: &Path) -> Option<(LockStamp, Vec<Rem
 
 /// For each of `judged`, whether no build against `locked` can use it: a
 /// registry unit of a version `locked` does not list, or a unit built on one.
-/// `None` once `deadline` passes.
+/// Stop without partial results if `check` returns `None`.
 fn stale(
     judged: &[(Judged, usize)],
     outputs: &[Outputs],
     locked: &BTreeSet<(String, String)>,
-    deadline: Option<Instant>,
+    mut check: impl FnMut() -> Option<()>,
 ) -> Option<Vec<bool>> {
     let mut by_hash: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, (unit, _)) in judged.iter().enumerate() {
+        check()?;
         for hash in unit
             .targets
             .iter()
@@ -284,9 +285,7 @@ fn stale(
     let mut stale: Vec<bool> = judged
         .iter()
         .map(|(unit, profile)| {
-            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return None;
-            }
+            check()?;
             let name = package(&unit.unit);
             Some(
                 registry_version(&unit.unit, &outputs[*profile], &name)
@@ -302,6 +301,7 @@ fn stale(
     for _ in 0..judged.len() {
         let mut changed = false;
         for (at, (unit, _)) in judged.iter().enumerate() {
+            check()?;
             if stale[at] || unit.targets.is_empty() {
                 continue;
             }
@@ -326,25 +326,32 @@ fn stale(
 
 /// The units of `profile` that no build against `lockfile` can use, named by
 /// package and unit hash; see [`stale`]. Nothing when the lockfile lists no
-/// package, and `None` once `deadline` passes. Removes nothing and takes no
+/// package, and `None` on timeout or cancellation. Removes nothing and takes no
 /// lock: the caller keeps builds out of `profile`, as [`read_unseen`] needs.
 pub(crate) fn unusable(
     profile: &Path,
     lockfile: &str,
     deadline: Instant,
 ) -> Option<BTreeSet<(String, String)>> {
+    let check = || {
+        let stop = Instant::now() >= deadline || crate::invocation::process::check().is_err();
+        (!stop).then_some(())
+    };
+    check()?;
     let Some(locked) = locked_packages(lockfile) else {
         return Some(BTreeSet::new());
     };
+    check()?;
     let outputs = [unit_prune::outputs(profile)];
+    check()?;
+    let units = unit_prune::units(profile);
+    check()?;
     let mut judged = Vec::new();
-    for unit in unit_prune::units(profile) {
-        if Instant::now() >= deadline {
-            return None;
-        }
+    for unit in units {
+        check()?;
         judged.push((judge(unit), 0));
     }
-    let stale = stale(&judged, &outputs, &locked, Some(deadline))?;
+    let stale = stale(&judged, &outputs, &locked, check)?;
     Some(
         stale
             .into_iter()

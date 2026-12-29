@@ -64,9 +64,12 @@ pub fn crate_type_produces_metadata(crate_type: &str) -> bool {
     !matches!(crate_type, "bin" | "cdylib" | "staticlib")
 }
 
+#[derive(Clone)]
 pub struct RustcCompiler {
     base_dirs: Vec<String>,
     incremental_bootstrap: bool,
+    /// See [`Self::with_temp_rule`].
+    temp_rule: bool,
     invocation_env: crate::invocation::InvocationEnv,
 }
 
@@ -85,6 +88,7 @@ impl RustcCompiler {
         Self {
             base_dirs: Vec::new(),
             incremental_bootstrap: false,
+            temp_rule: true,
             invocation_env: env.clone(),
         }
     }
@@ -97,6 +101,31 @@ impl RustcCompiler {
     pub(crate) fn with_incremental_bootstrap(mut self, enabled: bool) -> Self {
         self.incremental_bootstrap = enabled;
         self
+    }
+
+    /// Whether a compile maps the system's temporary folder. An incremental one
+    /// leaves the rule out unless a [source](Self::source_paths) lies there, so
+    /// that its state survives another folder.
+    pub(crate) fn with_temp_rule(mut self, enabled: bool) -> Self {
+        self.temp_rule = enabled;
+        self
+    }
+
+    pub(crate) fn has_temp_rule(&self) -> bool {
+        self.temp_rule
+    }
+
+    /// Where the sources of the unit's last compile lie, from the dep-info it
+    /// left. `None` without that file.
+    pub(crate) fn source_paths(
+        &self,
+        parsed: &RustcArgs,
+    ) -> Option<crate::incremental_policy::SourcePaths> {
+        let sources = compiled_sources(parsed, &self.invocation_env)?;
+        let sources = || sources.iter().map(PathBuf::as_path);
+        Some(crate::incremental_policy::SourcePaths {
+            in_temp: self.path_normalizer(parsed).temp_rule_maps(sources()),
+        })
     }
 
     /// Does this argv invoke rustc (or clippy-driver, which wraps it)?
@@ -319,7 +348,10 @@ impl RustcCompiler {
         metadata_sink: Option<&mut dyn std::io::Write>,
         on_dep_info: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<CompileResult> {
-        let path_normalizer = self.path_normalizer(parsed);
+        let mut path_normalizer = self.path_normalizer(parsed);
+        if !self.temp_rule {
+            path_normalizer = path_normalizer.without_temp_rule();
+        }
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
         let injected: Vec<String> = [
             macos_oso_prefix_flag(parsed, all_args, lane),
@@ -460,21 +492,29 @@ fn is_remapped(real: &std::path::Path, cwd: &std::path::Path, prefix: &std::path
         .is_ok_and(|file| !prefix.join(file).exists())
 }
 
+/// The files the unit's last compile read, from the dep-info it left.
+fn compiled_sources(
+    parsed: &RustcArgs,
+    env: &crate::invocation::InvocationEnv,
+) -> Option<Vec<PathBuf>> {
+    let dep_info = std::fs::read_to_string(env.resolve(&parsed.dep_info_path()?)?).ok()?;
+    let sources = crate::cache_key::parse_dep_info(&dep_info);
+    Some(
+        sources
+            .iter()
+            .filter_map(|path| env.resolve(path))
+            .collect(),
+    )
+}
+
 /// The compiled crate's own source files, from the dep-info rustc wrote.
 fn own_sources(
     parsed: &RustcArgs,
     env: &crate::invocation::InvocationEnv,
 ) -> std::collections::HashSet<PathBuf> {
-    let Some(dep_info) = parsed
-        .dep_info_path()
-        .and_then(|path| env.resolve(&path))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-    else {
-        return Default::default();
-    };
-    crate::cache_key::parse_dep_info(&dep_info)
+    compiled_sources(parsed, env)
+        .unwrap_or_default()
         .into_iter()
-        .filter_map(|path| env.resolve(&path))
         .filter_map(|path| path.canonicalize().ok())
         .collect()
 }
@@ -878,6 +918,45 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn dep_info_tells_whether_a_source_lies_in_the_temporary_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cwd, temp) = (dir.path().join("checkout"), dir.path().join("temp"));
+        std::fs::create_dir_all(cwd.join("out")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(cwd.clone()),
+            None,
+            temp.clone(),
+        );
+        let compiler = RustcCompiler::new_for(&env);
+        let argv = [
+            "rustc",
+            "src/lib.rs",
+            "--crate-name=foo",
+            "--emit=dep-info,metadata",
+            "--out-dir",
+            "out",
+        ];
+        let parsed = RustcArgs::parse_for(&s(&argv), &env).unwrap();
+        let in_temp = |sources: &str| {
+            std::fs::write(
+                cwd.join("out/foo.d"),
+                format!("out/libfoo.rmeta: {sources}\n"),
+            )
+            .unwrap();
+            compiler.source_paths(&parsed).unwrap().in_temp
+        };
+        assert_eq!(compiler.source_paths(&parsed), None, "no dep-info yet");
+        assert!(!in_temp("src/lib.rs"));
+        let generated = temp.join("generated.rs");
+        assert!(in_temp(&format!(
+            "src/lib.rs {}",
+            generated.to_str().unwrap().replace(' ', "\\ ")
+        )));
     }
 
     /// Shown after a compile and after a hit alike, with or without Kache's

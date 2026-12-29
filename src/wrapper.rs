@@ -4829,6 +4829,7 @@ fn run_parsed_rustc(
                             adaptive_unit.as_ref(),
                             adaptive_key_fields.as_ref(),
                             &cache_key,
+                            || compiler.source_paths(args),
                         );
                         return Ok(0);
                     }
@@ -4892,6 +4893,7 @@ fn run_parsed_rustc(
                 adaptive_unit.as_ref(),
                 adaptive_key_fields.as_ref(),
                 &cache_key,
+                || compiler.source_paths(args),
             );
             return Ok(0);
         }
@@ -5097,6 +5099,7 @@ fn run_parsed_rustc(
             adaptive_unit.as_ref(),
             adaptive_key_fields.as_ref(),
             &cache_key,
+            || compiler.source_paths(args),
         );
         return Ok(0);
     }
@@ -5390,6 +5393,9 @@ fn run_parsed_rustc(
         && let (Some(unit), Some(fields)) = (adaptive_unit.as_ref(), adaptive_key_fields.as_ref())
     {
         let _ = unit.observe_build(&cache_key, fields);
+        if let Some(sources) = compiler.source_paths(args) {
+            unit.record_sources(sources);
+        }
     }
 
     // 5. Store the output files
@@ -6990,6 +6996,25 @@ fn emitted_compile_key(
     )
 }
 
+/// The compiler for a managed incremental compile that keeps Kache's own path
+/// remap. It maps the temporary folder only for a unit that reads a source
+/// there, so a build with another one takes over the unit's state.
+fn incremental_compiler(config: &Config, args: &RustcArgs, lease: &Lease) -> RustcCompiler {
+    let compiler =
+        RustcCompiler::new_for(args.invocation_env()).with_base_dirs(config.base_dirs.clone());
+    let sources = lease.source_paths(compiler.source_paths(args));
+    compiler.with_temp_rule(sources.in_temp)
+}
+
+/// Whether the output of a managed incremental compile names only paths every
+/// checkout maps the same way, judged by the dep-info the compile just wrote.
+/// `false` is rare: the options were chosen by the previous compile's, so an
+/// edit has to be the first to read a source elsewhere.
+fn names_only_mapped_paths(native: &RustcCompiler, args: &RustcArgs, lease: &Lease) -> bool {
+    let sources = lease.source_paths(native.source_paths(args));
+    lease.worktree_portable() || native.has_temp_rule() || !sources.in_temp
+}
+
 /// Discover the exact key during a cold incremental compile. A local hit
 /// stops rustc before Cargo sees outputs. A miss
 /// stores what the compile produced.
@@ -7014,6 +7039,7 @@ fn adaptive_compile_before_key(
     );
     let (mut compiler_args, seed_attempt) =
         prepare_worktree_compiler_args(ctx.config, ctx.args, &mut lease);
+    let native = incremental_compiler(ctx.config, ctx.args, &lease);
     let bootstrap = std::cell::Cell::new(lease.worktree_bootstrap());
     let bootstrap_observed = std::cell::Cell::new(false);
     let ready = !bootstrap.get()
@@ -7082,15 +7108,13 @@ fn adaptive_compile_before_key(
             Err(_) => true,
         }
     };
-    let portable = RustcCompiler::new_for(ctx.args.invocation_env())
-        .with_base_dirs(ctx.config.base_dirs.clone())
-        .with_incremental_bootstrap(bootstrap.get());
+    let portable = native.clone().with_incremental_bootstrap(bootstrap.get());
     let mut executed = if !ready {
         Err(anyhow::anyhow!("cannot prepare private bootstrap dep-info"))
     } else if lease.worktree_portable() {
         portable.execute_portable_incremental(ctx.args, &compiler_args, Some(&mut on_dep_info))
     } else {
-        ctx.compiler.execute_preserving_incremental_until_dep_info(
+        native.execute_preserving_incremental_until_dep_info(
             ctx.args,
             &compiler_args,
             &mut on_dep_info,
@@ -7110,7 +7134,7 @@ fn adaptive_compile_before_key(
         if cleared && lease.decline_worktree_bootstrap() {
             bootstrap.set(false);
             compiler_args = lease.compiler_args(ctx.args);
-            executed = ctx.compiler.execute_preserving_incremental_until_dep_info(
+            executed = native.execute_preserving_incremental_until_dep_info(
                 ctx.args,
                 &compiler_args,
                 &mut on_dep_info,
@@ -7182,8 +7206,9 @@ fn adaptive_compile_before_key(
     after_rustc_exit(result.exit_code, &result.stderr, ctx.config, ctx.args);
     let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
+    let may_store = names_only_mapped_paths(&native, ctx.args, &lease);
     let _ = lease.finish(outcome);
-    if outcome == CompileOutcome::Success {
+    if may_store && outcome == CompileOutcome::Success {
         tracing::debug!(
             "{}: storing what its deferred adaptive seed produced",
             ctx.crate_name
@@ -9116,10 +9141,14 @@ fn observe_adaptive_hit(
     unit: Option<&AdaptiveUnit>,
     fields: Option<&std::collections::BTreeMap<String, String>>,
     cache_key: &str,
+    sources: impl FnOnce() -> Option<crate::incremental_policy::SourcePaths>,
 ) {
     match (unit, fields) {
         (Some(unit), Some(fields)) => {
             let _ = unit.observe_build(cache_key, fields);
+            if let Some(sources) = sources() {
+                unit.record_sources(sources);
+            }
         }
         (unit, _) => reset_adaptive_unit(unit),
     }
@@ -9467,8 +9496,9 @@ fn adaptive_incremental_compile<R: Into<String>>(
         )
     });
     let compile_start = std::time::Instant::now();
-    let mut compiler = RustcCompiler::new_for(args.invocation_env())
-        .with_base_dirs(config.base_dirs.clone())
+    let native = incremental_compiler(config, args, &lease);
+    let mut compiler = native
+        .clone()
         .with_incremental_bootstrap(lease.worktree_bootstrap());
     let rebuilt_package = args.invocation_env().var("CARGO_PKG_NAME").ok();
     // Only this attempt's dep-info may prove that source read our override.
@@ -9487,8 +9517,7 @@ fn adaptive_incremental_compile<R: Into<String>>(
             .map(AdaptiveExit::Done);
         }
         compiler_args = lease.compiler_args(args);
-        compiler =
-            RustcCompiler::new_for(args.invocation_env()).with_base_dirs(config.base_dirs.clone());
+        compiler = native.clone();
     }
     let mut compile =
         if kind == crate::incremental_policy::LeaseKind::Immediate || lease.worktree_portable() {
@@ -9521,8 +9550,6 @@ fn adaptive_incremental_compile<R: Into<String>>(
             .map(AdaptiveExit::Done);
         }
         compiler_args = lease.compiler_args(args);
-        let native =
-            RustcCompiler::new_for(args.invocation_env()).with_base_dirs(config.base_dirs.clone());
         compile = if kind == crate::incremental_policy::LeaseKind::Immediate {
             native.execute_passthrough_preserving_incremental(args, &compiler_args)
         } else {
@@ -9566,7 +9593,9 @@ fn adaptive_incremental_compile<R: Into<String>>(
     after_rustc_exit(result.exit_code, &result.stderr, config, args);
     let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
-    let publish = may_store && kind != crate::incremental_policy::LeaseKind::Immediate;
+    let publish = may_store
+        && kind != crate::incremental_policy::LeaseKind::Immediate
+        && names_only_mapped_paths(&native, args, &lease);
     let kept = lease.finish(outcome);
     tracing::debug!(
         ?kind,

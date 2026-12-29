@@ -13651,7 +13651,7 @@ fn a_hit_counts_as_the_build_an_edit_seeds_from() {
     };
     let key = |label: &str| blake3::hash(label.as_bytes()).to_hex().to_string();
 
-    observe_adaptive_hit(Some(&unit), Some(&fields("source-a")), &key("hit"));
+    observe_adaptive_hit(Some(&unit), Some(&fields("source-a")), &key("hit"), || None);
 
     let lease = unit
         .try_seed(&key("edit"), &fields("source-b"))

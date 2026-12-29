@@ -32,9 +32,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod cleanup;
 mod seed_origin;
 mod seed_store;
+mod source_paths;
 mod worktree_seed;
 pub(crate) use cleanup::{preview_stale, prune_stale};
 pub(crate) use seed_store::{clear_seed_store, seed_store_bytes, seed_store_profile};
+pub(crate) use source_paths::SourcePaths;
 pub(crate) use worktree_seed::{
     compiler_supports_automatic_seed, may_show_private_cwd, private_cwd,
 };
@@ -3787,6 +3789,19 @@ mod tests {
 
         assert!(unit.reset());
         assert!(!unit.state_path.exists());
+    }
+
+    #[test]
+    fn a_unit_remembers_where_its_sources_lie_without_their_dep_info() {
+        let (_temp, _args, unit) = fixture();
+        teach(&unit, 100);
+        let lease = unit.try_immediate_at(101).unwrap();
+        assert_eq!(lease.source_paths(None), SourcePaths::default());
+        for in_temp in [true, false] {
+            let seen = SourcePaths { in_temp };
+            assert_eq!(lease.source_paths(Some(seen)), seen);
+            assert_eq!(lease.source_paths(None), seen);
+        }
     }
 
     #[test]

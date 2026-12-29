@@ -240,8 +240,29 @@ impl Fixture<'_> {
         fs::remove_dir_all(self.build_dir.join("debug/incremental.kache-auto")).unwrap();
     }
 
-    /// The stored metadata of the entry `event` names.
-    fn stored_metadata(&self, event: &Value) -> Vec<u8> {
+    /// When each object in the unit's private incremental sessions was
+    /// written. A session takes over an unchanged object as it is.
+    fn session_objects(&self) -> Vec<std::time::SystemTime> {
+        fn walk(dir: &Path, found: &mut Vec<std::time::SystemTime>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), found);
+                } else if entry.path().extension().is_some_and(|ext| ext == "o") {
+                    found.push(entry.metadata().unwrap().modified().unwrap());
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(
+            &self.build_dir.join("debug/incremental.kache-auto"),
+            &mut found,
+        );
+        found
+    }
+
+    /// The stored file of the entry `event` names with this extension.
+    fn stored(&self, event: &Value, extension: &str) -> Vec<u8> {
         let store = self.cache.join("store");
         let key = event["cache_key"].as_str().expect("a keyed event");
         let meta: Value =
@@ -253,10 +274,10 @@ impl Fixture<'_> {
             .find(|file| {
                 file["name"]
                     .as_str()
-                    .is_some_and(|name| name.ends_with(".rmeta"))
+                    .is_some_and(|name| name.ends_with(extension))
             })
             .and_then(|file| file["hash"].as_str())
-            .unwrap_or_else(|| panic!("no stored metadata: {meta:#}"));
+            .unwrap_or_else(|| panic!("no stored {extension}: {meta:#}"));
         fs::read(store.join("blobs").join(&hash[..2]).join(hash)).unwrap()
     }
 }
@@ -324,7 +345,7 @@ fn generated_source_outside_the_checkout(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(0, 1).0, "miss");
     let stored = fixture.build(1, 2);
     assert_stored_incremental(&stored);
-    let metadata = fixture.stored_metadata(&stored.0);
+    let metadata = fixture.stored(&stored.0, ".rmeta");
     // macOS spells a temporary directory under `/private` once resolved.
     let canonical = fs::canonicalize(&fixture.build_dir).unwrap();
     let canonical = canonical.to_str().unwrap();
@@ -393,6 +414,57 @@ fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
 
     fixture.forget_private_state();
     assert_restored(fixture, 3, 3);
+}
+
+/// Runs often give every build a temporary folder of its own. A unit that
+/// keeps Kache's own remap, here for a source generated outside the checkout,
+/// keeps its incremental state through that: rustc discards it whole when a
+/// remap option differs from the previous session's. Its output is stored,
+/// names nothing of this checkout and restores in another one.
+#[test]
+fn a_new_temporary_folder_costs_neither_the_state_nor_the_stored_output() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let checkout = |root: &Path| {
+        let mut fixture = Fixture::new(root, cache.path(), "store-outside", true)
+            .with_generated_source_outside(root)
+            .portable_build();
+        // A module no edit touches, so its object can be taken over.
+        fixture.prelude = "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\npub mod kept { pub fn kept(v: &[u32]) -> String { format!(\"{v:?}\") } }\n";
+        fixture
+    };
+    let fixture = checkout(root.path());
+    let build = |temp: &str, tick, answer| {
+        // Newer Cargo versions delete a stale unit's outputs before rustc runs.
+        for output in common::cargo_unit_outputs(&fixture.build_dir.join("debug")) {
+            if output.extension().is_some_and(|extension| extension == "d") {
+                fs::remove_file(output).unwrap();
+            }
+        }
+        fixture.build_with_temp(Some(&root.path().join(temp)), tick, answer)
+    };
+    assert_result(&build("temp-a", 0, 1).0, "miss");
+    assert_stored_incremental(&build("temp-a", 1, 2));
+    let before = fixture.session_objects().into_iter().max().unwrap();
+    let stored = build("temp-b", 2, 3);
+    assert_stored_incremental(&stored);
+    assert!(
+        fixture.session_objects().iter().any(|at| *at <= before),
+        "no object was taken over from the previous session:\n{}",
+        stored.1
+    );
+
+    let folder = root.path().file_name().unwrap().to_str().unwrap();
+    for extension in [".rmeta", ".rlib"] {
+        assert!(
+            memchr::memmem::find(&fixture.stored(&stored.0, extension), folder.as_bytes())
+                .is_none(),
+            "the stored {extension} names this checkout"
+        );
+    }
+    assert_restored(&checkout(other.path()), 3, 3);
 }
 
 /// Tests and dynamic libraries are stored from both lanes too.

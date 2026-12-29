@@ -85,6 +85,8 @@ pub fn remove_file_robust(path: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
         if perms.readonly() {
+            // Not compiled on Unix, where this would make the file world writable.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = fs::set_permissions(path, perms);
         }

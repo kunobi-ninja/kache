@@ -45,8 +45,8 @@
 //! - The other checkout must have been built by the same `rustc`: the one
 //!   kache recorded while building into it, else the one Cargo's rustc info
 //!   cache names (Cargo does not write that cache when it cannot fingerprint
-//!   `rustc`). Hold the receiver's profile lock exclusively and the donor's
-//!   profile lock for shared reads. A Cargo build cannot write to either
+//!   `rustc`). Hold the receiver's profile locks exclusively and the donor's
+//!   profile locks for shared reads. A Cargo build cannot write to either
 //!   profile while units are copied.
 //!
 //! Both of Cargo's layouts are handled (see [`crate::cargo_layout`]). Only
@@ -849,7 +849,7 @@ pub(crate) fn seed(
     if creates_target {
         tag_as_cargo_target(&target.target_dir);
     }
-    let Some(_ours) = try_lock(&to.join(".cargo-lock")) else {
+    let Some(_ours) = crate::unit_prune::hold(&to) else {
         return Seeded::default();
     };
     // Another build may have started here since the probe looked.
@@ -870,7 +870,7 @@ pub(crate) fn seed(
         let Some(layout) = layout(&from) else {
             continue;
         };
-        let Some(_theirs) = try_read_lock(&from.join(".cargo-lock")) else {
+        let Some(_theirs) = try_donor_locks(&from) else {
             continue;
         };
         let deps = match layout {
@@ -1042,7 +1042,20 @@ fn open_lock_file(path: &Path) -> Option<std::fs::File> {
         .ok()
 }
 
-/// Lock the receiver exclusively without waiting.
+fn try_donor_locks(profile: &Path) -> Option<Vec<Held>> {
+    let locks = crate::unit_prune::LOCKS;
+    // Do not mark a lockless directory as a Cargo profile for pruning.
+    if !locks.iter().any(|name| profile.join(name).is_file()) {
+        return None;
+    }
+    // Cargo could create a missing lock during the copy.
+    locks
+        .into_iter()
+        .map(|name| try_read_lock(&profile.join(name)))
+        .collect()
+}
+
+#[cfg(test)]
 fn try_lock(path: &Path) -> Option<Held> {
     let file = open_lock_file(path)?;
     file.try_lock().ok()?;
@@ -1262,6 +1275,7 @@ source = "git+https://example.com/gitdep#abc"
         let info = serde_json::json!({"outputs": {"1": {"stdout": VERSION}}});
         write(&target_dir.join(".rustc_info.json"), &info.to_string());
         let profile = target_dir.join(PROFILE);
+        write(&profile.join(".cargo-lock"), "");
         for (package, hash) in [("dep", HASH), ("app", OTHER)] {
             match layout {
                 Layout::PerUnit => {
@@ -1906,7 +1920,11 @@ source = "git+https://example.com/gitdep#abc"
             );
             let copied: Vec<_> = walk(&to)
                 .into_iter()
-                .filter(|file| !file.ends_with(".cargo-lock"))
+                .filter(|file| {
+                    !crate::unit_prune::LOCKS
+                        .iter()
+                        .any(|name| file.ends_with(name))
+                })
                 .collect();
             let expected = match layout {
                 Layout::PerUnit => 2,
@@ -2132,18 +2150,20 @@ source = "git+https://example.com/gitdep#abc"
         // A build holding the new target's lock is left alone.
         let locked = checkout(dir.path(), "locked");
         std::fs::create_dir_all(locked.target_dir.join(PROFILE)).unwrap();
-        let ours = try_lock(&locked.target_dir.join(PROFILE).join(".cargo-lock")).unwrap();
-        assert_eq!(
-            seed(
-                &locked,
-                VERSION,
-                std::slice::from_ref(&free),
-                no_runs().path(),
-                later()
-            ),
-            Seeded::default()
-        );
-        drop(ours);
+        for name in crate::unit_prune::LOCKS {
+            let _ours = try_lock(&locked.target_dir.join(PROFILE).join(name)).unwrap();
+            assert_eq!(
+                seed(
+                    &locked,
+                    VERSION,
+                    std::slice::from_ref(&free),
+                    no_runs().path(),
+                    later()
+                ),
+                Seeded::default(),
+                "{name}"
+            );
+        }
         // Without a lockfile, or with only path packages, there is nothing to copy.
         let bare = checkout(dir.path(), "bare");
         std::fs::remove_file(bare.workspace_root.join("Cargo.lock")).unwrap();
@@ -3592,6 +3612,32 @@ source = "git+https://example.com/gitdep#abc"
     }
 
     #[test]
+    fn seeding_skips_a_donor_while_cargo_holds_either_writer_lock() {
+        for name in [".cargo-build-lock", ".cargo-artifact-lock"] {
+            let dir = tempfile::tempdir().unwrap();
+            let donor = donor(dir.path(), "donor", Layout::Shared);
+            let receiver = checkout(dir.path(), "receiver");
+            let profile = donor.target_dir.join(PROFILE);
+            let cache = no_runs();
+            let copy = || {
+                seed(
+                    &receiver,
+                    VERSION,
+                    std::slice::from_ref(&donor),
+                    cache.path(),
+                    later(),
+                )
+            };
+
+            let _shared = try_read_lock(&profile.join(".cargo-lock")).unwrap();
+            let writer = try_lock(&profile.join(name)).unwrap();
+            assert_eq!(copy(), Seeded::default(), "{name}");
+            drop(writer);
+            assert_eq!(copy().units, 1, "{name}");
+        }
+    }
+
+    #[test]
     fn seeding_can_share_the_donor_lock_but_cannot_race_a_writer() {
         let dir = tempfile::tempdir().unwrap();
         let donor = donor(dir.path(), "donor", Layout::PerUnit);
@@ -3608,6 +3654,11 @@ source = "git+https://example.com/gitdep#abc"
             )
         };
 
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(copy_from_donor(), Seeded::default());
+        assert!(!path.exists());
+
+        // Older Cargo has only .cargo-lock.
         let writer = try_lock(&path).unwrap();
         assert_eq!(copy_from_donor(), Seeded::default());
         drop(writer);

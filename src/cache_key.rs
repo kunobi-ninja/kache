@@ -6820,7 +6820,7 @@ fn fold_native_link_inputs<H: KeyFold>(
 ) -> Result<KeyedNativeArchives> {
     let crate_name = args.crate_name.as_deref().unwrap_or("unknown");
     let emits_link = args.emits_link();
-    let links = emits_link && args.invokes_linker();
+    let links = args.invokes_linker();
     let unix_link = links && !context.native_windows_msvc;
     let mut link_arguments = if unix_link {
         unix_link_arguments(args)?

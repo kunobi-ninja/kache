@@ -34,10 +34,11 @@ KACHE_CACHE_EXECUTABLES = "1"
 # it tracks the source on relocation, reproducing the out-of-tree topology at
 # the new location instead of a fixed absolute path.
 CARGO_TARGET_DIR = "../oot-target"
-# Cargo tells a build script which rustc it uses, and that name is in the run's
-# key. The Windows runner resolves it to a full path in this repository and to
-# `rustc` in the relocated copy, so name it the same in both.
+# Cargo tells a build script which rustc and rustdoc it uses, and those names are
+# in the run's key. The Windows runner resolves them to full paths in this
+# repository and to bare names in the relocated copy, so name them the same.
 RUSTC = "rustc"
+RUSTDOC = "rustdoc"
 
 [commands]
 build = "cargo build --release"

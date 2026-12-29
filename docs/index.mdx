@@ -64,7 +64,7 @@ For the details, read [cache keys](/docs/how-it-works/cache-key),
 | Area | Support |
 | --- | --- |
 | Rust libraries | Linux, macOS, and Windows |
-| Rust executables, test binaries and build scripts | Cached by default on Linux and macOS, off by default on Windows (`cache_executables`). Build-script runs are cached wherever build scripts are |
+| Rust executables, test binaries and build scripts | Cached by default on Linux and macOS, off by default on Windows (`cache_executables`). Build-script runs stay enabled on Unix with executable caching off. On Windows they require `cache_executables = true`. |
 | C and C++ object compilation | GCC, Clang, Apple Clang, clang-cl, and supported MSVC `cl.exe` invocations |
 | CUDA object compilation | Single-source `nvcc -c` and `-dc` |
 | Rust documentation | Unix with a [compatible Cargo version and unstable rustdoc merge flags](/docs/getting-started/rustdoc) |

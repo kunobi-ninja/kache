@@ -9,6 +9,7 @@
 //! target directory) it starts the preserved script directly: uncached is
 //! always acceptable.
 
+use std::path::Path;
 use std::process::Command;
 
 const SHIM_PATH_ENV: &str = "KACHE_BUILD_SCRIPT_PATH";
@@ -26,6 +27,13 @@ fn main() {
 fn launch() -> Result<i32, String> {
     let invoked =
         std::env::current_exe().map_err(|error| format!("cannot find itself: {error}"))?;
+    launch_at(&invoked, run)
+}
+
+pub(crate) fn launch_at(
+    invoked: &Path,
+    mut start: impl FnMut(Command) -> Option<Result<i32, String>>,
+) -> Result<i32, String> {
     let name = invoked.file_name().and_then(|name| name.to_str());
     // A launcher preserved as the real script must never start itself.
     if name.is_none_or(|name| name.ends_with(REAL_SUFFIX)) {
@@ -38,29 +46,37 @@ fn launch() -> Result<i32, String> {
     let record = std::fs::read_to_string(directory.join(LAUNCH_RECORD))
         .map_err(|_| "found no .kache-launch record")?;
     let mut fields = record.split('\0');
-    let (Some(real_name), Some(kache_relative), Some(to_profile)) =
-        (fields.next(), fields.next(), fields.next())
-    else {
-        return Err("found an incomplete .kache-launch record".into());
-    };
-    if !real_name.ends_with(REAL_SUFFIX) || real_name.contains(['/', '\\']) {
+    let real_name = fields.next().unwrap_or_default();
+    let kache_relative = fields.next().unwrap_or_default();
+    let to_profile = fields.next().unwrap_or_default();
+    if !real_name.ends_with(REAL_SUFFIX) || real_name.contains(['/', '\\', ':']) {
         return Err("found an invalid preserved script name".into());
     }
 
-    let kache = directory.join(to_profile).join(kache_relative);
-    if !kache_relative.is_empty() && kache.is_file() {
-        let mut command = Command::new(&kache);
-        command.env(SHIM_PATH_ENV, &invoked);
-        if let Some(code) = run(command) {
-            return Ok(code);
+    if !kache_relative.is_empty()
+        && !kache_relative.starts_with(['/', '\\'])
+        && !kache_relative.contains(':')
+        && !kache_relative.split(['/', '\\']).any(|part| part == "..")
+        && !to_profile.is_empty()
+        && to_profile.trim_start_matches("../").is_empty()
+    {
+        let mut command = Command::new(directory.join(to_profile).join(kache_relative));
+        command.env(SHIM_PATH_ENV, invoked);
+        if let Some(result) = start(command) {
+            return result;
         }
     }
-    run(Command::new(directory.join(real_name)))
-        .ok_or_else(|| "could not start kache or the preserved script".into())
+    start(Command::new(directory.join(real_name)))
+        .ok_or("could not start kache or the preserved script")?
 }
 
-/// The child's exit code, or `None` when it could not be started.
-fn run(mut command: Command) -> Option<i32> {
-    let status = command.args(std::env::args_os().skip(1)).status().ok()?;
-    Some(status.code().unwrap_or(1))
+/// Only a failed spawn permits fallback.
+fn run(mut command: Command) -> Option<Result<i32, String>> {
+    let mut child = command.args(std::env::args_os().skip(1)).spawn().ok()?;
+    Some(
+        child
+            .wait()
+            .map(|status| status.code().unwrap_or(1))
+            .map_err(|error| format!("could not wait for child: {error}")),
+    )
 }

@@ -977,9 +977,7 @@ fn pin_launcher(from: &Path, to: &Path, record: &Path, deadline: Instant) -> std
         _ => return Err(invalid()),
     }
     let pinned = to.join(relative);
-    if std::fs::symlink_metadata(&pinned)
-        .is_ok_and(|metadata| crate::build_script::independent_file(&metadata))
-    {
+    if crate::build_script::independent_file(&pinned) {
         return Ok(());
     }
     let source = from.join(relative).canonicalize()?;
@@ -1849,12 +1847,18 @@ source = "git+https://example.com/gitdep#abc"
             .join(crate::build_script::PINNED_KACHE);
         write(&from.join(&relative), "donor executable");
         let record = launcher_record(&from, Layout::Shared, relative.to_str().unwrap());
-        pin_launcher(&from, &to, &record, later()).unwrap();
         let name = if cfg!(windows) { "kache.exe" } else { "kache" };
         let copied = to
             .join(crate::build_script::SHIM_DIR)
             .join("pin")
             .join(name);
+        let shared = dir.path().join("shared");
+        write(&shared, "previous executable");
+        std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        std::fs::hard_link(&shared, &copied).unwrap();
+        pin_launcher(&from, &to, &record, later()).unwrap();
+        assert_eq!(std::fs::read(&shared).unwrap(), b"previous executable");
+        assert!(crate::build_script::independent_file(&copied));
         assert_eq!(std::fs::read(&copied).unwrap(), b"donor executable");
         assert_ne!(
             kache_fs::file_identity(&copied).unwrap(),

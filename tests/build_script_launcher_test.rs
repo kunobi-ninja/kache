@@ -9,6 +9,71 @@ use std::process::{Command, Output};
 mod common;
 use common::{hermetic_command, stop_daemon};
 
+#[allow(dead_code)]
+#[path = "../launcher/build_script_windows.rs"]
+mod windows;
+
+#[test]
+fn invalid_engine_paths_start_only_the_preserved_script() {
+    let dir = tempfile::tempdir().unwrap();
+    for (engine, profile) in [
+        ("", "../../"),
+        ("/engine", "../../"),
+        (r"\engine", "../../"),
+        (r"C:\engine", "../../"),
+        ("C:engine", "../../"),
+        (r"\\server\share\engine", "../../"),
+        ("pin/../engine", "../../"),
+        (r"pin\..\engine", "../../"),
+        ("engine", ""),
+        ("engine", ".."),
+        ("engine", r"..\"),
+        ("engine", "../pin/../"),
+        ("engine", "/"),
+    ] {
+        fs::write(
+            dir.path().join(".kache-launch"),
+            format!("script.kache-real\0{engine}\0{profile}\0"),
+        )
+        .unwrap();
+        let result = windows::launch_at(&dir.path().join("script.exe"), |command| {
+            assert_eq!(
+                Path::new(command.get_program()),
+                dir.path().join("script.kache-real")
+            );
+            Some(Ok(7))
+        });
+        assert_eq!(result, Ok(7));
+    }
+}
+
+#[test]
+fn only_a_failed_spawn_retries_the_script() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join(".kache-launch"),
+        b"script.kache-real\0pin\\kache.exe\0../../\0",
+    )
+    .unwrap();
+    for engine in [None, Some(Ok(3)), Some(Err("wait failed".to_string()))] {
+        let mut started = Vec::new();
+        let result = windows::launch_at(&dir.path().join("script.exe"), |command| {
+            started.push(PathBuf::from(command.get_program()));
+            if started.len() == 1 {
+                engine.clone()
+            } else {
+                Some(Ok(7))
+            }
+        });
+        let mut expected = vec![dir.path().join("../../").join(r"pin\kache.exe")];
+        if engine.is_none() {
+            expected.push(dir.path().join("script.kache-real"));
+        }
+        assert_eq!(started, expected);
+        assert_eq!(result, engine.unwrap_or(Ok(7)));
+    }
+}
+
 struct Fixture(tempfile::TempDir);
 
 impl Fixture {
@@ -45,14 +110,20 @@ impl Fixture {
             .env("CARGO_MANIFEST_DIR", self.path())
             .env("CARGO_PKG_NAME", "pkg")
             .env("KACHE_DAEMON_PUBLISH", "0")
-            // Off by default on Windows, and a launcher is installed only
-            // for a script whose binary is cached.
             .env("KACHE_CACHE_EXECUTABLES", "1");
         command
     }
 
     fn compile(&self, binary: &Path) -> Output {
+        self.compile_with(binary, true)
+    }
+
+    fn compile_with(&self, binary: &Path, cache_executables: bool) -> Output {
         self.command(binary)
+            .env(
+                "KACHE_CACHE_EXECUTABLES",
+                if cache_executables { "1" } else { "0" },
+            )
             .args([
                 "rustc",
                 "--crate-name",
@@ -98,6 +169,15 @@ impl Drop for Fixture {
         command.args(["daemon", "stop"]);
         stop_daemon(&mut command, &self.cache());
     }
+}
+
+#[test]
+fn only_unix_installs_a_launcher_with_executable_caching_off() {
+    let fixture = Fixture::new();
+    let output = fixture.compile_with(Path::new(env!("CARGO_BIN_EXE_kache")), false);
+    assert!(output.status.success(), "{output:?}");
+    assert!(fixture.script().is_file());
+    assert_eq!(fixture.unit().join(".kache-launch").is_file(), cfg!(unix));
 }
 
 /// Cargo's run of a compiled build script goes through the launcher into

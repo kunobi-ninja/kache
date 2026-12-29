@@ -82,8 +82,9 @@ and build settings. Unsupported compiler invocations run normally.
 
 [![Four Firefox worktrees sharing cached outputs through copy-on-write clones.](https://raw.githubusercontent.com/kunobi-ninja/kache/main/assets/store-worktrees.svg)][hero-image]
 
-Rust executables and build-script runs are cached by default on Linux and macOS,
-and on Windows with `cache_executables`.
+Kache caches Rust executables by default on Linux and macOS. On Unix,
+eligible build-script runs stay cached even with executable caching off.
+On Windows, set `cache_executables = true` to enable both.
 See [platform support and caching limits](https://kunobi.ninja/docs/kache#current-support)
 for Windows and other workload details.
 

@@ -304,17 +304,17 @@ fn units(profile: &Path, layout: Layout, packages: &BTreeSet<String>) -> Vec<Uni
     units
 }
 
-/// Those of `units` of the donor's `profile` that a build against `lockfile`
-/// can use. A unit of another version of its package, or one built on such a
-/// unit, has a unit hash no build of this lockfile asks for: copied, it would
-/// sit unused until cleanup found it outdated. None once `deadline` passes:
-/// there is no time left to copy them.
-fn usable(mut units: Vec<Unit>, profile: &Path, lockfile: &str, deadline: Instant) -> Vec<Unit> {
-    let Some(unusable) = crate::unit_outdated::unusable(profile, lockfile, deadline) else {
-        return Vec::new();
-    };
+/// Skip the scan if there are no candidates. Return `None` if seeding must stop.
+fn usable(
+    mut units: Vec<Unit>,
+    scan: impl FnOnce() -> Option<BTreeSet<(String, String)>>,
+) -> Option<Vec<Unit>> {
+    if units.is_empty() {
+        return Some(units);
+    }
+    let unusable = scan()?;
     units.retain(|unit| !unusable.contains(&(unit.package.clone(), unit.hash.clone())));
-    units
+    Some(units)
 }
 
 /// The unit's directory or fingerprint in a profile: what, once present,
@@ -886,11 +886,18 @@ pub(crate) fn seed(
         let Some(_theirs) = try_donor_locks(&from) else {
             continue;
         };
+        let Some(units) = usable(units(&from, layout, &packages), || {
+            crate::unit_outdated::unusable(&from, &lockfile, deadline)
+        }) else {
+            break;
+        };
+        if units.is_empty() {
+            continue;
+        }
         let deps = match layout {
             Layout::Shared => deps_by_hash(&from.join("deps")),
             Layout::PerUnit => HashMap::new(),
         };
-        let units = usable(units(&from, layout, &packages), &from, &lockfile, deadline);
         let next = AtomicUsize::new(0);
         let copied = AtomicUsize::new(0);
         let cancellation = crate::invocation::process::current();
@@ -1622,6 +1629,12 @@ source = "git+https://example.com/gitdep#abc"
         assert!(!to.join("gitdep").join(on_old).exists(), "built on it");
     }
 
+    #[test]
+    fn no_candidates_skip_the_donor_scan() {
+        let units = usable(Vec::new(), || panic!("scanned an empty donor"));
+        assert_eq!(units, Some(Vec::new()));
+    }
+
     /// A unit whose dep-info names no version stays, and so does every unit
     /// under a lockfile that cannot be read. None stays past the deadline.
     #[test]
@@ -1631,9 +1644,14 @@ source = "git+https://example.com/gitdep#abc"
         let profile = from.target_dir.join(PROFILE);
         let all = units(&profile, Layout::PerUnit, &registry_packages(LOCK));
         assert_eq!(all, vec![unit("dep", HASH)]);
-        assert_eq!(usable(all.clone(), &profile, LOCK, later()), all);
-        assert_eq!(usable(all.clone(), &profile, "not toml [", later()), all);
-        assert!(usable(all, &profile, LOCK, Instant::now()).is_empty());
+        let filter = |lockfile: &str, deadline| {
+            usable(all.clone(), || {
+                crate::unit_outdated::unusable(&profile, lockfile, deadline)
+            })
+        };
+        assert_eq!(filter(LOCK, later()), Some(all.clone()));
+        assert_eq!(filter("not toml [", later()), Some(all.clone()));
+        assert_eq!(filter(LOCK, Instant::now()), None);
     }
 
     #[test]

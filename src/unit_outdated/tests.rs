@@ -168,6 +168,56 @@ fn a_bumped_version_and_what_was_built_on_it_go() {
     }
 }
 
+#[test]
+fn propagation_reaches_indirect_dependents_unless_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path();
+    let locked = locked_packages(LOCK).unwrap();
+    let outputs = [Outputs::new()];
+    // Visit b before a so b only becomes stale in the second round.
+    let judged = [
+        ("b", 3, vec![2], vec![]),
+        ("a", 2, vec![1], vec![]),
+        ("itoa", 1, vec![], vec![registry_source("itoa", "1.0.10")]),
+    ]
+    .map(|(name, fingerprint, deps, sources)| {
+        let hash = fingerprint_hex(fingerprint);
+        let path = unit(
+            Layout::PerUnit,
+            profile,
+            name,
+            &hash,
+            fingerprint,
+            &deps,
+            &sources,
+        );
+        let dir = path.parent().unwrap().to_path_buf();
+        (judge(Unit::PerUnit { dir }), 0)
+    });
+    assert_eq!(
+        stale(&judged, &outputs, &locked, || Some(())),
+        Some(vec![true, true, true])
+    );
+
+    // Allow indexing, version checks and one propagation round.
+    let mut budget = (0..3 * judged.len()).map(|_| ());
+    assert_eq!(stale(&judged, &outputs, &locked, || budget.next()), None);
+}
+
+#[test]
+fn cancellation_stops_seeding_but_leaves_cleanup_alone() {
+    use crate::invocation::process::{Cancellation, CancellationScope};
+
+    let (dir, _, _) = bumped_workspace(Layout::PerUnit);
+    let target = dir.path().join("target");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let cancelled = Cancellation::default();
+    cancelled.cancel();
+    let _scope = CancellationScope::enter(Some(cancelled));
+    assert_eq!(unusable(&target.join("debug"), LOCK, deadline), None);
+    assert_eq!(preview(&target, dir.path()).units, 2);
+}
+
 /// Another checkout's lockfile judges a profile without a build against it:
 /// what it cannot use is named by package and unit hash, in either layout,
 /// until the deadline passes.
@@ -203,6 +253,7 @@ fn a_lockfile_names_the_units_it_cannot_use() {
             Some(BTreeSet::new())
         );
         assert_eq!(unusable(&profile, LOCK, Instant::now()), None);
+        assert_eq!(unusable(&profile, "", Instant::now()), None);
     }
 }
 

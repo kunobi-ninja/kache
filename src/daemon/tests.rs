@@ -5293,30 +5293,83 @@ fn test_run_gc_cleans_registered_incremental_dirs_once() {
 }
 
 #[test]
-fn clean_tool_version_caches_removes_only_old_tool_version_txt() {
-    // Branch: old rustc/linker version-cache file cleanup.
+fn clean_tool_version_caches_respects_probe_names_and_ages() {
     let dir = tempfile::tempdir().unwrap();
-    let old_rustc = dir.path().join("rustc-ver-old.txt");
-    let old_linker = dir.path().join("linker-ver-old.txt");
-    let fresh_rustc = dir.path().join("rustc-ver-fresh.txt");
-    let old_other = dir.path().join("other-ver-old.txt");
-    for path in [&old_rustc, &old_linker, &fresh_rustc, &old_other] {
-        std::fs::write(path, b"version").unwrap();
-    }
-
-    let old = filetime::FileTime::from_system_time(
-        std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600),
+    let env = crate::invocation::InvocationEnv::from_parts(
+        [("KACHE_CACHE_DIR", dir.path().as_os_str())],
+        Some(dir.path().to_owned()),
+        None,
+        dir.path().to_owned(),
     );
-    for path in [&old_rustc, &old_linker, &old_other] {
-        filetime::set_file_mtime(path, old).unwrap();
+    let probes = crate::config::probe_memo_dir_for(&env).unwrap();
+    let root = dir.path();
+    assert_eq!(probes.parent(), Some(root));
+    std::fs::create_dir_all(&probes).unwrap();
+    let key = "a".repeat(64);
+    let short = &key[..16];
+    let tree = format!("tree-{}.txt", &key[..24]);
+    let nested = probes.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let cases = [
+        (root.join(format!("rustc-ver-{short}.txt")), 8, true),
+        (root.join(format!("linker-ver-{short}.txt")), 8, true),
+        (root.join(format!("rustc-sysroot-{short}.txt")), 30, true),
+        (root.join(format!("clippy-ver-{short}.txt")), 31, false),
+        (root.join(format!("{key}.json")), 31, false),
+        (root.join(format!("rustc-cwd-{key}-{short}.txt")), 31, false),
+        (root.join(&tree), 31, false),
+        (probes.join(format!("rustc-ver-{short}.txt")), 6, false),
+        (
+            probes.join(format!("linker-ver-{key}-{short}.txt")),
+            7,
+            true,
+        ),
+        (
+            probes.join(format!("rustc-cwd-{key}-{short}.txt")),
+            31,
+            true,
+        ),
+        (probes.join(format!("rustc-sysroot-{short}.txt")), 31, true),
+        (probes.join(format!("msvc-banner-{short}.txt")), 31, true),
+        (probes.join(format!("clippy-ver-{short}.txt")), 31, true),
+        (probes.join(format!("{key}.json")), 31, true),
+        (probes.join(format!("version-{key}.json")), 30, true),
+        (probes.join(format!("{}.json", "b".repeat(64))), 29, false),
+        (probes.join("rustc-cwd-bad-0123456789abcdef.txt"), 31, false),
+        (
+            probes.join("linker-ver-bad-0123456789abcdef.txt"),
+            31,
+            false,
+        ),
+        (probes.join("abcd.json"), 31, false),
+        (probes.join(format!("rustc-ver-{short}.tmp.txt")), 31, false),
+        (probes.join(&tree), 31, true),
+        (nested.join(&tree), 31, false),
+        (probes.join(format!("{key}.json.tmp")), 31, false),
+        (probes.join("tree-123.txt"), 31, false),
+        (probes.join("rustc-ver-0123456789abcdeg.txt"), 31, false),
+        (probes.join(format!("other-{short}.txt")), 31, false),
+    ];
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (path, days, _) in &cases {
+        std::fs::write(path, b"memo").unwrap();
+        let time = now - Duration::from_secs(*days * 86_400);
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(time)).unwrap();
     }
-
-    Daemon::clean_tool_version_caches(dir.path());
-
-    assert!(!old_rustc.exists());
-    assert!(!old_linker.exists());
-    assert!(fresh_rustc.exists());
-    assert!(old_other.exists());
+    #[cfg(unix)]
+    let link = {
+        let link = probes.join(format!("linker-ver-{short}.txt"));
+        std::os::unix::fs::symlink(nested.join(&tree), &link).unwrap();
+        let old = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        filetime::set_symlink_file_times(&link, old, old).unwrap();
+        link
+    };
+    Daemon::clean_tool_version_caches(root, now);
+    #[cfg(unix)]
+    assert!(link.is_symlink());
+    for (path, _, removed) in cases {
+        assert_eq!(path.exists(), !removed, "{}", path.display());
+    }
 }
 
 // ── Socket integration tests ─────────────────────────────────
@@ -17457,6 +17510,24 @@ async fn read_bounded_line_strips_and_handles_eof() {
     );
     // Clean EOF.
     assert_eq!(r(read_bounded_line(&mut reader, &mut buf).await), None);
+}
+
+#[tokio::test]
+async fn read_bounded_line_checks_the_last_chunk_before_newline() {
+    let mut frame = vec![b'x'; MAX_REQUEST_FRAME_BYTES];
+    let mut buf = Vec::new();
+    frame.push(b'\n');
+    let mut reader = BufReader::new(&frame[..]);
+    let line = read_bounded_line(&mut reader, &mut buf)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line.len(), MAX_REQUEST_FRAME_BYTES);
+
+    frame.insert(MAX_REQUEST_FRAME_BYTES, b'x');
+    let mut reader = BufReader::new(&frame[..]);
+    let err = read_bounded_line(&mut reader, &mut buf).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[tokio::test]

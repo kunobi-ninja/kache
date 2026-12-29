@@ -7181,7 +7181,7 @@ impl Daemon {
             &self.config,
             crate::store::STAGING_SWEEP_GRACE,
         );
-        Self::clean_tool_version_caches(&self.config.cache_dir);
+        Self::clean_tool_version_caches(&self.config.cache_dir, now);
         let prestage_pruned = crate::prestage::prune(&self.config.cache_dir, now);
         tracing::info!(
             markers,
@@ -7192,25 +7192,56 @@ impl Daemon {
         );
     }
 
-    /// Remove tool-version cache files older than 7 days.
-    fn clean_tool_version_caches(cache_dir: &Path) {
-        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
-
-        let Ok(entries) = std::fs::read_dir(cache_dir) else {
-            return;
-        };
-
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if (name.starts_with("rustc-ver-") || name.starts_with("linker-ver-"))
-                && name.ends_with(".txt")
-                && let Ok(meta) = entry.metadata()
-                && let Ok(modified) = meta.modified()
-                && modified < cutoff
-            {
-                let _ = std::fs::remove_file(entry.path());
+    fn clean_tool_version_caches(cache_dir: &Path, now: std::time::SystemTime) {
+        let probes = cache_dir.join("probes");
+        for (dir, legacy) in [(cache_dir, true), (probes.as_path(), false)] {
+            if !legacy && !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                continue;
             }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(retention) = Self::probe_retention(name, legacy)
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && let Ok(modified) = meta.modified()
+                    && now
+                        .duration_since(modified)
+                        .is_ok_and(|age| age >= retention)
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    fn probe_retention(name: &str, legacy: bool) -> Option<Duration> {
+        const WEEK: Duration = Duration::from_secs(604_800);
+        const MONTH: Duration = Duration::from_secs(2_592_000);
+
+        if let Some(stem) = name.strip_suffix(".json") {
+            let key = stem.strip_prefix("version-").unwrap_or(stem);
+            return (!legacy && kache_format::is_blob_hash(key)).then_some(MONTH);
+        }
+        let (kind, hash) = name.strip_suffix(".txt")?.rsplit_once('-')?;
+        let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if kind == "tree" && !legacy && hex(hash, 24) {
+            return Some(MONTH);
+        }
+        if !hex(hash, 16) {
+            return None;
+        }
+        match kind {
+            "rustc-ver" | "linker-ver" => Some(WEEK),
+            "rustc-sysroot" => Some(MONTH),
+            "msvc-banner" | "clippy-ver" if !legacy => Some(MONTH),
+            _ => match kind.rsplit_once('-')? {
+                ("linker-ver", key) if kache_format::is_blob_hash(key) => Some(WEEK),
+                ("rustc-cwd", key) if !legacy && kache_format::is_blob_hash(key) => Some(MONTH),
+                _ => None,
+            },
         }
     }
 }
@@ -9028,20 +9059,20 @@ where
         if available.is_empty() {
             return Ok((!buf.is_empty()).then(|| decode_request_frame(buf)));
         }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            buf.extend_from_slice(&available[..pos]);
-            std::pin::Pin::new(&mut *reader).consume(pos + 1);
-            return Ok(Some(decode_request_frame(buf)));
-        }
-        buf.extend_from_slice(available);
-        let consumed = available.len();
-        std::pin::Pin::new(&mut *reader).consume(consumed);
-        if buf.len() > MAX_REQUEST_FRAME_BYTES {
+        let newline = available.iter().position(|&b| b == b'\n');
+        let len = newline.unwrap_or(available.len());
+        if len > MAX_REQUEST_FRAME_BYTES - buf.len() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "request frame exceeds maximum size",
             ));
         }
+        buf.extend_from_slice(&available[..len]);
+        if newline.is_some() {
+            std::pin::Pin::new(&mut *reader).consume(len + 1);
+            return Ok(Some(decode_request_frame(buf)));
+        }
+        std::pin::Pin::new(&mut *reader).consume(len);
     }
 }
 

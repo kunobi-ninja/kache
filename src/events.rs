@@ -911,9 +911,10 @@ impl EventTailer {
         file.read_to_end(&mut buf)?;
 
         // Leave an unfinished line for the next poll.
-        let consumed = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        buf.truncate(consumed);
-        self.position += consumed as u64;
+        while buf.last().is_some_and(|&b| b != b'\n') {
+            buf.pop();
+        }
+        self.position += buf.len() as u64;
         Ok(buf)
     }
 }

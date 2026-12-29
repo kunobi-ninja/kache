@@ -4,6 +4,7 @@ use super::*;
 
 const RECORD: &str = "source-paths";
 const IN_TEMP: &str = "in-temp";
+const LEAVES_CHECKOUT: &str = "leaves-checkout";
 
 /// What the dep-info of a unit's last compile says about its sources. Kache
 /// picks the remap options of the next incremental compile by it.
@@ -11,6 +12,10 @@ const IN_TEMP: &str = "in-temp";
 pub(crate) struct SourcePaths {
     /// One lies where only the temporary folder's rule maps it.
     pub(crate) in_temp: bool,
+    /// One lies outside the checkout, where only a rule of the checkout's own
+    /// maps it, such as a file the build script generated under a
+    /// `build.build-dir` elsewhere.
+    pub(crate) leaves_checkout: bool,
 }
 
 impl AdaptiveUnit {
@@ -19,7 +24,10 @@ impl AdaptiveUnit {
     /// a new one. A record that cannot be written costs that compile's output
     /// its place in the store, or the unit its state, never correctness.
     pub(crate) fn record_sources(&self, paths: SourcePaths) {
-        let flags = [(paths.in_temp, IN_TEMP)];
+        let flags = [
+            (paths.in_temp, IN_TEMP),
+            (paths.leaves_checkout, LEAVES_CHECKOUT),
+        ];
         let record: String = flags
             .into_iter()
             .filter(|(set, _)| *set)
@@ -33,6 +41,7 @@ impl AdaptiveUnit {
         let has = |flag| record.lines().any(|line| line == flag);
         SourcePaths {
             in_temp: has(IN_TEMP),
+            leaves_checkout: has(LEAVES_CHECKOUT),
         }
     }
 }

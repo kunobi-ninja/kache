@@ -45,7 +45,10 @@ A mutant that fails to compile keeps the crate's incremental state, so the next 
 With rustc 1.98 or later, Kache can start an edited crate from another checkout's
 finished incremental state. This is enabled by default for managed incremental
 builds. An unchanged checkout still uses the artifact cache. Registry
-dependencies and build scripts keep their existing compilation paths.
+dependencies and build scripts keep their existing compilation paths. A unit
+that compiles a source its build script generated outside the checkout, as under a
+`build.build-dir` elsewhere, keeps its own checkout's state and starts from no
+other.
 `cargo clippy` units seed the same way, from a checkout linted by the same
 Clippy version with the same configuration file, lint arguments and package
 manifest. Other `RUSTC_WORKSPACE_WRAPPER` drivers do not import a seed.

@@ -95,6 +95,9 @@ pub(crate) struct Lease {
     kind: LeaseKind,
     completion: Completion,
     worktree_seed_key: Option<String>,
+    /// See [`Lease::map_paths`].
+    machine_remaps: Vec<String>,
+    leaves_checkout: bool,
     /// The donor profile whose state this lease imported.
     worktree_seed_donor: Option<PathBuf>,
     worktree_bootstrap: bool,
@@ -465,6 +468,8 @@ impl AdaptiveUnit {
                 previous,
             },
             worktree_seed_key: None,
+            machine_remaps: Vec::new(),
+            leaves_checkout: false,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
             seed_store: None,
@@ -619,6 +624,8 @@ impl AdaptiveUnit {
             kind: LeaseKind::Seed,
             completion: Completion::DeferredSeed { previous },
             worktree_seed_key: None,
+            machine_remaps: Vec::new(),
+            leaves_checkout: false,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
             seed_store: None,
@@ -693,6 +700,8 @@ impl AdaptiveUnit {
                 state: busy.clone(),
             },
             worktree_seed_key: None,
+            machine_remaps: Vec::new(),
+            leaves_checkout: false,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
             seed_store: None,
@@ -772,6 +781,8 @@ impl AdaptiveUnit {
             kind: LeaseKind::Immediate,
             completion: Completion::Immediate { restore },
             worktree_seed_key: None,
+            machine_remaps: Vec::new(),
+            leaves_checkout: false,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
             seed_store: None,
@@ -833,6 +844,8 @@ impl AdaptiveUnit {
                 previous,
             },
             worktree_seed_key: None,
+            machine_remaps: Vec::new(),
+            leaves_checkout: false,
             worktree_seed_donor: None,
             worktree_bootstrap: false,
             seed_store: None,
@@ -3797,8 +3810,13 @@ mod tests {
         teach(&unit, 100);
         let lease = unit.try_immediate_at(101).unwrap();
         assert_eq!(lease.source_paths(None), SourcePaths::default());
-        for in_temp in [true, false] {
-            let seen = SourcePaths { in_temp };
+        for (in_temp, leaves_checkout) in
+            [(true, false), (true, true), (false, true), (false, false)]
+        {
+            let seen = SourcePaths {
+                in_temp,
+                leaves_checkout,
+            };
             assert_eq!(lease.source_paths(Some(seen)), seen);
             assert_eq!(lease.source_paths(None), seen);
         }

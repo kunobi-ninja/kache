@@ -400,7 +400,10 @@ fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
     assert_result(&fixture.build(0, 1).0, "miss");
     let seed = fixture.build(1, 2);
     assert_stored_incremental(&seed);
-    assert!(seed.1.contains("remap-cwd-prefix"), "{}", seed.1);
+    // Another checkout maps its own cwd and the same registry and toolchain.
+    for rule in ["remap-cwd-prefix", "=/kache/.cargo"] {
+        assert!(seed.1.contains(rule), "no {rule}: {}", seed.1);
+    }
     assert_eq!(seed.0["incremental_seed_attempt"], "no-donor");
     assert_stored_incremental(&fixture.build(2, 3));
 

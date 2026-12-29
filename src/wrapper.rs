@@ -7012,7 +7012,11 @@ fn incremental_compiler(config: &Config, args: &RustcArgs, lease: &Lease) -> Rus
 /// edit has to be the first to read a source elsewhere.
 fn names_only_mapped_paths(native: &RustcCompiler, args: &RustcArgs, lease: &Lease) -> bool {
     let sources = lease.source_paths(native.source_paths(args));
-    lease.worktree_portable() || native.has_temp_rule() || !sources.in_temp
+    if lease.worktree_portable() {
+        !sources.leaves_checkout
+    } else {
+        native.has_temp_rule() || !sources.in_temp
+    }
 }
 
 /// Discover the exact key during a cold incremental compile. A local hit
@@ -9302,6 +9306,12 @@ fn prepare_worktree_compiler_args(
     args: &RustcArgs,
     lease: &mut Lease,
 ) -> (Vec<String>, SeedAttempt) {
+    if config.seed_incremental {
+        let compiler =
+            RustcCompiler::new_for(args.invocation_env()).with_base_dirs(config.base_dirs.clone());
+        let sources = lease.source_paths(compiler.source_paths(args));
+        lease.map_paths(compiler.machine_remaps(args), sources.leaves_checkout);
+    }
     let automatic = automatic_seeding_enabled(config, args);
     let (compiler_args, looked) = if !automatic {
         let donor = config.incremental_seed_from.as_deref();

@@ -121,11 +121,29 @@ impl RustcCompiler {
         &self,
         parsed: &RustcArgs,
     ) -> Option<crate::incremental_policy::SourcePaths> {
-        let sources = compiled_sources(parsed, &self.invocation_env)?;
+        let env = &self.invocation_env;
+        let sources = compiled_sources(parsed, env)?;
         let sources = || sources.iter().map(PathBuf::as_path);
+        let rules = self.path_normalizer(parsed);
         Some(crate::incremental_policy::SourcePaths {
-            in_temp: self.path_normalizer(parsed).temp_rule_maps(sources()),
+            in_temp: rules.temp_rule_maps(sources()),
+            // Without Kache's remap no lane maps anything.
+            leaves_checkout: !parsed.skip_path_remap()
+                && env
+                    .cwd()
+                    .is_some_and(|cwd| rules.checkout_rule_maps(cwd, sources())),
         })
+    }
+
+    /// The remap options a compile that maps only its checkout takes besides:
+    /// those that are the same in every checkout on this machine.
+    pub(crate) fn machine_remaps(&self, parsed: &RustcArgs) -> Vec<String> {
+        match self.invocation_env.cwd() {
+            Some(cwd) if !parsed.skip_path_remap() => {
+                self.path_normalizer(parsed).machine_remap_args(cwd)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Does this argv invoke rustc (or clippy-driver, which wraps it)?
@@ -410,7 +428,13 @@ impl RustcCompiler {
             if metadata_sink.is_some() && parsed.hermetic_macro_free && result.exit_code == 0 {
                 crate::build_script::macro_deps::record(parsed);
             }
-            if !skip_remap
+            // A portable compile brings some of Kache's rules in its arguments.
+            let remapped = !skip_remap
+                || !parsed.skip_path_remap()
+                    && all_args
+                        .iter()
+                        .any(|arg| arg.starts_with("--remap-path-prefix="));
+            if remapped
                 && let Cow::Owned(stderr) = restore_diagnostic_paths(
                     result.pending_stderr(),
                     || path_normalizer.diagnostic_roots(),

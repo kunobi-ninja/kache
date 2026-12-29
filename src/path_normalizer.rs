@@ -152,6 +152,21 @@ struct Rule {
 }
 
 impl Rule {
+    /// Whether every checkout on this machine has this rule.
+    fn is_machine_wide(&self) -> bool {
+        configured_base_dir_index(&self.key_sentinel).is_some()
+            || matches!(
+                self.key_sentinel.as_str(),
+                "<RUST_SRC>"
+                    | "<CARGO_HOME>"
+                    | "<RUSTUP_HOME>"
+                    | "<HOME>"
+                    | "<APPDATA>"
+                    | "<LOCALAPPDATA>"
+                    | "<PROGRAMFILES>"
+            )
+    }
+
     fn flag(&self) -> String {
         format!("--remap-path-prefix={}={}", self.prefix, self.flag_target)
     }
@@ -903,6 +918,35 @@ impl PathNormalizer {
             self.flag_rule_for(path)
                 .is_some_and(|rule| rule.key_sentinel == TEMP_SENTINEL)
         })
+    }
+
+    /// The `--remap-path-prefix` arguments that are spelled the same in every
+    /// checkout on this machine: the toolchain's, the registry's, the user's
+    /// and the configured roots'. A compile that shares incremental state
+    /// between checkouts may take these and no others. A root inside `cwd`
+    /// belongs to the checkout and is mapped with it.
+    pub(crate) fn machine_remap_args(&self, cwd: &Path) -> Vec<String> {
+        self.flag_rules()
+            .into_iter()
+            .filter(|rule| rule.is_machine_wide() && !Path::new(&rule.prefix).starts_with(cwd))
+            .map(Rule::flag)
+            .collect()
+    }
+
+    /// Whether any of `paths` lies outside `cwd` and is mapped by a rule
+    /// [`Self::machine_remap_args`] leaves out.
+    pub(crate) fn checkout_rule_maps<'a>(
+        &self,
+        cwd: &Path,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        paths
+            .into_iter()
+            .filter(|path| !path.starts_with(cwd))
+            .any(|path| {
+                self.flag_rule_for(path)
+                    .is_some_and(|rule| !rule.is_machine_wide())
+            })
     }
 
     /// These rules without the temporary folder's. rustc discards incremental
@@ -2442,6 +2486,51 @@ mod tests {
                 .iter()
                 .any(|flag| flag.ends_with("=/kache/tmp"))
         );
+    }
+
+    #[test]
+    fn checkouts_share_the_machine_rules_and_no_others() {
+        let root = |name: &str| std::path::absolute(name).unwrap();
+        let rules = |checkout: &str, cargo_home: &str| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                [
+                    ("CARGO_HOME", root(cargo_home)),
+                    ("RUSTUP_HOME", root("home/.rustup")),
+                    ("KACHE_BASE_DIR", root(checkout)),
+                ],
+                Some(root(checkout)),
+                Some(root("home")),
+                root(&format!("{checkout}-temp")),
+            );
+            PathNormalizer::from_invocation(None, &env)
+                .with_target_dir(Some(&root(&format!("{checkout}-build"))))
+                .with_profile_dir(Some(&root(&format!("{checkout}-build/debug"))))
+        };
+        let (a, b) = (rules("a", "home/.cargo"), rules("b", "home/.cargo"));
+        let shared = a.machine_remap_args(&root("a"));
+        assert_eq!(shared, b.machine_remap_args(&root("b")));
+        for target in ["/kache/.cargo", "/kache/rustup", "/kache/home"] {
+            assert!(
+                shared
+                    .iter()
+                    .any(|flag| flag.ends_with(&format!("={target}"))),
+                "{target}"
+            );
+        }
+        // A registry inside the checkout is the checkout's own.
+        let own = rules("a", "a/.cargo").machine_remap_args(&root("a"));
+        assert!(
+            !own.iter().any(|flag| flag.ends_with("=/kache/.cargo")),
+            "{own:?}"
+        );
+
+        let maps = |path: &str| a.checkout_rule_maps(&root("a"), [root(path).as_path()]);
+        assert!(maps("a-build/debug/build/x-1/out/generated.rs"));
+        assert!(maps("a-build/other.rs"));
+        assert!(maps("a-temp/generated.rs"));
+        assert!(!maps("a/target/debug/build/x-1/out/generated.rs"));
+        assert!(!maps("home/.cargo/registry/src/x-1/src/lib.rs"));
+        assert!(!maps("elsewhere/shared.rs"), "no lane maps it");
     }
 
     #[test]

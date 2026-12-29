@@ -7437,6 +7437,28 @@ fn remove_entry_ignores_recency_guard() {
 }
 
 #[test]
+fn incremental_registration_only_rewrites_stale_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    let path = dir.path().join("incremental");
+    store.remember_incremental_dir(&path).unwrap();
+    let before = store.db.total_changes();
+    store.remember_incremental_dir(&path).unwrap();
+    assert_eq!(store.db.total_changes(), before);
+
+    store
+        .db
+        .execute(
+            "UPDATE incremental_dirs SET last_seen = datetime('now', '-300 seconds')",
+            [],
+        )
+        .unwrap();
+    let before = store.db.total_changes();
+    store.remember_incremental_dir(&path).unwrap();
+    assert_eq!(store.db.total_changes(), before + 1);
+}
+
+#[test]
 fn test_incremental_dir_registry_deduplicates_and_cleans() {
     let dir = tempfile::tempdir().unwrap();
     let config = test_config(dir.path());
@@ -9198,6 +9220,23 @@ fn legacy_entry(store: &Store, key: &str, outputs: &[(&str, &[u8])]) -> EntryMet
         )
         .unwrap();
     meta
+}
+
+#[test]
+fn mismatched_legacy_metadata_cannot_migrate_another_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(test_config(dir.path())).unwrap();
+    legacy_entry(&store, "requested", &[("a.rlib", b"first")]);
+    let other = legacy_entry(&store, "other", &[("a.rlib", b"second")]);
+    fs::write(
+        store.entry_dir("requested").join("meta.json"),
+        serde_json::to_vec(&other).unwrap(),
+    )
+    .unwrap();
+
+    assert!(store.get("requested").unwrap().is_none());
+    assert!(store.entry_dir("other").join("a.rlib").is_file());
+    assert!(!store.blob_path(&other.files[0].hash).exists());
 }
 
 /// Backfill must not map an entry whose artifacts are still in its
@@ -16902,6 +16941,30 @@ fn ro_put(store: &Store, src: &Path, key: &str, bytes: &[u8]) {
             "",
         )
         .unwrap();
+}
+
+#[test]
+fn mismatched_metadata_misses_without_recording_or_removing_the_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let config = test_config(dir.path());
+    let owner = Store::open(&config).unwrap();
+    let key = "requested";
+    ro_put(&owner, src.path(), key, b"valid blob");
+    owner.set_last_accessed_for_test(key, "-1 hour");
+    let path = owner.entry_dir(key).join("meta.json");
+    let mut meta = owner.stored_meta(key).unwrap();
+    meta.cache_key = "other".into();
+    let bytes = serde_json::to_vec(&meta).unwrap();
+    fs::write(&path, &bytes).unwrap();
+
+    let ro = Store::open_read_only(&config).unwrap();
+    assert!(ro.get(key).unwrap().is_none());
+    let before = owner.db.total_changes();
+    assert!(owner.get(key).unwrap().is_none());
+    assert_eq!(owner.db.total_changes(), before);
+    assert!(owner.contains(key));
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
 /// A read-only store serves a committed entry, refuses every method that would

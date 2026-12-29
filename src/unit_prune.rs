@@ -2018,8 +2018,10 @@ mod tests {
         }
         set_times(target, ago(60));
         let window = Duration::from_secs(30 * DAY);
-        judge(cache, target, window, ago(40));
-        judge(cache, &wasm, window, ago(40));
+        // One moment for both: records keep whole seconds.
+        let armed = ago(40);
+        judge(cache, target, window, armed);
+        judge(cache, &wasm, window, armed);
         (wasm, profiles)
     }
 

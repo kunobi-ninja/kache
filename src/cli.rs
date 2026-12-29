@@ -6339,10 +6339,9 @@ fn human_clean_output(quiet: bool) -> bool {
 
 const TARGET_IN_USE: &str = "in use by a running command or program";
 
-/// Whether a Cargo process holds one of `target`'s build locks. Cargo takes
-/// an exclusive lock on `<profile>/.cargo-lock` (and
-/// `<triple>/<profile>/.cargo-lock`) for the length of a build, so failing to
-/// take it here means a build is writing into this directory now.
+/// Whether a profile's `.cargo-lock` is held. The exclusive probe detects
+/// both older Cargo's exclusive lock and Cargo 1.100's shared lock. Cargo
+/// 1.100 takes `.cargo-build-lock` and `.cargo-artifact-lock` exclusively.
 pub(crate) fn target_in_use(target: &std::path::Path) -> bool {
     cargo_lock_files(target, 3)
         .iter()

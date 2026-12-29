@@ -2657,6 +2657,33 @@ fn classifier_accepts_gdwarf2_issue_838() {
     );
 }
 
+/// Firefox turns this LLVM optimization off for clang and clang-cl from 23.1
+/// (kunobi-ninja/kache#2375). The probe keys it, so a compiler whose
+/// invocation cannot be resolved must not cache it.
+#[test]
+fn classifier_accepts_firefox_slp_copyable_elements() {
+    let flag = "-mllvm=-slp-copyable-elements=false";
+    for argv in [
+        &["clang", "-c", "foo.c", "-o", "foo.o", flag][..],
+        &["clang-cl", "/c", "foo.c", "/Fofoo.obj", flag][..],
+    ] {
+        let descs = refuse_descriptions(argv);
+        assert!(descs.is_empty(), "{argv:?} must cache, got: {descs:?}");
+        let parsed = CcArgs::parse(&s(argv)).unwrap();
+        assert!(cc_flags_need_resolved_invocation(&parsed), "{argv:?}");
+    }
+    for other in [
+        "-mllvm=-slp-copyable-elements",
+        "-mllvm=-slp-copyable-elements=true",
+    ] {
+        let descs = refuse_descriptions(&["clang", "-c", "foo.c", "-o", "foo.o", other]);
+        assert!(
+            descs.iter().any(|d| d.contains("unsupported flag")),
+            "{other} is not listed and must still refuse, got: {descs:?}"
+        );
+    }
+}
+
 /// ring's Darwin build.rs adds `-gfull` so Apple dead stripping can
 /// see used symbols (kunobi-ninja/kache#857). The flag changes DWARF
 /// sections, so it must be `CapturedByProbe`: the resolved `-###`

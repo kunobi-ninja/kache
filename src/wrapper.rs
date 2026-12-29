@@ -7188,6 +7188,10 @@ fn adaptive_compile_before_key(
             "{}: storing what its deferred adaptive seed produced",
             ctx.crate_name
         );
+        key_record.seed = Some((
+            seeded_from.clone(),
+            seed_attempt.settle(seeded_from.is_some()),
+        ));
         return store_compiled_before_key(
             ctx,
             result,
@@ -9445,7 +9449,7 @@ fn adaptive_incremental_compile<R: Into<String>>(
     mut lease: Lease,
     reason: R,
     keyed: Option<(&str, u64, FileHashStats, u64)>,
-    key_record: KeyEventRecord,
+    mut key_record: KeyEventRecord,
     may_store: bool,
 ) -> Result<AdaptiveExit> {
     let reason = reason.into();
@@ -9572,6 +9576,10 @@ fn adaptive_incremental_compile<R: Into<String>>(
     );
     if publish && outcome == CompileOutcome::Success {
         tracing::debug!("{crate_name}: storing what its adaptive incremental compile produced");
+        key_record.seed = Some((
+            seeded_from.clone(),
+            seed_attempt.settle(seeded_from.is_some()),
+        ));
         return Ok(AdaptiveExit::Store(Box::new(AdaptiveCompiled {
             result,
             compile_time_ms,
@@ -10352,7 +10360,12 @@ impl<'a> EventInputs<'a> {
     }
 
     /// What this invocation's rustc keys recorded for the event.
-    fn key_record(mut self, key_record: KeyEventRecord) -> Self {
+    fn key_record(mut self, mut key_record: KeyEventRecord) -> Self {
+        if let Some((donor, attempt)) = key_record.seed.take() {
+            self = self
+                .incremental_seed(donor.as_deref())
+                .incremental_seed_attempt(attempt);
+        }
         self.key_record = key_record;
         self
     }
@@ -10461,6 +10474,9 @@ pub(crate) struct KeyEventRecord {
     extern_units: Option<std::collections::BTreeMap<String, String>>,
     unit_id: Option<String>,
     unit_metadata: Option<String>,
+    /// How a private compile that is stored started: the other checkout's
+    /// profile it was seeded from, if any, and how the search for one ended.
+    seed: Option<(Option<PathBuf>, SeedAttempt)>,
 }
 
 impl KeyEventRecord {

@@ -380,7 +380,17 @@ fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
     let seed = fixture.build(1, 2);
     assert_stored_incremental(&seed);
     assert!(seed.1.contains("remap-cwd-prefix"), "{}", seed.1);
+    assert_eq!(seed.0["incremental_seed_attempt"], "no-donor");
     assert_stored_incremental(&fixture.build(2, 3));
+
+    // The event of a stored compile still tells where its state came from.
+    let other = tempfile::tempdir().unwrap();
+    let receiver = Fixture::new(other.path(), cache.path(), "store-library", true).portable_build();
+    assert_restored(&receiver, 4, 3);
+    let seeded = receiver.build(5, 4);
+    assert_stored_incremental(&seeded);
+    assert_eq!(seeded.0["incremental_seed_attempt"], "imported");
+
     fixture.forget_private_state();
     assert_restored(fixture, 3, 3);
 }

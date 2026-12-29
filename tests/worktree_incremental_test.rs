@@ -269,21 +269,16 @@ fn default_policy_finds_a_donor_after_an_unchanged_cache_restore() {
         );
     }
     let original = graph_contents(&donor.join("target/debug/incremental.kache-auto"));
-    // A stored seed's event does not name its donor; the debug log does.
-    let mut logs = Vec::new();
     for (repo, enabled) in [(&receiver, true), (&opted_out, false)] {
-        let mut log = String::new();
         for answer in [0, 3] {
             edited_project(repo, answer);
-            let output = managed_command(repo, &cache, enabled, false, false)
-                .env("KACHE_LOG", "kache=debug")
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(output.status.success(), "{stderr}");
-            log.push_str(&stderr);
+            let output = automatic_build(repo, &cache, enabled, false, false);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        logs.push(log);
         let binary = std::process::Command::new(repo.join("target/debug/worktree-probe"))
             .output()
             .unwrap();
@@ -306,9 +301,14 @@ fn default_policy_finds_a_donor_after_an_unchanged_cache_restore() {
                 && event["result"] == "local_hit"),
         "unchanged receiver must restore"
     );
-    let imported = "imported worktree incremental seed";
-    assert!(logs[0].contains(imported), "edited receiver must import");
-    assert!(!logs[1].contains(imported), "opt-out must not import");
+    let imports = |repo: &Path| {
+        events.iter().any(|event| {
+            event["root"] == repo.to_str().unwrap()
+                && event["incremental_seed_attempt"] == "imported"
+        })
+    };
+    assert!(imports(&receiver), "edited receiver must import");
+    assert!(!imports(&opted_out), "opt-out must not import");
 }
 
 /// `cargo clippy` runs `clippy-driver rustc …`, so its units seed like any

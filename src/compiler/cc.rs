@@ -3056,6 +3056,12 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         source: "Issue #117 — LLVM debug-info abstraction (Firefox baseline). Listed by exact value rather than `-mllvm=*` wildcard so unmodeled LLVM flags still refuse.",
         dialect: None,
     },
+    FlagSpec {
+        matcher: Matcher::Exact("-mllvm=-slp-copyable-elements=false"),
+        class: FlagClass::CapturedByProbe,
+        source: "Issue #2375 — Firefox passes it to clang and clang-cl from 23.1. `-###` resolves it to `-mllvm -slp-copyable-elements=false` in both.",
+        dialect: None,
+    },
     // Compiler path-remapping flags: `-ffile-prefix-map` (= `-fdebug-prefix-map`
     // + `-fmacro-prefix-map`). Build systems pass these to make the OBJECT
     // path-portable — e.g. Firefox's `--enable-path-remapping` emits

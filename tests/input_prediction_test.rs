@@ -510,6 +510,7 @@ fn a_source_saved_while_rustc_ran_is_not_restored_for_its_new_content() {
     let raced = last_raw_event(cache_dir);
     assert_eq!(raced["result"], "skipped", "{raced}");
     assert_eq!(raced["skip_reason"], "inputs-changed", "{raced}");
+    assert!(raced["compile_time_ms"].as_u64().unwrap() > 0, "{raced}");
     assert_eq!(entries_for(cache_dir, &raced), 0);
 
     // A fresh target with the new content compiles it.
@@ -663,8 +664,10 @@ fn predictions_sibling_shadow_fails_closed() {
         src.display().to_string(),
     ];
     let config_path = write_test_config(cache_dir, true);
+    let trace = TempDir::new().unwrap();
     let output = std::process::Command::new(kache_binary())
         .args(&args)
+        .env("KACHE_PHASE_TRACE_DIR", trace.path())
         .env("KACHE_CACHE_DIR", cache_dir)
         .env("KACHE_CONFIG", config_path)
         .env("KACHE_INT_SET", "x")
@@ -683,6 +686,26 @@ fn predictions_sibling_shadow_fails_closed() {
     assert!(
         !output.status.success(),
         "the real E0761 must surface, not a stale hit"
+    );
+    // Even a failed key must start after the store-open interval ends.
+    let (opened, duration, keyed) = std::fs::read_dir(trace.path())
+        .unwrap()
+        .find_map(|file| {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            let trace: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let events = trace["traceEvents"].as_array().unwrap();
+            let open = events.iter().find(|event| event["name"] == "store_open")?;
+            let key = events.iter().find(|event| event["name"] == "key")?;
+            Some((
+                open["ts"].as_u64()?,
+                open["dur"].as_u64()?,
+                key["ts"].as_u64()?,
+            ))
+        })
+        .expect("rustc store_open and key intervals");
+    assert!(
+        opened + duration <= keyed,
+        "{opened} + {duration} > {keyed}"
     );
     // Key computation fails on the shadowed tree, which logs no per-crate
     // event: assert on the summary instead — no hit was served.

@@ -4155,6 +4155,46 @@ fn extra_inputs_changed_during_compile(
     false
 }
 
+struct RustcCompileEvent<'a> {
+    config: &'a Config,
+    root: &'a str,
+    crate_name: &'a str,
+    start: std::time::Instant,
+    compile_time_ms: u64,
+    key_ms: u64,
+    key_hash_stats: FileHashStats,
+    lookup_ms: u64,
+    rebuilt: RebuiltArtifacts,
+    exit_code: i32,
+}
+
+impl RustcCompileEvent<'_> {
+    fn finish_skipped(
+        self,
+        reason: impl Into<String>,
+        key: &str,
+        record: KeyEventRecord,
+        cleanup: Option<&RustcArgs>,
+    ) -> Result<i32> {
+        let elapsed = self.start.elapsed().as_millis() as u64;
+        log_event(
+            self.config,
+            EventInputs::new(self.root, self.crate_name, EventResult::Skipped, elapsed)
+                .rebuilt_observed(self.rebuilt)
+                .skip_reason(reason)
+                .compile_time_ms(self.compile_time_ms)
+                .keyed(key, self.key_ms, self.key_hash_stats)
+                .lookup_ms(self.lookup_ms)
+                .key_record(record),
+        );
+        print_progress(self.crate_name, EventResult::Skipped, elapsed, 0);
+        if let Some(args) = cleanup {
+            clean_incremental_dir(self.config, args);
+        }
+        Ok(self.exit_code)
+    }
+}
+
 fn run_parsed_rustc(
     config: &Config,
     compiler: &RustcCompiler,
@@ -4340,6 +4380,7 @@ fn run_parsed_rustc(
     } else {
         None
     };
+    drop(trace_store_open);
 
     if incremental_cleanup_enabled(config)
         && let Some(incr_dir) = &args.incremental
@@ -4660,7 +4701,6 @@ fn run_parsed_rustc(
         extra_inputs,
     };
 
-    drop(trace_store_open);
     let trace_remember = crate::phase_trace::phase("remember_target_root");
     // Any unit may be a build's first; the hint is rate-limited per target.
     if let Some(target_dir) = prestage_target_dir(args) {
@@ -5094,8 +5134,18 @@ fn run_parsed_rustc(
         return Ok(result.exit_code);
     }
 
-    let rebuilt =
-        RebuiltArtifacts::observed(true, &result.artifacts, key_env.var("CARGO_PKG_NAME"));
+    let compiled = RustcCompileEvent {
+        config,
+        root: &event_root,
+        crate_name,
+        start,
+        compile_time_ms,
+        key_ms,
+        key_hash_stats,
+        lookup_ms,
+        rebuilt: RebuiltArtifacts::observed(true, &result.artifacts, key_env.var("CARGO_PKG_NAME")),
+        exit_code: result.exit_code,
+    };
 
     // too-new-input guard (kunobi-ninja/kache#324): if a keyed input was
     // modified within this build window, the hashes feeding the cache key may
@@ -5123,19 +5173,7 @@ fn run_parsed_rustc(
         config.modified_input_guard,
         key_inputs_changed,
     ) {
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason("inputs-changed")
-                .keyed(&cache_key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
-        );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        drop(lock);
-        return Ok(result.exit_code);
+        return compiled.finish_skipped("inputs-changed", &cache_key, key_record, None);
     }
 
     // The key folded the build script's declared inputs as they were before
@@ -5147,39 +5185,18 @@ fn run_parsed_rustc(
         build_script_inputs,
         workspace_root.as_deref(),
     ) {
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason("build-script-inputs-changed")
-                .compile_time_ms(compile_time_ms)
-                .keyed(&cache_key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
+        return compiled.finish_skipped(
+            "build-script-inputs-changed",
+            &cache_key,
+            key_record,
+            None,
         );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        drop(lock);
-        return Ok(result.exit_code);
     }
 
     // A shared read-only OUT_DIR that gained a file or a write bit, or a
     // dep-info that lists a file under the alias root, is not stored.
     if !crate::out_dir_alias::store_gate(args) {
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason("out-dir-alias-changed")
-                .compile_time_ms(compile_time_ms)
-                .keyed(&cache_key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
-        );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        drop(lock);
-        return Ok(result.exit_code);
+        return compiled.finish_skipped("out-dir-alias-changed", &cache_key, key_record, None);
     }
 
     // Emit-coverage gate (kunobi-ninja/kache#325): refuse to store an entry that
@@ -5204,20 +5221,12 @@ fn run_parsed_rustc(
                 .map(|a| a.store_name.as_str())
                 .collect::<Vec<_>>()
         );
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason(format!("missing-output: {missing}"))
-                .compile_time_ms(compile_time_ms)
-                .keyed(&cache_key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
+        return compiled.finish_skipped(
+            format!("missing-output: {missing}"),
+            &cache_key,
+            key_record,
+            None,
         );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        drop(lock);
-        return Ok(result.exit_code);
     }
 
     // Bundle audit: an rlib must not be stored when it carries an archive from
@@ -5308,20 +5317,7 @@ fn run_parsed_rustc(
         .or_else(checks_unreported_paths)
     {
         tracing::warn!("not caching {crate_name}: {reason}");
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason(reason)
-                .compile_time_ms(compile_time_ms)
-                .keyed(&cache_key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
-        );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        drop(lock);
-        return Ok(result.exit_code);
+        return compiled.finish_skipped(reason, &cache_key, key_record, None);
     }
 
     // Rendered diagnostics from a terminal-width invocation go under that
@@ -5349,21 +5345,12 @@ fn run_parsed_rustc(
             min_store_compile_ms = config.min_store_compile_ms,
             "admission: compile too cheap to store"
         );
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason("admission-threshold")
-                .compile_time_ms(compile_time_ms)
-                .keyed(&entry_key.key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
+        return compiled.finish_skipped(
+            "admission-threshold",
+            &entry_key.key,
+            key_record,
+            Some(args),
         );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        clean_incremental_dir(config, args);
-        drop(lock);
-        return Ok(result.exit_code);
     }
 
     if !precompiled_incremental
@@ -5475,21 +5462,12 @@ fn run_parsed_rustc(
                 crate_name
             );
             after_store(config, &store, Some(&error));
-            let elapsed = start.elapsed().as_millis() as u64;
-            log_event(
-                config,
-                EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                    .rebuilt_observed(rebuilt.clone())
-                    .skip_reason(format!("artifact-staging: {error:#}"))
-                    .compile_time_ms(compile_time_ms)
-                    .keyed(&entry_key.key, key_ms, key_hash_stats)
-                    .lookup_ms(lookup_ms)
-                    .key_record(key_record),
+            return compiled.finish_skipped(
+                format!("artifact-staging: {error:#}"),
+                &entry_key.key,
+                key_record,
+                Some(args),
             );
-            print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-            clean_incremental_dir(config, args);
-            drop(lock);
-            return Ok(result.exit_code);
         }
     };
 
@@ -5509,20 +5487,12 @@ fn run_parsed_rustc(
     // A failed claim or peer wait must keep the normal remapped compile,
     // but publication requires ownership of the key's build lock.
     let Some(lock) = lock else {
-        let elapsed = start.elapsed().as_millis() as u64;
-        log_event(
-            config,
-            EventInputs::new(&event_root, crate_name, EventResult::Skipped, elapsed)
-                .rebuilt_observed(rebuilt.clone())
-                .skip_reason(compiled_without_lock_reason(peer_committed))
-                .compile_time_ms(compile_time_ms)
-                .keyed(&entry_key.key, key_ms, key_hash_stats)
-                .lookup_ms(lookup_ms)
-                .key_record(key_record),
+        return compiled.finish_skipped(
+            compiled_without_lock_reason(peer_committed),
+            &entry_key.key,
+            key_record,
+            Some(args),
         );
-        print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-        clean_incremental_dir(config, args);
-        return Ok(result.exit_code);
     };
 
     let store_start = std::time::Instant::now();
@@ -5618,7 +5588,7 @@ fn run_parsed_rustc(
     log_event(
         config,
         EventInputs::new(&event_root, crate_name, event_result, elapsed)
-            .rebuilt_observed(rebuilt)
+            .rebuilt_observed(compiled.rebuilt)
             .compile_time_ms(compile_time_ms)
             .size(size)
             .keyed(&entry_key.key, key_ms, key_hash_stats)
@@ -7431,18 +7401,23 @@ fn store_compiled_before_key(
                 "not caching {crate_name}: the compile left no readable dep-info ({:?})",
                 other.map(|r| r.map(|_| ()))
             );
-            let elapsed = start.elapsed().as_millis() as u64;
-            log_event(
+            return RustcCompileEvent {
                 config,
-                EventInputs::new(ctx.event_root, crate_name, EventResult::Skipped, elapsed)
-                    .rebuilt(true, &result.artifacts, ctx.key_env.var("CARGO_PKG_NAME"))
-                    .skip_reason("missing-dep-info")
-                    .compile_time_ms(compile_time_ms)
-                    .keyed("", key_ms, key_hash_stats)
-                    .key_record(key_record),
-            );
-            print_progress(crate_name, EventResult::Skipped, elapsed, 0);
-            return Ok(result.exit_code);
+                root: ctx.event_root,
+                crate_name,
+                start,
+                compile_time_ms,
+                key_ms,
+                key_hash_stats,
+                lookup_ms: 0,
+                rebuilt: RebuiltArtifacts::observed(
+                    true,
+                    &result.artifacts,
+                    ctx.key_env.var("CARGO_PKG_NAME"),
+                ),
+                exit_code: result.exit_code,
+            }
+            .finish_skipped("missing-dep-info", "", key_record, None);
         }
     };
     let exit_code = result.exit_code;

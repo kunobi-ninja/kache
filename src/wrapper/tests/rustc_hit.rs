@@ -117,9 +117,11 @@ impl Fixture {
     fn publish_under(&self, key: &str) {
         let entry_dir = self.store.entry_dir(key);
         std::fs::create_dir_all(&entry_dir).unwrap();
+        let mut meta = self.meta.clone();
+        meta.cache_key = key.into();
         std::fs::write(
             entry_dir.join("meta.json"),
-            serde_json::to_vec(&self.meta).unwrap(),
+            serde_json::to_vec(&meta).unwrap(),
         )
         .unwrap();
         self.store.insert_entry_row_for_test(key);
@@ -386,7 +388,8 @@ fn width_waiter_waits_past_a_rendered_shared_entry_for_its_own() {
     let held = fixture.store.try_lock(CACHE_KEY).unwrap().unwrap();
     let config = fixture.config.clone();
     let width = width_key().key;
-    let meta = fixture.meta.clone();
+    let mut meta = fixture.meta.clone();
+    meta.cache_key = width.clone();
     let peer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         let store = Store::open(&config).unwrap();
@@ -427,7 +430,8 @@ fn a_waiter_whose_peer_stored_another_width_claims_the_build() {
     let held = fixture.store.try_lock(CACHE_KEY).unwrap().unwrap();
     let config = fixture.config.clone();
     let other_width = rustc_diagnostics::EntryKey::for_width(CACHE_KEY, 200).key;
-    let meta = fixture.meta.clone();
+    let mut meta = fixture.meta.clone();
+    meta.cache_key = other_width.clone();
     let peer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         let store = Store::open(&config).unwrap();

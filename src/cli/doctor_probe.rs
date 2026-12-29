@@ -40,6 +40,7 @@ fn probe() -> Result<()> {
             "local_store": cache.to_str().context("temporary cache path is not UTF-8")?,
             "runtime_dir": cache.to_str().context("temporary runtime path is not UTF-8")?,
             "min_store_compile_ms": 0,
+            "max_store_mb_per_compile_second": 0,
             "auto_recover_min_free_bytes": 0,
         }}))?,
     )?;

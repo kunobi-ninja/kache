@@ -7515,25 +7515,73 @@ fn store_admission_preserves_writable_remote_publication() {
     let mut config = test_config(PathBuf::from("cache"));
     config.min_store_compile_ms = 1_000;
 
-    assert!(!store_admits_compile(&config, 999, true));
-    assert!(store_admits_compile(&config, 1_000, true));
+    assert!(!store_admits_compile(&config, 999, 0, true));
+    assert!(store_admits_compile(&config, 1_000, 0, true));
 
     config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
-    assert!(store_admits_compile(&config, 1, true));
+    assert!(store_admits_compile(&config, 1, 0, true));
     assert!(
-        !store_admits_compile(&config, 1, false),
+        !store_admits_compile(&config, 1, 0, false),
         "a path without remote publication must still apply local admission"
     );
 
     config.remote_readonly = true;
-    assert!(!store_admits_compile(&config, 1, true));
+    assert!(!store_admits_compile(&config, 1, 0, true));
+}
+
+#[test]
+fn store_admission_applies_max_store_mb_per_compile_second() {
+    let mut config = test_config(PathBuf::from("cache"));
+    let forty_mb = 40_000_000;
+
+    // Default/unset (0) stores both fast and slow large outputs.
+    assert!(store_admits_compile(&config, 1_000, forty_mb, true));
+    assert!(store_admits_compile(&config, 10_000, forty_mb, true));
+
+    // At 10 MB/s: 40 MB from a 1 s compile is skipped; 40 MB from a 10 s compile is stored.
+    config.max_store_mb_per_compile_second = 10;
+    assert!(!store_admits_compile(&config, 1_000, forty_mb, true));
+    assert!(store_admits_compile(&config, 10_000, forty_mb, true));
+
+    // Exact decimal MB boundary: 40 MB in 4 s equals 10 * 4 MB and is stored; +1 byte is skipped.
+    assert!(store_admits_compile(&config, 4_000, 40_000_000, true));
+    assert!(!store_admits_compile(&config, 4_000, 40_000_001, true));
+
+    // Outputs of 10 MB or less are always stored, even when above the MB/s ratio
+    // (at 500 ms and 10 MB/s, the rate budget is 5 MB, below the 10 MB floor).
+    assert!(store_admits_compile(&config, 500, 9_999_999, true));
+    assert!(store_admits_compile(&config, 500, 10_000_000, true));
+    assert!(!store_admits_compile(&config, 500, 10_000_001, true));
+
+    // Compile time 0 stores as before.
+    assert!(store_admits_compile(&config, 0, forty_mb, true));
+
+    // A writable remote overrides local admission only on publish-capable paths.
+    config.remote = Some(crate::config::RemoteConfig::test_s3("bucket", "artifacts"));
+    assert!(store_admits_compile(&config, 1_000, forty_mb, true));
+    assert!(!store_admits_compile(&config, 1_000, forty_mb, false));
+    config.remote_readonly = true;
+    assert!(!store_admits_compile(&config, 1_000, forty_mb, true));
+    config.remote = None;
+    config.remote_readonly = false;
+
+    // Both admission rules apply together when both are configured.
+    config.min_store_compile_ms = 500;
+    assert!(!store_admits_compile(&config, 0, forty_mb, true));
+    assert!(!store_admits_compile(&config, 1_000, forty_mb, true));
+    assert!(store_admits_compile(&config, 10_000, forty_mb, true));
+
+    // Extreme values do not overflow.
+    config.min_store_compile_ms = 0;
+    config.max_store_mb_per_compile_second = u64::MAX;
+    assert!(store_admits_compile(&config, u64::MAX, u64::MAX, true));
 }
 
 #[test]
 fn disabled_store_admission_accepts_every_compile() {
     let config = test_config(PathBuf::from("cache"));
-    assert!(store_admits_compile(&config, 0, false));
-    assert!(store_admits_compile(&config, 5, true));
+    assert!(store_admits_compile(&config, 0, 0, false));
+    assert!(store_admits_compile(&config, 5, 40_000_000, true));
 }
 
 #[test]
@@ -8075,13 +8123,13 @@ fn clang_cl_debug_does_not_bypass_local_admission() {
 
     let cl_debug = parse_cc(&["clang-cl", "-c", "foo.c", "-Fofoo.obj", "/Z7"]);
     assert!(
-        !store_admits_compile(&config, 1, cc_publishes_to_remote(&cl_debug)),
+        !store_admits_compile(&config, 1, 0, cc_publishes_to_remote(&cl_debug)),
         "clang-cl debug must keep the local cheap-compile threshold"
     );
 
     let gnu = parse_cc(&["gcc", "-c", "foo.c", "-o", "foo.o"]);
     assert!(
-        store_admits_compile(&config, 1, cc_publishes_to_remote(&gnu)),
+        store_admits_compile(&config, 1, 0, cc_publishes_to_remote(&gnu)),
         "publishable cc compiles must store so they can upload"
     );
 }
@@ -9596,6 +9644,278 @@ fn nvcc_admission_skipped_when_too_cheap() {
             Some(event.cache_key.as_str())
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn nvcc_admission_skipped_when_output_exceeds_mb_per_compile_second() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("inc")).unwrap();
+    let source = work.join("kernel.cu");
+    let header = work.join("inc").join("h.h");
+    std::fs::write(&source, "__global__ void k() {}\n").unwrap();
+    std::fs::write(&header, "#pragma once\n").unwrap();
+    let count = dir.path().join("count");
+    let shell =
+        crate::compiler::resolve_program_on_path("sh").expect("sh must be available on PATH");
+    let host = dir.path().join("host-gcc");
+    kache_fs::testutil::write_executable(
+        &host,
+        format!("#!{}\nprintf 'gcc (GCC) 13.2.0\\n'\n", shell.display()),
+    );
+    let nvcc = dir.path().join("nvcc");
+    kache_fs::testutil::write_executable(
+        &nvcc,
+        format!(
+            "#!{sh}\n\
+             if [ \"$1\" = \"--version\" ]; then printf 'nvcc: NVIDIA (R) Cuda compiler driver\\n'; exit 0; fi\n\
+             if [ \"$1\" = \"--dryrun\" ]; then printf '%s\\n' '#$ _HERE_=/usr/local/cuda/bin' '{host} -c -x c++'; exit 0; fi\n\
+             if [ \"$1\" = \"-M\" ]; then shift; printf 'fake.o: %s {header}\\n' \"$1\"; exit 0; fi\n\
+             printf 'run\\n' >> \"{count}\"\n\
+             out=\"\"; dep=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -o) out=\"$2\"; shift 2;;\n\
+                 -o*) out=\"${{1#-o}}\"; shift;;\n\
+                 -MF) dep=\"$2\"; shift 2;;\n\
+                 -MF*) dep=\"${{1#-MF}}\"; shift;;\n\
+                 *) shift;;\n\
+               esac\n\
+             done\n\
+             sleep 0.05\n\
+             dd if=/dev/zero of=\"$out\" bs=1 count=1 seek=11999999 2>/dev/null\n\
+             if [ -n \"$dep\" ]; then printf '%s: {source} {header}\\n' \"$out\" > \"$dep\"; fi\n\
+             exit 0\n",
+            sh = shell.display(),
+            host = host.display(),
+            source = source.display(),
+            header = header.display(),
+            count = count.display(),
+        ),
+    );
+    crate::test_support::settle_writes(&[&work]);
+
+    let mut config = test_config(dir.path().join("cache"));
+    config.auto_gc = false;
+    config.max_size = 64 * 1024 * 1024;
+    config.max_store_mb_per_compile_second = 1;
+    let argv = nvcc_compile_argv(&nvcc, &work, &[]);
+
+    assert_eq!(run_nvcc(&config, &argv).unwrap(), 0);
+    assert_eq!(work.join("kernel.o").metadata().unwrap().len(), 12_000_000);
+    assert_eq!(run_nvcc(&config, &argv).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\nrun\n");
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.result == EventResult::Skipped));
+    assert!(
+        events
+            .iter()
+            .all(|e| e.skip_reason == "admission-threshold")
+    );
+    assert_eq!(
+        Store::open(&config).unwrap().entry_count().unwrap(),
+        0,
+        "skipped outputs must not be written into the store"
+    );
+
+    // With the option disabled (0), the same output is stored and then hits.
+    config.max_store_mb_per_compile_second = 0;
+    assert_eq!(run_nvcc(&config, &argv).unwrap(), 0);
+    assert_eq!(run_nvcc(&config, &argv).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\nrun\nrun\n");
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events[2].result, EventResult::Miss);
+    assert_eq!(events[3].result, EventResult::LocalHit);
+}
+
+#[cfg(unix)]
+#[test]
+fn cc_admission_skipped_when_output_exceeds_mb_per_compile_second() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let source = root.join("unit.c");
+    let object = root.join("unit.o");
+    let count = root.join("count");
+    std::fs::write(&source, "int unit(void) { return 7; }\n").unwrap();
+
+    let real_cc = crate::compiler::resolve_program_on_path("cc")
+        .expect("the test runner requires a C compiler");
+    let fake_cc = root.join("cc");
+    kache_fs::testutil::write_executable(
+        &fake_cc,
+        format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do\n\
+               case \"$arg\" in -###|--version|-E) exec '{real_cc}' \"$@\" ;; esac\n\
+             done\n\
+             printf 'run\\n' >> '{count}'\n\
+             '{real_cc}' \"$@\"\n\
+             status=$?\n\
+             if [ \"$status\" -eq 0 ]; then\n\
+               sleep 0.05\n\
+               dd if=/dev/zero of='{object}' bs=1 count=1 seek=11999999 conv=notrunc 2>/dev/null\n\
+             fi\n\
+             exit \"$status\"\n",
+            real_cc = real_cc.display(),
+            count = count.display(),
+            object = object.display(),
+        ),
+    );
+    crate::test_support::settle_writes(&[&source, &fake_cc]);
+
+    let mut config = test_config(root.join("cache"));
+    config.deferred_discovery = false;
+    config.daemon_publish = false;
+    config.auto_gc = false;
+    config.max_size = 64 * 1024 * 1024;
+    config.max_store_mb_per_compile_second = 1;
+    let argv = vec![
+        fake_cc.display().to_string(),
+        "-c".into(),
+        source.display().to_string(),
+        "-o".into(),
+        object.display().to_string(),
+    ];
+
+    assert_eq!(run_cc(&config, &argv).unwrap(), 0);
+    assert_eq!(object.metadata().unwrap().len(), 12_000_000);
+    std::fs::remove_file(&object).unwrap();
+    assert_eq!(run_cc(&config, &argv).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\nrun\n");
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.result == EventResult::Skipped));
+    assert!(
+        events
+            .iter()
+            .all(|e| e.skip_reason == "admission-threshold")
+    );
+    assert_eq!(
+        Store::open(&config).unwrap().entry_count().unwrap(),
+        0,
+        "skipped cc outputs must not be written into the store"
+    );
+
+    // A generous limit admits the output and caches the next compile.
+    config.max_store_mb_per_compile_second = 10_000;
+    std::fs::remove_file(&object).unwrap();
+    assert_eq!(run_cc(&config, &argv).unwrap(), 0);
+    std::fs::remove_file(&object).unwrap();
+    assert_eq!(run_cc(&config, &argv).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\nrun\nrun\n");
+    assert_eq!(object.metadata().unwrap().len(), 12_000_000);
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events[2].result, EventResult::Miss);
+    assert_eq!(events[3].result, EventResult::LocalHit);
+}
+
+#[cfg(unix)]
+#[test]
+fn rustc_admission_skipped_when_output_exceeds_mb_per_compile_second() {
+    let _lock = crate::test_support::process_state_test_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let out_dir = root.join("target/debug/deps");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let source = root.join("main.rs");
+    std::fs::write(&source, "fn main() {}\n").unwrap();
+    crate::test_support::settle_writes(&[&root]);
+
+    let real_rustc =
+        crate::compiler::resolve_program_on_path("rustc").expect("the test runner requires rustc");
+    let count = root.join("count");
+    let output = out_dir.join("admit_probe");
+    let fake_rustc = root.join("rustc");
+    kache_fs::testutil::write_executable(
+        &fake_rustc,
+        format!(
+            "#!/bin/sh\n\
+             case \" $* \" in\n\
+               *\" --emit=link,dep-info \"*)\n\
+                 printf 'run\\n' >> '{count}'\n\
+                 '{real_rustc}' \"$@\"\n\
+                 status=$?\n\
+                 if [ \"$status\" -eq 0 ]; then\n\
+                   sleep 0.05\n\
+                   dd if=/dev/zero of='{output}' bs=1 count=1 seek=11999999 conv=notrunc 2>/dev/null\n\
+                 fi\n\
+                 exit \"$status\"\n\
+                 ;;\n\
+               *)\n\
+                 exec '{real_rustc}' \"$@\"\n\
+                 ;;\n\
+             esac\n",
+            real_rustc = real_rustc.display(),
+            count = count.display(),
+            output = output.display(),
+        ),
+    );
+
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
+    let env = crate::invocation::InvocationEnv::from_parts(
+        [
+            ("PATH", path_env),
+            ("CARGO_PRIMARY_PACKAGE", "1".into()),
+            ("CARGO_PKG_NAME", "admit_probe".into()),
+            ("CARGO_MANIFEST_DIR", root.as_os_str().to_owned()),
+        ],
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let mut config = test_config(root.join("cache"));
+    config.cache_executables = true;
+    config.deferred_discovery = false;
+    config.auto_gc = false;
+    config.max_size = 64 * 1024 * 1024;
+    config.max_store_mb_per_compile_second = 1;
+    let argv = vec![
+        fake_rustc.display().to_string(),
+        "--crate-name".into(),
+        "admit_probe".into(),
+        "--crate-type".into(),
+        "bin".into(),
+        "--edition=2021".into(),
+        "--emit=link,dep-info".into(),
+        "--out-dir".into(),
+        out_dir.display().to_string(),
+        source.display().to_string(),
+    ];
+
+    assert_eq!(run_for(&config, &argv, &env).unwrap(), 0);
+    assert_eq!(output.metadata().unwrap().len(), 12_000_000);
+    std::fs::remove_file(&output).unwrap();
+    assert_eq!(run_for(&config, &argv, &env).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\nrun\n");
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|e| e.result == EventResult::Skipped));
+    assert!(
+        events
+            .iter()
+            .all(|e| e.skip_reason == "admission-threshold")
+    );
+    assert_eq!(
+        Store::open(&config).unwrap().entry_count().unwrap(),
+        0,
+        "skipped rustc outputs must not be written into the store"
+    );
+
+    // With the option disabled (0), the output is stored and the next build hits.
+    config.max_store_mb_per_compile_second = 0;
+    std::fs::remove_file(&output).unwrap();
+    assert_eq!(run_for(&config, &argv, &env).unwrap(), 0);
+    std::fs::remove_file(&output).unwrap();
+    assert_eq!(run_for(&config, &argv, &env).unwrap(), 0);
+    assert_eq!(std::fs::read_to_string(&count).unwrap(), "run\nrun\nrun\n");
+    assert_eq!(output.metadata().unwrap().len(), 12_000_000);
+    let events = crate::events::read_events(&config.event_log_path()).unwrap();
+    assert_eq!(events[2].result, EventResult::Miss);
+    assert_eq!(events[3].result, EventResult::LocalHit);
 }
 
 /// Compiling over an output that still shares a read-only cache

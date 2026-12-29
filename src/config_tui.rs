@@ -2311,6 +2311,7 @@ mod tests {
                 prefetch_max_bytes: None,
                 prefetch_deadline_secs: None,
                 min_store_compile_ms: Some(750),
+                max_store_mb_per_compile_second: Some(10),
                 gc_max_age_hours: Some(72),
                 scheduler: Some(false),
                 scheduler_wait_timeout_secs: None,
@@ -2361,6 +2362,7 @@ mod tests {
         assert_eq!(cache.demand_timeout_secs, Some(60));
         assert_eq!(cache.remote_negative_ttl_secs, Some(45));
         assert_eq!(cache.min_store_compile_ms, Some(750));
+        assert_eq!(cache.max_store_mb_per_compile_second, Some(10));
         assert_eq!(cache.gc_max_age_hours, Some(72));
         assert_eq!(cache.scheduler, Some(false));
         assert_eq!(cache.native_runtime_warmup, Some(false));

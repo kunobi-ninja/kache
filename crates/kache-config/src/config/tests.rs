@@ -1308,6 +1308,34 @@ fn min_store_compile_is_opt_in_and_obeys_env_precedence() {
 }
 
 #[test]
+fn max_store_mb_per_compile_second_is_opt_in_and_obeys_env_precedence() {
+    let _lock = config_path_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let _config = set_kache_config_for_test(&config_path);
+    let _missing = NamedEnvGuard::remove("KACHE_MAX_STORE_MB_PER_COMPILE_SECOND");
+
+    assert_eq!(Config::load().unwrap().max_store_mb_per_compile_second, 0);
+
+    std::fs::write(
+        &config_path,
+        "[cache]\nmax_store_mb_per_compile_second = 10\n",
+    )
+    .unwrap();
+    assert_eq!(Config::load().unwrap().max_store_mb_per_compile_second, 10);
+
+    let _override = NamedEnvGuard::set("KACHE_MAX_STORE_MB_PER_COMPILE_SECOND", "25");
+    assert_eq!(Config::load().unwrap().max_store_mb_per_compile_second, 25);
+
+    std::fs::write(
+        &config_path,
+        "[cache]\nignore_env = true\nmax_store_mb_per_compile_second = 10\n",
+    )
+    .unwrap();
+    assert_eq!(Config::load().unwrap().max_store_mb_per_compile_second, 10);
+}
+
+#[test]
 fn remote_key_listing_defaults_to_on_only_for_a_filesystem_remote() {
     let filesystem = RemoteConfig {
         restore_max_size: crate::config::DEFAULT_RESTORE_MAX_SIZE,
@@ -4421,6 +4449,7 @@ fn test_file_config_roundtrip() {
             prefetch_max_bytes: None,
             prefetch_deadline_secs: None,
             min_store_compile_ms: None,
+            max_store_mb_per_compile_second: None,
             gc_max_age_hours: None,
             daemon_idle_timeout_secs: None,
             s3_pool_idle_secs: None,
@@ -5111,6 +5140,7 @@ fn test_config_store_dir() {
         prefetch_max_bytes: DEFAULT_PREFETCH_MAX_BYTES,
         prefetch_deadline_secs: DEFAULT_PREFETCH_DEADLINE_SECS,
         min_store_compile_ms: DEFAULT_MIN_STORE_COMPILE_MS,
+        max_store_mb_per_compile_second: DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND,
         gc_max_age_hours: DEFAULT_GC_MAX_AGE_HOURS,
         daemon_idle_timeout_secs: DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
         s3_pool_idle_secs: DEFAULT_S3_POOL_IDLE_SECS,
@@ -5222,6 +5252,7 @@ fn test_config_index_db_path() {
         prefetch_max_bytes: DEFAULT_PREFETCH_MAX_BYTES,
         prefetch_deadline_secs: DEFAULT_PREFETCH_DEADLINE_SECS,
         min_store_compile_ms: DEFAULT_MIN_STORE_COMPILE_MS,
+        max_store_mb_per_compile_second: DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND,
         gc_max_age_hours: DEFAULT_GC_MAX_AGE_HOURS,
         daemon_idle_timeout_secs: DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
         s3_pool_idle_secs: DEFAULT_S3_POOL_IDLE_SECS,
@@ -5329,6 +5360,7 @@ fn test_config_event_log_path() {
         prefetch_max_bytes: DEFAULT_PREFETCH_MAX_BYTES,
         prefetch_deadline_secs: DEFAULT_PREFETCH_DEADLINE_SECS,
         min_store_compile_ms: DEFAULT_MIN_STORE_COMPILE_MS,
+        max_store_mb_per_compile_second: DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND,
         gc_max_age_hours: DEFAULT_GC_MAX_AGE_HOURS,
         daemon_idle_timeout_secs: DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
         s3_pool_idle_secs: DEFAULT_S3_POOL_IDLE_SECS,
@@ -5503,6 +5535,7 @@ fn test_config_socket_path() {
         prefetch_max_bytes: DEFAULT_PREFETCH_MAX_BYTES,
         prefetch_deadline_secs: DEFAULT_PREFETCH_DEADLINE_SECS,
         min_store_compile_ms: DEFAULT_MIN_STORE_COMPILE_MS,
+        max_store_mb_per_compile_second: DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND,
         gc_max_age_hours: DEFAULT_GC_MAX_AGE_HOURS,
         daemon_idle_timeout_secs: DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
         s3_pool_idle_secs: DEFAULT_S3_POOL_IDLE_SECS,
@@ -6349,6 +6382,7 @@ fn test_save_and_load_file_config() {
             prefetch_max_bytes: None,
             prefetch_deadline_secs: None,
             min_store_compile_ms: None,
+            max_store_mb_per_compile_second: None,
             gc_max_age_hours: None,
             daemon_idle_timeout_secs: None,
             s3_pool_idle_secs: None,

@@ -65,6 +65,12 @@ pub const DEFAULT_PREFETCH_DEADLINE_SECS: u64 = 300;
 /// entry to a writable remote.
 pub const DEFAULT_MIN_STORE_COMPILE_MS: u64 = 0;
 
+/// Put-side size-to-compile-time admission limit in decimal MB (`1_000_000`
+/// bytes) per compile second (`0` = off). Applies to output sets larger than
+/// 10 MB when compile time is non-zero, unless the current wrapper path can
+/// publish the canonical entry to a writable remote.
+pub const DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND: u64 = 0;
+
 /// Age-based retention applied automatically by unattended GC sweeps, in
 /// hours. This is opt-in because enabling a retention deadline on upgrade
 /// would immediately delete previously valid cold entries.
@@ -331,6 +337,13 @@ pub struct Config {
     /// A publish-capable path with a writable remote overrides it so admission
     /// never suppresses publication; local-only paths still honor the threshold.
     pub min_store_compile_ms: u64,
+    /// Local put-side size-to-compile-time admission limit in decimal MB
+    /// (`1_000_000` bytes) per compile second (default `0`, off). Output sets
+    /// larger than 10 MB with non-zero compile time are not stored when their
+    /// size in MB exceeds this limit times compile duration in seconds. A
+    /// publish-capable path with a writable remote overrides it so admission
+    /// never suppresses publication; local-only paths still honor the limit.
+    pub max_store_mb_per_compile_second: u64,
     /// Age retention applied by unattended GC sweeps, in hours (default `0`,
     /// disabled). Set via `KACHE_GC_MAX_AGE_HOURS` or
     /// `[cache] gc_max_age_hours`.
@@ -1236,6 +1249,9 @@ pub struct CacheFileConfig {
     pub prefetch_deadline_secs: Option<u64>,
     /// Put-side admission threshold. See [`Config::min_store_compile_ms`].
     pub min_store_compile_ms: Option<u64>,
+    /// Put-side size-to-compile-time admission limit. See
+    /// [`Config::max_store_mb_per_compile_second`].
+    pub max_store_mb_per_compile_second: Option<u64>,
     /// Automatic GC age retention. See [`Config::gc_max_age_hours`].
     pub gc_max_age_hours: Option<u64>,
     pub daemon_idle_timeout_secs: Option<u64>,
@@ -1610,6 +1626,7 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_DEMAND_TIMEOUT_SECS",
     "KACHE_REMOTE_NEGATIVE_TTL_SECS",
     "KACHE_MIN_STORE_COMPILE_MS",
+    "KACHE_MAX_STORE_MB_PER_COMPILE_SECOND",
     "KACHE_GC_MAX_AGE_HOURS",
     "KACHE_DAEMON_IDLE_TIMEOUT",
     "KACHE_S3_POOL_IDLE_SECS",
@@ -1749,6 +1766,10 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
         "cache.remote_negative_ttl_secs",
     ),
     ("KACHE_MIN_STORE_COMPILE_MS", "cache.min_store_compile_ms"),
+    (
+        "KACHE_MAX_STORE_MB_PER_COMPILE_SECOND",
+        "cache.max_store_mb_per_compile_second",
+    ),
     ("KACHE_GC_MAX_AGE_HOURS", "cache.gc_max_age_hours"),
     ("KACHE_GC_EVICT_SHARED", "cache.gc_evict_shared"),
     (
@@ -2332,6 +2353,22 @@ impl Config {
                         .and_then(|c| c.min_store_compile_ms)
                 })
                 .unwrap_or(DEFAULT_MIN_STORE_COMPILE_MS);
+
+        let max_store_mb_per_compile_second = env_or_ignored_for(
+            invocation,
+            "KACHE_MAX_STORE_MB_PER_COMPILE_SECOND",
+            ignore_env,
+        )
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| {
+            file_config
+                .as_ref()
+                .ok()
+                .and_then(|c| c.cache.as_ref())
+                .and_then(|c| c.max_store_mb_per_compile_second)
+        })
+        .unwrap_or(DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND);
 
         let gc_max_age_hours = env_or_ignored_for(invocation, "KACHE_GC_MAX_AGE_HOURS", ignore_env)
             .ok()
@@ -2988,6 +3025,7 @@ impl Config {
             prefetch_max_bytes,
             prefetch_deadline_secs,
             min_store_compile_ms,
+            max_store_mb_per_compile_second,
             gc_max_age_hours,
             daemon_idle_timeout_secs,
             s3_pool_idle_secs,

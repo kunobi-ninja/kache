@@ -169,6 +169,7 @@ pub(crate) fn test_config(cache_dir: PathBuf) -> crate::config::Config {
         prefetch_max_bytes: crate::config::DEFAULT_PREFETCH_MAX_BYTES,
         prefetch_deadline_secs: crate::config::DEFAULT_PREFETCH_DEADLINE_SECS,
         min_store_compile_ms: crate::config::DEFAULT_MIN_STORE_COMPILE_MS,
+        max_store_mb_per_compile_second: crate::config::DEFAULT_MAX_STORE_MB_PER_COMPILE_SECOND,
         gc_max_age_hours: crate::config::DEFAULT_GC_MAX_AGE_HOURS,
         daemon_idle_timeout_secs: crate::config::DEFAULT_DAEMON_IDLE_TIMEOUT_SECS,
         s3_pool_idle_secs: crate::config::DEFAULT_S3_POOL_IDLE_SECS,

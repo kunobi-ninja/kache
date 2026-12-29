@@ -155,9 +155,11 @@ edits keep their outputs private. A target-local `cargo check` can store metadat
 when Kache discovers the key during the initial incremental compile.
 
 Use the same relative package layout in both checkouts. A target or build
-directory outside the checkout, such as one Cargo's `build.build-dir` places
-per workspace, is compared by the paths under it, so each checkout may use its
-own. Other paths outside the compiler's working directory must be the same
+directory is compared by the paths under it, so each checkout may use its own,
+inside the checkout (`target/b`) or outside it, such as one Cargo's
+`build.build-dir` places per workspace. A path under it that contains `..`,
+such as a `$OUT_DIR/../lib` search path, matches only when both checkouts use
+the same target directory inside the checkout. Other paths outside the compiler's working directory must be the same
 in both checkouts. Cargo can attach a lint to its short flag, as in
 `-Adead_code`; such a lint name is compared like any other flag. On older compilers Kache
 probes for remapping support and only looks for a donor if you set

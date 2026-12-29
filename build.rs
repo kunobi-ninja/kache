@@ -1,6 +1,5 @@
-//! Compiles the build-script launcher (`launcher/build_script.rs`) for the
-//! target kache is being built for. `src/build_script.rs` embeds the binary and
-//! installs a copy wherever Cargo expects a build script it caches.
+//! Compile the native build-script launcher for kache's target.
+//! `src/build_script.rs` embeds it for installation on Unix and Windows.
 
 use std::path::{Path, PathBuf};
 

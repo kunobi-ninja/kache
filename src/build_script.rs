@@ -9,7 +9,8 @@
 //!
 //! The rustc wrapper, after producing a `build_script_*` binary, moves it aside
 //! and installs a launcher at Cargo's expected path. Cargo runs the launcher;
-//! it execs kache in build-script mode with the preserved binary beside it.
+//! it starts kache in build-script mode with the preserved binary beside it.
+//! On Windows this happens only with executable caching enabled.
 //! The launcher is a native program (`launcher/build_script.rs`, compiled by
 //! kache's build script), not a shell script: a shell drops environment
 //! variables whose names are not shell identifiers, and Cargo's `DEP_*`
@@ -149,11 +150,17 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
 /// Build-script outputs that can receive a native launcher on this host.
 /// Recognition uses the invocation snapshot and does not require an output yet.
 pub(crate) fn is_launcher_compilation(args: &RustcArgs) -> bool {
-    build_script_output_for(
-        args,
-        args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
-    )
-    .is_some()
+    // With executable caching off, Windows link jobs bypass keying and storage.
+    #[cfg(windows)]
+    if !args.emits_link() {
+        return false;
+    }
+    cfg!(any(unix, windows))
+        && build_script_output_for(
+            args,
+            args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
+        )
+        .is_some()
 }
 
 /// [`build_script_output`] with whether Cargo set `CARGO_BIN_NAME`. Cargo
@@ -176,17 +183,17 @@ fn build_script_output_for(args: &RustcArgs, cargo_bin: bool) -> Option<PathBuf>
     Some(out_dir.join(format!("{stem}{}", std::env::consts::EXE_SUFFIX)))
 }
 
-/// Replace a freshly produced build-script binary with the launcher.
-///
-/// Only where `cache_executables` has the binary cached: a run is stored
-/// under its script's hash, and a script linked again in every target
-/// directory never has the same one, so each run would be recorded and none
-/// found.
+fn launcher_allowed(unix: bool, windows: bool, cache_executables: bool) -> bool {
+    unix || (windows && cache_executables)
+}
+
+/// Install the launcher on Unix regardless of executable caching.
+/// Windows requires executable caching.
 ///
 /// Best-effort: any failure leaves the real binary where Cargo expects it and
 /// the script simply runs uncached.
 pub fn install_shim(args: &RustcArgs, cache_executables: bool) {
-    if !enabled() || !cache_executables {
+    if !enabled() || !launcher_allowed(cfg!(unix), cfg!(windows), cache_executables) {
         return;
     }
     let Some(executable) = compiled_build_script(args) else {
@@ -366,7 +373,7 @@ fn pin_kache(kache: &Path, profile: &Path) -> Result<PathBuf> {
         .join(SHIM_DIR)
         .join(&identity.finalize().to_hex()[..32]);
     let pinned = directory.join(PINNED_KACHE);
-    if std::fs::symlink_metadata(&pinned).is_ok_and(|metadata| independent_file(&metadata)) {
+    if independent_file(&pinned) {
         return Ok(pinned);
     }
     std::fs::create_dir_all(&directory)?;
@@ -391,20 +398,31 @@ pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
 /// Move a staged pin into place. Windows refuses to replace an executable
 /// that is running, which is the pin of an installer that got here first.
 #[cfg(windows)]
-#[mutants::skip] // Compiled for Windows only; the mutation lane runs on Linux.
 pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
-    match std::fs::rename(staged, pinned) {
-        Err(_) if pinned.is_file() => Ok(()),
-        result => result,
+    std::fs::rename(staged, pinned).or_else(|error| accept_existing_pin(staged, pinned, error))
+}
+
+#[cfg(any(windows, test))]
+fn accept_existing_pin(staged: &Path, pinned: &Path, error: std::io::Error) -> std::io::Result<()> {
+    if independent_file(pinned)
+        && std::fs::read(staged)
+            .is_ok_and(|expected| std::fs::read(pinned).is_ok_and(|actual| actual == expected))
+    {
+        Ok(())
+    } else {
+        Err(error)
     }
 }
 
 /// A regular file that is no other name's hardlink.
-pub(crate) fn independent_file(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn independent_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
     #[cfg(unix)]
-    let single = std::os::unix::fs::MetadataExt::nlink(metadata) == 1;
+    let single = std::os::unix::fs::MetadataExt::nlink(&metadata) == 1;
     #[cfg(not(unix))]
-    let single = true;
+    let single = kache_fs::measure_file(path).is_ok_and(|file| file.nlink == 1);
     metadata.is_file() && single
 }
 
@@ -1339,15 +1357,17 @@ impl Environment {
 
     /// What [`RootScan`] looks for, resolved once per run.
     fn root_scan(&self) -> RootScan {
+        let spellings =
+            |path: &Path| path_spellings(path.as_os_str().as_encoded_bytes(), cfg!(windows));
         RootScan {
             roots: self
                 .roots()
-                .map(|(root, placeholder)| (path_spellings(root), placeholder))
+                .map(|(root, placeholder)| (spellings(root), placeholder))
                 .collect(),
             checkouts: self
                 .checkout_dirs()
                 .iter()
-                .flat_map(|dir| path_spellings(dir))
+                .flat_map(|dir| spellings(dir))
                 .collect(),
         }
     }
@@ -1558,15 +1578,21 @@ impl RootScan {
     }
 }
 
-/// `path` as a file may write it: as the platform does and, for one with `\`
-/// separators, with each doubled, as `{:?}` and string literals do, or with
-/// `/`, as CMake does.
-fn path_spellings(path: &Path) -> Vec<Vec<u8>> {
-    let native = path.as_os_str().as_encoded_bytes();
+/// Detection only. Files may double backslashes or use forward slashes.
+/// On Windows, look for each spelling in UTF-16LE too.
+fn path_spellings(native: &[u8], windows: bool) -> Vec<Vec<u8>> {
     let mut spellings = vec![native.to_vec()];
     if native.contains(&b'\\') {
         spellings.push(replace_all(native, br"\", br"\\"));
         spellings.push(replace_all(native, br"\", b"/"));
+    }
+    if windows {
+        for index in 0..spellings.len() {
+            if let Ok(text) = std::str::from_utf8(&spellings[index]) {
+                let wide = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                spellings.push(wide);
+            }
+        }
     }
     spellings
 }
@@ -4123,10 +4149,49 @@ mod tests {
             assert_eq!(stored, text.as_bytes());
         }
         assert_eq!(
-            path_spellings(Path::new("/ws/pkg")),
+            path_spellings(b"/ws/pkg", false),
             [b"/ws/pkg".to_vec()],
             "one search per root where separators have one spelling"
         );
+    }
+
+    #[test]
+    fn wide_paths_bind_binary_outputs_without_rewriting_them() {
+        assert_eq!(
+            path_spellings(b"C:/a", true),
+            [b"C:/a".to_vec(), b"C\0:\0/\0a\0".to_vec()]
+        );
+        let package = r"C:\café\pkg";
+        let scan = RootScan {
+            roots: vec![(path_spellings(package.as_bytes(), true), "package")],
+            checkouts: path_spellings(r"C:\café".as_bytes(), true),
+        };
+        let wide = |path: &str| {
+            let mut bytes = vec![0];
+            bytes.extend(path.encode_utf16().flat_map(u16::to_le_bytes));
+            bytes
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let env = environment(dir.path(), Path::new(package));
+        for path in [package, r"C:\\café\\pkg", "C:/café/pkg"] {
+            let bytes = wide(path);
+            assert_eq!(scan.spelled(path.as_bytes()), BTreeSet::from(["package"]));
+            assert_eq!(scan.spelled(&bytes), BTreeSet::from(["package"]));
+            assert_eq!(env.normalize(&bytes), bytes);
+            assert!(env.rooted_text(&bytes).is_none());
+            let (roots, stored) = classify_one(&env, "gen.o", &bytes);
+            assert_eq!(stored, bytes);
+            assert!(roots.rewritten.is_empty());
+            assert_eq!(roots.embedded.is_empty(), !cfg!(windows));
+        }
+        for path in [r"C:\café\other", r"C:\\café\\other", "C:/café/other"] {
+            assert_eq!(
+                scan.spelled(&wide(path)),
+                BTreeSet::from([CHECKOUT_PLACEHOLDER])
+            );
+        }
+        assert!(scan.spelled(&wide("c:/café/pkg")).is_empty());
+        assert_eq!(path_spellings(b"\xff", true), [vec![0xff]]);
     }
 
     /// A path beside the package differs between checkouts although it starts
@@ -4223,6 +4288,7 @@ mod tests {
             ("metadata", false),
             ("padded directive", false),
             ("file", false),
+            ("wide file", !cfg!(windows)),
             ("stdout", false),
             ("stdout, hidden by a shorter root", false),
             ("both, and a root in the file", false),
@@ -4285,11 +4351,22 @@ mod tests {
                 "stdout" => stdout += &format!("cargo:rustc-env=SHARED={}\n", named.display()),
                 _ => {}
             }
-            std::fs::write(a.environment.out_dir.join("gen.rs"), file).unwrap();
+            let contents = if what == "wide file" {
+                named
+                    .to_str()
+                    .unwrap()
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            } else {
+                file.into_bytes()
+            };
+            std::fs::write(a.environment.out_dir.join("gen.rs"), contents).unwrap();
             let after = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
             a.record(stdout.as_bytes(), b"", 5, after).unwrap();
             let prediction = a.prediction().unwrap().unwrap();
             let expected: &[&str] = match what {
+                "wide file" if !cfg!(windows) => &[],
                 "portable" | "cc diagnostic" | "aws warning" | "double colon warning" => &[],
                 "both, and a root in the file" => &["${KACHE_CARGO_HOME}", CHECKOUT_PLACEHOLDER],
                 _ => &[CHECKOUT_PLACEHOLDER],
@@ -4678,7 +4755,34 @@ mod tests {
         assert_eq!(output.stdout, b"pinned\n");
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn a_refused_rename_requires_an_identical_regular_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged");
+        let pin = dir.path().join("pin");
+        let accept = || accept_existing_pin(&staged, &pin, std::io::Error::from_raw_os_error(42));
+        let refused = || assert_eq!(accept().unwrap_err().raw_os_error(), Some(42));
+
+        assert!(!independent_file(dir.path()));
+        assert!(!independent_file(&pin));
+        refused();
+        std::fs::write(&pin, b"same").unwrap();
+        refused();
+        std::fs::write(&staged, b"diff").unwrap();
+        refused();
+        std::fs::write(&staged, b"same").unwrap();
+        accept().unwrap();
+        std::fs::remove_file(&pin).unwrap();
+        std::fs::hard_link(&staged, &pin).unwrap();
+        refused();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&pin).unwrap();
+            std::os::unix::fs::symlink(&staged, &pin).unwrap();
+            refused();
+        }
+    }
+
     #[test]
     fn pinned_kache_detaches_a_pin_shared_with_another_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -4756,7 +4860,16 @@ mod tests {
     }
 
     #[test]
-    fn the_launcher_is_installed_only_for_a_cached_script_with_the_switch_on() {
+    fn launcher_policy_requires_executable_caching_only_on_windows() {
+        assert!(launcher_allowed(true, false, false));
+        assert!(launcher_allowed(true, false, true));
+        assert!(!launcher_allowed(false, true, false));
+        assert!(launcher_allowed(false, true, true));
+        assert!(!launcher_allowed(false, false, true));
+    }
+
+    #[test]
+    fn launcher_install_respects_the_run_switch_and_platform_policy() {
         let _lock = crate::test_support::process_state_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let unit = dir.path().join("debug/build/pkg-1");
@@ -4794,10 +4907,7 @@ mod tests {
         );
         assert!(!with_suffix(&executable, REAL_SUFFIX).exists());
         install_shim(&args, false);
-        assert!(
-            !with_suffix(&executable, REAL_SUFFIX).exists(),
-            "a script whose binary is not cached keeps running as it is"
-        );
+        assert_eq!(with_suffix(&executable, REAL_SUFFIX).exists(), cfg!(unix));
         install_shim(&args, true);
         assert!(
             with_suffix(&executable, REAL_SUFFIX).is_file(),
@@ -8855,6 +8965,9 @@ mod tests {
         let script = parse("build_script_build", "bin", &unit, &env);
         assert!(!unit.exists());
         assert!(is_launcher_compilation(&script));
+        let mut metadata = script.clone();
+        metadata.emit = vec!["metadata".into()];
+        assert_eq!(is_launcher_compilation(&metadata), cfg!(unix));
         assert!(!is_launcher_compilation(&parse("app", "bin", &unit, &env)));
         assert!(!is_launcher_compilation(&parse(
             "build_script_build",

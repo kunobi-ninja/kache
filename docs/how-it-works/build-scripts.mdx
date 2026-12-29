@@ -5,8 +5,9 @@ description: How Kache caches a build script's run, and when it does not
 
 Compiling a build script and running it are separate operations. Caching its
 binary alone does not reuse the run: on a fresh target directory Cargo would
-still execute it. Where Kache caches the binary (`cache_executables`: on by
-default on Linux and macOS, opt-in on Windows), it also caches eligible runs. A script that
+still execute it. On Unix, Kache caches eligible runs even when
+`cache_executables` is off. On Windows, set `cache_executables = true`
+to enable both compilation and run caching. A script that
 compiles C sources through the `cc` crate pays for that even when every object
 is a cache hit: `cc` polls its compiler children and sleeps between polls, so
 each object costs about 100 ms per parallel lane regardless of how fast the
@@ -23,11 +24,10 @@ shell would drop: Cargo spells a `links` dependency's metadata keys as the
 script printed them, so Tauri's `cargo:core:window__...` arrives as
 `DEP_TAURI_CORE:WINDOW__...`.
 
-A run is stored under the hash of the script's binary, so it is reused only
-where that binary is. With `cache_executables` off, every target directory
-links its own script, no run would ever be found, and Kache installs no
-launcher. On Windows the launcher starts Kache as a child process and waits
-for it.
+The run key includes the script's binary hash. On Windows the launcher starts
+Kache as a child process and waits for it. If Kache cannot start, the launcher
+runs the preserved script directly. If waiting fails, the launcher reports
+the error and exits.
 
 In v2 the launcher runs a copy of the engine pinned in the profile directory under
 `.kache-build-script-shims/`, cloned where the filesystem supports it and copied
@@ -312,7 +312,8 @@ lines and Cargo warnings can print `CFLAGS` without tying a run to its checkout.
 A run stays in its checkout when a file or a directive, such as
 `cargo:rustc-env=PROTO=<workspace>/proto`, names a path in the checkout outside
 the package and the target directory. A path counts whether it is written with
-`\`, with `\\` as a string literal escapes it, or with `/`.
+`\`, with `\\` as a string literal escapes it, or with `/`. On Windows, Kache also detects
+these spellings in UTF-16LE without rewriting them.
 
 ## What is not cached
 

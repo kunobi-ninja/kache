@@ -411,7 +411,10 @@ fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
     let other = tempfile::tempdir().unwrap();
     let receiver = Fixture::new(other.path(), cache.path(), "store-library", true).portable_build();
     assert_restored(&receiver, 4, 3);
-    let seeded = receiver.build(5, 4);
+    // An edit another checkout already compiled is restored, not compiled
+    // again from an imported seed.
+    assert_restored(&receiver, 5, 2);
+    let seeded = receiver.build(6, 4);
     assert_stored_incremental(&seeded);
     assert_eq!(seeded.0["incremental_seed_attempt"], "imported");
 

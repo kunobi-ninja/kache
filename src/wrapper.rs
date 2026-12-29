@@ -4330,7 +4330,7 @@ fn run_parsed_rustc(
                 );
             }
         } else if let Some(lease) = adaptive_unit.as_ref().and_then(AdaptiveUnit::try_active) {
-            return unkeyed_incremental_with_event(
+            return active_incremental_with_event(
                 config,
                 compiler,
                 args,
@@ -4347,38 +4347,8 @@ fn run_parsed_rustc(
                 &key_env,
                 (crate_name, &event_root),
                 lease,
-                "adaptive active",
                 key_record,
             );
-        } else if let Some(unit) = adaptive_unit.as_ref()
-            && automatic_seeding_enabled(config, args)
-            && let Some(mut lease) = unit.try_source_changed_seed()
-        {
-            let _ = prepare_worktree_compiler_args(config, args, &mut lease);
-            if lease.worktree_portable() && !lease.needs_worktree_donor() {
-                return unkeyed_incremental_with_event(
-                    config,
-                    compiler,
-                    args,
-                    start,
-                    invocation_start_ns,
-                    extra_inputs,
-                    (
-                        extra_inputs_hash_stats,
-                        extra_inputs_too_new,
-                        extra_inputs_key_ms,
-                    ),
-                    extra_inputs_guard_inputs,
-                    (workspace_root.as_deref(), current_dir.as_deref()),
-                    &key_env,
-                    (crate_name, &event_root),
-                    lease,
-                    "automatic worktree seed",
-                    key_record,
-                );
-            }
-            // No compatible donor: preserve learning and use the usual key.
-            let _ = lease.finish(CompileOutcome::CompileError);
         }
     }
     let rustc_route = volume_route_path_rustc(args);
@@ -7258,13 +7228,12 @@ fn adaptive_compile_before_key(
     Ok(result.exit_code)
 }
 
-/// Compile a unit that has no key yet: an active one, or one an edited crate
-/// root sends straight to another checkout's seed. The store is opened and the
+/// Compile an active unit, which has no key yet. The store is opened and the
 /// build script's inputs are resolved before the compile, so that a success is
 /// keyed from the closure it emitted and stored as a deferred compile is.
 /// Without a store it stays private.
 #[allow(clippy::too_many_arguments)]
-fn unkeyed_incremental_with_event(
+fn active_incremental_with_event(
     config: &Config,
     compiler: &RustcCompiler,
     args: &RustcArgs,
@@ -7281,7 +7250,6 @@ fn unkeyed_incremental_with_event(
     key_env: &KeyEnv,
     (crate_name, event_root): (&str, &str),
     lease: Lease,
-    reason: &'static str,
     key_record: KeyEventRecord,
 ) -> Result<i32> {
     let store = args
@@ -7316,7 +7284,7 @@ fn unkeyed_incremental_with_event(
             event_root,
             start,
             lease,
-            reason,
+            "adaptive active",
             None,
             key_record,
             storage.is_some(),

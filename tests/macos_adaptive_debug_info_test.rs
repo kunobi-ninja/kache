@@ -228,14 +228,20 @@ fn frame_has_location(backtrace: &str, function: &str, file: &str) -> bool {
     })
 }
 
-fn assert_passthrough(event: &Value, reason: &str) {
-    assert_eq!(event["result"], "passthrough", "event: {event:#}");
-    assert!(
-        event["passthrough_reason"]
-            .as_str()
-            .is_some_and(|value| value.contains(reason)),
-        "expected passthrough reason containing {reason:?}; event: {event:#}",
-    );
+/// A compile on the `reason` lane: a passthrough that names it, or a stored
+/// lane compile, whose event names no lane, or one the store guard refused.
+fn assert_lane_compiled(event: &Value, reason: &str) {
+    match event["result"].as_str() {
+        Some("passthrough") => assert!(
+            event["passthrough_reason"]
+                .as_str()
+                .is_some_and(|value| value.contains(reason)),
+            "expected passthrough reason containing {reason:?}; event: {event:#}",
+        ),
+        Some("miss") => assert_eq!(event["compiler_runs"], 1, "event: {event:#}"),
+        Some("skipped") => assert_eq!(event["skip_reason"], "inputs-changed", "event: {event:#}"),
+        _ => panic!("expected a {reason} compile; event: {event:#}"),
+    }
 }
 
 /// The crate's own frames keep their file and line when the adaptive seed and active lanes relink the test binary.
@@ -251,18 +257,14 @@ fn adaptive_test_binaries_keep_a_readable_debug_map() {
 
     // Each build replaces the previous test binary, so run it before the next build.
     let seed = fixture.build(2);
-    assert_passthrough(&seed.event, "adaptive seed");
+    assert_lane_compiled(&seed.event, "adaptive seed");
+    // The library must seed too, or its frames never come from an adaptive lane.
     let library = fixture.library_events();
-    assert!(
-        library
-            .last()
-            .is_some_and(|event| event["passthrough_reason"] == "adaptive seed"),
-        "the library must seed too, or its frames never come from an adaptive lane: {library:#?}",
-    );
+    assert_lane_compiled(library.last().expect("no library event"), "adaptive seed");
     let seed_backtrace = fixture.backtrace(&seed);
 
     let active = fixture.build(3);
-    assert_passthrough(&active.event, "adaptive active");
+    assert_lane_compiled(&active.event, "adaptive active");
     let active_backtrace = fixture.backtrace(&active);
 
     let unlocated: Vec<String> = [

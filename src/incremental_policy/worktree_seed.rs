@@ -78,6 +78,9 @@ impl Lease {
         let Some(cwd) = args.invocation_env().cwd().map(Path::to_owned) else {
             return isolated;
         };
+        if out_dir_outside(args, &cwd) {
+            return isolated;
+        }
         let Some(crate_name) = args.crate_name.as_deref() else {
             return isolated;
         };
@@ -306,6 +309,20 @@ fn portable_key(
         fold(&mut hasher, arg.as_bytes());
     }
     hasher.finalize().to_hex().to_string()
+}
+
+/// Whether the unit's build-script `OUT_DIR` lies outside `cwd`.
+///
+/// A portable compile maps only `cwd`, through `-Zremap-cwd-prefix`, so its
+/// output names any other directory as it is, and a stored copy would carry
+/// this checkout's build directory into every checkout that restores it. Such
+/// a unit keeps Kache's own path remap and its own checkout's incremental
+/// state. The match is component-wise and uncanonicalized on purpose, as
+/// rustc matches a remap.
+fn out_dir_outside(args: &RustcArgs, cwd: &Path) -> bool {
+    args.invocation_env()
+        .var_os("OUT_DIR")
+        .is_some_and(|out_dir| !cwd.join(out_dir).starts_with(cwd))
 }
 
 /// The target directory whose operands a seed key may name relative to it:
@@ -1957,6 +1974,26 @@ mod tests {
         assert_eq!(imported.unwrap().len(), 32 << 20);
     }
 
+    #[test]
+    fn only_an_out_dir_outside_the_checkout_counts() {
+        let cwd = Path::new("/w/a");
+        let outside = |out_dir: Option<&str>| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                out_dir.map(|dir| ("OUT_DIR", dir)),
+                Some(cwd.to_path_buf()),
+                None,
+                cwd.to_path_buf(),
+            );
+            let args = RustcArgs::parse_for(&["rustc".into(), "src/lib.rs".into()], &env).unwrap();
+            out_dir_outside(&args, cwd)
+        };
+        assert!(outside(Some("/w/build/debug/build/a-1/out")));
+        // A sibling that shares the checkout's name as a prefix is outside.
+        assert!(outside(Some("/w/ab/target/debug/build/a-1/out")));
+        assert!(!outside(Some("/w/a/target/debug/build/a-1/out")));
+        assert!(!outside(Some("target/debug/build/a-1/out")));
+        assert!(!outside(None));
+    }
     #[test]
     fn automatic_seed_requires_rustc_198_or_later() {
         for version in [

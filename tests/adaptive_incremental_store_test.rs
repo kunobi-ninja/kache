@@ -1,5 +1,6 @@
-//! A target-local deferred seed can publish metadata.
-//! Active edits and seeds keyed before compilation keep their private state.
+//! Every managed incremental compile is stored: a deferred seed, a seed keyed
+//! before its compile and an active edit, whatever they produce. The unit
+//! keeps its private state.
 
 use serde_json::Value;
 use std::fs;
@@ -26,6 +27,12 @@ struct Fixture<'a> {
     build_dir: PathBuf,
     /// Source the library starts with, before the edited function.
     prelude: &'static str,
+    /// The Cargo command that compiles the library.
+    command: &'static [&'static str],
+    /// How the fingerprint of the unit under test starts.
+    fingerprint: &'static str,
+    /// Whether the compiler may take the lane that maps only the checkout.
+    portable: bool,
 }
 
 impl Fixture<'_> {
@@ -46,7 +53,32 @@ impl Fixture<'_> {
             cache,
             deferred,
             prelude: "",
+            command: &["check"],
+            fingerprint: "lib-",
+            portable: false,
         }
+    }
+
+    /// Build the library on the portable lane, as a default setup does.
+    fn portable_build(mut self) -> Self {
+        self.command = &["build"];
+        self.portable = true;
+        self
+    }
+
+    /// Link the library as a test harness instead.
+    fn test_harness(mut self) -> Self {
+        self.command = &["test", "--no-run"];
+        self.fingerprint = "test-lib-";
+        self
+    }
+
+    /// Build the library as `target`, a line of its `[lib]` table.
+    fn with_target(self, target: &str) -> Self {
+        let manifest = self.project.join("Cargo.toml");
+        let package = fs::read_to_string(&manifest).unwrap();
+        fs::write(manifest, format!("{package}\n[lib]\n{target}\n")).unwrap();
+        self
     }
 
     /// The package with a build script that generates a source file into
@@ -96,13 +128,24 @@ impl Fixture<'_> {
     /// an edit has, and the library's Cargo fingerprint is cleared so it runs
     /// the compiler for every variant; a build script's stays.
     fn build(&self, tick: i64, answer: u64) -> (Value, String) {
+        self.build_with_temp(None, tick, answer)
+    }
+
+    /// [`Self::build`] with `temp` as the system's temporary folder.
+    fn build_with_temp(&self, temp: Option<&Path>, tick: i64, answer: u64) -> (Value, String) {
         let source = self.project.join("src/lib.rs");
         fs::write(
             &source,
-            format!(
-                "{}pub const fn answer() -> u64 {{ {answer} }}\n",
-                self.prelude
-            ),
+            if self.package == "store-macro" {
+                format!(
+                    "extern crate proc_macro;\n#[proc_macro]\npub fn answer(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ \"{answer}\".parse().unwrap() }}\n"
+                )
+            } else {
+                format!(
+                    "{}pub const fn answer() -> u64 {{ {answer} }}\n",
+                    self.prelude
+                )
+            },
         )
         .unwrap();
         let mtime = std::time::SystemTime::now()
@@ -118,7 +161,7 @@ impl Fixture<'_> {
                     .unwrap()
                     .file_name()
                     .to_string_lossy()
-                    .starts_with("lib-")
+                    .starts_with(self.fingerprint)
             })
         };
         for fingerprint in common::cargo_fingerprints(&self.build_dir.join("debug"), self.package)
@@ -127,36 +170,47 @@ impl Fixture<'_> {
             fs::remove_dir_all(fingerprint).unwrap();
         }
         let before = self.events().len();
-        let output = hermetic_command(
+        let mut command = hermetic_command(
             "cargo",
             self.cache,
             Some(&self.project.join("missing-kache.toml")),
-        )
-        .args(["check", "--offline", "--quiet", "--lib"])
-        .current_dir(&self.project)
-        .env("RUSTC_WRAPPER", kache_binary())
-        .env("CARGO_TARGET_DIR", self.target())
-        // A configured `build.build-dir` would move the policy state.
-        .env("CARGO_BUILD_BUILD_DIR", &self.build_dir)
-        .env("CARGO_INCREMENTAL", "1")
-        .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
-        .env("KACHE_BASE_DIR", &self.project)
-        // Keep the compiler on its target-local path even on nightly.
-        .env("RUSTC_BOOTSTRAP", "-1")
-        .env(
-            "KACHE_DEFERRED_DISCOVERY",
-            if self.deferred { "1" } else { "0" },
-        )
-        .env("KACHE_SCHEDULER", "1")
-        .env("KACHE_LOG", "kache=debug")
-        .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("KACHE_CLEAN_INCREMENTAL")
-        .env_remove("KACHE_DISABLED")
-        .env_remove("KACHE_PRESERVE_INCREMENTAL")
-        .env_remove("KACHE_INCREMENTAL_CRATES")
-        .env_remove("KACHE_FALLBACK")
-        .output()
-        .expect("cargo runs");
+        );
+        if let Some(temp) = temp {
+            fs::create_dir_all(temp).unwrap();
+            command.envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, temp)));
+        }
+        if self.portable {
+            command.env_remove("RUSTC_BOOTSTRAP");
+        } else {
+            // Keep the compiler on its target-local path even on nightly.
+            command.env("RUSTC_BOOTSTRAP", "-1");
+        }
+        let output = command
+            .args(self.command)
+            .args(["--offline", "--quiet", "--lib"])
+            .current_dir(&self.project)
+            .env("RUSTC_WRAPPER", kache_binary())
+            .env("CARGO_TARGET_DIR", self.target())
+            // A configured `build.build-dir` would move the policy state.
+            .env("CARGO_BUILD_BUILD_DIR", &self.build_dir)
+            .env("CARGO_INCREMENTAL", "1")
+            .env("KACHE_ADAPTIVE_INCREMENTAL", "1")
+            .env("KACHE_BASE_DIR", &self.project)
+            .env(
+                "KACHE_DEFERRED_DISCOVERY",
+                if self.deferred { "1" } else { "0" },
+            )
+            .env("KACHE_CACHE_EXECUTABLES", "1")
+            .env("KACHE_SCHEDULER", "1")
+            .env("KACHE_LOG", "kache=debug")
+            .env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env_remove("KACHE_CLEAN_INCREMENTAL")
+            .env_remove("KACHE_DISABLED")
+            .env_remove("KACHE_PRESERVE_INCREMENTAL")
+            .env_remove("KACHE_INCREMENTAL_CRATES")
+            .env_remove("KACHE_FALLBACK")
+            .output()
+            .expect("cargo runs");
         let log = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
             output.status.success(),
@@ -227,15 +281,17 @@ fn assert_restored(fixture: &Fixture<'_>, tick: i64, answer: u64) {
     assert_eq!(event["compiler_runs"], 0, "event: {event:#}");
 }
 
-/// The deferred seed restores once private state has been removed.
+/// The deferred seed and the active edit after it both restore once private
+/// state has been removed.
 fn deferred_seed(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(0, 1).0, "miss");
     assert_stored_incremental(&fixture.build(1, 2));
-    assert_result(&fixture.build(2, 3).0, "passthrough");
+    assert_stored_incremental(&fixture.build(2, 3));
     fixture.forget_private_state();
     assert_restored(fixture, 3, 2);
+    assert_restored(fixture, 4, 3);
 
-    // A second checkout must see variant 2, even after the private edit to 3.
+    // A second checkout must see variant 2, even after the later edit to 3.
     let other = tempfile::tempdir().unwrap();
     let receiver = Fixture::new(other.path(), fixture.cache, fixture.package, true);
     assert_restored(&receiver, 4, 2);
@@ -304,14 +360,53 @@ fn baked_build_dir_is_not_stored(fixture: &Fixture<'_>) {
     );
 }
 
-/// A seed keyed before compilation remains private.
+/// A seed keyed before its compile is stored and restores.
 fn keyed_seed(fixture: &Fixture<'_>) {
     assert_result(&fixture.build(0, 1).0, "miss");
-    assert_result(&fixture.build(1, 2).0, "passthrough");
+    assert_stored_incremental(&fixture.build(1, 2));
+    fixture.forget_private_state();
+    assert_restored(fixture, 2, 2);
+}
+
+/// A library built on the portable lane is stored from the seed and from the
+/// edit after it.
+#[test]
+fn a_portable_library_is_published_from_the_seed_and_the_next_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let fixture = &Fixture::new(root.path(), cache.path(), "store-library", true).portable_build();
+    assert_result(&fixture.build(0, 1).0, "miss");
+    let seed = fixture.build(1, 2);
+    assert_stored_incremental(&seed);
+    assert!(seed.1.contains("remap-cwd-prefix"), "{}", seed.1);
+    assert_stored_incremental(&fixture.build(2, 3));
+    fixture.forget_private_state();
+    assert_restored(fixture, 3, 3);
+}
+
+/// Tests and dynamic libraries are stored from both lanes too.
+#[test]
+fn linked_outputs_are_published_from_the_seed_and_the_next_edit() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
+    let fixture = |package| Fixture::new(root.path(), cache.path(), package, true).portable_build();
+    for fixture in [
+        fixture("store-harness").test_harness(),
+        fixture("store-cdylib").with_target("crate-type = [\"cdylib\"]"),
+        fixture("store-macro").with_target("proc-macro = true"),
+    ] {
+        assert_result(&fixture.build(0, 1).0, "miss");
+        assert_stored_incremental(&fixture.build(1, 2));
+        assert_stored_incremental(&fixture.build(2, 3));
+        fixture.forget_private_state();
+        assert_restored(&fixture, 3, 3);
+    }
 }
 
 #[test]
-fn only_target_local_deferred_check_seeds_publish_clean_metadata() {
+fn target_local_checks_publish_clean_metadata_from_each_lane() {
     let root = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());

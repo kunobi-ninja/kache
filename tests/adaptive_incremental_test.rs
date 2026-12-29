@@ -228,11 +228,11 @@ fn reverting_an_inlined_source_checks_the_original_inputs() {
     let included = r#"include!("answer.rs")"#;
     fs::write(&answer, "41").unwrap();
     assert_eq!(build(included, 41)["result"], "miss");
-    assert_passthrough(&build("42", 42), "adaptive seed");
+    assert_lane_compiled(&build("42", 42));
     let restored = build(included, 41);
     assert_eq!(restored["result"], "local_hit", "{restored:#}");
     assert_eq!(restored["compiler_runs"], 0);
-    assert_passthrough(&build("43", 43), "adaptive seed");
+    assert_lane_compiled(&build("43", 43));
     fs::write(&answer, "44").unwrap();
     assert_ne!(build(included, 44)["result"], "local_hit");
 }
@@ -294,6 +294,26 @@ fn assert_passthrough(event: &Value, reason: &str) {
             .is_some_and(|value| value.contains(reason)),
         "expected passthrough reason containing {reason:?}; event: {event:#}",
     );
+}
+
+/// A successful seed or active compile: rustc ran once on the unit's private
+/// incremental state, and the output was stored or, for a source stamped
+/// ahead of the clock, refused by the store guard. A failed lane compile is
+/// still a passthrough. A seed runs the dep-info pre-pass when its record no
+/// longer applies; an active compile runs before its key and never does.
+fn assert_lane_compiled(event: &Value) {
+    assert_eq!(event["compiler_runs"], 1, "event: {event:#}");
+    match event["result"].as_str() {
+        Some("miss") => {}
+        Some("skipped") => assert_eq!(event["skip_reason"], "inputs-changed", "event: {event:#}"),
+        _ => panic!("expected a stored or refused lane compile; event: {event:#}"),
+    }
+}
+
+/// A successful lane compile of a source stamped in the past: stored.
+fn assert_lane_stored(event: &Value) {
+    assert_eq!(event["compiler_runs"], 1, "event: {event:#}");
+    assert_eq!(event["result"], "miss", "event: {event:#}");
 }
 
 fn assert_no_private_graph(policy_root: &Path) {
@@ -379,8 +399,7 @@ fn source_churn_adapts_then_returns_to_exact_cache_hits() {
     // and the seed discovers its closure once. It must not run a second
     // pass to re-derive a key.
     let seed = build(2);
-    assert_passthrough(&seed, "adaptive seed");
-    assert_eq!(seed["compiler_runs"], 1);
+    assert_lane_compiled(&seed);
     assert_eq!(
         seed["dep_info_runs"], 1,
         "a seed discovers its closure once: {seed:#}"
@@ -388,8 +407,8 @@ fn source_churn_adapts_then_returns_to_exact_cache_hits() {
     assert!(!seed["fallback"].as_bool().unwrap_or(false));
 
     let active = build(3);
-    assert_passthrough(&active, "adaptive active");
-    assert_eq!(active["key_ms"], 0, "event: {active:#}");
+    assert_lane_compiled(&active);
+    assert_eq!(active["dep_info_runs"], 0, "event: {active:#}");
 
     // A newly configured exclusion must win over already-active policy state
     // and preserve the ordinary fallback contract.
@@ -409,15 +428,14 @@ fn source_churn_adapts_then_returns_to_exact_cache_hits() {
         "event: {after_exclusion:#}"
     );
     let reseed = build(6);
-    assert_passthrough(&reseed, "adaptive seed");
+    assert_lane_compiled(&reseed);
 
     for answer in 7..=14 {
         let active = build(answer);
-        assert_passthrough(&active, "adaptive active");
-        assert_eq!(active["compiler_runs"], 1);
+        assert_lane_compiled(&active);
         assert!(!active["fallback"].as_bool().unwrap_or(false));
         assert_eq!(
-            active["key_ms"], 0,
+            active["dep_info_runs"], 0,
             "active adaptation must run before cache-key work: {active:#}",
         );
     }
@@ -439,8 +457,7 @@ fn source_churn_adapts_then_returns_to_exact_cache_hits() {
     // compiling once more without it. The consumer check in `build_variant`
     // proves the seeded compile produced the new answer.
     let after_hit = build(15);
-    assert_passthrough(&after_hit, "adaptive seed");
-    assert_eq!(after_hit["compiler_runs"], 1);
+    assert_lane_compiled(&after_hit);
     assert_eq!(
         after_hit["dep_info_runs"], 1,
         "the first edit after a hit discovers its closure once: {after_hit:#}"
@@ -452,11 +469,16 @@ fn source_churn_adapts_then_returns_to_exact_cache_hits() {
     assert_eq!(returned["result"], "local_hit", "event: {returned:#}");
     assert_eq!(returned["compiler_runs"], 0);
 
-    // The predicted key may select incremental compilation, but must not
-    // publish its output. With policy state removed, this variant still misses.
+    // With policy state removed, the variant restores what its lane compile
+    // stored, or misses where the store guard refused it.
     fs::remove_dir_all(&policy_root).unwrap();
     let unseeded = build(15);
-    assert_eq!(unseeded["result"], "miss", "event: {unseeded:#}");
+    let expected = if after_hit["result"] == "miss" {
+        "local_hit"
+    } else {
+        "miss"
+    };
+    assert_eq!(unseeded["result"], expected, "event: {unseeded:#}");
 }
 
 /// A type error keeps the private rustc state, as plain Cargo keeps its own
@@ -504,9 +526,11 @@ fn compile_errors_keep_adaptive_state_through_the_fix() {
     let failed_seed = break_build();
     assert_passthrough(&failed_seed, "adaptive seed");
     assert_eq!(failed_seed["exit_code"], 1, "event: {failed_seed:#}");
-    assert_passthrough(&build(2), "adaptive seed");
+    assert_lane_compiled(&build(2));
 
-    assert_passthrough(&build(3), "adaptive active");
+    let active = build(3);
+    assert_lane_compiled(&active);
+    assert_eq!(active["dep_info_runs"], 0, "event: {active:#}");
     let kept = newest_finalized_session(&policy_root).expect("no finalized rustc session");
 
     let failed_active = break_build();
@@ -525,17 +549,19 @@ fn compile_errors_keep_adaptive_state_through_the_fix() {
 
     // The consumer check in `build_variant` proves the fix's output is current.
     let fixed = build(4);
-    assert_passthrough(&fixed, "adaptive active");
-    assert_eq!(fixed["key_ms"], 0, "event: {fixed:#}");
-    assert_passthrough(&build(5), "adaptive active");
-
-    let events = fixture_events(cache.path());
+    assert_lane_compiled(&fixed);
+    assert_eq!(fixed["dep_info_runs"], 0, "event: {fixed:#}");
+    // The fix compiled on the kept private state and published after it.
+    let after_fix = newest_finalized_session(&policy_root).expect("no finalized rustc session");
     assert!(
-        events[1..]
-            .iter()
-            .all(|event| event["result"] == "passthrough"),
-        "a compile after the first went through the normal path: {events:#?}"
+        after_fix.file_name() > kept.file_name(),
+        "the fix did not compile on the private state: {}",
+        after_fix.display()
     );
+    let next = build(5);
+    assert_lane_compiled(&next);
+    assert_eq!(next["dep_info_runs"], 0, "event: {next:#}");
+
     assert!(
         !project.path().join("fallback-used").exists(),
         "an adaptive compile used the fallback"
@@ -571,8 +597,7 @@ fn local_source_churn_seeds_from_emitted_dep_info_without_a_pre_pass() {
     assert_eq!(first["compiler_runs"], 1, "event: {first:#}");
 
     let seed = build(2);
-    assert_passthrough(&seed, "adaptive seed");
-    assert_eq!(seed["compiler_runs"], 1, "event: {seed:#}");
+    assert_lane_stored(&seed);
     assert_eq!(seed["dep_info_runs"], 0, "event: {seed:#}");
     assert_eq!(
         seed["rebuilt_package"], "adaptive-fixture",
@@ -585,21 +610,24 @@ fn local_source_churn_seeds_from_emitted_dep_info_without_a_pre_pass() {
     );
 
     let active = build(3);
-    assert_passthrough(&active, "adaptive active");
-    assert_eq!(active["compiler_runs"], 1, "event: {active:#}");
+    assert_lane_stored(&active);
     assert_eq!(active["dep_info_runs"], 0, "event: {active:#}");
-    assert_eq!(active["key_ms"], 0, "event: {active:#}");
 
-    // Removing policy state exposes any accidental artifact publication from
-    // either the active compile or its seed. Each consumer checks the answer.
+    // With policy state removed, the active compile's and the seed's stored
+    // outputs restore. Each consumer checks the answer.
     fs::remove_dir_all(&policy_root).unwrap();
     let active_output = build(3);
-    assert_eq!(active_output["result"], "miss", "event: {active_output:#}");
-    assert_eq!(active_output["compiler_runs"], 1);
-    fs::remove_dir_all(&policy_root).unwrap();
+    assert_eq!(
+        active_output["result"], "local_hit",
+        "event: {active_output:#}"
+    );
+    assert_eq!(active_output["compiler_runs"], 0);
+    if policy_root.exists() {
+        fs::remove_dir_all(&policy_root).unwrap();
+    }
     let seed_output = build(2);
-    assert_eq!(seed_output["result"], "miss", "event: {seed_output:#}");
-    assert_eq!(seed_output["compiler_runs"], 1);
+    assert_eq!(seed_output["result"], "local_hit", "event: {seed_output:#}");
+    assert_eq!(seed_output["compiler_runs"], 0);
 }
 
 #[test]
@@ -717,8 +745,7 @@ fn local_learning_cache_hit_discards_the_provisional_graph() {
     );
 
     let seed = build(2);
-    assert_passthrough(&seed, "adaptive seed");
-    assert_eq!(seed["compiler_runs"], 1, "event: {seed:#}");
+    assert_lane_stored(&seed);
     assert_eq!(seed["dep_info_runs"], 0, "event: {seed:#}");
     assert!(
         newest_finalized_session(&policy_root).is_some(),
@@ -758,8 +785,7 @@ fn local_empty_cache_entry_does_not_stop_the_cold_compile() {
         first_mtime + 1,
         1,
     );
-    assert_passthrough(&compiled, "adaptive seed");
-    assert_eq!(compiled["compiler_runs"], 1, "event: {compiled:#}");
+    assert_lane_stored(&compiled);
     assert_eq!(compiled["dep_info_runs"], 0, "event: {compiled:#}");
     assert_no_private_graph(&policy_root);
 }
@@ -801,8 +827,7 @@ fn local_unqualified_cold_seed_resets_learning_so_the_next_build_can_store() {
     // Unchanged inputs cannot qualify this cold compile as an adaptive seed.
     fs::remove_dir_all(cache.path().join("store")).unwrap();
     let unqualified = build();
-    assert_passthrough(&unqualified, "adaptive seed");
-    assert_eq!(unqualified["compiler_runs"], 1, "event: {unqualified:#}");
+    assert_lane_stored(&unqualified);
     assert_eq!(unqualified["dep_info_runs"], 0, "event: {unqualified:#}");
     assert_no_private_graph(&policy_root);
     assert!(
@@ -811,9 +836,7 @@ fn local_unqualified_cold_seed_resets_learning_so_the_next_build_can_store() {
         policy_state.display(),
     );
 
-    let stored = build();
-    assert_eq!(stored["result"], "miss", "event: {stored:#}");
-    assert_eq!(stored["compiler_runs"], 1, "event: {stored:#}");
+    // The cold compile stored its output, so the next build restores it.
     let restored = build();
     assert_eq!(restored["result"], "local_hit", "event: {restored:#}");
     assert_eq!(restored["compiler_runs"], 0, "event: {restored:#}");
@@ -825,6 +848,7 @@ fn local_failed_cold_seed_keeps_the_next_fix_on_the_seed_lane() {
     let cache = tempfile::tempdir().unwrap();
     let _daemon = common::DaemonGuard::new(kache_binary(), cache.path());
     let target = project.path().join("target");
+    let policy_root = target.join("debug/incremental.kache-auto");
     create_fixture(project.path());
 
     let mtime = std::cell::Cell::new(past_mtime());
@@ -856,14 +880,21 @@ fn local_failed_cold_seed_keeps_the_next_fix_on_the_seed_lane() {
         "event: {failed_seed:#}"
     );
 
+    // The failed seed published no private session; the fix seeds one, and
+    // the active compile after it publishes a newer one.
+    assert_eq!(newest_finalized_session(&policy_root), None);
     let fixed = build(2);
-    assert_passthrough(&fixed, "adaptive seed");
-    assert_eq!(fixed["compiler_runs"], 1, "event: {fixed:#}");
+    assert_lane_stored(&fixed);
     assert_eq!(fixed["dep_info_runs"], 0, "event: {fixed:#}");
+    let seeded = newest_finalized_session(&policy_root).expect("the fix did not seed");
     let active = build(3);
-    assert_passthrough(&active, "adaptive active");
-    assert_eq!(active["compiler_runs"], 1, "event: {active:#}");
+    assert_lane_stored(&active);
     assert_eq!(active["dep_info_runs"], 0, "event: {active:#}");
+    let after_active = newest_finalized_session(&policy_root).expect("no finalized rustc session");
+    assert!(
+        after_active.file_name() > seeded.file_name(),
+        "the active compile did not publish a session after the seed's"
+    );
 }
 
 /// `cargo check` of a binary and of its tests emits metadata only, no

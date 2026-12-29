@@ -155,28 +155,25 @@ fn first_output_naming<'a>(
 /// Why a managed incremental compile's metadata may not be stored: it names
 /// this unit's build directory, or could not be read to check.
 ///
-/// Reject unrecognized output sets before publishing a check result.
+/// Only metadata is read: it is what dependents load and key, and it holds the
+/// source file names. A linked output records its own build paths in places
+/// the restore rewrites. A unit that skips path remapping is keyed to its
+/// checkout already and is not checked.
 /// A bare path may be embedded next to another literal without a separator.
 pub(crate) fn incremental_output_names_build_dir(
     args: &RustcArgs,
     artifacts: &ArtifactSet,
 ) -> Option<String> {
+    if args.skip_path_remap() {
+        return None;
+    }
     let Some(target) = args.target_dir() else {
         return Some("unknown incremental build directory".into());
     };
     let build_dir = searched(&spellings(&target));
-    let mut checked = false;
-    for artifact in artifacts.outputs() {
-        match artifact.kind {
-            ArtifactKind::DepInfo => continue,
-            ArtifactKind::Metadata => checked = true,
-            _ => {
-                return Some(format!(
-                    "unexpected output `{}` from incremental check",
-                    artifact.store_name
-                ));
-            }
-        }
+    let metadata =
+        |artifact: &&crate::compiler::Artifact| matches!(artifact.kind, ArtifactKind::Metadata);
+    for artifact in artifacts.outputs().iter().filter(metadata) {
         match file_names_checkout(&artifact.path, &build_dir, &[]) {
             Ok(false) => {}
             Ok(true) => {
@@ -193,7 +190,7 @@ pub(crate) fn incremental_output_names_build_dir(
             }
         }
     }
-    (!checked).then(|| "missing incremental metadata".into())
+    None
 }
 
 /// Use the same snapshot of the checkout's paths for scanning and keying.
@@ -712,25 +709,21 @@ mod tests {
             incremental_output_names_build_dir(&args, &ArtifactSet::new(artifacts))
         };
 
-        assert!(
-            check(vec![
-                artifact(&clean, ArtifactKind::Metadata),
-                artifact(&rlib, ArtifactKind::Library)
-            ])
-            .unwrap()
-            .contains("unexpected output")
-        );
+        // Linked outputs are stored with it, or alone, and are not read.
+        for kind in [ArtifactKind::Library, ArtifactKind::Executable] {
+            let linked = || artifact(&rlib, kind);
+            assert_eq!(
+                check(vec![artifact(&clean, ArtifactKind::Metadata), linked()]),
+                None
+            );
+            assert_eq!(check(vec![linked()]), None);
+        }
         assert_eq!(
             check(vec![
                 artifact(&clean, ArtifactKind::Metadata),
                 artifact(&named, ArtifactKind::DepInfo)
             ]),
             None
-        );
-        assert!(
-            check(Vec::new())
-                .unwrap()
-                .contains("missing incremental metadata")
         );
         let bare = write("bare.rmeta", build.to_str().unwrap());
         for file in [&named, &slashed, &bare] {
@@ -749,6 +742,17 @@ mod tests {
         )])
         .expect("an unreadable output");
         assert!(reason.contains("could not be read"), "{reason}");
+
+        // A unit that skips path remapping is bound to its checkout already.
+        let mut unremapped = args.clone();
+        unremapped.path_normalize_disabled = true;
+        assert_eq!(
+            incremental_output_names_build_dir(
+                &unremapped,
+                &ArtifactSet::new(vec![artifact(&named, ArtifactKind::Metadata)])
+            ),
+            None
+        );
 
         let loose = parse(&[]);
         assert!(

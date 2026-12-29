@@ -12557,6 +12557,126 @@ fn metadata_only_compile_skips_static_archive_content_and_path() {
     assert_ne!(linked_one, linked_two);
 }
 
+/// The link-input fold of a unit with `flags` and `-l spec`, searching `dirs`.
+fn bundle_lookup_key(flags: &[&str], spec: &str, dirs: &[&Path]) -> String {
+    let normalizer = PathNormalizer::empty();
+    let context = unix_context("x86_64-unknown-linux-gnu", &normalizer);
+    let mut argv: Vec<String> = ["rustc", "src/lib.rs"].map(String::from).into();
+    argv.extend(flags.iter().map(|flag| flag.to_string()));
+    argv.extend(["-l".to_string(), spec.to_string()]);
+    let dirs: Vec<PathBuf> = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+    fold_inputs(&argv, &dirs, &[], &context).unwrap().0
+}
+
+/// Up to 1.98, rustc looks up an archive it would pack whole even when it
+/// writes only metadata, and records its file name. A check that hits must
+/// have found the same name, but its bytes and directory do not matter.
+#[test]
+fn a_check_keys_the_name_of_an_archive_it_would_pack_whole() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = |name: &str, files: &[&str]| {
+        let path = temp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        for file in files {
+            // Every copy differs, and none is an archive kache can read.
+            std::fs::write(path.join(file), format!("{name}/{file}")).unwrap();
+        }
+        path
+    };
+    let empty = dir("empty", &[]);
+    let unix = dir("unix", &["libfoo.a"]);
+    let moved = dir("moved", &["libfoo.a"]);
+    let msvc = dir("msvc", &["foo.lib"]);
+    let both = dir("both", &["libfoo.a", "foo.lib"]);
+    let whole = "static:+whole-archive=foo";
+
+    for emit in ["--emit=dep-info,metadata", "--emit=obj"] {
+        let key = |dirs: &[&Path]| bundle_lookup_key(&["--crate-type=lib", emit], whole, dirs);
+        let present = key(&[&unix]);
+        assert_eq!(present, key(&[&moved]), "{emit}: directory and bytes");
+        assert_eq!(present, key(&[&empty, &unix]), "{emit}: an empty dir first");
+        assert_eq!(present, key(&[&unix, &moved]), "{emit}: a later copy");
+        // Each state rustc can tell apart has its own key.
+        let states = [
+            key(&[&empty]),
+            present,
+            key(&[&msvc]),
+            key(&[&both]),
+            key(&[&unix, &msvc]),
+            key(&[&msvc, &unix]),
+        ];
+        for (index, state) in states.iter().enumerate() {
+            assert!(!states[..index].contains(state), "{emit}: state {index}");
+        }
+    }
+
+    // rustc accepts anything that exists under the name.
+    let odd = temp.path().join("odd");
+    std::fs::create_dir_all(odd.join("libfoo.a")).unwrap();
+    let check = ["--crate-type=lib", "--emit=metadata"];
+    assert_eq!(
+        bundle_lookup_key(&check, whole, &[&odd]),
+        bundle_lookup_key(&check, whole, &[&unix])
+    );
+}
+
+/// Only a unit whose crate types take a bundled archive looks it up, and only
+/// for a spec that packs it whole.
+#[test]
+fn a_check_ignores_an_archive_rustc_does_not_look_up() {
+    let temp = tempfile::tempdir().unwrap();
+    let absent = temp.path().join("absent");
+    let present = temp.path().join("present");
+    std::fs::create_dir(&absent).unwrap();
+    std::fs::create_dir(&present).unwrap();
+    std::fs::write(present.join("libfoo.a"), b"archive").unwrap();
+    let looks_up = |flags: &[&str], spec: &str| {
+        let mut flags = flags.to_vec();
+        flags.push("--emit=dep-info,metadata");
+        bundle_lookup_key(&flags, spec, &[&absent]) != bundle_lookup_key(&flags, spec, &[&present])
+    };
+    let whole = "static:+whole-archive=foo";
+    let lib = "--crate-type=lib";
+    let packed = "-Zpacked-bundled-libs";
+    for (flags, spec, expected) in [
+        (&[lib][..], whole, true),
+        (&["--crate-type=rlib"], whole, true),
+        (&["--crate-type=staticlib"], whole, true),
+        (&["--crate-type=cdylib,lib"], whole, true),
+        // The source can name the crate type.
+        (&[], whole, true),
+        (&["--crate-type=bin"], whole, false),
+        (&["--crate-type=cdylib"], whole, false),
+        (&[lib, "--test"], whole, false),
+        (&["--test"], whole, false),
+        (&[lib], "static=foo", false),
+        (&[lib], "static:+whole-archive,-whole-archive=foo", false),
+        (&[lib], "static:+whole-archive,-bundle=foo", false),
+        (&[lib], "dylib=foo", false),
+        (&[lib, packed], "static=foo", true),
+        (&[lib, packed], "static:-bundle=foo", false),
+        (&["--crate-type=bin", packed], "static=foo", false),
+    ] {
+        assert_eq!(looks_up(flags, spec), expected, "{flags:?} {spec}");
+    }
+    // A later mention replaces the kind after rustc looked the archive up.
+    assert!(looks_up(&[lib, packed, "-lstatic=foo"], "dylib=foo"));
+}
+
+/// The lookup adds nothing to the key of a unit that makes none.
+#[test]
+fn a_check_of_a_plain_static_library_keys_only_its_name() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(temp.path().join("libfoo.a"), b"archive").unwrap();
+    let check = ["--crate-type=lib", "--emit=dep-info,metadata"];
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"link_lib:static=foo\n");
+    assert_eq!(
+        bundle_lookup_key(&check, "static=foo", &[temp.path()]),
+        expected.finalize().to_hex().to_string()
+    );
+}
+
 /// A unit that links the archive and also writes an rlib or staticlib copies it.
 #[test]
 fn an_archive_use_follows_what_the_unit_writes() {

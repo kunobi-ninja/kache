@@ -151,11 +151,8 @@ pub fn build_script_output(args: &RustcArgs) -> Option<PathBuf> {
 /// Recognition uses the invocation snapshot and does not require an output yet.
 pub(crate) fn is_launcher_compilation(args: &RustcArgs) -> bool {
     // With executable caching off, Windows link jobs bypass keying and storage.
-    #[cfg(windows)]
-    if !args.emits_link() {
-        return false;
-    }
     cfg!(any(unix, windows))
+        && (!cfg!(windows) || args.emits_link())
         && build_script_output_for(
             args,
             args.invocation_env().var_os("CARGO_BIN_NAME").is_some(),
@@ -398,6 +395,7 @@ pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
 /// Move a staged pin into place. Windows refuses to replace an executable
 /// that is running, which is the pin of an installer that got here first.
 #[cfg(windows)]
+#[mutants::skip] // Compiled for Windows only; the mutation lane runs on Linux.
 pub(crate) fn publish_pin(staged: &Path, pinned: &Path) -> std::io::Result<()> {
     std::fs::rename(staged, pinned).or_else(|error| accept_existing_pin(staged, pinned, error))
 }
@@ -420,10 +418,10 @@ pub(crate) fn independent_file(path: &Path) -> bool {
         return false;
     };
     #[cfg(unix)]
-    let single = std::os::unix::fs::MetadataExt::nlink(&metadata) == 1;
+    let links = Some(std::os::unix::fs::MetadataExt::nlink(&metadata));
     #[cfg(not(unix))]
-    let single = kache_fs::measure_file(path).is_ok_and(|file| file.nlink == 1);
-    metadata.is_file() && single
+    let links = kache_fs::measure_file(path).ok().map(|file| file.nlink);
+    metadata.is_file() && links == Some(1)
 }
 
 /// Longest [`wait_for_no_writers`] waits for children to drop a file.

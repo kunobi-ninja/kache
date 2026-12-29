@@ -7195,9 +7195,6 @@ impl Daemon {
     fn clean_tool_version_caches(cache_dir: &Path, now: std::time::SystemTime) {
         let probes = cache_dir.join("probes");
         for (dir, legacy) in [(cache_dir, true), (probes.as_path(), false)] {
-            if !legacy && !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
             let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };

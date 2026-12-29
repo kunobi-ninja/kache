@@ -2220,13 +2220,6 @@ const VERIFY_SAMPLE_RATE: u64 = 16;
 /// same entries.
 static VERIFY_SAMPLE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Legacy process selector for `KACHE_VERIFY_RESTORES`. Store handles capture
-/// their verification policy at open. The old boolean `1`/`true` maps to
-/// `Always`, unset/`0`/`false`/`off` to `Off`.
-pub fn verify_restores_mode() -> VerifyRestores {
-    parse_verify_restores(std::env::var("KACHE_VERIFY_RESTORES").ok().as_deref())
-}
-
 /// Pure mapping from the env value to a mode (split out so it can be unit-tested
 /// without touching process env).
 fn parse_verify_restores(value: Option<&str>) -> VerifyRestores {
@@ -3329,6 +3322,9 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         let Ok(meta) = serde_json::from_str::<EntryMeta>(&content) else {
             return Ok(None);
         };
+        if meta.cache_key != cache_key {
+            return Ok(None);
+        }
         if meta.files.iter().any(|f| entry_dir.join(&f.name).exists()) {
             return Ok(None);
         }
@@ -3514,6 +3510,10 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
         file.read_to_string(&mut content)
             .context("reading entry meta.json")?;
         let meta: EntryMeta = serde_json::from_str(&content).context("parsing entry meta.json")?;
+        if meta.cache_key != cache_key {
+            tracing::warn!(cache_key, "cache entry metadata key mismatch");
+            return Ok(None);
+        }
 
         // Legacy migration can change the indexed artifact generation.
         let needs_migration = meta.files.iter().any(|f| entry_dir.join(&f.name).exists());
@@ -5908,6 +5908,17 @@ impl<P: ArtifactPolicy> ArtifactStore<P> {
     pub fn remember_incremental_dir(&self, path: &Path) -> Result<()> {
         self.refuse_write("record an incremental directory")?;
         let path = path.to_string_lossy().into_owned();
+        // Cleanup uses last_seen only for ordering. Avoid taking the write
+        // lock for every unit in the same build.
+        let fresh: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM incremental_dirs
+             WHERE path = ?1 AND last_seen > datetime('now', '-300 seconds'))",
+            params![path],
+            |row| row.get(0),
+        )?;
+        if fresh {
+            return Ok(());
+        }
         self.db.execute(
             "INSERT OR REPLACE INTO incremental_dirs (path, last_seen) VALUES (?1, datetime('now'))",
             params![path],

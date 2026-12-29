@@ -3,7 +3,7 @@
 //! When enabled, a hit still restores as usual, then the wrapper recompiles
 //! into a staging directory and diffs those artifacts against the restored
 //! files. This checks identity with a fresh compile, which is a different
-//! question from [`crate::store::verify_restores_mode`] (blob re-hash before
+//! question from `KACHE_VERIFY_RESTORES` (blob re-hash before
 //! restore).
 //!
 //! Off by default. Each hit pays a full compile, so this is a qualification

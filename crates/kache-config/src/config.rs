@@ -4456,12 +4456,6 @@ impl Config {
         Self::match_volume_store(&self.volume_stores, &env.resolve(path)?)
     }
 
-    /// Cache dir the wrapper should open for artifacts produced at `path`.
-    /// A mapped volume uses that shard; anything else uses the main store.
-    pub fn cache_dir_for_path(&self, path: &Path) -> &Path {
-        self.volume_store_for(path).unwrap_or(&self.cache_dir)
-    }
-
     /// Config whose `cache_dir` is the shard for `path`. Runtime dir, socket,
     /// and remote settings stay on the main config so daemons and markers
     /// do not move with the shard.

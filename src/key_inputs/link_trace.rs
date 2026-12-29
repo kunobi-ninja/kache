@@ -26,6 +26,7 @@ fn recorded_input(message: &str) -> Option<(&str, &str)> {
         | "link_search_native_out_dir"
         | "link_search"
         | "link_lib"
+        | "metadata_archive"
         | "apple_install_name"
         | "apple_bundle"
         | "host_libc"

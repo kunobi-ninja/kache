@@ -6099,9 +6099,9 @@ fn oso_archive_use(
 }
 
 /// How this invocation uses `archive`. Called only when the unit emits
-/// `link`; metadata-only compiles do not open static archives. A unit that
-/// does not link bundles it. A link keeps the archive's path in its debug map
-/// unless the `-oso_prefix` kache injects (`oso_root`, from
+/// `link`; no other compile reads a static archive. A unit that does not link
+/// bundles it. A link keeps the archive's path in its debug map unless the
+/// `-oso_prefix` kache injects (`oso_root`, from
 /// [`crate::compiler::rustc::oso_prefix_root_for_key`]) strips it.
 fn linked_archive_use(args: &RustcArgs, archive: &Path, oso_root: Option<&Path>) -> StaticLibUse {
     if !args.is_test && args.emits_rlib() && !args.links_native_closure() {
@@ -6607,9 +6607,10 @@ fn packs_bundled_libs(unstable_flags: &[String]) -> bool {
     })
 }
 
-/// Whether this compile's rlib carries the archive a `static` `spec`
-/// resolves to, and if so whether packed as one member (`Some(true)`) or
-/// member by member (`Some(false)`). `packs_all` is [`packs_bundled_libs`].
+/// Whether an rlib this compile writes (`emits_rlib`) carries the archive a
+/// `static` `spec` resolves to, and if so whether packed as one member
+/// (`Some(true)`) or member by member (`Some(false)`). `packs_all` is
+/// [`packs_bundled_libs`].
 fn rlib_bundle(spec: &StaticLibSpec<'_>, emits_rlib: bool, packs_all: bool) -> Option<bool> {
     match spec {
         StaticLibSpec::Archive {
@@ -6619,6 +6620,48 @@ fn rlib_bundle(spec: &StaticLibSpec<'_>, emits_rlib: bool, packs_all: bool) -> O
         } if emits_rlib => Some(*whole_archive || packs_all),
         _ => None,
     }
+}
+
+/// The file names a `static` `spec` can resolve to in `dirs`, for a unit that
+/// does not emit `link`. `None` when rustc does not look the archive up.
+///
+/// Up to 1.98, rustc looks up an archive it would pack whole even when it only
+/// writes metadata: it fails when the archive is missing and records its file
+/// name in the `.rmeta`. It reads neither the bytes nor the directory into its
+/// output. Every version keys the same, at the cost of a miss on a later one.
+///
+/// Which name rustc prefers depends on the target, so each name is listed once,
+/// grouped by the first dir that holds it. An argument cannot hold a NUL byte,
+/// so the separators are unambiguous. An empty string means no dir has one.
+fn metadata_archive_names(
+    args: &RustcArgs,
+    spec: &StaticLibSpec<'_>,
+    dirs: &[PathBuf],
+    packs_all: bool,
+) -> Option<String> {
+    // With no `--crate-type`, the source can ask for an rlib by attribute.
+    let can_bundle = !args.is_test
+        && (args.crate_types.is_empty()
+            || args.has_crate_type(|kind| matches!(kind, "lib" | "rlib" | "staticlib")));
+    if rlib_bundle(spec, can_bundle, packs_all) != Some(true) {
+        return None;
+    }
+    let StaticLibSpec::Archive { files, .. } = spec else {
+        return None;
+    };
+    let mut remaining: Vec<&str> = files.iter().map(String::as_str).collect();
+    let mut groups: Vec<String> = Vec::new();
+    for dir in dirs {
+        // rustc takes anything that exists under the name, not only a file.
+        let (here, absent): (Vec<&str>, Vec<&str>) = remaining
+            .into_iter()
+            .partition(|name| dir.join(name).exists());
+        remaining = absent;
+        if !here.is_empty() {
+            groups.push(here.join("\0"));
+        }
+    }
+    Some(groups.join("\0\0"))
 }
 
 /// The `-L` dirs, input files and `-l` libraries of this unit's
@@ -6780,7 +6823,8 @@ fn native_scan_dirs(
 ///
 /// - each `-l` spec by name, and the archive a `static` spec names (a linking
 ///   unit that finds it in no `-L` dir refuses the key, since the linker may
-///   take a system copy);
+///   take a system copy). A unit that does not emit `link` keys at most the
+///   archive's file name (see [`metadata_archive_names`]);
 /// - on a Unix link, the archive the linker picks for a kindless or `dylib`
 ///   spec, and the files and `-l` libraries its link arguments name, looked
 ///   up in the `-L` dirs and then the linker's default dirs;
@@ -6955,6 +6999,15 @@ fn fold_native_link_inputs<H: KeyFold>(
         hasher.update(lib.as_bytes());
         hasher.update(b"\n");
         tracing::trace!("[key:{}] link_lib:{}", crate_name, lib);
+        // Every mention counts: rustc looks the archive up at the first one,
+        // before a later mention of the name replaces its kind.
+        if !emits_link
+            && let Some(names) =
+                metadata_archive_names(args, &static_lib_spec(lib), search.native, packs_all)
+        {
+            fold_field(hasher, b"metadata_archive.v1:", names.as_bytes());
+            tracing::trace!("[key:{}] metadata_archive:{}={:?}", crate_name, lib, names);
+        }
         let Some(&lib) = effective_libs.get(&index) else {
             continue;
         };
@@ -6967,9 +7020,8 @@ fn fold_native_link_inputs<H: KeyFold>(
 
         let dirs = if unix_link { &lib_dirs } else { search.native };
         let spec = static_lib_spec(lib);
-        // Metadata-only compiles (--emit=dep-info,metadata) never open static
-        // archives; the -l spec and normalized -L native= dirs are already in
-        // the key. Still reject unmodeled modifiers so invalid specs fail closed.
+        // Without `link` rustc never reads a static archive, so its content
+        // stays out of the key. Still reject a spec that is not modeled.
         let mut resolved = if emits_link {
             resolve_native_static_lib(lib, dirs, file_hasher, links, archive_use)?
         } else if matches!(spec, StaticLibSpec::Unmodeled(_)) {
@@ -8245,7 +8297,7 @@ fn skip_ident_bytes(bytes: &[u8], mut i: usize) -> usize {
 /// archive gets the structural member-identity hash, unless the invocation
 /// links an archive with DWARF-bearing Mach-O members itself. A recognized
 /// MSVC library that a unit links without copying it into an rlib or
-/// staticlib, or only names in a metadata-only compile, gets
+/// staticlib gets
 /// [`crate::native_archive::portable_coff_archive_digest`], which leaves out
 /// the directory it was built in. The fallback hashes the raw bytes and
 /// filename for a regular archive bundled by an rlib-only compile; a

@@ -317,7 +317,15 @@ the search path and `OUT_DIR` are absolute, and the resolved search directory
 stays inside that `OUT_DIR`. Native links, test binaries, `staticlib` outputs,
 metadata-only outputs, and bare, `all=` or `framework=` search paths keep the profile name in the
 path they are keyed by, as do coverage, trybuild and normalization opt-out builds. A Microsoft COFF
-library that a link or a metadata-only output reads is the exception, described next.
+library that a link reads is the exception, described next.
+
+A compile that does not emit `link` (`cargo check`, `cargo clippy`) reads no
+static library, so the library's contents stay out of its key. rustc 1.98 and
+older still look up a library it would pack whole (`-l static:+whole-archive=`,
+or any `static` one under `-Zpacked-bundled-libs`) when the crate is an rlib or
+a `staticlib`. They fail if it is missing and record its file name in the
+metadata. For those libraries Kache keys whether the `-L` directories hold the
+file and under which name, on every rustc version.
 
 A `#[link(kind = "static")]` attribute can bundle an archive from another
 `-L` directory without a `-l` flag, so the key does not cover its contents.
@@ -327,8 +335,7 @@ exempt, because the path in the key names their version.
 
 A unit that links a Microsoft COFF library it can read (both linker indexes,
 recognized object machines), test binaries included, keys it by its content
-without the directory it was built in, and so does a metadata-only compile
-(`cargo check`, `cargo clippy`) that names one. `cc` writes the absolute
+without the directory it was built in. `cc` writes the absolute
 path of each object into the library, in the object's `S_OBJNAME` debug
 record and, with older `cc` versions, as its member name, and the length of
 that path moves every offset after it. Kache drops the library's own directory

@@ -70,6 +70,8 @@ pub struct RustcCompiler {
     incremental_bootstrap: bool,
     /// See [`Self::with_temp_rule`].
     temp_rule: bool,
+    /// See [`Self::with_stored_output`].
+    stored_output: bool,
     invocation_env: crate::invocation::InvocationEnv,
 }
 
@@ -89,6 +91,7 @@ impl RustcCompiler {
             base_dirs: Vec::new(),
             incremental_bootstrap: false,
             temp_rule: true,
+            stored_output: false,
             invocation_env: env.clone(),
         }
     }
@@ -101,6 +104,23 @@ impl RustcCompiler {
     pub(crate) fn with_incremental_bootstrap(mut self, enabled: bool) -> Self {
         self.incremental_bootstrap = enabled;
         self
+    }
+
+    /// Whether the store takes what an incremental compile produces. Its links
+    /// then get the flags every cached output has.
+    pub(crate) fn with_stored_output(mut self, stored: bool) -> Self {
+        self.stored_output = stored;
+        self
+    }
+
+    /// The lane an incremental compile links on: `private`, unless its output
+    /// goes to the store.
+    fn incremental_lane(&self, private: LinkLane) -> LinkLane {
+        if self.stored_output {
+            LinkLane::Cache
+        } else {
+            private
+        }
     }
 
     /// Whether a compile maps the system's temporary folder. An incremental one
@@ -244,7 +264,7 @@ impl RustcCompiler {
     /// Execute rustc with Kache-owned isolated incremental state while keeping
     /// every other normal compile behavior (path remapping, opcounts,
     /// heartbeat monitoring, diagnostics, and output discovery).
-    /// The output is never stored, so a test or binary links as [`LinkLane::Adaptive`] describes.
+    /// An output the store does not take links as [`LinkLane::Adaptive`] describes.
     pub(crate) fn execute_preserving_incremental(
         &self,
         parsed: &RustcArgs,
@@ -257,7 +277,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             None,
-            LinkLane::Adaptive,
+            self.incremental_lane(LinkLane::Adaptive),
             Some(&mut crate::invocation::io::stderr()),
             None,
         )
@@ -278,7 +298,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             None,
-            LinkLane::Adaptive,
+            self.incremental_lane(LinkLane::Adaptive),
             Some(&mut crate::invocation::io::stderr()),
             Some(on_dep_info),
         )
@@ -309,7 +329,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             Some(true),
-            LinkLane::Passthrough,
+            self.incremental_lane(LinkLane::Passthrough),
             Some(&mut stderr),
             on_dep_info,
         )
@@ -765,7 +785,7 @@ enum LinkLane {
     Passthrough,
     /// An output Kache may store gets the checkout-independent `-oso_prefix` and proc-macro install name.
     Cache,
-    /// An adaptive incremental output is never stored, so no store-time `.dSYM` stands in for its objects.
+    /// A private adaptive incremental output has no store entry, so no store-time `.dSYM` stands in for its objects.
     /// A test or binary therefore keeps the absolute `N_OSO` paths an unwrapped rustc writes,
     /// which debuggers and backtraces resolve from any working directory.
     /// Every other output keeps the cache lane's flags.
@@ -1406,6 +1426,54 @@ fi
         ];
         argv.extend_from_slice(extra);
         RustcCompiler::new().parse(&s(&argv)).unwrap()
+    }
+
+    #[test]
+    fn a_stored_incremental_output_links_like_a_cached_one() {
+        let profile = std::path::absolute("/checkout/target/debug").unwrap();
+        let profile = profile.to_str().unwrap();
+        let out_dir = format!("{profile}/deps");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "rustc",
+                "--crate-name=x",
+                "--out-dir",
+                &out_dir,
+                "--emit=link",
+                "src/lib.rs",
+            ];
+            argv.extend_from_slice(extra);
+            RustcCompiler::new().parse(&s(&argv)).unwrap()
+        };
+        let flags = |parsed: &RustcArgs, lane| {
+            [
+                macos_oso_prefix_flag_inner(parsed, &parsed.all_args, lane),
+                macos_install_name_flag_inner(parsed, &parsed.all_args, lane),
+            ]
+        };
+        let compiler = |stored| RustcCompiler::new().with_stored_output(stored);
+        for (extra, renamed) in [
+            (&["--crate-type=bin"][..], false),
+            (&["--crate-type=lib", "--test"], false),
+            (&["--crate-type=proc-macro"], true),
+            (&["--crate-type=dylib"], false),
+        ] {
+            let parsed = parse(extra);
+            let cached = flags(&parsed, LinkLane::Cache);
+            // The target directory of this checkout must not stay in the output.
+            assert_eq!(
+                cached[0],
+                Some(format!("-Clink-arg=-Wl,-oso_prefix,{profile}/")),
+                "{extra:?}"
+            );
+            assert_eq!(cached[1].is_some(), renamed, "{extra:?}");
+            for private in [LinkLane::Adaptive, LinkLane::Passthrough] {
+                let lane = compiler(true).incremental_lane(private);
+                assert_eq!(flags(&parsed, lane), cached, "{extra:?}");
+                let lane = compiler(false).incremental_lane(private);
+                assert_eq!(flags(&parsed, lane), flags(&parsed, private), "{extra:?}");
+            }
+        }
     }
 
     #[test]

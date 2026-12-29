@@ -7043,7 +7043,7 @@ fn adaptive_compile_before_key(
     );
     let (mut compiler_args, seed_attempt) =
         prepare_worktree_compiler_args(ctx.config, ctx.args, &mut lease);
-    let native = incremental_compiler(ctx.config, ctx.args, &lease);
+    let native = incremental_compiler(ctx.config, ctx.args, &lease).with_stored_output(true);
     let bootstrap = std::cell::Cell::new(lease.worktree_bootstrap());
     let bootstrap_observed = std::cell::Cell::new(false);
     let ready = !bootstrap.get()
@@ -9506,7 +9506,8 @@ fn adaptive_incremental_compile<R: Into<String>>(
         )
     });
     let compile_start = std::time::Instant::now();
-    let native = incremental_compiler(config, args, &lease);
+    let may_store = may_store && kind != crate::incremental_policy::LeaseKind::Immediate;
+    let native = incremental_compiler(config, args, &lease).with_stored_output(may_store);
     let mut compiler = native
         .clone()
         .with_incremental_bootstrap(lease.worktree_bootstrap());
@@ -9603,9 +9604,7 @@ fn adaptive_incremental_compile<R: Into<String>>(
     after_rustc_exit(result.exit_code, &result.stderr, config, args);
     let outcome = compile_outcome(result.exit_code, result.signal, &result.stderr);
     let seeded_from = lease.worktree_seed_donor().map(Path::to_path_buf);
-    let publish = may_store
-        && kind != crate::incremental_policy::LeaseKind::Immediate
-        && names_only_mapped_paths(&native, args, &lease);
+    let publish = may_store && names_only_mapped_paths(&native, args, &lease);
     let kept = lease.finish(outcome);
     tracing::debug!(
         ?kind,

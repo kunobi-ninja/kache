@@ -10300,9 +10300,24 @@ fn test_cache_line() -> CacheLine {
 
 #[test]
 fn clean_plan_end_distinguishes_preview_and_recovery() {
-    assert_eq!(plan_end(true, true), PlanEnd::DryRun);
-    assert_eq!(plan_end(false, true), PlanEnd::Recovered);
-    assert_eq!(plan_end(false, false), PlanEnd::NothingRemoved);
+    let recovered = [std::path::PathBuf::from("target")];
+    assert_eq!(plan_end(true, &recovered), PlanEnd::DryRun);
+    assert_eq!(plan_end(false, &recovered), PlanEnd::Recovered);
+    assert_eq!(plan_end(false, &[]), PlanEnd::NothingRemoved);
+}
+
+#[test]
+fn clean_plan_end_text_lists_interrupted_removals() {
+    let paths = [std::path::PathBuf::from("target")];
+    assert_eq!(
+        interrupted_lines(false, true, &paths),
+        ["Would finish removing target"]
+    );
+    assert_eq!(
+        interrupted_lines(false, false, &paths),
+        ["Finished removing target"]
+    );
+    assert!(interrupted_lines(true, false, &paths).is_empty());
 }
 
 #[test]

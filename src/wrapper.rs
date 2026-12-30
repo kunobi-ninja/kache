@@ -6791,13 +6791,14 @@ fn archive_names(archive: &Path) -> Result<Vec<String>> {
 }
 
 /// Members rustc writes into every rlib: the symbol and name tables, the
-/// crate metadata and the codegen units, with their split DWARF objects.
+/// crate metadata and the codegen units, with their split DWARF objects and the
+/// objects Cranelift assembles separately for inline assembly.
 ///
 /// rustc names the unit's own codegen units `<stem>.<unit>.rcgu.o`, with the
 /// unit's output `stem`. Another stem marks objects of a bundled Rust
 /// staticlib. Without a crate name on argv there is no stem to compare.
 fn is_rustc_rlib_member(name: &str, stem: Option<&str>) -> bool {
-    if name.ends_with(".rcgu.o") || name.ends_with(".rcgu.dwo") {
+    if name.ends_with(".rcgu.o") || name.ends_with(".rcgu.dwo") || name.ends_with(".rcgu.asm.o") {
         return stem.is_none_or(|stem| {
             name.strip_prefix(stem)
                 .is_some_and(|rest| rest.starts_with('.'))

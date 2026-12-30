@@ -4,7 +4,7 @@
 //! invocation's cache key, then takes a memory-weighted permit, then the
 //! per-key [`crate::store::Store::claim_build`] lock. Hits never consult
 //! this module; a passthrough does only when it runs a compile that takes a
-//! slot, such as the native runtime warmup.
+//! slot, such as the native runtime warmup or a test the settings keep uncached.
 //!
 //! Lease files live under `<cache>/scheduler/`. Each admitted compile holds
 //! an OS file lock; the kernel releases it if the wrapper dies — the same
@@ -510,6 +510,17 @@ impl MissGuard {
         let _ = write_weight(dir, weight_key, rss);
         if let Some((crate_name, _)) = weight_key.split_once(UNIT_SEPARATOR) {
             let _ = write_weight(dir, crate_name, rss);
+        }
+    }
+
+    /// [`Self::record_compile_rss`], unless the unit has a larger sample.
+    pub(crate) fn raise_compile_rss(&self, weight_key: &str) {
+        let recorded = self
+            .weights_dir
+            .as_ref()
+            .and_then(|dir| read_weight(dir, weight_key));
+        if peak_child_rss_bytes() > recorded {
+            self.record_compile_rss(weight_key);
         }
     }
 }

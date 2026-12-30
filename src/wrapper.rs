@@ -250,13 +250,6 @@ fn reentered_after_deferred_compile(precompiled: bool, emitted_closure_waiting: 
     precompiled || emitted_closure_waiting
 }
 
-/// Active worktrees share compiler capacity even when they skip key lookup.
-/// An explicit passthrough keeps its existing scheduling policy.
-fn adaptive_lane_takes_permit(kind: crate::incremental_policy::LeaseKind) -> bool {
-    use crate::incremental_policy::LeaseKind;
-    matches!(kind, LeaseKind::Seed | LeaseKind::Active)
-}
-
 /// Whether this unit is refused caching outright: the compiler's own refusal
 /// list, or a codegen backend dylib kache will not replay. Either one also
 /// keeps the unit off the managed-incremental fast path.
@@ -4446,7 +4439,7 @@ fn run_parsed_rustc(
     if let Some(source) = excluded_source {
         tracing::debug!("rustc source excluded from cache: {}", source.display());
         reset_adaptive_unit(adaptive_unit.as_ref());
-        return passthrough_with_event(
+        return uncached_compile_with_event(
             config,
             args,
             crate_name,
@@ -4460,7 +4453,7 @@ fn run_parsed_rustc(
     if let Some(reason) = user_bypass {
         tracing::debug!("rustc invocation bypassed by user rule: {reason}");
         reset_adaptive_unit(adaptive_unit.as_ref());
-        return passthrough_with_event(
+        return uncached_compile_with_event(
             config,
             args,
             crate_name,
@@ -9054,7 +9047,35 @@ fn intentional_passthrough_with_event<R: Into<String>>(
             key_record,
         );
     }
-    passthrough_with_event(config, args, crate_name, root, start, reason, key_record)
+    uncached_compile_with_event(config, args, crate_name, root, start, reason, key_record)
+}
+
+/// Compile a unit the settings keep out of the cache. It uses as much memory
+/// as a cached one, so it waits for a permit too.
+fn uncached_compile_with_event<R: Into<String>>(
+    config: &Config,
+    args: &RustcArgs,
+    crate_name: &str,
+    root: &str,
+    start: std::time::Instant,
+    reason: R,
+    key_record: KeyEventRecord,
+) -> Result<i32> {
+    // Nothing left to compile: only the event is logged.
+    if PRECOMPILED_EXIT.with(std::cell::Cell::get).is_some() {
+        return passthrough_with_event(config, args, crate_name, root, start, reason, key_record);
+    }
+    let weight_key = scheduler::weight_key(crate_name, args);
+    let permit = scheduler::begin_keyless_compile(
+        &config.cache_dir,
+        config.scheduler,
+        &weight_key,
+        args.invokes_linker(),
+        config.test_lease.as_deref(),
+    );
+    let exit = passthrough_with_event(config, args, crate_name, root, start, reason, key_record)?;
+    permit.raise_compile_rss(&weight_key);
+    Ok(exit)
 }
 
 /// Only a fresh dep-info file can identify observations in this attempt.
@@ -9309,15 +9330,13 @@ fn adaptive_incremental_with_event<R: Into<String>>(
     let (mut compiler_args, seed_attempt) =
         prepare_worktree_compiler_args(config, args, &mut lease);
     let weight_key = scheduler::weight_key(crate_name, args);
-    let permit = adaptive_lane_takes_permit(kind).then(|| {
-        scheduler::begin_keyless_compile(
-            &config.cache_dir,
-            config.scheduler,
-            &weight_key,
-            args.invokes_linker(),
-            config.test_lease.as_deref(),
-        )
-    });
+    let permit = scheduler::begin_keyless_compile(
+        &config.cache_dir,
+        config.scheduler,
+        &weight_key,
+        args.invokes_linker(),
+        config.test_lease.as_deref(),
+    );
     let compile_start = std::time::Instant::now();
     let mut compiler = RustcCompiler::new_for(args.invocation_env())
         .with_base_dirs(config.base_dirs.clone())
@@ -9379,11 +9398,15 @@ fn adaptive_incremental_with_event<R: Into<String>>(
             native.execute_preserving_incremental(args, &compiler_args)
         };
     }
-    // A small incremental edit must not lower the next full build's weight.
-    if kind == crate::incremental_policy::LeaseKind::Seed
-        && let (Some(permit), Ok(_)) = (&permit, &compile)
-    {
-        permit.record_compile_rss(&weight_key);
+    if compile.is_ok() {
+        use crate::incremental_policy::LeaseKind;
+        // A small incremental edit must not lower the next full build's weight.
+        // An uncached unit has no full build to learn from, so it may raise its own.
+        match kind {
+            LeaseKind::Seed => permit.record_compile_rss(&weight_key),
+            LeaseKind::Immediate => permit.raise_compile_rss(&weight_key),
+            LeaseKind::Active => {}
+        }
     }
     drop(permit);
     let result = match compile {

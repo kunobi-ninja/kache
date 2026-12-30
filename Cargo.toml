@@ -233,6 +233,10 @@ maintainer-scripts = "packaging/debian/"
 debug = 0
 strip = "symbols"
 
+# Each test with a fresh cache hashes the whole C compiler.
+[profile.dev.package.blake3]
+opt-level = 3
+
 [profile.release]
 debug = 0
 lto = "fat"

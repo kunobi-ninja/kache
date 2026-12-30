@@ -7280,12 +7280,7 @@ printf 'state' > "$incremental/state.bin"
 
 #[cfg(unix)]
 #[test]
-fn adaptive_compiles_take_slots_but_only_seeds_record_weight() {
-    use crate::incremental_policy::LeaseKind;
-    assert!(adaptive_lane_takes_permit(LeaseKind::Seed));
-    assert!(adaptive_lane_takes_permit(LeaseKind::Active));
-    assert!(!adaptive_lane_takes_permit(LeaseKind::Immediate));
-
+fn adaptive_compiles_take_slots_and_edits_never_lower_a_weight() {
     let dir = tempfile::tempdir().unwrap();
     let deps = dir.path().join("target/debug/deps");
     let incremental = dir.path().join("target/debug/incremental");
@@ -7356,8 +7351,11 @@ done
         )
     };
 
+    let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
     assert_eq!(compile(unit.try_immediate().unwrap()), 0);
-    assert_eq!(recorded_weights(), 0, "the immediate lane took a slot");
+    assert!(std::fs::read_dir(&permits).unwrap().next().is_some());
+    assert_eq!(recorded_weights(), 2, "nothing else measures this unit");
+    std::fs::remove_dir_all(&weights).unwrap();
 
     assert!(unit.observe_build(&key("first"), &fields("source-a")));
     let seed = unit.try_seed(&key("second"), &fields("source-b")).unwrap();
@@ -7374,14 +7372,36 @@ done
         std::fs::write(entry.unwrap().path(), "1073741824").unwrap();
     }
     assert_eq!(compile(unit.try_active().unwrap()), 0);
+    assert_eq!(compile(unit.try_immediate().unwrap()), 0);
     assert_eq!(samples(), ["1073741824", "1073741824"]);
 
-    let permits = crate::scheduler::scheduler_root(&config.cache_dir).join("permits");
     std::fs::remove_dir_all(&permits).unwrap();
     std::fs::remove_dir_all(&weights).unwrap();
     assert_eq!(compile(unit.try_active().unwrap()), 0);
     assert!(std::fs::read_dir(&permits).unwrap().next().is_some());
     assert_eq!(recorded_weights(), 0, "the active lane recorded a weight");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_compile_the_settings_keep_uncached_takes_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let rustc = dir.path().join("rustc");
+    kache_fs::testutil::write_executable(&rustc, "#!/bin/sh\nexit 0\n");
+    let argv = [rustc.to_str().unwrap(), "--crate-name", "app", "main.rs"];
+    let args = RustcArgs::parse(&argv.map(String::from)).unwrap();
+    let config = test_config(dir.path().join("cache"));
+    let scheduler = crate::scheduler::scheduler_root(&config.cache_dir);
+    let start = std::time::Instant::now();
+    let record = KeyEventRecord::default;
+
+    passthrough_with_event(&config, &args, "app", "", start, "query", record()).unwrap();
+    assert!(!scheduler.exists(), "a plain passthrough took a slot");
+
+    uncached_compile_with_event(&config, &args, "app", "", start, "bypass", record()).unwrap();
+    let entries = |name: &str| std::fs::read_dir(scheduler.join(name)).unwrap().count();
+    assert_ne!(entries("permits"), 0);
+    assert_eq!(entries("weights"), 2, "the unit and its crate");
 }
 
 #[test]

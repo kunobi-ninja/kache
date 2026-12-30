@@ -10562,6 +10562,7 @@ fn unaudited_bundled_member_finds_only_uncovered_archive_members() {
         "lib.rmeta-link",
         "mylib-0123.mylib.a1b2-cgu.0.rcgu.o",
         "mylib-0123.mylib.a1b2-cgu.0.rcgu.dwo",
+        "mylib-0123.mylib.a1b2-cgu.0.rcgu.asm.o",
     ];
     let mut candidates = names(&rustc_own);
     candidates.extend(names(&["util.o", "libfoo.a"]));

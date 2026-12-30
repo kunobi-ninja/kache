@@ -496,7 +496,7 @@ impl MissGuard {
     }
 
     /// Record the waited-for compiler child's peak memory under `weight_key`,
-    /// and as its crate's latest sample when the key names a unit.
+    /// and raise its crate's largest peak when the key names a unit.
     ///
     /// No-op when the scheduler did not admit this compile, on platforms
     /// without a memory sample, or when the child never ran.
@@ -507,10 +507,7 @@ impl MissGuard {
         let Some(rss) = peak_child_rss_bytes() else {
             return;
         };
-        let _ = write_weight(dir, weight_key, rss);
-        if let Some((crate_name, _)) = weight_key.split_once(UNIT_SEPARATOR) {
-            let _ = write_weight(dir, crate_name, rss);
-        }
+        let _ = write_unit_weight(dir, weight_key, rss);
     }
 }
 
@@ -519,15 +516,17 @@ const UNIT_SEPARATOR: char = '\n';
 
 /// The key a rustc unit's peak memory is recorded under: its crate name, then
 /// what about the unit changes how much it takes. One crate's library, test
-/// harness, `check` and Clippy run can differ by gigabytes, and under one name
-/// each would be weighed by whichever finished last.
+/// harness, `check`, Clippy run, targets and build profiles can differ by
+/// gigabytes, and under one name each would be weighed by whichever finished
+/// last.
 pub(crate) fn weight_key(crate_name: &str, args: &crate::args::RustcArgs) -> String {
     format!(
-        "{crate_name}{UNIT_SEPARATOR}{} test={} link={} clippy={}",
+        "{crate_name}{UNIT_SEPARATOR}{} test={} link={} clippy={} {}",
         args.crate_types.join(","),
         args.is_test,
         args.emits_link(),
         args.is_clippy_chain(),
+        args.memory_profile(),
     )
 }
 
@@ -732,7 +731,7 @@ impl Scheduler {
     }
 
     /// Slots for the unit `weight_key` names: from its own sample, else from
-    /// its crate's latest, else the unmeasured weight.
+    /// the largest peak its crate has recorded, else the unmeasured weight.
     fn weight_for(&self, weight_key: &str, is_link: bool) -> u32 {
         let dir = self.weights_dir();
         let measured = read_weight(&dir, weight_key).or_else(|| {
@@ -2098,6 +2097,17 @@ fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool> 
         |_| Ok(()),
         false,
     )
+}
+
+/// Record `rss` for the unit `weight_key` names. Its crate keeps the largest
+/// peak of any unit, so a heavy unit's first compile is not weighed by
+/// whichever light one ran last.
+fn write_unit_weight(weights_dir: &Path, weight_key: &str, rss: u64) -> Result<bool> {
+    if let Some((crate_name, _)) = weight_key.split_once(UNIT_SEPARATOR) {
+        let peak = read_weight(weights_dir, crate_name).map_or(rss, |peak| peak.max(rss));
+        write_weight(weights_dir, crate_name, peak)?;
+    }
+    write_weight(weights_dir, weight_key, rss)
 }
 
 /// Interpret `getrusage` output as peak child RSS in bytes.
@@ -3885,6 +3895,23 @@ mod tests {
                 "--emit=metadata",
                 "src/lib.rs",
             ]),
+            key(&[
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--emit=link",
+                "-Copt-level=3",
+                "-Clto=fat",
+                "src/lib.rs",
+            ]),
+            key(&[
+                "rustc",
+                "--crate-type",
+                "lib",
+                "--emit=link",
+                "--target=aarch64-apple-ios",
+                "src/lib.rs",
+            ]),
         ];
         assert_eq!(
             keys.iter().collect::<std::collections::HashSet<_>>().len(),
@@ -3898,7 +3925,7 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_without_a_sample_is_weighed_by_its_crates_latest() {
+    fn a_unit_without_a_sample_is_weighed_by_its_crates_largest_peak() {
         const MIB: u64 = 1024 * 1024;
         let dir = temp_cache();
         let _counts = crate::opcounts::InvocationScope::enter(std::time::Instant::now());
@@ -3915,9 +3942,11 @@ mod tests {
         assert_eq!(scheduler.weight_for("app", false), 3);
         assert_eq!(scheduler.weight_for("other\nbuild", false), 1);
 
-        write_weight(&scheduler.weights_dir(), "app\nclippy", 2560 * MIB).unwrap();
+        write_unit_weight(&scheduler.weights_dir(), "app\nrelease", 2560 * MIB).unwrap();
+        write_unit_weight(&scheduler.weights_dir(), "app\nbuild", 1024 * MIB).unwrap();
+        assert_eq!(scheduler.weight_for("app\nrelease", false), 5);
+        assert_eq!(scheduler.weight_for("app\nbuild", false), 2);
         assert_eq!(scheduler.weight_for("app\nclippy", false), 5);
-        assert_eq!(scheduler.weight_for("app\nbuild", false), 3);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

@@ -13827,16 +13827,16 @@ fn gcc_like_driver(root: &Path, resolves: bool) -> PathBuf {
 }
 
 #[test]
-fn tool_roles_follow_host_spelling() {
-    assert_eq!(
-        cc_tool_role("AS.EXE"),
-        if cfg!(windows) { "as" } else { "AS.EXE" }
-    );
-    assert_eq!(
-        cc_tool_role("as.exe"),
-        if cfg!(windows) { "as" } else { "as.exe" }
-    );
-    assert_eq!(cc_tool_role("as.exe.old"), "as.exe.old");
+fn tool_roles_ignore_case_and_exe_only_on_windows() {
+    for (name, windows, role) in [
+        ("AS.EXE", true, "as"),
+        ("as", true, "as"),
+        ("as.exe.old", true, "as.exe.old"),
+        ("AS.EXE", false, "AS.EXE"),
+        ("as.exe", false, "as.exe"),
+    ] {
+        assert_eq!(cc_tool_role(name, windows), role);
+    }
 }
 
 #[test]

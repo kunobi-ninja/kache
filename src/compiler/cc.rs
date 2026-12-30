@@ -5556,17 +5556,15 @@ fn stable_tool_id(
     before.filter(|id| id.ino != 0 && Some(*id) == after)
 }
 
-fn cc_tool_role(name: &str) -> std::borrow::Cow<'_, str> {
-    #[cfg(windows)]
-    {
-        let mut role = name.to_ascii_lowercase();
-        if role.ends_with(".exe") {
-            role.truncate(role.len() - 4);
-        }
-        role.into()
+fn cc_tool_role(name: &str, windows: bool) -> std::borrow::Cow<'_, str> {
+    if !windows {
+        return name.into();
     }
-    #[cfg(not(windows))]
-    name.into()
+    let lower = name.to_ascii_lowercase();
+    match lower.strip_suffix(".exe") {
+        Some(role) => role.to_owned().into(),
+        None => lower.into(),
+    }
 }
 
 /// The memo and artifact must agree on the programs that read the source.
@@ -5609,7 +5607,7 @@ fn cc_toolchain_content(
             .file_name()
             .and_then(OsStr::to_str)
             .context("cc: missing tool name")?;
-        fold(&cc_tool_role(role), path)?;
+        fold(&cc_tool_role(role, cfg!(windows)), path)?;
     }
     Ok(hash.finalize().to_hex().to_string())
 }

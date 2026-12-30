@@ -290,17 +290,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "backon"
-version = "1.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
-dependencies = [
- "fastrand",
- "gloo-timers",
- "tokio",
-]
-
-[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1650,18 +1639,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "gloo-timers"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
-dependencies = [
- "futures-channel",
- "futures-core",
- "js-sys",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "granit-parser"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2444,7 +2421,6 @@ dependencies = [
  "oci-client",
  "opendal-core",
  "opendal-http-transport-reqwest",
- "opendal-layer-retry",
  "opendal-service-fs",
  "opendal-service-gcs",
  "opendal-service-s3",
@@ -3386,17 +3362,6 @@ dependencies = [
  "http-body",
  "opendal-core",
  "reqwest 0.13.5",
-]
-
-[[package]]
-name = "opendal-layer-retry"
-version = "0.59.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a02c59479b047878f4a0f269f23c847f24d67d1ff19f2b20fdd5a3bceefd451"
-dependencies = [
- "backon",
- "log",
- "opendal-core",
 ]
 
 [[package]]

@@ -596,44 +596,49 @@ fn unit_hashes(name: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Whether every artifact of the unit, what a dependent's `--extern` reads,
-/// is byte for byte a blob in this cache. A dependent's key hashes those
+/// The blob in this cache that holds each artifact of the unit, what a
+/// dependent's `--extern` reads, by the donor's path to it; `None` unless
+/// every one is byte for byte a blob here. A dependent's key hashes those
 /// bytes, and another kache or a build without kache writes different ones
 /// for the same Cargo unit; such a unit is left for Cargo to build through
 /// the cache.
-fn artifacts_stored(
+fn stored_blobs(
     from: &Path,
     layout: Layout,
     unit: &Unit,
     deps: &HashMap<String, Vec<PathBuf>>,
     cache_dir: &Path,
     deadline: Instant,
-) -> bool {
+) -> Option<HashMap<PathBuf, PathBuf>> {
     let mut files = match layout {
         Layout::PerUnit => vec![from.join("build").join(&unit.package).join(&unit.hash)],
         Layout::Shared => deps.get(&unit.hash).cloned().unwrap_or_default(),
     };
     let store = cache_dir.join("store");
+    let mut blobs = HashMap::new();
     while let Some(file) = files.pop() {
         if Instant::now() >= deadline {
-            return false;
+            return None;
         }
         if std::fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_dir()) {
             files.extend(entries(&file));
         } else if file.extension().is_some_and(|ext| {
             ["rlib", "rmeta", "dylib", "so", "dll"].contains(&&*ext.to_string_lossy())
-        }) && !kache_store::file_hash::hash_file(&file)
-            .is_ok_and(|hash| kache_store::blob_path_in_store_dir(&store, &hash).is_file())
-        {
-            return false;
+        }) {
+            let hash = kache_store::file_hash::hash_file(&file).ok()?;
+            let blob = kache_store::blob_path_in_store_dir(&store, &hash);
+            if !blob.is_file() {
+                return None;
+            }
+            blobs.insert(file, blob);
         }
     }
-    true
+    Some(blobs)
 }
 
 /// Copy one unit from the donor profile `from` to `to`. The unit's marker
 /// goes last, by rename. `deps` is [`deps_by_hash`] of the donor's `deps/`
-/// for the shared layout.
+/// for the shared layout, and `blobs` the unit's [`stored_blobs`].
 fn copy_unit(
     from: &Path,
     to: &Path,
@@ -641,6 +646,7 @@ fn copy_unit(
     unit: &Unit,
     deps: &HashMap<String, Vec<PathBuf>>,
     cache_dir: &Path,
+    blobs: &HashMap<PathBuf, PathBuf>,
     deadline: Instant,
 ) -> std::io::Result<()> {
     let relocation = relocation::Relocation::for_unit(from, to, layout, unit, deadline)?;
@@ -660,6 +666,7 @@ fn copy_unit(
                 &from.join("build").join(&unit.package).join(&unit.hash),
                 &package.join(&unit.hash),
                 cache_dir,
+                blobs,
                 deadline,
                 Some(&relocation),
             )
@@ -675,6 +682,7 @@ fn copy_unit(
                         file,
                         &to_deps.join(&name),
                         cache_dir,
+                        blobs,
                         deadline,
                         Some(&relocation),
                     )?;
@@ -687,6 +695,7 @@ fn copy_unit(
                     &build,
                     &to.join("build").join(&named),
                     cache_dir,
+                    blobs,
                     deadline,
                     Some(&relocation),
                 )?;
@@ -696,6 +705,7 @@ fn copy_unit(
                 &from.join(".fingerprint").join(&named),
                 &to.join(".fingerprint").join(&named),
                 cache_dir,
+                blobs,
                 deadline,
                 Some(&relocation),
             )
@@ -708,6 +718,7 @@ fn place_tree(
     from: &Path,
     to: &Path,
     cache_dir: &Path,
+    blobs: &HashMap<PathBuf, PathBuf>,
     deadline: Instant,
     relocation: Option<&relocation::Relocation>,
 ) -> std::io::Result<()> {
@@ -716,6 +727,7 @@ fn place_tree(
         from,
         to,
         cache_dir,
+        blobs,
         relocation,
     };
     // Held past the rename, so a sweep keeps each run the tree links to until
@@ -731,13 +743,15 @@ fn place_tree(
 }
 
 /// A tree [`place_tree`] copies: where it comes from, where it is placed,
-/// and the cache whose hermetic runs a link in it may name.
+/// the cache whose hermetic runs a link in it may name, and the blobs there
+/// that hold its files ([`stored_blobs`]).
 #[derive(Clone, Copy)]
 #[cfg_attr(not(unix), allow(dead_code))]
 struct Placing<'a> {
     from: &'a Path,
     to: &'a Path,
     cache_dir: &'a Path,
+    blobs: &'a HashMap<PathBuf, PathBuf>,
     relocation: Option<&'a relocation::Relocation>,
 }
 
@@ -800,26 +814,26 @@ fn copy_tree(
         to,
         &metadata,
         contents.as_deref(),
-        Some(tree.cache_dir),
+        tree.blobs.get(from).map(PathBuf::as_path),
     )
 }
 
 /// Copy the file `from` to `to`, giving it `metadata`'s permissions and
 /// modification time. A Linux reflink creates `to` with the default mode, so
 /// without the permissions a seeded build script is one Cargo cannot execute.
-/// Where there is no reflink, an `.rlib` the store at `cache_dir` holds may be
+/// Where there is no reflink, an `.rlib` held by the store's `blob` may be
 /// linked instead (see [`link_stored_rlib`]).
 fn copy_file(
     from: &Path,
     to: &Path,
     metadata: &std::fs::Metadata,
     contents: Option<&[u8]>,
-    cache_dir: Option<&Path>,
+    blob: Option<&Path>,
 ) -> std::io::Result<()> {
     if let Some(contents) = contents {
         std::fs::write(to, contents)?;
     } else if kache_store::link::try_reflink(from, to).is_err() {
-        if cache_dir.is_some_and(|cache_dir| link_stored_rlib(from, to, metadata, cache_dir)) {
+        if blob.is_some_and(|blob| link_stored_rlib(from, to, metadata, blob)) {
             return Ok(());
         }
         std::fs::copy(from, to)?;
@@ -831,7 +845,7 @@ fn copy_file(
     std::fs::set_permissions(to, metadata.permissions())
 }
 
-/// Link `to` to the blob in the store at `cache_dir` that holds the `.rlib`
+/// Link `to` to `blob`, the store's blob that holds the bytes of the `.rlib`
 /// at `from`, whose metadata is `metadata`, so every target seeded with the
 /// unit shares one copy of it. Whether it linked.
 ///
@@ -840,22 +854,14 @@ fn copy_file(
 /// `.rmeta` it keeps beside the `.rlib` is copied with the donor's time, so
 /// a blob no newer than `from` leaves the unit exactly as fresh as a copy
 /// would. A lone `.rlib`, or one whose blob is newer, is copied.
-fn link_stored_rlib(
-    from: &Path,
-    to: &Path,
-    metadata: &std::fs::Metadata,
-    cache_dir: &Path,
-) -> bool {
+fn link_stored_rlib(from: &Path, to: &Path, metadata: &std::fs::Metadata, blob: &Path) -> bool {
     cfg!(unix)
         && from.extension() == Some(OsStr::new("rlib"))
         && from.with_extension("rmeta").is_file()
-        && kache_store::file_hash::hash_file(from).is_ok_and(|hash| {
-            let blob = kache_store::blob_path_in_store_dir(&cache_dir.join("store"), &hash);
-            std::fs::metadata(&blob)
-                .and_then(|blob| Ok(blob.modified()? <= metadata.modified()?))
-                .unwrap_or(false)
-                && std::fs::hard_link(&blob, to).is_ok()
-        })
+        && std::fs::metadata(blob)
+            .and_then(|blob| Ok(blob.modified()? <= metadata.modified()?))
+            .unwrap_or(false)
+        && std::fs::hard_link(blob, to).is_ok()
 }
 
 /// What a seeding did.
@@ -956,11 +962,15 @@ pub(crate) fn seed(
                         if marker(to, layout, unit).exists()
                             || names_the_donor(from, layout, unit, donor)
                             || out_dir_names_the_donor(from, layout, unit, donor, deadline)
-                            || !artifacts_stored(from, layout, unit, deps, cache_dir, deadline)
                         {
                             continue;
                         }
-                        match copy_unit(from, to, layout, unit, deps, cache_dir, deadline) {
+                        let Some(blobs) =
+                            stored_blobs(from, layout, unit, deps, cache_dir, deadline)
+                        else {
+                            continue;
+                        };
+                        match copy_unit(from, to, layout, unit, deps, cache_dir, &blobs, deadline) {
                             Ok(()) => {
                                 copied.fetch_add(1, Ordering::Relaxed);
                             }
@@ -2333,9 +2343,9 @@ source = "git+https://example.com/gitdep#abc"
         }
     }
 
-    /// Only an `.rlib` with its `.rmeta` beside it, held by the store in a
-    /// blob no newer than the donor's file, is linked; anything else is a
-    /// private copy with the donor's time and mode.
+    /// Only an `.rlib` with its `.rmeta` beside it, given the store's blob
+    /// holding it, no newer than the donor's file, is linked; anything else
+    /// is a private copy with the donor's time and mode.
     #[cfg(unix)]
     #[test]
     fn only_a_stored_rlib_beside_its_rmeta_and_no_newer_than_it_is_linked() {
@@ -2363,7 +2373,6 @@ source = "git+https://example.com/gitdep#abc"
             ("same.rlib", "stored", true, 1_100_000_000, true),
             ("newer.rlib", "stored", true, 1_200_000_000, false),
             ("lone.rlib", "stored", false, 1_000_000_000, false),
-            ("other.rlib", "not stored", true, 1_000_000_000, false),
             ("meta.rmeta", "stored", false, 1_000_000_000, false),
         ];
         for (name, contents, rmeta, blob_time, links) in cases {
@@ -2376,13 +2385,13 @@ source = "git+https://example.com/gitdep#abc"
             filetime::set_file_mtime(&from, time(1_100_000_000)).unwrap();
             filetime::set_file_mtime(&blob, time(blob_time)).unwrap();
             let metadata = std::fs::metadata(&from).unwrap();
-            for cache_dir in [None, Some(cache.as_path())] {
-                let to = dir.path().join(format!("{name}-{}", cache_dir.is_some()));
-                copy_file(&from, &to, &metadata, None, cache_dir).unwrap();
+            for stored in [None, Some(blob.as_path())] {
+                let to = dir.path().join(format!("{name}-{}", stored.is_some()));
+                copy_file(&from, &to, &metadata, None, stored).unwrap();
                 let copied = std::fs::metadata(&to).unwrap();
                 let blob_metadata = std::fs::metadata(&blob).unwrap();
                 assert_eq!(std::fs::read_to_string(&to).unwrap(), contents);
-                if links && cache_dir.is_some() {
+                if links && stored.is_some() {
                     assert_eq!(copied.ino(), blob_metadata.ino(), "{name}");
                     assert_eq!(copied.mtime(), blob_time, "{name} keeps the blob's time");
                     assert_eq!(copied.permissions().mode() & 0o777, 0o444, "{name}");
@@ -2408,22 +2417,23 @@ source = "git+https://example.com/gitdep#abc"
             let deps = deps_by_hash(&profile.join("deps"));
             let cache = cache_storing(&dir.path().join("cache"), &["rlib"]);
             let unit = unit("dep", HASH);
-            assert!(artifacts_stored(
-                &profile,
-                layout,
-                &unit,
-                &deps,
-                &cache,
-                later()
-            ));
-            assert!(!artifacts_stored(
-                &profile,
-                layout,
-                &unit,
-                &deps,
-                &cache,
-                Instant::now(),
-            ));
+            let blobs = stored_blobs(&profile, layout, &unit, &deps, &cache, later()).unwrap();
+            let rlib = kache_store::blob_path_in_store_dir(
+                &cache.join("store"),
+                blake3::hash(b"rlib").to_hex().as_str(),
+            );
+            assert_eq!(
+                blobs
+                    .into_iter()
+                    .map(|(file, blob)| (std::fs::read(file).unwrap(), blob))
+                    .collect::<Vec<_>>(),
+                vec![(b"rlib".to_vec(), rlib)],
+                "{layout:?}"
+            );
+            assert_eq!(
+                stored_blobs(&profile, layout, &unit, &deps, &cache, Instant::now()),
+                None
+            );
         }
     }
 
@@ -3700,7 +3710,7 @@ source = "git+https://example.com/gitdep#abc"
         write(&from.join("out/include/rdkafka.h"), "h");
         std::os::unix::fs::symlink("../include", from.join("out/src/include")).unwrap();
         let to = dir.path().join("copy");
-        place_tree(&from, &to, no_runs().path(), later(), None).unwrap();
+        place_tree(&from, &to, no_runs().path(), &HashMap::new(), later(), None).unwrap();
         let link = to.join("out/src/librdkafka.so");
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
@@ -3718,6 +3728,7 @@ source = "git+https://example.com/gitdep#abc"
                 &from,
                 &dir.path().join("escaped"),
                 no_runs().path(),
+                &HashMap::new(),
                 later(),
                 None
             )
@@ -3732,6 +3743,7 @@ source = "git+https://example.com/gitdep#abc"
                 &linked_unit,
                 &dir.path().join("whole"),
                 no_runs().path(),
+                &HashMap::new(),
                 later(),
                 None
             )
@@ -3867,10 +3879,18 @@ source = "git+https://example.com/gitdep#abc"
         let from = dir.path().join("unit");
         write(&from.join("a/file"), "x");
         let to = dir.path().join("copy");
-        let error = place_tree(&from, &to, no_runs().path(), Instant::now(), None).unwrap_err();
+        let error = place_tree(
+            &from,
+            &to,
+            no_runs().path(),
+            &HashMap::new(),
+            Instant::now(),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert_eq!(entries(dir.path()), vec![from.clone()]);
-        place_tree(&from, &to, no_runs().path(), later(), None).unwrap();
+        place_tree(&from, &to, no_runs().path(), &HashMap::new(), later(), None).unwrap();
         assert_eq!(std::fs::read_to_string(to.join("a/file")).unwrap(), "x");
     }
 

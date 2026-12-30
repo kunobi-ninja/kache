@@ -5228,14 +5228,30 @@ enum PlanEnd {
     NothingRemoved,
 }
 
-fn plan_end(dry_run: bool, recovered: bool) -> PlanEnd {
+fn plan_end(dry_run: bool, recovered: &[std::path::PathBuf]) -> PlanEnd {
     if dry_run {
         PlanEnd::DryRun
-    } else if recovered {
-        PlanEnd::Recovered
-    } else {
+    } else if recovered.is_empty() {
         PlanEnd::NothingRemoved
+    } else {
+        PlanEnd::Recovered
     }
+}
+
+/// The text for interrupted removals. JSON output lists them itself.
+fn interrupted_lines(json: bool, preview: bool, paths: &[std::path::PathBuf]) -> Vec<String> {
+    if json {
+        return Vec::new();
+    }
+    let action = if preview {
+        "Would finish removing"
+    } else {
+        "Finished removing"
+    };
+    paths
+        .iter()
+        .map(|path| format!("{action} {}", path.display()))
+        .collect()
 }
 
 /// Whether a tracked clean reads every target kache knows. A preview, or a
@@ -5837,15 +5853,8 @@ fn clean_with_terminal(
         } else {
             Vec::new()
         };
-    if !json {
-        for path in &interrupted {
-            let action = if preview {
-                "Would finish removing"
-            } else {
-                "Finished removing"
-            };
-            println!("{action} {}", path.display());
-        }
+    for line in interrupted_lines(json, preview, &interrupted) {
+        println!("{line}");
     }
     let (mut targets, skipped, orphans) = {
         let _ticker = term::Ticker::start("Measuring target directories");
@@ -5870,7 +5879,7 @@ fn clean_with_terminal(
         .as_ref()
         .filter(|_| prints_plan(json, dry_run, targets.len()))
     {
-        let end = plan_end(dry_run, !interrupted.is_empty());
+        let end = plan_end(dry_run, &interrupted);
         let notes = if dry_run {
             let paths: Vec<&std::path::Path> = plan
                 .removed

@@ -2378,6 +2378,18 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_removal_record_goes_when_a_removal_completes() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let identity = crate::machine::directory_identity(&target).unwrap();
+        assert!(remove(&target, identity, 7, &cache).unwrap());
+        let mut records = std::fs::read_dir(cache.join("pending-target-removals")).unwrap();
+        assert!(records.next().is_none());
+    }
+
+    #[test]
     fn removal_succeeds_without_a_receipt() {
         let root = tempfile::tempdir().unwrap();
         let cache = root.path().join("cache");

@@ -4,7 +4,7 @@ case "$1" in
   --version) printf 'fake clang 1.0\n' ;;
   -###)
     shift
-    printf '"clang" "-cc1"' >&2
+    printf '"%s" "-cc1"' "$0" >&2
     source=''
     for arg do
       case "$arg" in

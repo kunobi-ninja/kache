@@ -143,7 +143,7 @@ A hit restores the dependency file along with the object. For clang-cl that is t
 
 The source can be C, C++, Objective-C, Objective-C++, or assembly that goes through the preprocessor (`.S`, `.sx`).
 
-The key includes the content of the source and of every header the compile reads, the compiler identity, modeled code-generation options, and normalized paths. Header changes therefore invalidate the entry. For GCC-style invocations,
+The key includes the contents of the source and every header the compiler reads, modeled code-generation options, and normalized paths. Kache hashes the compiler driver and the programs its dry run names, such as the assembler and linker. If a named program is missing or unreadable, Kache runs the command without caching it. When the dry run gives no usable command, only the driver is hashed. This check misses programs hidden by wrapper scripts, shared libraries loaded by the compiler, and plugins. For GCC-style invocations,
 Kache can reuse a compile when adjacent `-I` directories change order and the
 change cannot affect header selection.
 

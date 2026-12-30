@@ -2453,6 +2453,7 @@ fn cc_unsafe_to_store(
 #[derive(Debug)]
 pub(crate) enum CcHiddenInput {
     AssemblerFile(&'static str),
+    Tool(String),
     WallClock,
 }
 
@@ -2463,6 +2464,7 @@ impl std::fmt::Display for CcHiddenInput {
                 f,
                 "cc: the assembler may read a file the cache key cannot see (`{construct}`)"
             ),
+            Self::Tool(reason) => f.write_str(reason),
             Self::WallClock => f.write_str(
                 "cc: wall-clock compilation requested without an exported SOURCE_DATE_EPOCH",
             ),
@@ -5519,7 +5521,10 @@ fn cc_memo_env_is_keyed(name: &OsStr) -> bool {
 /// 4: older entries replay compiler diagnostics with the producer's paths.
 /// 5: older memo validation could pair a header's availability with another
 ///    header's probe, allowing an object to be stored under a stale key.
-const CC_ARTIFACT_SCHEMA: &[u8] = b"cc_artifact_schema:5\n";
+/// 6: include the driver and dry-run programs by content.
+const CC_ARTIFACT_SCHEMA: &[u8] = b"cc_artifact_schema:6\n";
+// Native MSVC already keys cl.exe and its compiler passes.
+const MSVC_ARTIFACT_SCHEMA: &[u8] = b"cc_artifact_schema:5\n";
 
 /// The schema of [`cc_preprocess_memo_key`].
 ///
@@ -5538,6 +5543,55 @@ const CC_ARTIFACT_SCHEMA: &[u8] = b"cc_artifact_schema:5\n";
 /// header availability probes; older read sets have no such proof.
 const CC_PREPROCESS_MEMO_SCHEMA: &[u8] = b"cc-preprocess-memo-v8";
 
+fn cc_driver_path(parsed: &CcArgs) -> Option<PathBuf> {
+    parsed
+        .invocation_env
+        .resolve_program(Path::new(&parsed.program))
+}
+
+/// The memo and artifact must agree on the programs that read the source.
+fn cc_toolchain_content(
+    parsed: &CcArgs,
+    tools: &[crate::probe::Tool],
+    files: &crate::cache_key::FileHasher<'_>,
+) -> Result<String> {
+    let driver = cc_driver_path(parsed).context("cc: cannot resolve compiler driver")?;
+    let mut hash = blake3::Hasher::new();
+    let mut seen: Vec<(PathBuf, Option<kache_fs::InodeId>, String)> = Vec::new();
+    let mut fold = |role: &str, path: &Path| -> Result<()> {
+        let id = kache_fs::file_identity(path).ok().filter(|id| id.ino != 0);
+        let digest = if let Some((first, _, digest)) = seen
+            .iter()
+            .find(|(first, other, _)| first == path || (id.is_some() && id == *other))
+        {
+            if first != path {
+                files.guard_tool_alias(path, id.expect("matched by file identity"));
+            }
+            digest
+        } else {
+            let digest = files.hash(path).with_context(|| {
+                CcHiddenInput::Tool(format!("cc: cannot read {role} tool {}", path.display()))
+            })?;
+            seen.push((path.to_owned(), id, digest));
+            &seen.last().unwrap().2
+        };
+        fold_cc_memo_field(&mut hash, role.as_bytes(), digest.as_bytes());
+        Ok(())
+    };
+    fold("driver", &driver)?;
+    for tool in tools {
+        let path = tool.path.as_deref().with_context(|| {
+            CcHiddenInput::Tool(format!("cc: cannot resolve dry-run tool {}", tool.program))
+        })?;
+        let role = Path::new(&tool.program)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .context("cc: missing tool name")?;
+        fold(role, path)?;
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
 /// Identity for a preprocessor invocation. The environment is included as
 /// selected by [`cc_memo_env_is_keyed`].
 fn cc_preprocess_memo_key(
@@ -5546,7 +5600,7 @@ fn cc_preprocess_memo_key(
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
     driver: Option<&crate::probe::DriverAnswer>,
-    file_hasher: &crate::cache_key::FileHasher<'_>,
+    compiler_content: &str,
 ) -> Option<String> {
     cc_preprocess_memo_key_as(
         CC_PREPROCESS_MEMO_SCHEMA,
@@ -5555,7 +5609,7 @@ fn cc_preprocess_memo_key(
         prefix_maps,
         compiler_version,
         driver,
-        file_hasher,
+        compiler_content,
     )
 }
 
@@ -5567,20 +5621,11 @@ fn cc_preprocess_memo_key_as(
     prefix_maps: &[CcPrefixMap],
     compiler_version: &str,
     driver: Option<&crate::probe::DriverAnswer>,
-    file_hasher: &crate::cache_key::FileHasher<'_>,
+    compiler_content: &str,
 ) -> Option<String> {
     let epoch = cc_key_epoch(parsed).ok()?;
     let cwd = parsed.invocation_env.cwd()?;
-    let compiler_path = parsed
-        .invocation_env
-        .resolve_program(Path::new(&parsed.program))?;
-    // The compiler's bytes, not its inode and timestamps. A restored store
-    // carries these memos to other machines, where the same package installs
-    // the same bytes under another inode and change time. Without a memo the
-    // compile runs before its key is known, so a stamp here made every C
-    // compile on such a machine a miss. The hash memo makes this one read per
-    // stamp.
-    let compiler_content = file_hasher.hash_unkeyed(&compiler_path).ok()?;
+    let compiler_path = cc_driver_path(parsed)?;
     let mut hasher = blake3::Hasher::new();
     fold_cc_memo_field(&mut hasher, b"schema", schema);
     fold_cc_memo_field(
@@ -9657,6 +9702,8 @@ pub struct CcCompiler {
     /// Deterministically ordered `[paths].base_dirs` roots applied to both the
     /// cc key probes and the real compiler invocation.
     base_dirs: Vec<String>,
+    /// Identity observed before a deferred compile starts.
+    deferred_content: RefCell<Option<String>>,
     pending_preprocess_memo: RefCell<Option<PendingCcPreprocessMemo>>,
     /// The include digest folded into the key, so the publish-time recheck
     /// can reproduce it exactly.
@@ -9934,6 +9981,7 @@ impl CcCompiler {
             extra_allowlist_flags,
             cache_cc_links: false,
             base_dirs: Vec::new(),
+            deferred_content: RefCell::default(),
             pending_preprocess_memo: RefCell::new(None),
             pending_include_dir_digest: RefCell::new(None),
             destinations: RefCell::new(None),
@@ -9959,10 +10007,15 @@ impl CcCompiler {
         family.dialect() != Dialect::Cl
     }
 
-    fn cache_key_for_link(&self, parsed: &CcArgs, ctx: &KeyCtx<'_, '_>) -> Result<String> {
+    fn cache_key_for_link(
+        &self,
+        artifact_schema: &[u8],
+        parsed: &CcArgs,
+        ctx: &KeyCtx<'_, '_>,
+    ) -> Result<String> {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"cc_link_key_version:2\n");
-        hasher.update(CC_ARTIFACT_SCHEMA);
+        hasher.update(artifact_schema);
         let program_name = Path::new(&parsed.program)
             .file_name()
             .and_then(|n| n.to_str())
@@ -9983,6 +10036,10 @@ impl CcCompiler {
             },
             &parsed.invocation_env,
         )?;
+        if parsed.family != ToolFamily::Msvc {
+            let content = cc_toolchain_content(parsed, &resolved.tools, ctx.file_hasher)?;
+            fold_cc_memo_field(&mut hasher, b"toolchain", content.as_bytes());
+        }
         hasher.update(b"compiler_version:");
         hasher.update(resolved.version_line.as_bytes());
         hasher.update(b"\n");
@@ -10492,7 +10549,12 @@ impl CcCompiler {
         ctx: &KeyCtx<'_, '_>,
         discovery: CcKeyDiscovery,
     ) -> Result<CcKeyOutcome> {
-        self.cache_key_under(CC_ARTIFACT_SCHEMA, parsed, ctx, discovery)
+        let schema = if parsed.family == ToolFamily::Msvc {
+            MSVC_ARTIFACT_SCHEMA
+        } else {
+            CC_ARTIFACT_SCHEMA
+        };
+        self.cache_key_under(schema, parsed, ctx, discovery)
     }
 
     /// [`Self::cache_key_with`], with the compile key under `artifact_schema`.
@@ -10504,7 +10566,9 @@ impl CcCompiler {
         discovery: CcKeyDiscovery,
     ) -> Result<CcKeyOutcome> {
         if parsed.mode == CompileMode::Link {
-            return self.cache_key_for_link(parsed, ctx).map(CcKeyOutcome::Key);
+            return self
+                .cache_key_for_link(artifact_schema, parsed, ctx)
+                .map(CcKeyOutcome::Key);
         }
         // Without a fixed date, lookup and execution can observe different
         // times. Refuse before probing the compiler or reading a memo.
@@ -10544,6 +10608,7 @@ impl CcCompiler {
         let native_msvc = parsed.family == ToolFamily::Msvc;
         // Set for a compile that names a toolchain root.
         let mut driver_answer = None;
+        let mut content = None;
         let (version_line, resolved_tokens, probed_paths) = if native_msvc {
             let identity = msvc::identity(parsed, ctx.file_hasher)?;
             (identity, None, CcProbedPaths::default())
@@ -10587,9 +10652,19 @@ impl CcCompiler {
                     moved: Cell::new(None),
                 }));
                 let tokens = answer.tokens.clone();
+                content = Some(cc_toolchain_content(
+                    parsed,
+                    &answer.tools,
+                    ctx.file_hasher,
+                )?);
                 driver_answer = Some(answer);
                 (resolved.version_line, Some(tokens), probed_paths)
             } else {
+                content = Some(cc_toolchain_content(
+                    parsed,
+                    &resolved.tools,
+                    ctx.file_hasher,
+                )?);
                 (
                     resolved.version_line,
                     resolved.resolved_tokens,
@@ -10598,6 +10673,12 @@ impl CcCompiler {
             }
         };
         drop(trace_probe);
+        if let Some(before) = self.deferred_content.take()
+            && matches!(discovery, CcKeyDiscovery::Captured(_))
+            && content.as_ref() != Some(&before)
+        {
+            anyhow::bail!("cc: toolchain changed during compilation");
+        }
         // The SDK's path is not in the key, so a `__has_include` it answers
         // has to be, even when nothing under it was read.
         let driver_dirs: Vec<PathBuf> = driver_answer
@@ -10642,6 +10723,9 @@ impl CcCompiler {
         hasher.update(crate::cache_key::CACHE_KEY_VERSION.to_string().as_bytes());
         hasher.update(b"\n");
         hasher.update(artifact_schema);
+        if let Some(content) = &content {
+            fold_cc_memo_field(&mut hasher, b"toolchain", content.as_bytes());
+        }
         tracing::trace!(
             target: "kache::cache_key",
             "[key:{}] cc_key_version={}",
@@ -10990,13 +11074,24 @@ impl CcCompiler {
             .file_hasher
             .supports_cc_preprocess_memo()
             .then(|| {
+                let msvc_digest;
+                let compiler_content = match &content {
+                    Some(digest) => digest,
+                    None => {
+                        msvc_digest = ctx
+                            .file_hasher
+                            .hash_unkeyed(&cc_driver_path(parsed)?)
+                            .ok()?;
+                        &msvc_digest
+                    }
+                };
                 cc_preprocess_memo_key(
                     key_parsed,
                     &probe_args,
                     &prefix_maps,
                     &version_line,
                     driver_answer.as_ref(),
-                    ctx.file_hasher,
+                    compiler_content,
                 )
             })
             .flatten();
@@ -11180,6 +11275,7 @@ impl CcCompiler {
                 trace_name
             );
             self.destinations.replace(Some(destinations()?));
+            self.deferred_content.replace(content);
             return Ok(CcKeyOutcome::Deferred(CcDeferredKey {
                 memo_key: memo_key.clone(),
             }));

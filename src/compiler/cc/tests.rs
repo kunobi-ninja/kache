@@ -1866,6 +1866,7 @@ fn refuses_precompiled_headers() {
     for args in [
         vec!["cc", "-c", "foo.c", "--include=stdafx.pch"],
         vec!["cc", "-c", "foo.c", "--include", "stdafx.gch"],
+        vec!["cc", "-c", "foo.c", "-includestdafx.pch"],
     ] {
         let descs = refuse_descriptions(&args);
         assert!(
@@ -1886,8 +1887,11 @@ fn caches_aws_lc_sys_prefix_symbols_and_jitterentropy_flags_issue_580() {
     let prefix_header = "/cargo/registry/src/index.crates.io-1/aws-lc-sys-0.43.0/\
              generated-include/openssl/boringssl_prefix_symbols.h";
     let joined_include = format!("--include={prefix_header}");
+    // aws-lc-sys 0.48 writes the short option joined to its file.
+    let short_joined_include = format!("-include{prefix_header}");
     for args in [
         vec!["cc", "-c", "bcm.c", "-o", "bcm.o", &joined_include],
+        vec!["cc", "-c", "bcm.c", "-o", "bcm.o", &short_joined_include],
         vec![
             "cc",
             "-c",
@@ -2022,6 +2026,35 @@ fn trivial_auto_var_init_other_spellings_still_refuse_issue_849() {
             None,
             "{flag} is not modeled and must keep refusing"
         );
+    }
+}
+
+/// Joined `-include<file>` is a forced include like the separated form, and
+/// classifies the same. `-include-pch` is another flag: it stays out of the
+/// row, so a joined file name starting with `-` keeps refusing too.
+#[test]
+fn joined_short_include_classifies_as_a_forced_include() {
+    for flag in ["-include", "-includeforced.h", "-include/abs/forced.h"] {
+        assert_eq!(
+            classify_cc_flag(flag, Dialect::Gnu),
+            Some(FlagClass::PreprocessorCaptured),
+            "{flag} must classify as a forced include"
+        );
+    }
+    for flag in ["-include-pch", "-include-x.h"] {
+        assert_eq!(
+            classify_cc_flag(flag, Dialect::Gnu),
+            None,
+            "{flag} is not modeled and must keep refusing"
+        );
+    }
+    assert_eq!(joined_forced_include("-includeforced.h"), Some("forced.h"));
+    assert_eq!(
+        joined_forced_include("--include=forced.h"),
+        Some("forced.h")
+    );
+    for arg in ["-include", "-include-pch", "--include", "forced.h"] {
+        assert_eq!(joined_forced_include(arg), None, "{arg}");
     }
 }
 

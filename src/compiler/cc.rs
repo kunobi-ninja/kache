@@ -989,13 +989,13 @@ impl CcArgs {
             }
         }
         // `*.pch` / `*.gch` as a forced-include argument also indicates PCH.
-        // All three spellings of the same option have to be checked, or the
-        // long forms (modeled `PreprocessorCaptured` for #580) would carry a
-        // PCH past a refusal the short form catches.
+        // Every spelling of the same option has to be checked, or the long
+        // and joined forms (modeled `PreprocessorCaptured` for #580) would
+        // carry a PCH past a refusal the separated short form catches.
         let is_pch = |p: &str| p.ends_with(".pch") || p.ends_with(".gch");
         let mut iter = self.rest.iter().peekable();
         while let Some(arg) = iter.next() {
-            let pch = match arg.strip_prefix("--include=") {
+            let pch = match joined_forced_include(arg) {
                 Some(value) => is_pch(value),
                 None => {
                     (arg == "-include" || arg == "--include")
@@ -3472,9 +3472,16 @@ pub static CC_FLAGS: &[FlagSpec] = &[
         dialect: None,
     },
     FlagSpec {
-        matcher: Matcher::Exact("-include"),
+        // Separated (`-include <file>`) and joined (`-include<file>`) forms:
+        // GCC and clang read both. Not a plain prefix: clang's
+        // `-include-pch <file>` is another flag, refused as a precompiled
+        // header. aws-lc-sys 0.48 passes the joined form for its BoringSSL
+        // symbol prefixing, because QNX's qcc rejects `--include=`
+        // (`builder/cc_builder.rs`), so without it the #580 TUs below passed
+        // through again.
+        matcher: Matcher::Regex(r"-include(?:[^-].*)?"),
         class: FlagClass::PreprocessorCaptured,
-        source: "PR #94",
+        source: "PR #94; joined form for aws-lc-sys 0.48, excluding -include-*.",
         dialect: None,
     },
     // `--include=<file>` / `--include <file>` — the long spellings of
@@ -3484,11 +3491,11 @@ pub static CC_FLAGS: &[FlagSpec] = &[
     // options (`--include-directory=`, `--include-with-prefix=`, …) keep
     // refusing until they are modeled on their own terms.
     //
-    // aws-lc-sys drives its BoringSSL symbol-prefixing through the `=` form
-    // (`builder/cc_builder.rs`: `--include=` for non-cl, `/FI` for cl), so
-    // before this row 56 of its TUs passed through uncached, the `.a`
-    // diverged per checkout, and the `extern:` content hash re-keyed the
-    // whole rustls/TLS subtree above it (#580).
+    // aws-lc-sys 0.43 to 0.47 drive their BoringSSL symbol-prefixing through
+    // the `=` form (`builder/cc_builder.rs`: `--include=` for non-cl, `/FI`
+    // for cl), so before this row 56 of their TUs passed through uncached,
+    // the `.a` diverged per checkout, and the `extern:` content hash re-keyed
+    // the whole rustls/TLS subtree above it (#580).
     FlagSpec {
         matcher: Matcher::Prefix("--include="),
         class: FlagClass::PreprocessorCaptured,
@@ -9223,6 +9230,16 @@ fn cc_system_include_dirs(parsed: &CcArgs, cwd: &Path) -> Vec<PathBuf> {
         push(path.join("usr/include"));
     }
     dirs
+}
+
+/// The file of a forced include written as one token: `--include=<file>`, or
+/// `-include<file>` as aws-lc-sys 0.48 writes it. `-include-pch` and the
+/// other `-include-*` flags are not forced includes.
+fn joined_forced_include(arg: &str) -> Option<&str> {
+    arg.strip_prefix("--include=").or_else(|| {
+        arg.strip_prefix("-include")
+            .filter(|file| !file.is_empty() && !file.starts_with('-'))
+    })
 }
 
 fn cc_flag_dir_values<'a>(rest: &'a [String], flag: &'a str) -> Vec<&'a str> {

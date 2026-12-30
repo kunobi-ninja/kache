@@ -4770,31 +4770,34 @@ fn why_miss_reports_key_mismatch_after_source_edit() {
         .stdout(predicates::str::contains("kachediff"));
 }
 
-/// Build script runs never record details, so a build with no other misses must
-/// not be told to turn on a setting that is on.
+/// The setting is suggested only while it is off, and never for build script
+/// runs, which record no details either way.
 #[test]
-fn explain_does_not_suggest_explain_miss_when_it_is_on() {
+fn explain_suggests_explain_miss_only_when_it_can_help() {
     let e = env();
-    let lines: String = [("s1", 1, "aa"), ("s2", 2, "bb")]
-        .iter()
-        .map(|(session, minute, key)| {
-            serde_json::json!({
-                "ts": format!("2026-01-01T00:0{minute}:00Z"),
-                "crate_name": "build_script_run",
-                "package": "native-sys",
-                "root": "/w",
-                "session_id": session,
-                "result": "miss",
-                "elapsed_ms": 1,
-                "size": 1,
-                "cache_key": key,
-                "schema": 32
+    let log = |name: &str, key_fields: serde_json::Value| {
+        let lines: String = [("s1", 1, "aa"), ("s2", 2, "bb")]
+            .iter()
+            .map(|(session, minute, key)| {
+                serde_json::json!({
+                    "ts": format!("2026-01-01T00:0{minute}:00Z"),
+                    "crate_name": name,
+                    "key_fields": key_fields,
+                    "package": "native-sys",
+                    "root": "/w",
+                    "session_id": session,
+                    "result": "miss",
+                    "elapsed_ms": 1,
+                    "size": 1,
+                    "cache_key": key,
+                    "schema": 32
+                })
+                .to_string()
+                    + "\n"
             })
-            .to_string()
-                + "\n"
-        })
-        .collect();
-    std::fs::write(e.cache.join("events.jsonl"), lines).unwrap();
+            .collect();
+        std::fs::write(e.cache.join("events.jsonl"), lines).unwrap();
+    };
     let suggested = || {
         let output = e.cmd().arg("explain").output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -4802,6 +4805,9 @@ fn explain_does_not_suggest_explain_miss_when_it_is_on() {
         assert!(text.contains("miss details were not recorded"), "{text}");
         text.contains("config set cache.explain_miss")
     };
+    log("build_script_run", serde_json::json!({}));
+    assert!(!suggested(), "it cannot help a build script run");
+    log("native", serde_json::json!({"args": "digest"}));
     assert!(suggested(), "it is off");
     std::fs::write(
         e.cache.join("config.toml"),
@@ -5491,7 +5497,7 @@ fn why_miss_json_preserves_legacy_repeat_uncertainty() {
     assert!(output.status.success());
     let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["diagnosis"], "repeated_same_key");
-    assert_eq!(value["dependency_recording_missing"], true);
+    assert_eq!(value["dependency_recording_missing"], false);
     assert!(value["dependency_chain"].is_null());
 }
 

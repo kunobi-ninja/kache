@@ -1018,6 +1018,9 @@ fn why_tab_says_when_it_cannot_explain_and_how_to_fix_that() {
         session_event("x", EventResult::Miss, "/w", "now", 5),
         session_event("y", EventResult::Miss, "/w", "now", 4),
     ];
+    for event in &mut s.events[1..] {
+        event.key_fields.insert("sources".into(), "digest".into());
+    }
     s.refresh_sessions(jiff::Timestamp::now());
     let text: Vec<String> = why_lines(&mut s, 100)
         .iter()
@@ -1035,7 +1038,7 @@ fn why_tab_says_when_it_cannot_explain_and_how_to_fix_that() {
         "{text}"
     );
     assert!(
-        text.contains("cannot name the crate that changed"),
+        text.contains("Rustc misses without dependency digests: 1."),
         "{text}"
     );
 
@@ -1051,9 +1054,50 @@ fn why_tab_says_when_it_cannot_explain_and_how_to_fix_that() {
         "already on, so no hint: {text}"
     );
     assert!(
-        !text.contains("cannot name the crate that changed"),
+        text.contains("explain_miss is on for future builds"),
         "{text}"
     );
+}
+
+#[test]
+fn why_tab_only_suggests_recording_for_rustc_misses() {
+    let mut s = test_state();
+    // Rustdoc logs the crate name and key, without rustc key groups.
+    for name in [crate::build_script::CRATE_NAME, "documented"] {
+        s.events.push(session_event(
+            name,
+            EventResult::LocalHit,
+            "/w",
+            "before",
+            500,
+        ));
+    }
+    for name in [crate::build_script::CRATE_NAME, "documented"] {
+        s.events
+            .push(session_event(name, EventResult::Miss, "/w", "now", 5));
+    }
+    s.refresh_sessions(jiff::Timestamp::now());
+    for enabled in [false, true] {
+        s.config.explain_miss = enabled;
+        let text = why_text(&mut s, 120).join("\n");
+        assert!(text.contains("miss details were not recorded"), "{text}");
+        assert!(!text.contains("explain_miss"), "{text}");
+    }
+    for name in ["lib", "app"] {
+        let before = session_event(name, EventResult::LocalHit, "/w", "before", 500);
+        s.events.insert(0, before);
+        let mut miss = session_event(name, EventResult::Miss, "/w", "now", 4);
+        miss.key_fields.insert("args".into(), "digest".into());
+        s.events.push(miss);
+    }
+    s.refresh_sessions(jiff::Timestamp::now());
+    let text = why_text(&mut s, 120).join("\n");
+    assert!(
+        text.contains("Rustc misses without dependency digests: 2."),
+        "{text}"
+    );
+    assert_eq!(recording_hint(1, true, false), None);
+    assert_eq!(recording_hint(1, true, true), None);
 }
 
 #[test]

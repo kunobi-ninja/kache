@@ -54,9 +54,11 @@ impl MissDiagnosis {
         };
         // `key_externs_recorded` covers a crate with no dependencies, whose
         // recorded digest map is empty and skipped on the wire. A C or C++
-        // compile has no dependencies to record.
+        // compile has no dependencies to record. Build scripts and rustdoc
+        // record none, nor the key groups every rustc compile has.
         let dependency_recording_missing = dependency_chain.is_none()
             && !crate::tui_sessions::is_c_compile(miss)
+            && !miss.key_fields.is_empty()
             && !explain_miss
             && miss.key_externs.is_empty()
             && !miss.key_externs_recorded;
@@ -316,6 +318,12 @@ mod tests {
     #[test]
     fn missing_recording_hint_does_not_replace_available_evidence() {
         let mut event = miss();
+        event.key_fields.clear();
+        assert!(
+            !MissDiagnosis::new(&event, false, 0, false, None, false).dependency_recording_missing,
+            "build scripts and rustdoc never record dependencies"
+        );
+        event.key_fields.insert("args".into(), "digest".into());
         assert!(
             MissDiagnosis::new(&event, false, 0, false, None, false).dependency_recording_missing
         );

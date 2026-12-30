@@ -593,6 +593,7 @@ pub(crate) struct Analysis {
     /// digests, so cascade roots were possible. When false and there were
     /// misses, the reader should be told what recording is missing.
     pub cascade_recorded: bool,
+    pub unrecorded_rustc: usize,
     /// The crate whose analyzed miss cost the most compile time, the first
     /// one in log order on a tie.
     pub costliest: Option<String>,
@@ -626,10 +627,16 @@ pub(crate) fn analyze_session(
 
     let history = History::of(events);
 
+    let mut unrecorded_rustc = 0;
     let mut groups: BTreeMap<Cause, (CauseGroup, Vec<(String, u64)>)> = BTreeMap::new();
     for &index in &analyzed {
         let event = &events[index];
         let cause = cause_of(events, index, &history);
+        // Only rustc records key groups even with explain_miss off.
+        // Build script runs and rustdoc leave them empty.
+        if cause == Cause::Unexplained && !event.key_fields.is_empty() {
+            unrecorded_rustc += 1;
+        }
         let (group, crates) = groups.entry(cause.clone()).or_insert_with(|| {
             (
                 CauseGroup {
@@ -702,6 +709,7 @@ pub(crate) fn analyze_session(
         misses_total,
         misses_analyzed: analyzed.len(),
         cascade_recorded,
+        unrecorded_rustc,
         costliest,
     }
 }

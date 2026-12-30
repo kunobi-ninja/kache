@@ -465,6 +465,7 @@ kache --json explain
 Without a crate, `explain` reads the latest recorded build and says why it missed:
 
 - how many misses it had, against the build before it of the same tree, and the share that recorded no details
+- which crates missed with a separate local key because their output contains a checkout path (JSON `checkout_hint`)
 - its misses grouped by cause, costliest compile time first, with the crates in each group
 - what would help with each cause
 - crates that keep missing across builds of the tree
@@ -513,6 +514,8 @@ The terminal report has the same sections as the report for the latest build: th
 When the crate's newest compile was not cached, such as an edit rebuild that rustc compiled incrementally or a compile kache declined to store, `explain` reports that compile and why it was not cached instead of the older miss. JSON carries it in `latest_uncached_compile`, which is `null` otherwise.
 
 Terminal and JSON output share the diagnosis and dependency analysis. For a recorded miss, JSON includes `dependency_chain` with changed dependencies, endpoints, and any traversal limit. An unresolved endpoint is not a confirmed cause. `dependency_recording_missing` indicates when setting `explain_miss = true` under `[cache]` and rebuilding can provide the missing dependency evidence.
+
+If the missed key is specific to one checkout, `explain <crate>` says so even after the entry is gone. Other checkouts cannot reuse that output.
 
 When the key of the miss contains a path into its own checkout, a hint names the key fields and which directory each path is in, such as `args (out_dir)`. Another checkout then computes another key and misses. This happens to inputs Kache hashes without path mapping, such as a `cargo::rustc-cfg` value that a build script fills with an absolute path. The event log records the same names in `path_tainted_fields`, never the paths, and does not need `explain_miss`. Paths that belong in the key are not reported, such as the value of `env!("CARGO_MANIFEST_DIR")`. A `base_dir` that every checkout uses, such as an SDK, is reported although it only matters on a machine that has it elsewhere.
 

@@ -36,15 +36,28 @@ fn resolve(program: &str, args: &[String], env: &InvocationEnv) -> Option<PathBu
         if let Some(paths) = env.var_os("COMPILER_PATH") {
             prefixes.extend(std::env::split_paths(&paths));
         }
-        if !prefixes.is_empty() {
-            let mut search = env.clone();
-            prefixes.extend(env.var_os("PATH").iter().flat_map(std::env::split_paths));
-            search.set("PATH", std::env::join_paths(prefixes).ok()?);
-            return search.resolve_program(path);
-        }
+        return search_program(path, prefixes, env);
     }
-    env.resolve_program(path)
-        .filter(|p| kache_shims::is_executable_file(p))
+    let resolved = env.resolve_program(path)?;
+    if kache_shims::is_executable_file(&resolved) {
+        return Some(resolved);
+    }
+    #[cfg(windows)]
+    if path.extension().is_none() {
+        let exe = resolved.with_extension("exe");
+        return kache_shims::is_executable_file(&exe).then_some(exe);
+    }
+    None
+}
+
+fn search_program(path: &Path, mut prefixes: Vec<PathBuf>, env: &InvocationEnv) -> Option<PathBuf> {
+    if prefixes.is_empty() {
+        return env.resolve_program(path);
+    }
+    let mut search = env.clone();
+    prefixes.extend(env.var_os("PATH").iter().flat_map(std::env::split_paths));
+    search.set("PATH", std::env::join_paths(prefixes).ok()?);
+    search.resolve_program(path)
 }
 
 pub(super) fn commands(stderr: &str, req: &ProbeRequest<'_>, env: &InvocationEnv) -> Vec<Tool> {
@@ -70,13 +83,14 @@ impl Tool {
         if let Some(search) = &self.search
             && Path::new(&self.program).components().count() == 1
         {
-            let mut expanded = env.clone();
+            // This already includes GCC_EXEC_PREFIX and -B.
             let delimiter = if cfg!(windows) { ';' } else { ':' };
-            expanded.set(
-                "COMPILER_PATH",
-                search.strip_suffix(delimiter).unwrap_or(search),
+            let paths = search.strip_suffix(delimiter).unwrap_or(search);
+            return search_program(
+                Path::new(&self.program),
+                std::env::split_paths(paths).collect(),
+                env,
             );
-            return resolve(&self.program, &[], &expanded);
         }
         resolve(&self.program, req.args, env)
     }
@@ -112,9 +126,17 @@ mod tests {
             per_tu_paths: &[],
             windows_aware: true,
         };
+        assert_eq!(resolve("as", &["-Bmissing".into()], &env), None);
+        let missing = commands(" arm-none-eabi-as", &req, &env).pop().unwrap();
+        assert!(missing.path.is_none());
+        assert!(!missing.current(&req, &env));
+        assert!(!missing.current(&req, &env));
         let tool = commands(" as -o x.o x.s", &req, &env).pop().unwrap();
         assert!(tool.current(&req, &env));
         let printed = commands(" as -o x.o x.s\nCOMPILER_PATH=compiler:", &req, &env);
+        let mut prefixed = env.clone();
+        prefixed.set("GCC_EXEC_PREFIX", "compiler/");
+        assert!(printed[0].current(&req, &prefixed));
         assert_eq!(printed[0].path, Some(dir.join("compiler/as")));
         assert_eq!(tool.path, Some(dir.join("bin/as")));
         assert_eq!(resolve("as", &["-Bbin".into()], &env), tool.path);
@@ -133,4 +155,18 @@ mod tests {
             dir.join("path/as").canonicalize().unwrap()
         );
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn explicit_path_tries_exe() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let env = InvocationEnv::from_parts([("PATH", ".")], Some(dir.into()), None, dir.into());
+    let exe = dir.join("as.exe");
+    std::fs::write(&exe, "tool").unwrap();
+    assert_eq!(
+        resolve(dir.join("as").to_str().unwrap(), &[], &env),
+        Some(exe)
+    );
 }

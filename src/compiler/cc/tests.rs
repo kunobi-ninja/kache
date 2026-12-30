@@ -13826,6 +13826,84 @@ fn gcc_like_driver(root: &Path, resolves: bool) -> PathBuf {
     program
 }
 
+#[test]
+fn tool_roles_follow_host_spelling() {
+    assert_eq!(
+        cc_tool_role("AS.EXE"),
+        if cfg!(windows) { "as" } else { "AS.EXE" }
+    );
+    assert_eq!(
+        cc_tool_role("as.exe"),
+        if cfg!(windows) { "as" } else { "as.exe" }
+    );
+    assert_eq!(cc_tool_role("as.exe.old"), "as.exe.old");
+}
+
+#[test]
+fn only_stable_nonzero_tool_ids_can_share_a_digest() {
+    let id = kache_fs::InodeId { dev: 1, ino: 1 };
+    let zero = kache_fs::InodeId { ino: 0, ..id };
+    let other = kache_fs::InodeId { ino: 2, ..id };
+    assert_eq!(stable_tool_id(Some(id), Some(id)), Some(id));
+    assert_eq!(stable_tool_id(Some(zero), Some(zero)), None);
+    assert_eq!(stable_tool_id(Some(id), Some(other)), None);
+    assert_eq!(stable_tool_id(Some(id), None), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn captured_key_refuses_a_new_path_winner() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let cache = dir.join("cache");
+    fs::create_dir(dir.join("first")).unwrap();
+    fs::write(dir.join("t.c"), "int x;\n").unwrap();
+    kache_fs::testutil::write_executable(&dir.join("as"), "#!/bin/sh\n");
+    kache_fs::testutil::write_executable(
+        &dir.join("gcc"),
+        r#"#!/bin/sh
+case "$1" in
+  --version) echo 'gcc 13' ;;
+  -###) echo ' as -o t.o t.s' >&2 ;;
+  -c) : > probe.o; echo 'probe.o: probe.c' > probe.d ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let env = InvocationEnv::from_parts([("PATH", "first:.")], Some(dir.into()), None, dir.into())
+        .with_cache_dir(Some(cache.clone()));
+    let parsed = CcArgs::parse_for(&s(&["gcc", "-c", "t.c", "-o", "t.o"]), &env).unwrap();
+    let compiler = CcCompiler::for_invocation(Vec::new(), &env);
+    let index = kache_store::file_hash::FileHashCache::open(&dir.join("index.db")).unwrap();
+    let ctx = KeyCtx {
+        invocation_env: &env,
+        file_hasher: &crate::cache_key::FileHasher::from_cache_for(index, &env),
+        path_normalizer: &crate::path_normalizer::PathNormalizer::empty(),
+        cache_dir: &cache,
+        key_salt: None,
+        key_env_vars: &[],
+        extra_inputs_digest: None,
+        build_script_inputs_digest: None,
+    };
+    assert!(matches!(
+        compiler
+            .cache_key_with(&parsed, &ctx, CcKeyDiscovery::Deferrable)
+            .unwrap(),
+        CcKeyOutcome::Deferred(_)
+    ));
+    kache_fs::testutil::write_executable(&dir.join("first/as"), "#!/bin/sh\nexit 0\n");
+    let captured = CcKeyDiscovery::Captured(CcCapturedInputs {
+        fingerprints: vec![],
+        path_bound: false,
+        inputs_changed: false,
+    });
+    let result = compiler.cache_key_with(&parsed, &ctx, captured);
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "cc: toolchain changed during compilation"
+    );
+}
+
 /// The key of a compile-first run of `args` whose read set is `source`.
 #[cfg(unix)]
 fn captured_key(

@@ -350,10 +350,29 @@ fn forced_includes_are_read_from_the_command_line() {
         "-imacros",
         "d.h",
         "/FIe.h",
+        "-includef.h",
+        "-include-pch",
+        "g.pch",
     ];
-    assert_eq!(forced(&gnu, Dialect::Gnu), ["a.h", "b.h", "c.h", "d.h"]);
-    let cl = ["/FIa.h", "/FI", "b.h", "-FIc.h", "-include", "d.h", "/DX"];
-    assert_eq!(forced(&cl, Dialect::Cl), ["a.h", "b.h", "c.h", "d.h"]);
+    assert_eq!(
+        forced(&gnu, Dialect::Gnu),
+        ["a.h", "b.h", "c.h", "d.h", "f.h"]
+    );
+    let cl = [
+        "/FIa.h",
+        "/FI",
+        "b.h",
+        "-FIc.h",
+        "-include",
+        "d.h",
+        "/DX",
+        "-includee.h",
+        "--include=f.h",
+    ];
+    assert_eq!(
+        forced(&cl, Dialect::Cl),
+        ["a.h", "b.h", "c.h", "d.h", "e.h", "f.h"]
+    );
     assert!(forced(&["-include"], Dialect::Gnu).is_empty());
 }
 

@@ -13243,7 +13243,7 @@ fn native_linux_libc_family(
     // An executable-shaped crate under `cargo check` emits metadata only; no
     // OS-loaded file exists and probing libc here would both fragment its key
     // and make a missing host utility disable otherwise-portable caching.
-    let emits_link = args.emit.is_empty() || args.emit.iter().any(|kind| kind == "link");
+    let emits_link = args.emits_link();
     if !running_on_linux || !args.is_executable_output() || !emits_link {
         return Ok(None);
     }
@@ -13317,7 +13317,7 @@ where
     // wrapper's version banner may not contain rustc's `host:` line. Read the
     // already-file-cached verbose version of the actual inner rustc, but only
     // for a Linux linked output where the host triple is needed.
-    let emits_link = args.emit.is_empty() || args.emit.iter().any(|kind| kind == "link");
+    let emits_link = args.emits_link();
     if !running_on_linux || !args.is_executable_output() || !emits_link {
         return Ok(());
     }
@@ -13400,7 +13400,7 @@ where
     Linker: FnOnce(&Path, &str) -> Result<String>,
     Sdk: FnOnce(Option<String>) -> Result<String>,
 {
-    let emits_link = args.emit.is_empty() || args.emit.iter().any(|kind| kind == "link");
+    let emits_link = args.emits_link();
     if !args.is_executable_output() || !emits_link {
         return Ok(());
     }

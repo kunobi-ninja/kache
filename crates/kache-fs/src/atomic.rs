@@ -45,7 +45,7 @@ pub fn is_transient_rename_error(e: &io::Error) -> bool {
 /// (≈0.3 s total across the retry budget), bounding how long a wedged Windows
 /// destination can delay a write.
 fn rename_backoff_ms(attempt: u32) -> u64 {
-    (1u64 << attempt.min(6)).min(64)
+    1u64 << attempt.min(6)
 }
 
 /// Maximum number of attempts, including the first call.

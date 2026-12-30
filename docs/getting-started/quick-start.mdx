@@ -116,7 +116,8 @@ Kache caches eligible Rust executables by default on Linux and macOS: binaries,
 test binaries and build scripts, which Cargo compiles as executables. Windows
 keeps executable caching opt-in. Override the policy with
 `KACHE_CACHE_EXECUTABLES` or `cache.cache_executables`; compiler and artifact
-eligibility checks still apply.
+eligibility checks still apply. On Unix, build scripts stay cached with the
+policy off.
 
 Normal artifact-cached builds strip Cargo's incremental directory argument. Adaptive incremental mode, enabled by default, notices a Cargo unit you are editing (a build of it, then a miss in the same target where its sources or dependencies changed, even if a build script watches the same files) and gives it isolated incremental state. A `git pull`, a branch switch or a rebase counts as editing too, and so does a change in a local crate the unit depends on. The mode covers every package Cargo builds incrementally, by default the workspace members and path dependencies of a debug build, including a library you edit while running `cargo build -p app`.
 

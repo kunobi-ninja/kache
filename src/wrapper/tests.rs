@@ -15572,6 +15572,14 @@ fn only_a_linking_executable_skips_the_cache_when_executables_are_off() {
     for args in [&check_bin, &check_test, &check_lib] {
         assert!(!skips_uncached_executable(args, false), "{:?}", args.emit);
     }
+
+    let mut build_script = build_bin.clone();
+    build_script.crate_name = Some("build_script_build".into());
+    build_script.out_dir = Some("target/debug/build/app-0123456789abcdef".into());
+    assert_eq!(
+        skips_uncached_executable(&build_script, false),
+        cfg!(windows)
+    );
 }
 
 #[test]

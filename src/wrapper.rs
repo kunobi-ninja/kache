@@ -226,9 +226,13 @@ where
 
 /// Whether `cache_executables = false` sends this compile through uncached:
 /// it links a binary or a test. A check or clippy of one emits metadata only,
-/// no executable, so it is cached whatever `cache_executables` says.
+/// no executable, so it is cached whatever `cache_executables` says. On Unix
+/// a build script is too, like its runs: Cargo runs it, users never get it.
 fn skips_uncached_executable(args: &RustcArgs, cache_executables: bool) -> bool {
-    args.is_user_facing_executable() && args.emits_link() && !cache_executables
+    args.is_user_facing_executable()
+        && args.emits_link()
+        && !cache_executables
+        && !(cfg!(unix) && crate::build_script::is_launcher_compilation(args))
 }
 
 /// Whether the pre-key incremental lanes may run. Never on a re-entry after a

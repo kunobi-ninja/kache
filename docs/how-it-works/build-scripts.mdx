@@ -5,9 +5,8 @@ description: How Kache caches a build script's run, and when it does not
 
 Compiling a build script and running it are separate operations. Caching its
 binary alone does not reuse the run: on a fresh target directory Cargo would
-still execute it. On Unix, Kache caches eligible runs even when
-`cache_executables` is off. On Windows, set `cache_executables = true`
-to enable both compilation and run caching. A script that
+still execute it. On Unix, Kache caches both even when `cache_executables` is
+off. On Windows, set `cache_executables = true` to enable both. A script that
 compiles C sources through the `cc` crate pays for that even when every object
 is a cache hit: `cc` polls its compiler children and sleeps between polls, so
 each object costs about 100 ms per parallel lane regardless of how fast the

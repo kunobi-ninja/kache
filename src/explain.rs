@@ -38,6 +38,25 @@ pub(crate) fn latest_builds<'a>(sessions: &'a [Session], root: Option<&str>) -> 
     Some(Builds { latest, earlier })
 }
 
+/// The final key proves the output matched a checkout path. It cannot
+/// tell us whether other inputs also changed.
+pub(crate) fn checkout_hint<'a>(events: impl Iterator<Item = &'a BuildEvent>) -> Option<String> {
+    let crates: std::collections::BTreeSet<_> = events
+        .filter(|event| {
+            matches!(
+                event.result,
+                events::EventResult::Miss | events::EventResult::Dup
+            )
+        })
+        .filter(|event| kache_format::is_checkout_key(&event.cache_key))
+        .map(|event| event.crate_name.as_str())
+        .collect();
+    (!crates.is_empty()).then(|| format!(
+        "{}: the output contains a checkout path. Kache uses a separate local key that other checkouts cannot reuse.",
+        crates.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
 /// What would remove a cause, in one line. `recording` says that other misses
 /// of the build recorded their details, so `explain_miss` is on already.
 pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
@@ -97,6 +116,18 @@ pub(crate) fn fix(cause: &Cause, max_size: u64, recording: bool) -> String {
             "`kache config set cache.explain_miss true` records details for future builds; earlier details cannot be reconstructed"
                 .to_string()
         }
+    }
+}
+
+/// [`fix`] for one cause of this build. Turning on `explain_miss` cannot help
+/// when no rustc compile lacks its details.
+fn group_fix(cause: &Cause, max_size: u64, analysis: &Analysis) -> String {
+    let recording = analysis.cascade_recorded;
+    match (cause, recording, analysis.unrecorded_rustc) {
+        (Cause::Unexplained, false, 0) => {
+            "Kache records no miss details for build scripts or rustdoc".to_string()
+        }
+        _ => fix(cause, max_size, recording),
     }
 }
 
@@ -234,6 +265,8 @@ pub(crate) fn render(
     }
     lines.extend(term::named_sections(&[("Builds", rows)]));
 
+    lines.extend(checkout_hint(latest.events.iter().map(|&i| &events[i])));
+
     let mut causes = analysis.causes.clone();
     tui_sessions::sort_costliest_first(&mut causes);
     if !causes.is_empty() {
@@ -259,7 +292,7 @@ pub(crate) fn render(
         lines.push(term::heading("What would help"));
         let mut seen = Vec::new();
         for group in &causes {
-            let fix = fix(&group.cause, max_size, analysis.cascade_recorded);
+            let fix = group_fix(&group.cause, max_size, analysis);
             if !seen.contains(&fix) {
                 lines.push(format!("  - {}: {fix}", group.cause.describe()));
                 seen.push(fix);
@@ -616,6 +649,8 @@ pub(crate) struct Body {
     pub misses: usize,
     pub earlier_misses: Option<usize>,
     pub unexplained: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_hint: Option<String>,
     pub causes: Vec<CauseBody>,
     pub not_cached: Vec<NotCached>,
     pub keeps_missing: Vec<KeepsMissing>,
@@ -644,11 +679,12 @@ pub(crate) fn json_body(
             .earlier
             .map(|earlier| tui_sessions::miss_count(events, &earlier.events)),
         unexplained: tui_sessions::unexplained_misses(events, &builds.latest.events),
+        checkout_hint: checkout_hint(builds.latest.events.iter().map(|&i| &events[i])),
         causes: causes
             .iter()
             .map(|group| CauseBody {
                 why: group.cause.describe(),
-                fix: fix(&group.cause, max_size, analysis.cascade_recorded),
+                fix: group_fix(&group.cause, max_size, analysis),
                 failure: group.cause.is_failure(),
                 count: group.count,
                 compile_ms: group.compile_ms,
@@ -852,6 +888,36 @@ mod tests {
             assert!(input_words(group).contains(words), "{group}");
         }
         assert_eq!(input_words("outcome_lints"), "outcome_lints");
+    }
+
+    #[test]
+    fn checkout_hint_uses_only_valid_keys_on_this_builds_misses() {
+        let key = format!("checkout-{}", "a".repeat(64));
+        let mut events = vec![
+            ev("older", EventResult::Miss, "before", 0, &key),
+            ev("hit", EventResult::LocalHit, "now", 10, &key),
+            ev("shared", EventResult::Miss, "now", 11, &"b".repeat(64)),
+            ev("broken", EventResult::Miss, "now", 12, "checkout-short"),
+            ev("unknown", EventResult::Miss, "now", 13, ""),
+        ];
+        assert_eq!(checkout_hint(events[1..].iter()), None);
+        events.push(ev("lib", EventResult::Miss, "now", 14, &key));
+        events.push(ev("app", EventResult::Dup, "now", 15, &key));
+        let all = sessions(&events);
+        let builds = latest_builds(&all, None).unwrap();
+        let analysis = tui_sessions::analyze_session(&events, builds.latest, &all);
+        let hint = "app, lib: the output contains a checkout path. Kache uses a separate local key that other checkouts cannot reuse.";
+        assert!(
+            render(&builds, &analysis, &events, 0)
+                .iter()
+                .any(|line| line == hint)
+        );
+        assert_eq!(
+            json_body(&builds, &analysis, &events, 0)
+                .checkout_hint
+                .as_deref(),
+            Some(hint)
+        );
     }
 
     #[test]
@@ -1182,11 +1248,9 @@ mod tests {
         let mut bypass = ev("build_script_run", EventResult::Passthrough, "s2", 22, "");
         let sql_error = "build-script cache bypassed: no such column: prediction_json in SELECT schema, prediction_json, last_used FROM input_predictions WHERE identity = ?1 at offset 15";
         bypass.passthrough_reason = format!("refused|{sql_error}");
-        let events = vec![
-            ev("a", EventResult::Miss, "s1", 1, "old"),
-            ev("a", EventResult::Miss, "s2", 21, "new"),
-            bypass,
-        ];
+        let mut missed = ev("a", EventResult::Miss, "s2", 21, "new");
+        missed.key_fields.insert("args".into(), "digest".into());
+        let events = vec![ev("a", EventResult::Miss, "s1", 1, "old"), missed, bypass];
         let (lines, body) = report(&events);
         let text = lines.join("\n");
         assert!(
@@ -1247,6 +1311,20 @@ mod tests {
         assert!(text.contains("Details missing"), "{text}");
         assert!(text.contains("`explain_miss` is on"), "{text}");
         assert!(!text.contains("config set"), "{text}");
+    }
+
+    #[test]
+    fn a_build_with_only_build_script_misses_gets_no_advice_to_record_them() {
+        let name = crate::build_script::CRATE_NAME;
+        let (lines, body) = report(&[
+            ev(name, EventResult::Miss, "s1", 1, "old"),
+            ev(name, EventResult::Miss, "s2", 21, "new"),
+        ]);
+        let text = lines.join("\n");
+        let expected = "Kache records no miss details for build scripts or rustdoc";
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("explain_miss"), "{text}");
+        assert_eq!(body.causes[0].fix, expected);
     }
 
     #[test]

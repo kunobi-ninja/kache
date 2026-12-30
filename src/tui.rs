@@ -3020,6 +3020,18 @@ fn cause_row(
     }
 }
 
+fn recording_hint(missing: usize, recorded: bool, enabled: bool) -> Option<String> {
+    match (missing, recorded, enabled) {
+        (0, _, _) | (_, true, _) => None,
+        (_, false, true) => Some(format!(
+            "  Rustc misses without dependency digests: {missing}. explain_miss is on for future builds."
+        )),
+        (_, false, false) => Some(format!(
+            "  Rustc misses without dependency digests: {missing}. Set [cache] explain_miss = true to record them."
+        )),
+    }
+}
+
 /// The Why body, as lines. Pure so it can be asserted on in tests without
 /// a terminal. `width` is the inner width the lines are laid out for.
 fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
@@ -3178,27 +3190,14 @@ fn why_lines(state: &mut AppState, width: u16) -> Vec<Line<'static>> {
             muted,
         ));
     }
-    if let Some(group) = analysis
-        .causes
-        .iter()
-        .find(|group| matches!(group.cause, Cause::Unexplained))
-        && !analysis.cascade_recorded
-    {
-        lines.push(Line::styled(
-            if explain_miss {
-                "  no dependency digests on this build's misses; the next build records them (explain_miss is on)".to_string()
-            } else {
-                "  explain_miss is off: set [cache] explain_miss = true to name the crate that changed".to_string()
-            },
-            muted,
-        ));
-        if !explain_miss {
-            lines.push(Line::styled(
-                format!("  the {} cannot name the crate that changed", group.count),
-                muted,
-            ));
-        }
-    }
+    lines.extend(
+        recording_hint(
+            analysis.unrecorded_rustc,
+            analysis.cascade_recorded,
+            explain_miss,
+        )
+        .map(|hint| Line::styled(hint, muted)),
+    );
     if let Some(group) = analysis
         .causes
         .iter()

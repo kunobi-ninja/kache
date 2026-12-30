@@ -4375,7 +4375,8 @@ fn explain_crate_last_miss_rows_name_the_key_its_config_and_what_shifts_it() {
 #[test]
 fn explain_crate_diagnosis_lines_lead_with_the_cause() {
     use crate::events::EventResult;
-    let miss = build_event("dep", EventResult::Miss, 10, 20, 30, "abcdef0123456789");
+    let mut miss = build_event("dep", EventResult::Miss, 10, 20, 30, "abcdef0123456789");
+    miss.key_fields.insert("args".into(), "digest".into());
     let never = MissDiagnosis::new(&miss, false, 0, false, None, false);
     assert_eq!(
         miss_diagnosis_lines(&miss, None, &[], &never),
@@ -4664,7 +4665,10 @@ fn checkout_comparison_lines_separate_path_only_from_input_changes() {
     );
 
     let lines = compared(CheckoutVerdict::Untraced, &[], vec![]);
-    assert!(lines[0].contains("key salt or extra inputs"));
+    assert_eq!(
+        lines,
+        ["the keys differ, but no recorded input group or dependency explains the difference"]
+    );
 }
 
 #[test]

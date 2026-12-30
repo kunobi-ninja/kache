@@ -2290,6 +2290,9 @@ pub fn why_miss(config: &Config, crate_name: &str, json: bool) -> Result<()> {
             ));
         }
     }
+    diagnosis
+        .hints
+        .extend(crate::explain::checkout_hint(std::iter::once(*miss)));
     diagnosis.cause_known = diagnosis.names_a_cause() || crate::tui_sessions::is_c_compile(miss);
     diagnosis
         .hints
@@ -2658,7 +2661,7 @@ fn checkout_comparison_lines(checkout: &crate::miss_chain::CheckoutComparison) -
             "own inputs match after path normalization; dependencies differ: {dependencies}"
         )),
         CheckoutVerdict::Untraced => lines.push(
-            "no input group or dependency differs, but the keys do (key salt or extra inputs?)"
+            "the keys differ, but no recorded input group or dependency explains the difference"
                 .to_string(),
         ),
     }

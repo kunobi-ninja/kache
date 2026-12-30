@@ -1383,6 +1383,24 @@ impl RustcArgs {
         }
     }
 
+    /// The target and profile settings that drive this compile's memory use.
+    /// One library can need twice as much at `opt-level=3` as at 1.
+    pub fn memory_profile(&self) -> String {
+        let codegen = |key| match self.codegen_opts.iter().rev().find(|(k, _)| k == key) {
+            Some((_, Some(value))) => value.as_str(),
+            Some((_, None)) => "on",
+            None => "-",
+        };
+        format!(
+            "{} opt={} lto={} cgu={} debuginfo={}",
+            self.target.as_deref().unwrap_or("host"),
+            codegen("opt-level"),
+            codegen("lto"),
+            codegen("codegen-units"),
+            codegen("debuginfo"),
+        )
+    }
+
     /// Whether rustc will invoke the linker for this invocation.
     pub fn emits_link(&self) -> bool {
         self.emit.is_empty() || self.emit.iter().any(|kind| kind == "link")

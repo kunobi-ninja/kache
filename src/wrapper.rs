@@ -9775,6 +9775,17 @@ fn cc_compile_before_key(
     }
     let exit_code = result.exit_code;
     let rebuilt = RebuiltArtifacts::observed(true, &result.artifacts, rebuilt_package);
+    if file_hasher.inputs_changed_since_keyed() {
+        return cc_precompiled_skipped(
+            config,
+            crate_name,
+            event_root,
+            start,
+            "a keyed input changed during compilation".to_string(),
+            exit_code,
+            rebuilt,
+        );
+    }
     if inputs.is_none() {
         return cc_precompiled_skipped(
             config,

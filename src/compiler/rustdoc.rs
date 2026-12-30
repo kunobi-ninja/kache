@@ -1452,6 +1452,7 @@ impl crate::probe::Prober for RustdocProber {
                 .into_owned(),
             version_line: line,
             resolved_tokens: None,
+            tools: vec![],
             resolved_isysroot: None,
             resolved_resource_dir: None,
             host_version_line: None,

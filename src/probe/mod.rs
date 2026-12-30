@@ -53,6 +53,8 @@
 
 mod cache;
 mod resolve;
+mod tools;
+pub(crate) use tools::Tool;
 
 use crate::invocation::InvocationEnv;
 use crate::invocation::process::CommandExt as _;
@@ -67,7 +69,8 @@ use std::process::Command;
 /// cache miss (re-probe), never a wrong hit.
 ///
 /// 7: `resolved_tokens` keeps the paths in `-D` and prefix-map values.
-pub const PROBE_SCHEMA_VERSION: u32 = 7;
+/// 8: retain the programs named by C-family dry runs.
+pub const PROBE_SCHEMA_VERSION: u32 = 8;
 
 /// The memoized result of probing a compiler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +85,8 @@ pub struct ResolvedConfig {
     /// First line of `<cc> --version` — the version-stamped identity
     /// string. gcc, clang and Apple clang each emit a distinct line.
     pub version_line: String,
+    /// Machine-local executable selections from the raw dry run.
+    pub(crate) tools: Vec<Tool>,
     /// Codegen-semantic tokens of the resolved `cc -###` invocation —
     /// the driver's fully-expanded `-cc1` line with host-local paths
     /// sentinelled (see [`resolve`]). `None` when `-###` produced no
@@ -200,6 +205,10 @@ impl Prober for CcProber {
             .unwrap_or(req.compiler)
             .to_string();
 
+        let tools = dry_run
+            .as_ref()
+            .map(|run| tools::commands(&run.stderr, req, env))
+            .unwrap_or_default();
         let resolved = dry_run.and_then(|dry_run| {
             dry_run.resolved(req.compiler, req.windows_aware, req.per_tu_paths)
         });
@@ -213,6 +222,7 @@ impl Prober for CcProber {
             prober: self.id().to_string(),
             compiler_name,
             version_line,
+            tools,
             resolved_tokens,
             resolved_isysroot,
             resolved_resource_dir,
@@ -355,6 +365,7 @@ impl Prober for NvccProber {
             compiler_name,
             version_line,
             resolved_tokens: None,
+            tools: vec![],
             resolved_isysroot: None,
             resolved_resource_dir: None,
             host_version_line: Some(host_version_line),
@@ -562,6 +573,7 @@ pub(crate) fn probe_compiler_family_for(
                     .to_string(),
                 version_line: family_str.to_string(),
                 resolved_tokens: None,
+                tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
             },
@@ -768,6 +780,7 @@ fn probe_stderr_head(stderr: &str) -> String {
 /// What a driver resolves for one compile at the moment it is asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DriverAnswer {
+    pub tools: Vec<Tool>,
     /// As [`ResolvedConfig::resolved_tokens`].
     pub tokens: Vec<String>,
     /// See [`resolve::driver_include_dirs`].
@@ -799,6 +812,7 @@ pub(crate) fn driver_answer_for(
     let stderr = String::from_utf8_lossy(&output.stderr);
     let line = resolve::extract_cc1_line(&stderr)?;
     Some(DriverAnswer {
+        tools: tools::commands(&stderr, req, env),
         tokens: resolve::semantic_tokens(line, req.windows_aware, req.per_tu_paths),
         include_dirs: resolve::driver_include_dirs(line)?,
     })
@@ -953,6 +967,7 @@ pub(crate) fn probe_for(
     if let Some(key) = &key
         && let Some(cache_dir) = &cache_dir
         && let Some(hit) = cache::load(cache_dir, key)
+        && hit.tools.iter().all(|tool| tool.current(req, env))
     {
         return Ok(hit);
     }
@@ -1003,6 +1018,7 @@ mod tests {
                 compiler_name: "fake".to_string(),
                 version_line: "fake 1.0".to_string(),
                 resolved_tokens: None,
+                tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
                 host_version_line: None,
@@ -1889,6 +1905,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 compiler_name: "dummy".to_string(),
                 version_line: "gnu".to_string(),
                 resolved_tokens: None,
+                tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
                 host_version_line: None,
@@ -1906,6 +1923,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 compiler_name: "dummy".to_string(),
                 version_line: "clang".to_string(),
                 resolved_tokens: None,
+                tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
                 host_version_line: None,
@@ -1923,6 +1941,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 compiler_name: "dummy".to_string(),
                 version_line: "none".to_string(),
                 resolved_tokens: None,
+                tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
                 host_version_line: None,
@@ -2428,14 +2447,17 @@ printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name
         let cache_dir = dir.path().join("cache");
         let counter = dir.path().join("runs");
         let cc = dir.path().join("mock-apple-cc");
+        let clang = dir.path().join("clang");
+        kache_fs::testutil::write_executable(&clang, "#!/bin/sh\n");
         let script = format!(
             "#!/bin/sh\n\
              printf x >> '{}'\n\
              case \"$1\" in\n\
                --version) echo 'Apple clang version 21.0.0' ;;\n\
-               -###) printf '\"/usr/bin/clang\" \"-cc1\" \"-resource-dir\" \"/opt/clang/21\" \"-isysroot\" \"/opt/SDKs/MacOSX.sdk\" \"-O2\" \"a.c\"\\n' >&2 ;;\n\
+               -###) printf '\"{}\" \"-cc1\" \"-resource-dir\" \"/opt/clang/21\" \"-isysroot\" \"/opt/SDKs/MacOSX.sdk\" \"-O2\" \"a.c\"\\n' >&2 ;;\n\
              esac\n",
-            counter.display()
+            counter.display(),
+            clang.display()
         );
         std::fs::write(&cc, script).unwrap();
         let mut perms = std::fs::metadata(&cc).unwrap().permissions();
@@ -2471,5 +2493,10 @@ printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name
             runs_after_cold,
             "warm probe must serve resolved_isysroot and resolved_resource_dir from cache"
         );
+        std::fs::remove_file(&clang).unwrap();
+        let stale = probe_for(&cache_dir, &CcProber, &request, &env).unwrap();
+        assert_eq!(cold.tools[0].path.as_ref(), Some(&clang));
+        assert!(stale.tools[0].path.is_none());
+        assert!(std::fs::read_to_string(&counter).unwrap().len() > runs_after_cold);
     }
 }

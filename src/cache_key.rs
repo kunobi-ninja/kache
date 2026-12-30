@@ -11045,6 +11045,14 @@ impl<'db> FileHasher<'db> {
         Ok(())
     }
 
+    /// A second spelling shares the first path's content guard. Also check
+    /// that the alias still points at that file after the compile.
+    pub(crate) fn guard_tool_alias(&self, path: &Path, id: kache_fs::InodeId) {
+        self.guard_tool_directories
+            .borrow_mut()
+            .push((path.to_owned(), id));
+    }
+
     /// Hash a file's contents, using the persistent cache when available.
     pub fn hash(&self, path: &Path) -> Result<String> {
         self.hash_and_record(path).map(|recent| recent.hash)

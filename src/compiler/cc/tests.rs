@@ -585,6 +585,54 @@ fn terminal_formatting_shares_cc_keys_with_cold_and_warm_probes() {
     assert_ne!(key(&["-ffp-contract=off"], &warm), baseline);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_driver_alias_shares_one_read_but_both_paths_are_guarded() {
+    use crate::cache_key::FileHasher;
+    use crate::probe::{CcProber, ProbeRequest, probe_for};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let driver = root.join("cc");
+    let alias = root.join("clang");
+    kache_fs::testutil::write_executable(
+        &driver,
+        r#"#!/bin/sh
+case "$1" in
+    -###) echo ' "./clang" "-cc1" "a.c"' >&2 ;;
+    --version) echo 'fixture' ;;
+esac
+"#,
+    );
+    std::os::unix::fs::symlink(&driver, &alias).unwrap();
+    let env = InvocationEnv::from_parts(
+        Vec::<(String, String)>::new(),
+        Some(root.clone()),
+        None,
+        root.clone(),
+    );
+    let parsed = CcArgs::parse_for(&s(&[driver.to_str().unwrap(), "-c", "a.c"]), &env).unwrap();
+    let request = ProbeRequest {
+        compiler: &parsed.program,
+        args: &parsed.rest,
+        key_args: &[],
+        per_tu_paths: &[],
+        windows_aware: true,
+    };
+    let tools = probe_for(&root, &CcProber, &request, &env).unwrap().tools;
+    let mut files = FileHasher::new_for(&env);
+    files.arm_too_new_guard(crate::cache_key::stamp_clock_ns() + 60_000_000_000, 0);
+    let key = cc_toolchain_content(&parsed, &tools, &files).unwrap();
+    let observed = files.take_guarded_inputs();
+    assert_eq!(observed.len(), 1);
+    assert!(!FileHasher::guarded_inputs_moved_since_hash(&observed));
+    fs::remove_file(&alias).unwrap();
+    fs::copy(&driver, &alias).unwrap();
+    assert!(FileHasher::guarded_inputs_moved_since_hash(&observed));
+    assert_eq!(key, cc_toolchain_content(&parsed, &tools, &files).unwrap());
+    assert_eq!(files.take_guarded_inputs().len(), 2);
+    assert_ne!(key, cc_toolchain_content(&parsed, &[], &files).unwrap());
+}
+
 /// Keys before the input-race, diagnostics and resolution-validation fixes
 /// use incompatible artifact recipes. Unix only: the key runs a shell fixture.
 #[cfg(unix)]
@@ -630,6 +678,7 @@ fn a_cc_key_never_uses_an_older_artifact_schema() {
         b"cc_artifact_schema:2\n",
         b"cc_artifact_schema:3\n",
         b"cc_artifact_schema:4\n",
+        b"cc_artifact_schema:5\n",
     ] {
         let before =
             key(compiler.cache_key_under(old_schema, &parsed, &ctx, CcKeyDiscovery::Expansion));
@@ -4917,7 +4966,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &[],
         "test compiler version",
         None,
-        &crate::cache_key::FileHasher::new(),
+        &test_driver_content(&parsed),
     )
     .unwrap();
     assert_ne!(today, before);
@@ -4928,7 +4977,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &[],
         "test compiler version",
         None,
-        &crate::cache_key::FileHasher::new(),
+        &test_driver_content(&parsed),
     )
     .unwrap();
     assert_ne!(
@@ -4942,7 +4991,7 @@ fn a_memo_key_from_before_the_settle_rules_is_never_todays() {
         &[],
         "test compiler version",
         None,
-        &crate::cache_key::FileHasher::new(),
+        &test_driver_content(&parsed),
     )
     .unwrap();
     assert_ne!(
@@ -4972,8 +5021,12 @@ fn test_memo_key(parsed: &CcArgs, maps: &[CcPrefixMap], version: &str) -> Option
         maps,
         version,
         None,
-        &crate::cache_key::FileHasher::new(),
+        &test_driver_content(parsed),
     )
+}
+
+fn test_driver_content(parsed: &CcArgs) -> String {
+    cc_toolchain_content(parsed, &[], &crate::cache_key::FileHasher::new()).unwrap()
 }
 
 /// A small file that exists, to stand for the compiler: the memo key hashes
@@ -11919,7 +11972,7 @@ case "$1" in
     --version) printf 'clang version 19.0.0\n'; exit 0 ;;
     -###)
         IFS= read -r selected < selected || exit 1
-        printf ' "clang" "-cc1" "-internal-isystem" "vs/VC/Tools/MSVC/%s/include" "unit.c"\n' "$selected" >&2
+        printf ' "%s" "-cc1" "-internal-isystem" "vs/VC/Tools/MSVC/%s/include" "unit.c"\n' "$0" "$selected" >&2
         exit 0 ;;
 esac
 depfile=
@@ -12135,11 +12188,12 @@ fn a_read_set_memo_stands_only_for_the_driver_answer_it_was_recorded_under() {
             &[],
             "test compiler version",
             driver,
-            &crate::cache_key::FileHasher::new(),
+            &test_driver_content(&parsed),
         )
         .unwrap()
     };
     let answer = |tokens: &[&str], include_dirs: &[&str]| crate::probe::DriverAnswer {
+        tools: vec![],
         tokens: s(tokens),
         include_dirs: s(include_dirs),
     };
@@ -12771,6 +12825,7 @@ fn key_with_include_order(
         Some(split) => (&extra[..split], &extra[split + 1..]),
         None => (&[][..], extra),
     };
+    kache_fs::testutil::write_executable(&root.join("cc1"), "#!/bin/sh\n");
     let program = root.join("cc");
     if !program.exists() {
         kache_fs::testutil::write_executable(
@@ -12778,7 +12833,7 @@ fn key_with_include_order(
             r#"#!/bin/sh
 case "$1" in
     --version) printf 'fixture gcc 1.0\n'; exit 0 ;;
-    -###) shift; printf '"cc1"' >&2; for arg do printf ' "%s"' "$arg" >&2; done; printf '\n' >&2; exit 0 ;;
+    -###) shift; printf '"%s/cc1"' "${0%/*}" >&2; for arg do printf ' "%s"' "$arg" >&2; done; printf '\n' >&2; exit 0 ;;
 esac
 exit 1
 "#,
@@ -13349,13 +13404,14 @@ fn a_cc_memo_is_shared_across_include_orders_only_when_order_cannot_matter() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
     }
+    kache_fs::testutil::write_executable(&root.join("cc1"), "#!/bin/sh\n");
     let program = root.join("cc");
     kache_fs::testutil::write_executable(
         &program,
         r#"#!/bin/sh
 case "$1" in
     --version) printf 'fixture gcc 1.0\n'; exit 0 ;;
-    -###) shift; printf '"cc1"' >&2; for arg do printf ' "%s"' "$arg" >&2; done; printf '\n' >&2; exit 0 ;;
+    -###) shift; printf '"%s/cc1"' "${0%/*}" >&2; for arg do printf ' "%s"' "$arg" >&2; done; printf '\n' >&2; exit 0 ;;
 esac
 exit 1
 "#,
@@ -13547,13 +13603,14 @@ fn preprocess_and_compile_of_one_source_never_share_a_key() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
     fs::write(root.join("t.S"), ".text\n").unwrap();
+    kache_fs::testutil::write_executable(&root.join("cc1"), "#!/bin/sh\n");
     let program = root.join("cc");
     kache_fs::testutil::write_executable(
         &program,
         r#"#!/bin/sh
 case "$1" in
     --version) printf 'fixture gcc 1.0\n'; exit 0 ;;
-    -###) printf '"cc1" "-E" "-lang-asm" "t.S"\n' >&2; exit 0 ;;
+    -###) printf '"%s/cc1" "-E" "-lang-asm" "t.S"\n' "${0%/*}" >&2; exit 0 ;;
 esac
 exit 1
 "#,
@@ -13623,6 +13680,7 @@ fn a_c_compile_keys_alike_whatever_language_the_store_probed_first() {
     fs::write(root.join("t.S"), ".text\n").unwrap();
     fs::write(root.join("t.c"), "int t;\n").unwrap();
     let program = root.join("cc");
+    kache_fs::testutil::write_executable(&root.join("cc1"), "#!/bin/sh\n");
     // The loop visits each argument once and every branch exits.
     kache_fs::testutil::write_executable(
         &program,
@@ -13632,8 +13690,8 @@ case "$1" in
     -###)
         for arg in "$@"; do
             case "$arg" in
-                *.S) printf '"cc1" "-E" "-lang-asm" "%s"\n' "$arg" >&2; exit 0 ;;
-                *.c) printf '"cc1" "-quiet" "%s"\n' "$arg" >&2; exit 0 ;;
+                *.S) printf '"%s/cc1" "-E" "-lang-asm" "%s"\n' "${0%/*}" "$arg" >&2; exit 0 ;;
+                *.c) printf '"%s/cc1" "-quiet" "%s"\n' "${0%/*}" "$arg" >&2; exit 0 ;;
             esac
         done
         exit 1 ;;
@@ -13746,12 +13804,13 @@ exit 1
 #[cfg(unix)]
 fn gcc_like_driver(root: &Path, resolves: bool) -> PathBuf {
     let program = root.join("cc");
+    kache_fs::testutil::write_executable(&root.join("cc1"), "#!/bin/sh\n");
     let dry_run = if resolves {
         r#"-###)
         for arg in "$@"; do
             case "$arg" in
-                *.S) printf '"cc1" "-E" "-lang-asm" "%s"\n' "$arg" >&2; exit 0 ;;
-                *.c) printf '"cc1" "-quiet" "%s"\n' "$arg" >&2; exit 0 ;;
+                *.S) printf '"%s/cc1" "-E" "-lang-asm" "%s"\n' "${0%/*}" "$arg" >&2; exit 0 ;;
+                *.c) printf '"%s/cc1" "-quiet" "%s"\n' "${0%/*}" "$arg" >&2; exit 0 ;;
             esac
         done
         exit 1 ;;"#
@@ -14548,11 +14607,10 @@ fn key_under_clang_install(root: &Path, install: &str, version: &str, read: &[&s
             r#"#!/bin/sh
 case "$1" in
     --version) echo '{version}'; exit 0 ;;
-    -###) echo ' "/bin/clang" "-cc1" "-resource-dir" "{install}/clang" "-isysroot" "{install}/sdk" "unit.c"' >&2; exit 0 ;;
+    -###) printf ' "%s" "-cc1" "-resource-dir" "%s/clang" "-isysroot" "%s/sdk" "unit.c"\n' "$0" "${{0%/*}}" "${{0%/*}}" >&2; exit 0 ;;
 esac
 exit 1
-"#,
-            install = install.display()
+"#
         ),
     );
     let env = InvocationEnv::from_parts(
@@ -14916,8 +14974,15 @@ fn a_define_says_which_root_of_the_checkout_it_names() {
     let memo = |data: &str| {
         let parsed = CcArgs::parse_for(&args(data), &env).unwrap();
         let maps = cc_prefix_maps(&parsed, &[]);
-        let hasher = crate::cache_key::FileHasher::new_for(&env);
-        cc_preprocess_memo_key(&parsed, &parsed.probe_args(), &maps, "v", None, &hasher).unwrap()
+        cc_preprocess_memo_key(
+            &parsed,
+            &parsed.probe_args(),
+            &maps,
+            "v",
+            None,
+            &test_driver_content(&parsed),
+        )
+        .unwrap()
     };
     assert_ne!(memo("data"), memo("sub/data"));
     // With an expansion that ignores the value, only the tokens differ.
@@ -15270,7 +15335,7 @@ fn a_printed_object_name_keys_a_gnu_driver_unit() {
                 r#"#!/bin/sh
 case "$1" in
     --version) echo 'clang version 16.0.6'; exit 0 ;;
-    -###) echo ' "/bin/clang" "-cc1" {printed} "t.c"' >&2; exit 0 ;;
+    -###) echo ' "'"$0"'" "-cc1" {printed} "t.c"' >&2; exit 0 ;;
 esac
 exit 1
 "#

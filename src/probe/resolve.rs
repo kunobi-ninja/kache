@@ -393,6 +393,32 @@ fn gnu_program_token(line: &str) -> &str {
     }
 }
 
+/// Clang quotes every command. GCC also prints unquoted commands among
+/// banners, environment assignments and diagnostic lines.
+pub(super) fn programs(stderr: &str) -> impl Iterator<Item = String> + '_ {
+    stderr.lines().filter_map(|raw| {
+        let line = raw.trim();
+        if line.starts_with('"') {
+            return tokenize_gnu(line).into_iter().next();
+        }
+        let program = gnu_program_token(line);
+        let name = program.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let tool = matches!(
+            name,
+            "cc1" | "cc1plus" | "collect2" | "as" | "ld" | "lto1" | "lto-wrapper"
+        ) || name.ends_with("-as")
+            || name.ends_with("-ld")
+            || name.starts_with("ld.");
+        (tool
+            || (raw.starts_with(' ')
+                && program.contains('/')
+                && !program.ends_with(':')
+                && !program.contains('=')))
+        .then(|| program.to_owned())
+    })
+}
+
 /// Split a gcc cc1 line into tokens: whitespace-separated, honouring `"…"`
 /// quoting. Unlike clang's `-###` (which quotes EVERY argument), gcc quotes
 /// only args that need it (e.g. `"-mabi=lp64"`, `"-march=armv8-a+…"`), so
@@ -632,6 +658,30 @@ mod tests {
     // Apple clang 21.0.0 (arm64 macOS) — the aws-lc-sys 0.44 jitterentropy
     // flag shape of #840.
     const CLANG_UBSAN_STRIP_PATH: &str = include_str!("testdata/clang_ubsan_strip_path.txt");
+
+    #[test]
+    fn command_heads_include_assembler_and_linker_without_banner_noise() {
+        let output = r#"Target: test
+COLLECT_GCC=/bin/gcc
+ "/dir with spaces/clang" "-cc1" "file"
+ /gcc/cc1plus -quiet x.cc
+ as -o x.o
+ /bin/collect2 x.o
+ ld.lld x.o
+ "C:\\Program Files\\ld.exe" x.o
+"#;
+        assert_eq!(
+            programs(output).collect::<Vec<_>>(),
+            [
+                "/dir with spaces/clang",
+                "/gcc/cc1plus",
+                "as",
+                "/bin/collect2",
+                "ld.lld",
+                r"C:\Program Files\ld.exe"
+            ]
+        );
+    }
 
     #[test]
     fn extract_cc1_line_finds_the_compile_line_past_the_banner() {

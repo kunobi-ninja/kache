@@ -515,6 +515,7 @@ mod tests {
             compiler_name: "clang".to_string(),
             version_line: version.to_string(),
             resolved_tokens: None,
+            tools: vec![],
             resolved_isysroot: None,
             resolved_resource_dir: None,
             host_version_line: None,

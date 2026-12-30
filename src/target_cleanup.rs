@@ -31,6 +31,8 @@
 //! volume is back above the floor. [`plan`] reports what the next pass would
 //! do to one target, from the same checks.
 
+pub(crate) mod pending;
+
 use crate::config::Config;
 use crate::maintenance::{Trigger, is_quiet, unix_now_secs};
 use crate::store::{Store, TrackedTargetRoot};
@@ -252,6 +254,7 @@ pub(crate) fn unit_window(days: u64) -> Option<Duration> {
 /// the sweep stays.
 pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
     let store = Store::open(config)?;
+    pending::finish(&config.cache_dir, false);
     let programs = crate::target_processes::ActivePrograms::default();
     let window = unit_window(config.auto_clean_unused_units_days);
     let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(now);
@@ -872,32 +875,34 @@ fn remove_after_rename(
     if crate::machine::directory_identity(target) != Some(expected) || recorded() {
         return Ok(false);
     }
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let aside = target.with_file_name(format!(
-        ".{name}.kache-removing-{}-{now}",
-        std::process::id()
-    ));
-    if let Err(error) = std::fs::rename(target, &aside) {
+    let removal = pending::Pending::begin(cache_dir, target, expected, now);
+    let aside = removal.aside.as_path();
+    if let Err(error) = std::fs::rename(target, aside) {
+        removal.forget();
         return refused(error, crate::cli::target_in_use(target));
     }
-    after_rename(&aside);
-    let unchanged = crate::machine::directory_identity(&aside) == Some(expected)
-        && std::fs::symlink_metadata(&aside).is_ok_and(|meta| meta.file_type().is_dir())
-        && !looks_like_a_source_root(&aside);
-    if !unchanged
-        || crate::cli::target_in_use(&aside)
-        || crate::target_processes::ActivePrograms::default().uses(&aside)
-    {
+    after_rename(aside);
+    let unchanged = crate::machine::directory_identity(aside) == Some(expected)
+        && std::fs::symlink_metadata(aside).is_ok_and(|meta| meta.file_type().is_dir());
+    if !unchanged || keep_renamed_target(aside) {
         if std::fs::symlink_metadata(target).is_err() {
-            std::fs::rename(&aside, target)?;
+            std::fs::rename(aside, target)?;
+            removal.forget();
         }
         return Ok(false);
     }
     // A build that starts now gets a new directory and never sees this one,
     // so it need not wait for the deletion.
     drop(reservation);
-    delete(&aside)?;
+    delete(aside)?;
+    removal.forget();
     Ok(true)
+}
+
+fn keep_renamed_target(aside: &Path) -> bool {
+    looks_like_a_source_root(aside)
+        || crate::cli::target_in_use(aside)
+        || crate::target_processes::ActivePrograms::default().uses(aside)
 }
 
 /// A rename that fails while a build holds the directory means it is in
@@ -2370,6 +2375,181 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         assert!(!remove(&target, identity, 7, cache.path()).unwrap());
         assert!(target.join("Cargo.toml").exists());
+    }
+
+    #[test]
+    fn removal_succeeds_without_a_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::write(cache.join("pending-target-removals"), "").unwrap();
+        let target = root.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let identity = crate::machine::directory_identity(&target).unwrap();
+        assert!(remove_unless(&target, identity, 7, &cache, || false).unwrap());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn interrupted_removal_ignores_an_invalid_receipt_name() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let records = cache.join("pending-target-removals");
+        let receipt = std::fs::read_dir(&records)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let copy = records.join("invalid");
+        std::fs::copy(receipt.path(), &copy).unwrap();
+        assert_eq!(pending::finish(&cache, false), [aside]);
+        assert!(copy.is_file());
+    }
+
+    #[test]
+    fn interrupted_removal_survives_a_confirmed_scan() {
+        use crate::cli::{CleanScope, clean};
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let scope = CleanScope::Scan(root.path().to_owned());
+        clean(&config(&cache, true, 0), false, true, false, scope).unwrap();
+        assert!(aside.is_dir());
+    }
+
+    fn interrupt(cache: &Path, target: &Path) -> PathBuf {
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        let identity = crate::machine::directory_identity(target).unwrap();
+        let mut renamed = PathBuf::new();
+        let error = remove_after_rename(
+            target,
+            identity,
+            7,
+            cache,
+            || false,
+            |aside| renamed = aside.to_owned(),
+            |aside| {
+                assert!(
+                    !pending::finish(cache, false)
+                        .iter()
+                        .any(|path| path == aside)
+                );
+                std::fs::remove_dir(aside.join("debug"))?;
+                Err(std::io::ErrorKind::Interrupted.into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        renamed
+    }
+
+    #[test]
+    fn interrupted_removal_survives_a_rebuild_and_finishes_on_sweep() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        let aside = interrupt(&cache, &target);
+        assert!(aside.exists());
+        let other = interrupt(&cache, &target);
+        assert!(!aside.exists());
+        assert!(other.exists());
+        std::fs::create_dir(&target).unwrap();
+        let fake = root
+            .path()
+            .join(".target.kache-removing-7-0123456789abcdef0123456789abcdef");
+        std::fs::create_dir(&fake).unwrap();
+        std::fs::write(
+            fake.join("CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )
+        .unwrap();
+        sweep(&config(&cache, true, 0), unix_now_secs()).unwrap();
+        assert!(!aside.exists());
+        assert!(!other.exists());
+        assert!(target.is_dir());
+        assert!(fake.join("CACHEDIR.TAG").exists());
+        assert_eq!(
+            std::fs::read_dir(cache.join("pending-target-removals"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn interrupted_removal_checks_identity_source_and_cargo_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let saved = root.path().join("saved");
+        std::fs::rename(&aside, &saved).unwrap();
+        std::fs::create_dir(&aside).unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        std::fs::remove_dir(&aside).unwrap();
+        std::fs::rename(saved, &aside).unwrap();
+        let manifest = aside.join("Cargo.toml");
+        std::fs::write(&manifest, "").unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        std::fs::remove_file(manifest).unwrap();
+        std::fs::create_dir(aside.join("debug")).unwrap();
+        let lock = std::fs::File::create(aside.join("debug/.cargo-lock")).unwrap();
+        lock.lock().unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        lock.unlock().unwrap();
+        drop(lock);
+        assert_eq!(pending::finish(&cache, false), [aside]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn interrupted_removal_keeps_a_symlink_and_never_follows_children() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let target = root.path().join("target");
+        let aside = interrupt(&cache, &target);
+        std::fs::rename(&aside, &target).unwrap();
+        symlink(&target, &aside).unwrap();
+        assert!(pending::finish(&cache, false).is_empty());
+        assert!(aside.is_symlink());
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::rename(&target, &aside).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "").unwrap();
+        symlink(&target, aside.join("link")).unwrap();
+        assert_eq!(pending::finish(&cache, false), [aside]);
+        assert!(target.join("keep").exists());
+    }
+
+    #[test]
+    fn interrupted_removal_forgets_a_missing_directory_only_after_preview() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let records = cache.join("pending-target-removals");
+        std::fs::remove_dir(&aside).unwrap();
+        assert!(pending::finish(&cache, true).is_empty());
+        assert_eq!(std::fs::read_dir(&records).unwrap().count(), 1);
+        assert!(pending::finish(&cache, false).is_empty());
+        assert_eq!(std::fs::read_dir(&records).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn interrupted_removal_preview_and_confirmed_clean() {
+        use crate::cli::{CleanScope, TrackedSelection, clean};
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let config = config(&cache, true, 0);
+        let aside = interrupt(&cache, &root.path().join("target"));
+        let scope = || CleanScope::Tracked(TrackedSelection::StaleOrOrphaned(0));
+        assert_eq!(pending::finish(&cache, true), std::slice::from_ref(&aside));
+        clean(&config, true, true, false, scope()).unwrap();
+        clean(&config, false, false, true, scope()).unwrap();
+        assert!(aside.is_dir());
+        clean(&config, false, true, false, scope()).unwrap();
+        assert!(!aside.exists());
     }
 
     #[test]

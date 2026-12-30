@@ -5222,8 +5222,20 @@ fn can_widen(selection: TrackedSelection) -> bool {
 enum PlanEnd {
     /// `--dry-run`: names the command that removes what it selected.
     DryRun,
+    /// Only previously interrupted deletions finished.
+    Recovered,
     /// A clean that found nothing to remove.
     NothingRemoved,
+}
+
+fn plan_end(dry_run: bool, recovered: bool) -> PlanEnd {
+    if dry_run {
+        PlanEnd::DryRun
+    } else if recovered {
+        PlanEnd::Recovered
+    } else {
+        PlanEnd::NothingRemoved
+    }
 }
 
 /// Whether a tracked clean reads every target kache knows. A preview, or a
@@ -5819,6 +5831,22 @@ fn clean_with_terminal(
         CleanScope::Tracked(selection) => (std::env::current_dir()?, Some(*selection)),
     };
     let preview = dry_run || (json && !yes);
+    let interrupted =
+        if matches!(selection, Some(TrackedSelection::StaleOrOrphaned(_))) && (preview || yes) {
+            crate::target_cleanup::pending::finish(&config.cache_dir, preview)
+        } else {
+            Vec::new()
+        };
+    if !json {
+        for path in &interrupted {
+            let action = if preview {
+                "Would finish removing"
+            } else {
+                "Finished removing"
+            };
+            println!("{action} {}", path.display());
+        }
+    }
     let (mut targets, skipped, orphans) = {
         let _ticker = term::Ticker::start("Measuring target directories");
         if let Some(selection) = selection {
@@ -5842,11 +5870,7 @@ fn clean_with_terminal(
         .as_ref()
         .filter(|_| prints_plan(json, dry_run, targets.len()))
     {
-        let end = if dry_run {
-            PlanEnd::DryRun
-        } else {
-            PlanEnd::NothingRemoved
-        };
+        let end = plan_end(dry_run, !interrupted.is_empty());
         let notes = if dry_run {
             let paths: Vec<&std::path::Path> = plan
                 .removed
@@ -5885,6 +5909,8 @@ fn clean_with_terminal(
         #[derive(serde::Serialize)]
         struct Body<'a> {
             targets: Vec<TargetBody>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            interrupted_removals: Vec<String>,
             /// Tracked targets this clean leaves, in a preview or when it
             /// removes nothing: the rows the text shows under Keep.
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -5907,6 +5933,10 @@ fn clean_with_terminal(
         }
         let now = kache_store::markers::now_epoch_secs();
         let body = Body {
+            interrupted_removals: interrupted
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect(),
             kept: plan.as_ref().map(|plan| plan.kept.as_slice()),
             targets: targets
                 .iter()
@@ -5980,6 +6010,7 @@ fn clean_with_terminal(
         );
         let removed_paths: Vec<String> = deleted_targets(&to_remove, &failed, &skipped)
             .map(|target| target.path.display().to_string())
+            .chain(interrupted.iter().map(|path| path.display().to_string()))
             .collect();
         forget_removed_targets(config, &to_remove, &failed, &skipped)?;
         if json {
@@ -6940,7 +6971,7 @@ fn plan_lines(
         lines.push(String::new());
         lines.push(match end {
             PlanEnd::DryRun => format!("Forget   {entries} (`kache clean` forgets them)"),
-            PlanEnd::NothingRemoved => format!("Forgot   {entries}"),
+            PlanEnd::Recovered | PlanEnd::NothingRemoved => format!("Forgot   {entries}"),
         });
     }
     lines.push(String::new());
@@ -6953,6 +6984,7 @@ fn plan_lines(
     lines.push(String::new());
     lines.push(match end {
         PlanEnd::DryRun => "Dry run, nothing removed.".to_string(),
+        PlanEnd::Recovered => "No other targets removed.".to_string(),
         PlanEnd::NothingRemoved => "Nothing removed.".to_string(),
     });
     for action in &plan.next {

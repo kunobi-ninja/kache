@@ -10299,6 +10299,13 @@ fn test_cache_line() -> CacheLine {
 }
 
 #[test]
+fn clean_plan_end_distinguishes_preview_and_recovery() {
+    assert_eq!(plan_end(true, true), PlanEnd::DryRun);
+    assert_eq!(plan_end(false, true), PlanEnd::Recovered);
+    assert_eq!(plan_end(false, false), PlanEnd::NothingRemoved);
+}
+
+#[test]
 fn a_tracked_clean_reads_every_target_only_when_it_shows_them() {
     assert!(builds_plan(true, 3), "a preview shows what it keeps");
     assert!(

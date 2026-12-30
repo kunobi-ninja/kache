@@ -1198,7 +1198,7 @@ impl RustcArgs {
         else {
             return false;
         };
-        let metadata_only = !self.emit.is_empty() && !self.emit.iter().any(|e| e == "link");
+        let metadata_only = !self.emits_link();
         if !metadata_only {
             return false;
         }

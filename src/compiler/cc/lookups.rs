@@ -497,10 +497,10 @@ fn search_paths(cwd: &Path, sysroot: &Path, value: &Path) -> Vec<PathBuf> {
 /// The files a command line includes before the source.
 fn forced_includes(rest: &[String], dialect: Dialect) -> Vec<String> {
     let (separate, joined): (&[&str], &[&str]) = match dialect {
-        Dialect::Gnu => (&["-include", "--include", "-imacros"], &["--include="]),
+        Dialect::Gnu => (&["-include", "--include", "-imacros"], &[]),
         Dialect::Cl => (
             &["-include", "--include", "-imacros", "/FI", "-FI"],
-            &["--include=", "/FI", "-FI"],
+            &["/FI", "-FI"],
         ),
     };
     let mut names = Vec::new();
@@ -508,7 +508,9 @@ fn forced_includes(rest: &[String], dialect: Dialect) -> Vec<String> {
     while let Some(arg) = args.next() {
         if separate.contains(&arg.as_str()) {
             names.extend(args.next().cloned());
-        } else if let Some(name) = joined.iter().find_map(|flag| arg.strip_prefix(flag)) {
+        } else if let Some(name) = joined_forced_include(arg)
+            .or_else(|| joined.iter().find_map(|flag| arg.strip_prefix(flag)))
+        {
             names.push(name.to_owned());
         }
     }

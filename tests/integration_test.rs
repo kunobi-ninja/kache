@@ -2073,6 +2073,21 @@ fn test_cc_relative_depinfo_stays_writable_across_repeated_hits() {
 /// source dir is not. The second dir must hit the first dir's entry.
 #[test]
 fn test_cc_forced_include_and_param_converge_across_clones_issue_580() {
+    cc_forced_include_and_param_converge_across_clones(|header| {
+        format!("--include={}", header.display())
+    });
+}
+
+/// aws-lc-sys 0.48 writes the forced include as `-include<file>`, joined,
+/// since QNX's qcc rejects `--include=`. It must converge the same way.
+#[test]
+fn test_cc_joined_short_forced_include_converges_across_clones() {
+    cc_forced_include_and_param_converge_across_clones(|header| {
+        format!("-include{}", header.display())
+    });
+}
+
+fn cc_forced_include_and_param_converge_across_clones(spell: impl Fn(&Path) -> String) {
     let probe_dir = TempDir::new().unwrap();
     if !cc_accepts_gnu_forced_include(probe_dir.path()) {
         eprintln!(
@@ -2108,7 +2123,7 @@ fn test_cc_forced_include_and_param_converge_across_clones_issue_580() {
         std::fs::write(clone.path().join("bcm.c"), source).unwrap();
     }
 
-    let forced_include = format!("--include={}", prefix_header.display());
+    let forced_include = spell(&prefix_header);
     let args = [
         "cc",
         "-c",

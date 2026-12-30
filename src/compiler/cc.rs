@@ -5549,6 +5549,26 @@ fn cc_driver_path(parsed: &CcArgs) -> Option<PathBuf> {
         .resolve_program(Path::new(&parsed.program))
 }
 
+fn stable_tool_id(
+    before: Option<kache_fs::InodeId>,
+    after: Option<kache_fs::InodeId>,
+) -> Option<kache_fs::InodeId> {
+    before.filter(|id| id.ino != 0 && Some(*id) == after)
+}
+
+fn cc_tool_role(name: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(windows)]
+    {
+        let mut role = name.to_ascii_lowercase();
+        if role.ends_with(".exe") {
+            role.truncate(role.len() - 4);
+        }
+        role.into()
+    }
+    #[cfg(not(windows))]
+    name.into()
+}
+
 /// The memo and artifact must agree on the programs that read the source.
 fn cc_toolchain_content(
     parsed: &CcArgs,
@@ -5559,7 +5579,7 @@ fn cc_toolchain_content(
     let mut hash = blake3::Hasher::new();
     let mut seen: Vec<(PathBuf, Option<kache_fs::InodeId>, String)> = Vec::new();
     let mut fold = |role: &str, path: &Path| -> Result<()> {
-        let id = kache_fs::file_identity(path).ok().filter(|id| id.ino != 0);
+        let id = kache_fs::file_identity(path).ok();
         let digest = if let Some((first, _, digest)) = seen
             .iter()
             .find(|(first, other, _)| first == path || (id.is_some() && id == *other))
@@ -5572,6 +5592,8 @@ fn cc_toolchain_content(
             let digest = files.hash(path).with_context(|| {
                 CcHiddenInput::Tool(format!("cc: cannot read {role} tool {}", path.display()))
             })?;
+            // Only lend this digest to aliases if the path survived the read.
+            let id = stable_tool_id(id, kache_fs::file_identity(path).ok());
             seen.push((path.to_owned(), id, digest));
             &seen.last().unwrap().2
         };
@@ -5587,7 +5609,7 @@ fn cc_toolchain_content(
             .file_name()
             .and_then(OsStr::to_str)
             .context("cc: missing tool name")?;
-        fold(role, path)?;
+        fold(&cc_tool_role(role), path)?;
     }
     Ok(hash.finalize().to_hex().to_string())
 }

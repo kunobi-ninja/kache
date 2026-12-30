@@ -398,6 +398,12 @@ fn gnu_program_token(line: &str) -> &str {
 pub(super) fn programs(stderr: &str) -> impl Iterator<Item = String> + '_ {
     stderr.lines().filter_map(|raw| {
         let line = raw.trim();
+        if let Some((name, _)) = line.split_once('=')
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        {
+            return None;
+        }
         if line.starts_with('"') {
             return tokenize_gnu(line).into_iter().next();
         }
@@ -410,12 +416,8 @@ pub(super) fn programs(stderr: &str) -> impl Iterator<Item = String> + '_ {
         ) || name.ends_with("-as")
             || name.ends_with("-ld")
             || name.starts_with("ld.");
-        (tool
-            || (raw.starts_with(' ')
-                && program.contains('/')
-                && !program.ends_with(':')
-                && !program.contains('=')))
-        .then(|| program.to_owned())
+        (tool || (raw.starts_with(' ') && program.contains('/') && !program.ends_with(':')))
+            .then(|| program.to_owned())
     })
 }
 
@@ -658,6 +660,80 @@ mod tests {
     // Apple clang 21.0.0 (arm64 macOS) — the aws-lc-sys 0.44 jitterentropy
     // flag shape of #840.
     const CLANG_UBSAN_STRIP_PATH: &str = include_str!("testdata/clang_ubsan_strip_path.txt");
+
+    #[test]
+    fn program_heads_distinguish_assignments_paths_and_diagnostics() {
+        let output = "arm-none-eabi-as\narm-none-eabi-ld\n /tmp/custom\n /tmp/error:\n X=/tmp/custom\nCOLLECT_GCC=/usr/bin/x86_64-linux-gnu-as\n /tmp/a=b/custom\n/tmp/custom";
+        assert_eq!(
+            programs(output).collect::<Vec<_>>(),
+            [
+                "arm-none-eabi-as",
+                "arm-none-eabi-ld",
+                "/tmp/custom",
+                "/tmp/a=b/custom"
+            ]
+        );
+    }
+
+    #[test]
+    fn ubuntu_gcc_link_programs() {
+        let output = r#"Using built-in specs.
+COLLECT_GCC=gcc
+COLLECT_LTO_WRAPPER=/usr/libexec/gcc/x86_64-linux-gnu/13/lto-wrapper
+OFFLOAD_TARGET_NAMES=nvptx-none:amdgcn-amdhsa
+Target: x86_64-linux-gnu
+Configured with: ../src/configure -v --prefix=/usr --enable-default-pie --enable-languages=c,c++
+Thread model: posix
+Supported LTO compression algorithms: zlib zstd
+gcc version 13.3.0 (Ubuntu 13.3.0-6ubuntu2)
+COLLECT_GCC_OPTIONS='-o' 'x' '-mtune=generic' '-march=x86-64' '-dumpdir' 'x-'
+ /usr/libexec/gcc/x86_64-linux-gnu/13/cc1 -quiet -imultiarch x86_64-linux-gnu x.c -quiet -dumpdir x- -dumpbase x.c -dumpbase-ext .c "-mtune=generic" "-march=x86-64" -fasynchronous-unwind-tables -o /tmp/ccA12b.s
+COLLECT_GCC_OPTIONS='-o' 'x' '-mtune=generic' '-march=x86-64' '-dumpdir' 'x-'
+ as --64 -o /tmp/ccC34d.o /tmp/ccA12b.s
+COMPILER_PATH=/usr/libexec/gcc/x86_64-linux-gnu/13/:/usr/libexec/gcc/x86_64-linux-gnu/
+LIBRARY_PATH=/usr/lib/gcc/x86_64-linux-gnu/13/:/lib/x86_64-linux-gnu/:/usr/lib/x86_64-linux-gnu/:/lib/:/usr/lib/
+COLLECT_GCC_OPTIONS='-o' 'x' '-mtune=generic' '-march=x86-64' '-dumpdir' 'x.'
+ /usr/libexec/gcc/x86_64-linux-gnu/13/collect2 -plugin /usr/libexec/gcc/x86_64-linux-gnu/13/liblto_plugin.so -plugin-opt=/usr/libexec/gcc/x86_64-linux-gnu/13/lto-wrapper --build-id --eh-frame-hdr -m elf_x86_64 --hash-style=gnu --as-needed -dynamic-linker /lib64/ld-linux-x86-64.so.2 -pie -o x /usr/lib/x86_64-linux-gnu/Scrt1.o /usr/lib/x86_64-linux-gnu/crti.o /usr/lib/gcc/x86_64-linux-gnu/13/crtbeginS.o -L/usr/lib/gcc/x86_64-linux-gnu/13 /tmp/ccC34d.o -lgcc --as-needed -lgcc_s --no-as-needed -lc -lgcc --as-needed -lgcc_s --no-as-needed /usr/lib/gcc/x86_64-linux-gnu/13/crtendS.o /usr/lib/x86_64-linux-gnu/crtn.o
+COLLECT_GCC_OPTIONS='-o' 'x' '-mtune=generic' '-march=x86-64' '-dumpdir' 'x.'
+"#;
+        assert_eq!(
+            programs(output).collect::<Vec<_>>(),
+            [
+                "/usr/libexec/gcc/x86_64-linux-gnu/13/cc1",
+                "as",
+                "/usr/libexec/gcc/x86_64-linux-gnu/13/collect2"
+            ]
+        );
+    }
+
+    #[test]
+    fn mingw_gcc_link_programs() {
+        let output = r#"Using built-in specs.
+COLLECT_GCC=c:/mingw64/bin/gcc.exe
+COLLECT_LTO_WRAPPER=c:/mingw64/libexec/gcc/x86_64-w64-mingw32/13.2.0/lto-wrapper.exe
+Target: x86_64-w64-mingw32
+Configured with: ../configure --prefix=/mingw64 --enable-languages=c,c++
+Thread model: posix
+gcc version 13.2.0 (Rev3, Built by MSYS2 project)
+COLLECT_GCC_OPTIONS='-o' 'x.exe' '-mtune=generic' '-march=x86-64'
+ c:/mingw64/libexec/gcc/x86_64-w64-mingw32/13.2.0/cc1.exe -quiet x.c -dumpbase x.c -dumpbase-ext .c -o c:/temp/ccABC.s
+COLLECT_GCC_OPTIONS='-o' 'x.exe' '-mtune=generic' '-march=x86-64'
+ c:/mingw64/bin/as.exe --64 -o c:/temp/ccDEF.o c:/temp/ccABC.s
+COMPILER_PATH=c:/mingw64/libexec/gcc/x86_64-w64-mingw32/13.2.0/;c:/mingw64/bin/
+LIBRARY_PATH=c:/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/;c:/mingw64/lib/
+COLLECT_GCC_OPTIONS='-o' 'x.exe' '-mtune=generic' '-march=x86-64'
+ c:/mingw64/libexec/gcc/x86_64-w64-mingw32/13.2.0/collect2.exe -m i386pep -o x.exe c:/mingw64/lib/crt2.o c:/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/crtbegin.o -Lc:/mingw64/lib c:/temp/ccDEF.o -lmingw32 -lgcc -lmingwex -lmsvcrt -lkernel32 c:/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/crtend.o
+COLLECT_GCC_OPTIONS='-o' 'x.exe' '-mtune=generic' '-march=x86-64'
+"#;
+        assert_eq!(
+            programs(output).collect::<Vec<_>>(),
+            [
+                "c:/mingw64/libexec/gcc/x86_64-w64-mingw32/13.2.0/cc1.exe",
+                "c:/mingw64/bin/as.exe",
+                "c:/mingw64/libexec/gcc/x86_64-w64-mingw32/13.2.0/collect2.exe"
+            ]
+        );
+    }
 
     #[test]
     fn command_heads_include_assembler_and_linker_without_banner_noise() {

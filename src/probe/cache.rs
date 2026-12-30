@@ -254,6 +254,8 @@ fn probe_key_from_parts(
     h.update(PROBE_SCHEMA_VERSION.to_string().as_bytes());
     h.update(b"\nprober:");
     h.update(prober_id.as_bytes());
+    h.update(b"\ncompiler_name:");
+    h.update(Path::new(req.compiler).file_name()?.as_encoded_bytes());
     h.update(b"\ncompiler_path:");
     h.update(resolved.to_string_lossy().as_bytes());
     h.update(b"\ncompiler_stat:");
@@ -531,6 +533,20 @@ mod tests {
             per_tu_paths: &[],
             windows_aware: true,
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn probe_key_distinguishes_driver_symlinks() {
+        let root = TempDir::new().unwrap();
+        let binary = root.path().join("ccache");
+        kache_fs::testutil::write_executable(&binary, "#!/bin/sh\n");
+        let env = env_in(&root, &[("PATH", ".")], ".");
+        let key = |name: &str| {
+            std::os::unix::fs::symlink(&binary, root.path().join(name)).unwrap();
+            probe_key_for("cc", &req(name), &env).unwrap()
+        };
+        assert_ne!(key("gcc"), key("g++"));
     }
 
     #[test]

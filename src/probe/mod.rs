@@ -193,10 +193,9 @@ impl Prober for CcProber {
     ) -> Result<ResolvedConfig> {
         // The dry run goes first: it says whether the launched file is the
         // driver, and that decides whether `--version` has to be asked.
-        let dry_run = dry_run(req.compiler, req.args, env);
-        let driver = dry_run
-            .as_ref()
-            .and_then(|dry_run| resolve::driver_identity(&dry_run.stderr));
+        let dry_run = dry_run(req.compiler, req.args, env)
+            .context("cc: dry run failed to start or was terminated")?;
+        let driver = resolve::driver_identity(&dry_run.stderr);
         let version_line =
             cc_version_line(self.id(), req.compiler, env, cache_dir, driver.as_ref())?;
         let compiler_name = Path::new(req.compiler)
@@ -205,13 +204,8 @@ impl Prober for CcProber {
             .unwrap_or(req.compiler)
             .to_string();
 
-        let tools = dry_run
-            .as_ref()
-            .map(|run| tools::commands(&run.stderr, req, env))
-            .unwrap_or_default();
-        let resolved = dry_run.and_then(|dry_run| {
-            dry_run.resolved(req.compiler, req.windows_aware, req.per_tu_paths)
-        });
+        let tools = tools::commands(&dry_run.stderr, req, env);
+        let resolved = dry_run.resolved(req.compiler, req.windows_aware, req.per_tu_paths);
         let (resolved_tokens, resolved_isysroot, resolved_resource_dir) = match resolved {
             Some(inv) => (Some(inv.tokens), inv.isysroot, inv.resource_dir),
             None => (None, None, None),
@@ -693,11 +687,11 @@ fn run_family_probe_for(program: &str, env: &InvocationEnv) -> Result<Option<Pro
 /// fully-resolved command lines to stderr without compiling.
 struct DryRun {
     stderr: String,
-    exit_code: Option<i32>,
+    exit_code: i32,
     stdout_lines: usize,
 }
 
-/// Run `cc -### <args>`, or `None` when the compiler cannot be launched.
+/// Run `cc -### <args>`, or `None` when the compiler cannot be launched or exits by signal.
 fn dry_run(compiler: &str, args: &[String], env: &InvocationEnv) -> Option<DryRun> {
     let output = env
         .command(compiler)
@@ -709,7 +703,7 @@ fn dry_run(compiler: &str, args: &[String], env: &InvocationEnv) -> Option<DryRu
         .ok()?;
     Some(DryRun {
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: output.status.code(),
+        exit_code: output.status.code()?,
         stdout_lines: line_count(&output.stdout),
     })
 }
@@ -1209,6 +1203,8 @@ case "$1" in
     [ "$flavor" != broken ] || exit 1
     printf 'mock-cc (%s) 1.0\n' "$flavor" ;;
   '-###')
+    [ "$flavor" != signal ] || kill -TERM "$$"
+    [ "$flavor" != empty ] || exit 1
     [ "$flavor" = bare ] || printf 'mock-cc version 1.0 (%s)\nTarget: test\n' "$flavor" >&2
     printf ' "%s" "-cc1" "%s" "unit.c"\n' "$0" "$2" >&2 ;;
   *) exit 76 ;;
@@ -1293,6 +1289,32 @@ printf 'wrapper-cc %s\n' "$selected"
                 })
                 .count()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_dry_runs_retry_but_empty_answers_are_cached() {
+        let driver = BanneredDriver::new();
+        assert!(driver.probe("one", "signal", "-O1").is_err());
+        let empty = driver.probe("one", "empty", "-O1").unwrap();
+        assert!(empty.tools.is_empty());
+        assert_eq!(driver.probe("one", "normal", "-O1").unwrap(), empty);
+        assert_eq!(driver.runs(), ["-###", "-###", "--version"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlaunchable_dry_run_leaves_no_record() {
+        let driver = BanneredDriver::new();
+        let env = driver.env("one", "normal");
+        let compiler = driver.root.join("cc");
+        let mut request = req(compiler.to_str().unwrap());
+        let args = [String::from("bad\0arg")];
+        request.args = &args;
+        let cache = driver.root.join("cache");
+        assert!(probe_for(&cache, &CcProber, &request, &env).is_err());
+        let key = cache::probe_key_for(CcProber.id(), &request, &env).unwrap();
+        assert!(cache::load(&cache, &key).is_none());
     }
 
     #[cfg(unix)]

@@ -1319,6 +1319,10 @@ pub(crate) mod tests {
             seed_incremental: true,
             incremental_seed_from: None,
             incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+            incremental_seed_store_max_size:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+            incremental_seed_store_max_seeds:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -1464,6 +1468,10 @@ pub(crate) mod tests {
             seed_incremental: true,
             incremental_seed_from: None,
             incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+            incremental_seed_store_max_size:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+            incremental_seed_store_max_seeds:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -1818,6 +1826,10 @@ pub(crate) mod tests {
             seed_incremental: true,
             incremental_seed_from: None,
             incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+            incremental_seed_store_max_size:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+            incremental_seed_store_max_seeds:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,
@@ -2020,6 +2032,10 @@ pub(crate) mod tests {
             seed_incremental: true,
             incremental_seed_from: None,
             incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+            incremental_seed_store_max_size:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+            incremental_seed_store_max_seeds:
+                kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
             unstable: Default::default(),
             event_log_max_size: 1024 * 1024,
             event_log_keep_lines: 1000,

@@ -176,6 +176,8 @@ fn managed_cargo(
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("CARGO_BUILD_RUSTFLAGS")
         .env_remove("KACHE_INCREMENTAL_SEED_MAX_SIZE")
+        .env_remove("KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE")
+        .env_remove("KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS")
         .env("RUSTFLAGS", "");
     if library {
         command.arg("--lib");

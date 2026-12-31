@@ -34,7 +34,9 @@ mod seed_origin;
 mod seed_store;
 mod worktree_seed;
 pub(crate) use cleanup::{preview_stale, prune_stale};
-pub(crate) use seed_store::{clear_seed_store, seed_store_bytes, seed_store_profile};
+pub(crate) use seed_store::{
+    SeedStoreSizes, clear_seed_store, seed_store_bytes, seed_store_profile,
+};
 pub(crate) use worktree_seed::{
     compiler_supports_automatic_seed, may_show_private_cwd, private_cwd,
 };

@@ -116,6 +116,14 @@ path         = "tools/profiler/rust-api/build.rs"
 mode         = "patch"
 content_file = "../bench-firefox/patches/firefox-gecko-profiler-bindgen.patch"
 
+# Since Rust 1.100, std needs synchronization.lib for WaitOnAddress and
+# WakeByAddress*. Firefox does not link it into crashhelper.exe, so the build
+# stops with undefined symbols. Ours, not an upstream fix.
+[[file]]
+path         = "toolkit/crashreporter/crash_helper/moz.build"
+mode         = "patch"
+content_file = "../bench-firefox/patches/firefox-crashhelper-synchronization.patch"
+
 # v1 gates. min_key_stability_pct is relaxed (cross-path convergence on Windows
 # is unsolved); max_passthrough_pct + max_errors are the meaningful gates that
 # catch an unclassified clang-cl flag falling through to passthrough (#438).

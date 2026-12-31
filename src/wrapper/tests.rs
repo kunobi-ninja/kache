@@ -1400,6 +1400,7 @@ fn held_bytes_are_left_out_of_the_trigger_until_they_expire() {
     assert_eq!(recent_held_bytes(slow(30_000), 50 + 600), 0);
     assert_eq!(recent_held_bytes(slow(60_000), 50 + 1199), 3900);
     assert_eq!(recent_held_bytes(slow(60_000), 50 + 1200), 0);
+    assert_eq!(recent_held_bytes(slow(u64::MAX), 50 + 21_599), 3900);
     assert_eq!(recent_held_bytes(slow(u64::MAX), 50 + 21_600), 0);
 
     assert!(!auto_gc_due_at(

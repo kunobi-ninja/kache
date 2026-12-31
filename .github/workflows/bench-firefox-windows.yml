@@ -61,7 +61,7 @@ jobs:
       (github.repository == 'kunobi-ninja/kache' || vars.ENABLE_BENCHMARKS == 'true') &&
       (github.event_name == 'schedule' || inputs.arm == 'both' || inputs.arm == 'cross-clone')
     runs-on: ${{ fromJSON(vars.BENCH_RUNNER_WINDOWS || (github.repository == 'kunobi-ninja/kache' && '["self-hosted","Windows","X64","kunobi-windows"]')) }}
-    timeout-minutes: 420
+    timeout-minutes: 540
     defaults:
       run:
         shell: bash
@@ -158,7 +158,9 @@ jobs:
           reshim: false
 
       - name: Run bench (firefox-windows)
-        timeout-minutes: 360
+        # Same limits as the pull job. Both share the machine: about 40 min of
+        # setup, then 3 h cold and 2.5 h warm, which 6 h cut off at the end.
+        timeout-minutes: 480
         # The fuller `firefox-windows` profile is a unique substring, so it
         # selects bench-firefox-windows directly — no `os:` workaround needed
         # (the `bench` recipe already ANDs suite:bench + backend:kache).

@@ -9178,7 +9178,7 @@ fn prepare_worktree_compiler_args(
         };
         if let Some(store) = crate::incremental_policy::seed_store_profile(&config.cache_dir) {
             let read = reads_seed_store(looked, config.incremental_seed_from.is_some());
-            lease.keep_seed_in(store, config.incremental_seed_max_size, read);
+            lease.keep_seed_in(store, seed_store_sizes(config), read);
         }
         (
             lease.worktree_compiler_args_from(
@@ -9196,6 +9196,15 @@ fn prepare_worktree_compiler_args(
         lease.worktree_seed_donor().is_some(),
     );
     (compiler_args, attempt)
+}
+
+/// The seed store's configured sizes: what one seed, and all of them, may hold.
+fn seed_store_sizes(config: &Config) -> crate::incremental_policy::SeedStoreSizes {
+    crate::incremental_policy::SeedStoreSizes {
+        seed_bytes: config.incremental_seed_max_size,
+        store_bytes: config.incremental_seed_store_max_size,
+        seeds: config.incremental_seed_store_max_seeds,
+    }
 }
 
 /// Only an automatic donor search falls back to the cache directory's seeds.

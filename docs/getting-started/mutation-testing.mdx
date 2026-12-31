@@ -69,9 +69,13 @@ the newest finalized session under the cache directory, in
 `incremental-seeds/`. A receiver whose donor checkouts hold no compatible
 session looks its key up there, with the same checks. Kache keeps a session
 there only when it holds at least 32 MiB, replaces a crate's session at most
-every 6 hours, and keeps at most 128 sessions in 8 GiB, dropping the least
-recently kept first. That limit is separate from `cache.local_max_size`, and
-`kache stats` shows it as its own row. Keeping a session copies it before the
+every 6 hours, and keeps at most `cache.incremental_seed_store_max_seeds`
+sessions (128 by default) in `cache.incremental_seed_store_max_size` (8 GiB by
+default), dropping the least recently kept first. Once the other target
+directories have been cleaned the store is the only donor left, so a large
+workspace may need higher limits to keep a session for every crate. Those
+limits are separate from `cache.local_max_size`, and `kache stats` shows the
+store as its own row. Keeping a session copies it before the
 compile's wrapper exits, unless the filesystem can clone files. A session
 outside the size limits is measured and skipped, never copied. A session an
 import is copying is never replaced or removed. `kache explain --all` names

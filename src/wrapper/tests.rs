@@ -15645,3 +15645,29 @@ fn only_an_automatic_donor_search_reads_the_seed_store() {
     assert!(!reads_seed_store(false, false));
     assert!(!reads_seed_store(false, true));
 }
+
+#[test]
+fn the_seed_store_takes_its_sizes_from_the_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = test_config(dir.path().to_path_buf());
+    assert_eq!(
+        seed_store_sizes(&config),
+        crate::incremental_policy::SeedStoreSizes {
+            seed_bytes: 1_073_741_824,
+            store_bytes: 8_589_934_592,
+            seeds: 128,
+        },
+        "the defaults"
+    );
+    config.incremental_seed_max_size = 11;
+    config.incremental_seed_store_max_size = 22;
+    config.incremental_seed_store_max_seeds = 33;
+    assert_eq!(
+        seed_store_sizes(&config),
+        crate::incremental_policy::SeedStoreSizes {
+            seed_bytes: 11,
+            store_bytes: 22,
+            seeds: 33,
+        }
+    );
+}

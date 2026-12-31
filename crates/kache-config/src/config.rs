@@ -183,6 +183,12 @@ pub const DEFAULT_BUILD_SCRIPT_OUT_DIR_MAX_SIZE: u64 = 5 << 30;
 /// a large crate built at `opt-level = 3` measures about 1.5 GiB.
 pub const DEFAULT_INCREMENTAL_SEED_MAX_SIZE: u64 = 1 << 30;
 
+/// Default for [`Config::incremental_seed_store_max_size`].
+pub const DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE: u64 = 8 << 30;
+
+/// Default for [`Config::incremental_seed_store_max_seeds`].
+pub const DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS: u32 = 128;
+
 /// Default for [`Config::auto_clean_unused_units_days`].
 pub const DEFAULT_UNUSED_UNITS_DAYS: u64 = 30;
 
@@ -273,6 +279,15 @@ pub struct Config {
     /// larger session is not imported and the compile starts fresh.
     /// `KACHE_INCREMENTAL_SEED_MAX_SIZE` or `[cache] incremental_seed_max_size`.
     pub incremental_seed_max_size: u64,
+    /// Bytes the seed store under the cache directory may hold, 8 GiB by
+    /// default. The least recently kept sessions are dropped first.
+    /// `KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE` or `[cache]
+    /// incremental_seed_store_max_size`.
+    pub incremental_seed_store_max_size: u64,
+    /// Sessions the seed store under the cache directory may hold, `128` by
+    /// default. `KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS` or `[cache]
+    /// incremental_seed_store_max_seeds`.
+    pub incremental_seed_store_max_seeds: u32,
     /// Enable all current and future experiments before they become defaults.
     /// `KACHE_UNSTABLE=1` / `[cache] unstable = true`. Off by default.
     pub unstable: bool,
@@ -1209,6 +1224,11 @@ pub struct CacheFileConfig {
     /// See [`Config::incremental_seed_max_size`].
     #[serde(default, deserialize_with = "crate::size::optional_text")]
     pub incremental_seed_max_size: Option<String>,
+    /// See [`Config::incremental_seed_store_max_size`].
+    #[serde(default, deserialize_with = "crate::size::optional_text")]
+    pub incremental_seed_store_max_size: Option<String>,
+    /// See [`Config::incremental_seed_store_max_seeds`].
+    pub incremental_seed_store_max_seeds: Option<u32>,
     pub unstable: Option<bool>,
     pub exclude: Option<Vec<String>>,
     /// Declarative bypass rules (kunobi-ninja/kache#222). Siblings of
@@ -1595,6 +1615,8 @@ const IGNORE_ENV_GATED_VARS: &[&str] = &[
     "KACHE_SEED_INCREMENTAL",
     "KACHE_INCREMENTAL_SEED_FROM",
     "KACHE_INCREMENTAL_SEED_MAX_SIZE",
+    "KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE",
+    "KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS",
     "KACHE_UNSTABLE",
     "KACHE_COMPRESSION_LEVEL",
     "KACHE_S3_CONCURRENCY",
@@ -1703,6 +1725,14 @@ const ENV_FILE_KEYS: &[(&str, &str)] = &[
     (
         "KACHE_INCREMENTAL_SEED_MAX_SIZE",
         "cache.incremental_seed_max_size",
+    ),
+    (
+        "KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE",
+        "cache.incremental_seed_store_max_size",
+    ),
+    (
+        "KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS",
+        "cache.incremental_seed_store_max_seeds",
     ),
     ("KACHE_UNSTABLE", "cache.unstable"),
     ("KACHE_COMPRESSION_LEVEL", "cache.compression_level"),
@@ -2768,6 +2798,10 @@ impl Config {
             Self::build_script_out_dir_max_size_for(invocation, &file_config);
         let incremental_seed_max_size =
             Self::incremental_seed_max_size_for(invocation, &file_config);
+        let incremental_seed_store_max_size =
+            Self::incremental_seed_store_max_size_for(invocation, &file_config);
+        let incremental_seed_store_max_seeds =
+            Self::incremental_seed_store_max_seeds_for(invocation, &file_config);
         let gc_evict_shared = Self::gc_evict_shared_enabled_for(invocation, &file_config);
         let held_bytes_budget = Self::held_bytes_budget_for(invocation, &file_config);
         let storage_layout_advice =
@@ -2974,6 +3008,8 @@ impl Config {
             .map(|path| resolve_invocation_path(invocation, Path::new(&path)))
             .transpose()?,
             incremental_seed_max_size,
+            incremental_seed_store_max_size,
+            incremental_seed_store_max_seeds,
             event_log_max_size,
             event_log_keep_lines,
             event_archive_days,
@@ -4040,6 +4076,58 @@ impl Config {
                     })
             })
             .unwrap_or(DEFAULT_INCREMENTAL_SEED_MAX_SIZE)
+    }
+
+    /// Bytes the seed store may hold, 8 GiB by default.
+    /// `KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE` (env wins), else `[cache]
+    /// incremental_seed_store_max_size`. A malformed or zero value falls
+    /// through to the next source.
+    fn incremental_seed_store_max_size_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u64 {
+        const ENV: &str = "KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE";
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, ENV, ignore_env)
+            .ok()
+            .and_then(|value| parse_positive_size(&value, ENV))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|config| config.cache.as_ref())
+                    .and_then(|cache| cache.incremental_seed_store_max_size.as_deref())
+                    .and_then(|value| {
+                        parse_positive_size(value, "[cache] incremental_seed_store_max_size")
+                    })
+            })
+            .unwrap_or(DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE)
+    }
+
+    /// Sessions the seed store may hold, `128` by default.
+    /// `KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS` (env wins), else `[cache]
+    /// incremental_seed_store_max_seeds`. A malformed or zero value falls
+    /// through to the next source.
+    fn incremental_seed_store_max_seeds_for(
+        invocation: &InvocationEnv,
+        file_config: &Result<FileConfig>,
+    ) -> u32 {
+        const ENV: &str = "KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS";
+        let ignore_env = Self::ignore_env_enabled(file_config);
+        env_or_ignored_for(invocation, ENV, ignore_env)
+            .ok()
+            .and_then(|value| positive_count(value.parse().unwrap_or(0), ENV))
+            .or_else(|| {
+                file_config
+                    .as_ref()
+                    .ok()
+                    .and_then(|config| config.cache.as_ref())
+                    .and_then(|cache| cache.incremental_seed_store_max_seeds)
+                    .and_then(|count| {
+                        positive_count(count, "[cache] incremental_seed_store_max_seeds")
+                    })
+            })
+            .unwrap_or(DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS)
     }
 
     /// Unused-unit cleanup age in days, `30` by default.
@@ -6422,6 +6510,15 @@ fn parse_positive_size(value: &str, source: &str) -> Option<u64> {
         return None;
     }
     Some(bytes)
+}
+
+/// A count that must be greater than zero.
+fn positive_count(count: u32, source: &str) -> Option<u32> {
+    if count == 0 {
+        tracing::warn!(%source, "count must be a positive whole number; ignoring value");
+        return None;
+    }
+    Some(count)
 }
 
 pub fn parse_size(s: &str) -> Option<u64> {

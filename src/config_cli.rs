@@ -238,7 +238,8 @@ fn size_key(key: &str) -> Option<bool> {
         "cache.restore_max_size"
         | "cache.remote_upload_memory_bytes"
         | "cache.build_script_out_dir_max_size"
-        | "cache.incremental_seed_max_size" => Some(false),
+        | "cache.incremental_seed_max_size"
+        | "cache.incremental_seed_store_max_size" => Some(false),
         _ => None,
     }
 }
@@ -297,7 +298,9 @@ fn change(document: &mut toml_edit::DocumentMut, keys: &[&str], raw: Option<&str
         keys,
         [
             "cache",
-            "remote_upload_max_attempts" | "remote_upload_timeout_secs"
+            "remote_upload_max_attempts"
+                | "remote_upload_timeout_secs"
+                | "incremental_seed_store_max_seeds"
         ]
     ) && let Some(value) = replacement.as_ref()
         && value
@@ -399,6 +402,7 @@ mod tests {
             "remote_upload_memory_bytes",
             "build_script_out_dir_max_size",
             "incremental_seed_max_size",
+            "incremental_seed_store_max_size",
         ] {
             let dotted = format!("cache.{key}");
             for raw in ["1.5 GiB", "500MB", "4096"] {
@@ -433,6 +437,7 @@ mod tests {
                     | "remote_upload_memory_bytes"
                     | "build_script_out_dir_max_size"
                     | "incremental_seed_max_size"
+                    | "incremental_seed_store_max_size"
             ) {
                 assert!(edit(&path, &dotted, Some("0B")).is_err());
                 assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -452,7 +457,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, "# Keep this comment\n[cache]\nlocal_only = true\n").unwrap();
-        for name in ["remote_upload_max_attempts", "remote_upload_timeout_secs"] {
+        for name in [
+            "remote_upload_max_attempts",
+            "remote_upload_timeout_secs",
+            "incremental_seed_store_max_seeds",
+        ] {
             let key = format!("cache.{name}");
             for raw in ["1", "5", "4294967295"] {
                 edit(&path, &key, Some(raw)).unwrap();

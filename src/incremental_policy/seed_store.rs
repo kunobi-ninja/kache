@@ -56,13 +56,26 @@ pub(super) struct Limits {
     republish_after: Duration,
 }
 
-/// The store's limits around the import budget, `max_bytes`.
-fn limits(max_bytes: u64) -> Limits {
+/// The sizes a build configures for the seed store.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SeedStoreSizes {
+    /// Largest session one seed holds: the import budget,
+    /// `cache.incremental_seed_max_size`.
+    pub(crate) seed_bytes: u64,
+    /// Bytes all seeds may hold together,
+    /// `cache.incremental_seed_store_max_size`.
+    pub(crate) store_bytes: u64,
+    /// Seeds kept, `cache.incremental_seed_store_max_seeds`.
+    pub(crate) seeds: u32,
+}
+
+/// The store's limits around the configured `sizes`.
+fn limits(sizes: SeedStoreSizes) -> Limits {
     Limits {
         min_bytes: 32 << 20,
-        max_bytes,
-        store_bytes: 8 << 30,
-        seeds: 128,
+        max_bytes: sizes.seed_bytes,
+        store_bytes: sizes.store_bytes,
+        seeds: usize::try_from(sizes.seeds).unwrap_or(usize::MAX),
         // Each republish copies the session while the compile waits, unless
         // the filesystem clones files. A few hours' drift costs a receiver
         // little reuse.
@@ -148,13 +161,13 @@ pub(crate) fn clear_seed_store(cache_dir: &Path) -> io::Result<usize> {
 
 impl Lease {
     /// Keep this lease's finalized session in the seed store at `profile`
-    /// once a portable compile succeeds. A seed holds at most `max_bytes`,
-    /// the import budget. With `read`, a receiver whose donor checkouts hold
-    /// no seed imports the store's.
-    pub(crate) fn keep_seed_in(&mut self, profile: PathBuf, max_bytes: u64, read: bool) {
+    /// once a portable compile succeeds, within the configured `sizes`. With
+    /// `read`, a receiver whose donor checkouts hold no seed imports the
+    /// store's.
+    pub(crate) fn keep_seed_in(&mut self, profile: PathBuf, sizes: SeedStoreSizes, read: bool) {
         self.seed_store = Some(SeedStore {
             profile,
-            limits: limits(max_bytes),
+            limits: limits(sizes),
             read,
         });
     }
@@ -656,7 +669,12 @@ pub(super) mod tests {
         let (root, profile) = store_in(&temp);
         let unit = unit_at(&root.join("unit"));
         let mut lease = unit.try_immediate().unwrap();
-        lease.keep_seed_in(profile.clone(), 3 << 30, true);
+        let sizes = SeedStoreSizes {
+            seed_bytes: 3 << 30,
+            store_bytes: 5 << 30,
+            seeds: 7,
+        };
+        lease.keep_seed_in(profile.clone(), sizes, true);
         let kept = lease.seed_store.clone().unwrap();
         assert_eq!(kept.profile(), profile.as_path());
         assert!(kept.reads());
@@ -664,13 +682,13 @@ pub(super) mod tests {
             kept.limits,
             Limits {
                 min_bytes: 32 << 20,
-                max_bytes: 3 << 30,
-                store_bytes: 8 << 30,
-                seeds: 128,
+                max_bytes: 3_221_225_472,
+                store_bytes: 5_368_709_120,
+                seeds: 7,
                 republish_after: Duration::from_secs(6 * 60 * 60),
             }
         );
-        lease.keep_seed_in(profile, 3 << 30, false);
+        lease.keep_seed_in(profile, sizes, false);
         assert!(!lease.seed_store.as_ref().unwrap().reads());
     }
 
@@ -1265,6 +1283,94 @@ pub(super) mod tests {
         assert_eq!(present(), 2);
         evict(&profile, &keys[3], bytes, now);
         assert_eq!(present(), 2, "exactly the budget fits");
+    }
+
+    /// The limits a lease gets for `sizes`, as the store applies them.
+    fn configured(sizes: SeedStoreSizes) -> Limits {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let mut lease = unit_at(&root.join("unit")).try_immediate().unwrap();
+        lease.keep_seed_in(profile, sizes, false);
+        lease.seed_store.as_ref().unwrap().limits
+    }
+
+    #[test]
+    fn the_store_keeps_the_configured_number_of_seeds_and_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, profile) = store_in(&temp);
+        let unit = session(&root.join("unit"), b"12345678");
+        let now = SystemTime::now();
+        // What an unconfigured build passes: 1 GiB a seed, 128 seeds in 8 GiB.
+        let defaults = SeedStoreSizes {
+            seed_bytes: 1_073_741_824,
+            store_bytes: 8_589_934_592,
+            seeds: 128,
+        };
+        let roomy = Limits {
+            seeds: 1000,
+            ..SMALL
+        };
+        // 130 seeds, the first the least recently kept.
+        let keys: Vec<_> = (0..130u64)
+            .map(|n| hex_key(&format!("{n:02x}"), 'e'))
+            .collect();
+        for (n, key) in keys.iter().enumerate() {
+            assert!(publish_with(&unit, key, &profile, roomy, now));
+            set_published(
+                &profile,
+                key,
+                now - Duration::from_secs(60 * (200 - n as u64)),
+            );
+        }
+        let kept = |range: std::ops::Range<usize>| {
+            keys[range]
+                .iter()
+                .filter(|key| stored(&profile, key).is_some())
+                .count()
+        };
+        let newest = &keys[129];
+        let seed_bytes = tree_bytes(&seed_root(&profile).join(newest), 0);
+        assert_eq!(seed_bytes, 136);
+
+        let more_seeds = SeedStoreSizes {
+            seeds: 130,
+            ..defaults
+        };
+        evict(&profile, newest, configured(more_seeds), now);
+        assert_eq!(kept(0..130), 130, "a higher limit keeps them all");
+
+        evict(&profile, newest, configured(defaults), now);
+        assert_eq!(kept(0..2), 0, "the least recently kept go first");
+        assert_eq!(kept(2..130), 128, "128 seeds by default");
+
+        let fewer_seeds = SeedStoreSizes {
+            seeds: 5,
+            ..defaults
+        };
+        evict(&profile, newest, configured(fewer_seeds), now);
+        assert_eq!(kept(0..125), 0);
+        assert_eq!(kept(125..130), 5, "the configured number of seeds");
+
+        let more_bytes = SeedStoreSizes {
+            store_bytes: 5 * seed_bytes,
+            ..defaults
+        };
+        evict(&profile, newest, configured(more_bytes), now);
+        assert_eq!(kept(125..130), 5, "exactly the configured bytes fit");
+        let fewer_bytes = SeedStoreSizes {
+            store_bytes: 4 * seed_bytes - 1,
+            ..defaults
+        };
+        evict(&profile, newest, configured(fewer_bytes), now);
+        assert_eq!(kept(125..127), 0);
+        assert_eq!(kept(127..130), 3, "a seed over the configured bytes goes");
+        let one = SeedStoreSizes {
+            seeds: 1,
+            ..defaults
+        };
+        evict(&profile, newest, configured(one), now);
+        assert_eq!(kept(0..130), 1);
+        assert!(stored(&profile, newest).is_some());
     }
 
     #[test]

@@ -770,6 +770,12 @@ mod tests {
 
     const VIRTUAL_PREFIX: &str = REMAP_PREFIX;
     const SEED_BUDGET: u64 = 1 << 30;
+    #[cfg(unix)]
+    const SEED_SIZES: SeedStoreSizes = SeedStoreSizes {
+        seed_bytes: SEED_BUDGET,
+        store_bytes: 8 << 30,
+        seeds: 128,
+    };
 
     /// The remap target names an absolute path on the host, or no Windows
     /// invocation qualifies for a seed (`/src` has no drive there).
@@ -1923,7 +1929,7 @@ mod tests {
         let receiver = AdaptiveUnit::eligible(&args, b"guard").unwrap();
         let mut lease = receiver.try_immediate().unwrap();
         lease.kind = LeaseKind::Seed;
-        lease.keep_seed_in(store.clone(), SEED_BUDGET, true);
+        lease.keep_seed_in(store.clone(), SEED_SIZES, true);
         lease.worktree_compiler_args_from(&args, &[], true, SEED_BUDGET);
         let key = lease
             .worktree_seed_key
@@ -1934,7 +1940,7 @@ mod tests {
         // Another checkout keeps its session in the store, at the minimum size.
         let (_, donor) = fixture(&root.join("donor"));
         let mut donor_lease = donor.try_immediate().unwrap();
-        donor_lease.keep_seed_in(store.clone(), SEED_BUDGET, false);
+        donor_lease.keep_seed_in(store.clone(), SEED_SIZES, false);
         donor_lease.worktree_seed_key = Some(key);
         let session = donor.rustc_dir.join("crate/s-123-finished");
         fs::create_dir_all(&session).unwrap();
@@ -1942,11 +1948,11 @@ mod tests {
         assert!(donor_lease.finish(CompileOutcome::Success));
 
         let missing = root.join("gone/target/debug");
-        lease.keep_seed_in(store.clone(), SEED_BUDGET, false);
+        lease.keep_seed_in(store.clone(), SEED_SIZES, false);
         lease.worktree_compiler_args_from(&args, std::slice::from_ref(&missing), true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), None, "the store is not read");
 
-        lease.keep_seed_in(store.clone(), SEED_BUDGET, true);
+        lease.keep_seed_in(store.clone(), SEED_SIZES, true);
         lease.worktree_compiler_args_from(&args, &[missing], true, SEED_BUDGET);
         assert_eq!(lease.worktree_seed_donor(), Some(store.as_path()));
         let imported = fs::read(

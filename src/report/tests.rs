@@ -756,6 +756,10 @@ fn write_test_events(dir: &std::path::Path) -> Config {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2786,6 +2790,10 @@ fn test_missing_transfer_data() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -2917,6 +2925,10 @@ fn test_suggestion_high_miss_share() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3047,6 +3059,10 @@ fn test_suggestion_high_hit_overhead() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3178,6 +3194,10 @@ fn test_suggestion_network_download_failures_and_fanout() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3314,6 +3334,10 @@ fn test_suggestion_network_latency_thresholds() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -3853,6 +3877,10 @@ fn test_empty_report() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,
@@ -4365,6 +4393,10 @@ fn report_counts_each_download_transfer_format() {
         seed_incremental: true,
         incremental_seed_from: None,
         incremental_seed_max_size: kache_config::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds:
+            kache_config::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         unstable: Default::default(),
         event_log_max_size: 10 * 1024 * 1024,
         event_log_keep_lines: 1000,

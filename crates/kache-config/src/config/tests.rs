@@ -4405,6 +4405,8 @@ fn test_file_config_roundtrip() {
             seed_incremental: None,
             incremental_seed_from: None,
             incremental_seed_max_size: None,
+            incremental_seed_store_max_size: None,
+            incremental_seed_store_max_seeds: None,
             unstable: Default::default(),
             exclude: Some(vec!["vendor/problem/**".to_string()]),
             event_log_max_size: Some("10MiB".to_string()),
@@ -5095,6 +5097,8 @@ fn test_config_store_dir() {
         adaptive_incremental: true,
         seed_incremental: true,
         incremental_seed_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         incremental_seed_from: None,
         unstable: Default::default(),
         event_log_max_size: 1024,
@@ -5206,6 +5210,8 @@ fn test_config_index_db_path() {
         adaptive_incremental: true,
         seed_incremental: true,
         incremental_seed_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         incremental_seed_from: None,
         unstable: Default::default(),
         event_log_max_size: 1024,
@@ -5313,6 +5319,8 @@ fn test_config_event_log_path() {
         adaptive_incremental: true,
         seed_incremental: true,
         incremental_seed_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         incremental_seed_from: None,
         unstable: Default::default(),
         event_log_max_size: 1024,
@@ -5487,6 +5495,8 @@ fn test_config_socket_path() {
         adaptive_incremental: true,
         seed_incremental: true,
         incremental_seed_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_MAX_SIZE,
+        incremental_seed_store_max_size: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        incremental_seed_store_max_seeds: crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS,
         incremental_seed_from: None,
         unstable: Default::default(),
         event_log_max_size: 1024,
@@ -6333,6 +6343,8 @@ fn test_save_and_load_file_config() {
             seed_incremental: None,
             incremental_seed_from: None,
             incremental_seed_max_size: None,
+            incremental_seed_store_max_size: None,
+            incremental_seed_store_max_seeds: None,
             unstable: Default::default(),
             exclude: None,
             event_log_max_size: None,
@@ -8597,6 +8609,101 @@ fn incremental_seed_limit_defaults_to_one_gib_and_rejects_zero() {
     assert_eq!(load(&[(env, "3GiB")]), 2 * GIB, "ignore_env keeps the file");
     std::fs::write(&path, "[cache]\nincremental_seed_max_size = 0\n").unwrap();
     assert_eq!(load(&[]), GIB);
+}
+
+#[test]
+fn seed_store_limits_default_to_eight_gib_and_128_seeds_and_reject_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(".kache.toml");
+    let load = |extra: &[(&str, &str)]| {
+        let mut vars = vec![
+            (
+                "KACHE_CONFIG".to_owned(),
+                path.to_string_lossy().into_owned(),
+            ),
+            ("KACHE_HOST_CONFIG".into(), String::new()),
+        ];
+        vars.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        let invocation = InvocationEnv::from_parts(
+            vars,
+            Some(root.path().into()),
+            Some(root.path().into()),
+            root.path().into(),
+        );
+        let config = Config::load_for(&invocation).unwrap();
+        (
+            config.incremental_seed_store_max_size,
+            config.incremental_seed_store_max_seeds,
+        )
+    };
+    const GIB: u64 = 1_073_741_824;
+    let size = "KACHE_INCREMENTAL_SEED_STORE_MAX_SIZE";
+    let seeds = "KACHE_INCREMENTAL_SEED_STORE_MAX_SEEDS";
+    assert_eq!(load(&[]), (8_589_934_592, 128));
+    assert_eq!(
+        crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SIZE,
+        8_589_934_592
+    );
+    assert_eq!(crate::config::DEFAULT_INCREMENTAL_SEED_STORE_MAX_SEEDS, 128);
+    assert_eq!(load(&[(size, "32GiB")]), (32 * GIB, 128));
+    assert_eq!(load(&[(seeds, "512")]), (8 * GIB, 512));
+    assert_eq!(load(&[(seeds, "1")]), (8 * GIB, 1), "one seed is allowed");
+    assert_eq!(
+        load(&[(size, "0"), (seeds, "0")]),
+        (8 * GIB, 128),
+        "zero is ignored"
+    );
+    for malformed in ["lots", "-1", "1.5", "4294967296", ""] {
+        assert_eq!(load(&[(seeds, malformed)]), (8 * GIB, 128), "{malformed:?}");
+    }
+    assert_eq!(load(&[(size, "lots")]), (8 * GIB, 128));
+    std::fs::write(
+        &path,
+        "[cache]\nincremental_seed_store_max_size = \"2GiB\"\nincremental_seed_store_max_seeds = 300\n",
+    )
+    .unwrap();
+    assert_eq!(load(&[]), (2 * GIB, 300));
+    assert_eq!(
+        load(&[(size, "3GiB"), (seeds, "7")]),
+        (3 * GIB, 7),
+        "the environment wins"
+    );
+    assert_eq!(
+        load(&[(size, "0"), (seeds, "0")]),
+        (2 * GIB, 300),
+        "a zero falls back to the file"
+    );
+    assert_eq!(
+        load(&[(seeds, "many")]),
+        (2 * GIB, 300),
+        "a malformed count falls back to the file"
+    );
+    std::fs::write(
+        &path,
+        "[cache]\nignore_env = true\nincremental_seed_store_max_size = \"2GiB\"\nincremental_seed_store_max_seeds = 300\n",
+    )
+    .unwrap();
+    assert_eq!(
+        load(&[(size, "3GiB"), (seeds, "7")]),
+        (2 * GIB, 300),
+        "ignore_env keeps the file"
+    );
+    std::fs::write(
+        &path,
+        "[cache]\nincremental_seed_store_max_size = 0\nincremental_seed_store_max_seeds = 0\n",
+    )
+    .unwrap();
+    assert_eq!(load(&[]), (8 * GIB, 128));
+    std::fs::write(
+        &path,
+        "[cache]\nincremental_seed_store_max_size = 4096\nincremental_seed_store_max_seeds = 1\n",
+    )
+    .unwrap();
+    assert_eq!(load(&[]), (4096, 1));
 }
 
 #[test]

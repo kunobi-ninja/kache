@@ -1200,7 +1200,7 @@ diff --git a/hello.txt b/hello.txt
     }
 
     #[test]
-    fn shipped_firefox_windows_profile_uses_only_upstream_firefox_fixes() {
+    fn shipped_firefox_windows_profiles_carry_the_expected_patches() {
         let p = BenchProfile::load(&repo_profile("firefox-windows"))
             .expect("firefox-windows.toml loads");
         assert_eq!(p.name, "bench-firefox-windows");
@@ -1210,12 +1210,19 @@ diff --git a/hello.txt b/hello.txt
             .filter(|file| file.mode == FileMode::Patch)
             .map(|file| file.content_file.as_deref().expect("patch file"))
             .collect::<Vec<_>>();
-        // Both are Mozilla's own fixes that FIREFOX_151_0_RELEASE lacks:
+        // The first two are Mozilla's own fixes that FIREFOX_151_0_RELEASE lacks:
         // cbindgen visibility (Bug 2046162) and the gecko-profiler bindgen
         // alias under libclang 21 (Bug 2038918, #1017).
-        assert_eq!(patches.len(), 2, "{patches:?}");
+        // The third links the library that std needs since Rust 1.100.
+        assert_eq!(patches.len(), 3, "{patches:?}");
         assert!(patches[0].ends_with("firefox-cbindgen-visibility.patch"));
         assert!(patches[1].ends_with("firefox-gecko-profiler-bindgen.patch"));
+        assert!(patches[2].ends_with("firefox-crashhelper-synchronization.patch"));
+        let pull = BenchProfile::load(&repo_profile("firefox-pull-windows"))
+            .expect("firefox-pull-windows.toml loads");
+        assert!(pull.files.iter().any(|file| {
+            file.mode == FileMode::Patch && file.content_file.as_deref() == Some(patches[2])
+        }));
         let mozconfig = p
             .files
             .iter()

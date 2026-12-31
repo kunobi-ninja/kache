@@ -1,0 +1,11 @@
+diff --git a/toolkit/crashreporter/crash_helper/moz.build b/toolkit/crashreporter/crash_helper/moz.build
+--- a/toolkit/crashreporter/crash_helper/moz.build
++++ b/toolkit/crashreporter/crash_helper/moz.build
+@@ -29,6 +29,7 @@ else:
+             "bcrypt",
+             "dbghelp",
+             "ntdll",
++            "synchronization",
+             "userenv",
+             "ws2_32",
+         ]

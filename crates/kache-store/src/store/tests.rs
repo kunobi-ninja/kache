@@ -16499,7 +16499,9 @@ fn a_size_sweep_leaves_bytes_held_by_target_directories_out_of_its_budget() {
     config.max_size = 100;
     let mut store = Store::open(&config).unwrap();
     let held_blob = put_idle_entry(&store, dir.path(), "held", 200);
+    assert_eq!(store.held_bytes().unwrap(), 0);
     std::fs::hard_link(&held_blob, dir.path().join("target-copy.rlib")).unwrap();
+    assert_eq!(store.held_bytes().unwrap(), 200);
     put_idle_entry(&store, dir.path(), "small", 60);
     assert_eq!(store.physical_size().unwrap(), 260);
 

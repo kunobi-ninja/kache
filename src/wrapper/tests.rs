@@ -10614,6 +10614,7 @@ fn a_bundled_rust_staticlibs_codegen_units_are_not_the_units_own() {
     for foreign in [
         "native-4567.native.c3d4-cgu.0.rcgu.o",
         "native-4567.native.c3d4-cgu.0.rcgu.dwo",
+        "native-4567.native.c3d4-cgu.0.rcgu.asm.o",
         "mylib-01234.native.c3d4-cgu.0.rcgu.o",
     ] {
         assert!(

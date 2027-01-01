@@ -983,4 +983,43 @@ mod tests {
         let unscoped = identity(&binary, Some(&image));
         assert_eq!(imported_prediction(&store, &unscoped).unwrap(), None);
     }
+
+    #[test]
+    fn only_runs_shared_within_an_image_have_a_slot_per_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = |image: Option<&str>, binary: &str, target: Option<&str>| {
+            let mut config = crate::test_support::test_config(dir.path().join("cache"));
+            config.build_script_image = image.map(String::from);
+            let environment = Environment {
+                out_dir: dir.path().join("out"),
+                manifest_dir: dir.path().join("pkg"),
+                target: target.map(Into::into),
+                ownership_roots: Vec::new(),
+                mappings: Vec::new(),
+                spellings: Vec::new(),
+                base_dirs: Vec::new(),
+                dependency_roots: Vec::new(),
+            };
+            Run {
+                store: Store::open(&config).unwrap(),
+                config,
+                binary_hash: binary.to_string(),
+                environment,
+                start: std::time::Instant::now(),
+            }
+            .identity()
+        };
+        let (x86, arm) = (
+            Some("x86_64-unknown-linux-gnu"),
+            Some("aarch64-unknown-linux-gnu"),
+        );
+        assert_eq!(slot(None, "a", x86), identity("a", None));
+        assert_eq!(slot(None, "a", x86), slot(None, "a", arm));
+
+        let image = Some("image");
+        assert_ne!(slot(image, "a", x86), slot(image, "a", arm));
+        assert_ne!(slot(image, "a", x86), slot(image, "b", x86));
+        assert_eq!(slot(image, "a", None), identity("a", image));
+        assert_eq!(slot(image, "a", Some("")), identity("a", image));
+    }
 }

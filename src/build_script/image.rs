@@ -45,6 +45,19 @@ pub(super) fn identity(binary: &str, image: Option<&str>) -> String {
     format!("{PREDICTION_PREFIX}{}", hash.finalize().to_hex())
 }
 
+/// One host build-script binary runs once per target, and each run declares
+/// target-specific inputs, so the target scopes the prediction slot. A run
+/// that names no target keeps the unscoped slot.
+pub(super) fn target_identity(identity: &str, target: &str) -> String {
+    if target.is_empty() {
+        return identity.to_owned();
+    }
+    let mut hash = blake3::Hasher::new();
+    fold(&mut hash, "prediction", identity.as_bytes());
+    fold(&mut hash, "target", target.as_bytes());
+    format!("{PREDICTION_PREFIX}{}", hash.finalize().to_hex())
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Descriptor {
@@ -367,7 +380,7 @@ fn decode(
 /// A fresh runner must know the script's declared inputs before its first
 /// lookup. Sync installs these rows only inside this image's prediction slot.
 pub(crate) fn import(store: &Store, key: &str, image: &str) -> Result<()> {
-    let decoded = (|| -> Result<Descriptor> {
+    let decoded = (|| -> Result<(Descriptor, String)> {
         let bytes = read_bounded(
             std::fs::File::open(store.entry_dir(key).join("meta.json"))?,
             MAX_ENTRY_META,
@@ -375,17 +388,17 @@ pub(crate) fn import(store: &Store, key: &str, image: &str) -> Result<()> {
         let meta: EntryMeta = serde_json::from_slice(&bytes)?;
         ensure!(meta.cache_key == key, "image run entry key mismatch");
         let (d, _, _) = decode(store, &meta, image)?;
-        Ok(d)
+        Ok((d, meta.target))
     })();
-    let d = match decoded {
-        Ok(d) => d,
+    let (d, target) = match decoded {
+        Ok(decoded) => decoded,
         Err(error) => {
             store.discard_uncommitted_restored_entry(key)?;
             return Err(error);
         }
     };
     let prediction = ImportedPrediction {
-        identity: &import_slot(&identity(&d.binary, Some(image))),
+        identity: &import_slot(&target_identity(&identity(&d.binary, Some(image)), &target)),
         schema: PREDICTION_SCHEMA,
         crate_name: CRATE_NAME,
         json: &serde_json::to_string(&d.prediction)?,
@@ -900,5 +913,68 @@ mod tests {
         assert!(imported_prediction(&store, &local).unwrap().is_none());
         assert_eq!(stored_prediction(&store, &local).unwrap(), Some(p.clone()));
         assert_eq!(imported_prediction(&store, &other).unwrap(), Some(p));
+    }
+
+    #[test]
+    fn packs_of_one_binary_for_different_targets_keep_their_own_imported_predictions() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_config(dir.path().join("cache"));
+        let image = format!("sha256:{}", "a".repeat(64));
+        config.build_script_image = Some(image.clone());
+        let store = Store::open(&config).unwrap();
+        let binary = "c".repeat(64);
+        let targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
+        let mut predictions = Vec::new();
+        for (n, target) in targets.iter().enumerate() {
+            let key = format!("{n}").repeat(64);
+            let var = format!("CC_{target}");
+            let prediction =
+                recorded_prediction(vec![], vec![var.clone()], false, Vec::new(), false);
+            let staged = store.entry_dir(&key);
+            std::fs::create_dir_all(&staged).unwrap();
+            let descriptor = json!({"package":"producer", "image":image, "key":key, "binary":binary, "prediction":prediction, "outputs":[]});
+            let manifest = json!({
+                "version": 1, "directories": [], "empty_files": [], "stderr": "",
+                "stdout": format!("cargo:rerun-if-env-changed={var}\n")
+            });
+            let mut files = Vec::new();
+            for (file, bytes) in [
+                (DESCRIPTOR, descriptor.to_string().into_bytes()),
+                (MANIFEST_NAME, manifest.to_string().into_bytes()),
+            ] {
+                std::fs::write(staged.join(file), &bytes).unwrap();
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                files.push(json!({"name":file,"size":bytes.len(),"hash":hash,"executable":false}));
+            }
+            let meta = json!({"cache_key":key, "crate_name":package_namespace(&image, "producer"), "crate_types":["build-script"], "target":target, "files":files,"stdout":"","stderr":""});
+            std::fs::write(staged.join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+            import(&store, &key, &image).unwrap();
+            predictions.push(prediction);
+        }
+        for (target, expected) in targets.iter().zip(&predictions) {
+            let environment = Environment {
+                out_dir: dir.path().join("out"),
+                manifest_dir: dir.path().join("pkg"),
+                target: Some((*target).into()),
+                ownership_roots: Vec::new(),
+                mappings: Vec::new(),
+                spellings: Vec::new(),
+                base_dirs: Vec::new(),
+                dependency_roots: Vec::new(),
+            };
+            let run = Run {
+                store: Store::open(&config).unwrap(),
+                config: config.clone(),
+                binary_hash: binary.clone(),
+                environment,
+                start: std::time::Instant::now(),
+            };
+            assert_eq!(
+                run.prediction_in(&run.store).unwrap().as_ref(),
+                Some(expected),
+                "{target}"
+            );
+        }
     }
 }

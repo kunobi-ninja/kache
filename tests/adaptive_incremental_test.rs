@@ -699,7 +699,7 @@ fn local_learning_cache_hit_discards_the_provisional_graph() {
     let weight = cache
         .path()
         .join("scheduler/weights")
-        .join(blake3::hash(b"adaptive_fixture").to_hex().as_str());
+        .join(blake3::hash(b"adaptive_fixture\n").to_hex().as_str());
     let initial_rss: u64 = fs::read_to_string(&weight).unwrap().parse().unwrap();
     assert!(initial_rss > 1024, "the first compile did not record RSS");
     fs::remove_file(&weight).unwrap();

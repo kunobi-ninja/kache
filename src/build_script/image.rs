@@ -5,6 +5,7 @@ use super::*;
 use anyhow::ensure;
 use kache_store::ImportedPrediction;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 
 const PREFIX: &str = "kache.build-script.v1.";
 const DESCRIPTOR: &str = "image-run-v1.json";
@@ -37,24 +38,17 @@ pub(super) fn fold_image(hash: &mut blake3::Hasher, image: Option<&str>) {
     }
 }
 
-pub(super) fn identity(binary: &str, image: Option<&str>) -> String {
+/// One host build-script binary runs once per target, and each run declares
+/// target-specific inputs, so the target scopes the prediction slot. A run
+/// that names no target keeps the unscoped slot.
+pub(super) fn identity(binary: &str, image: Option<&str>, target: Option<&OsStr>) -> String {
     let mut hash = blake3::Hasher::new();
     fold(&mut hash, "kind", b"kache-build-script-v1");
     fold(&mut hash, "binary", binary.as_bytes());
     fold_image(&mut hash, image);
-    format!("{PREDICTION_PREFIX}{}", hash.finalize().to_hex())
-}
-
-/// One host build-script binary runs once per target, and each run declares
-/// target-specific inputs, so the target scopes the prediction slot. A run
-/// that names no target keeps the unscoped slot.
-pub(super) fn target_identity(identity: &str, target: &str) -> String {
-    if target.is_empty() {
-        return identity.to_owned();
+    if let Some(target) = target.filter(|target| !target.is_empty()) {
+        fold(&mut hash, "target", target.as_encoded_bytes());
     }
-    let mut hash = blake3::Hasher::new();
-    fold(&mut hash, "prediction", identity.as_bytes());
-    fold(&mut hash, "target", target.as_bytes());
     format!("{PREDICTION_PREFIX}{}", hash.finalize().to_hex())
 }
 
@@ -398,7 +392,7 @@ pub(crate) fn import(store: &Store, key: &str, image: &str) -> Result<()> {
         }
     };
     let prediction = ImportedPrediction {
-        identity: &import_slot(&target_identity(&identity(&d.binary, Some(image)), &target)),
+        identity: &import_slot(&identity(&d.binary, Some(image), Some(OsStr::new(&target)))),
         schema: PREDICTION_SCHEMA,
         crate_name: CRATE_NAME,
         json: &serde_json::to_string(&d.prediction)?,
@@ -776,7 +770,7 @@ mod tests {
             Vec::new(),
             false,
         );
-        let slot = identity(&binary, Some(&image));
+        let slot = identity(&binary, Some(&image), None);
         for change in [
             "image",
             "package",
@@ -874,8 +868,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let config = crate::test_support::test_config(t.path().to_path_buf());
         let store = Store::open(&config).unwrap();
-        let local = identity("compiler", Some("sha256:a"));
-        let other = identity("compiler", Some("sha256:b"));
+        let local = identity("compiler", Some("sha256:a"), None);
+        let other = identity("compiler", Some("sha256:b"), None);
         let p = recorded_prediction(
             vec!["${KACHE_MANIFEST_DIR}/a".into()],
             vec![],
@@ -974,6 +968,21 @@ mod tests {
                 run.prediction_in(&run.store).unwrap().as_ref(),
                 Some(expected),
                 "{target}"
+            );
+        }
+        let unscoped = identity(&binary, Some(&image), None);
+        assert_eq!(
+            unscoped,
+            identity(&binary, Some(&image), Some(OsStr::new("")))
+        );
+        for target in targets {
+            assert_ne!(
+                unscoped,
+                identity(&binary, Some(&image), Some(OsStr::new(target)))
+            );
+            assert_eq!(
+                imported_prediction(&store, &import_slot(&unscoped)).unwrap(),
+                None
             );
         }
     }

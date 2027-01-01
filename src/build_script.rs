@@ -1946,13 +1946,14 @@ fn fold_dependency_inputs(
 
 impl Run {
     fn identity(&self) -> String {
-        image::identity(
-            &self.binary_hash,
-            self.config.build_script_image.as_deref(),
+        image::scope_to_target(
+            image::identity(&self.binary_hash, self.config.build_script_image.as_deref()),
             self.environment.target.as_deref(),
         )
     }
 
+    /// Where this package's own prediction goes when it names the checkout
+    /// that recorded it ([`Prediction::names_its_checkout`]).
     fn checkout_identity(&self) -> String {
         let mut hasher = blake3::Hasher::new();
         fold(&mut hasher, "prediction", self.identity().as_bytes());

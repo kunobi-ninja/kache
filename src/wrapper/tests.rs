@@ -11,24 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[test]
-fn only_target_local_remapped_checks_can_publish_a_seed() {
-    let metadata = [String::from("metadata")];
-    assert!(can_publish_seed(false, false, &metadata));
-    assert!(!can_publish_seed(true, false, &metadata));
-    assert!(!can_publish_seed(false, true, &metadata));
-
-    let eligible = |outputs: &[&str]| {
-        let emit = outputs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        can_publish_seed(false, false, &emit)
-    };
-    assert!(eligible(&["dep-info", "metadata"]));
-    assert!(!eligible(&[]));
-    assert!(!eligible(&["dep-info"]));
-    assert!(!eligible(&["metadata", "link"]));
-    assert!(!eligible(&["obj", "metadata"]));
-}
-
-#[test]
 fn a_leftover_read_error_stops_rustc_without_fallback() {
     let stopped =
         anyhow::anyhow!("leftover reader").context(crate::build_script::leftovers::CompileStopped);
@@ -13713,7 +13695,7 @@ fn a_hit_counts_as_the_build_an_edit_seeds_from() {
     };
     let key = |label: &str| blake3::hash(label.as_bytes()).to_hex().to_string();
 
-    observe_adaptive_hit(Some(&unit), Some(&fields("source-a")), &key("hit"));
+    observe_adaptive_hit(Some(&unit), Some(&fields("source-a")), &key("hit"), || None);
 
     let lease = unit
         .try_seed(&key("edit"), &fields("source-b"))

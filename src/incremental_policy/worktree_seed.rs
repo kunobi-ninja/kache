@@ -42,6 +42,21 @@ pub(crate) fn may_show_private_cwd(text: &str) -> bool {
 }
 
 impl Lease {
+    /// Say what a portable compile may do about paths outside its checkout,
+    /// before the compiler arguments are prepared: the remap options that are
+    /// the same in every checkout, and whether the unit reads a source that
+    /// only one of the checkout's own rules maps ([`SourcePaths`]).
+    ///
+    /// Such a unit keeps Kache's own path remap. A portable compile would name
+    /// the source where it is, and a stored copy would carry that into every
+    /// checkout that restores it. No remap option helps: rustc compares each
+    /// one with the previous session's, so a rule that differs per checkout
+    /// costs a unit every donor.
+    pub(crate) fn map_paths(&mut self, machine_remaps: Vec<String>, leaves_checkout: bool) {
+        self.machine_remaps = machine_remaps;
+        self.leaves_checkout = leaves_checkout;
+    }
+
     /// Normalize only modeled path operands. An unsupported invocation keeps
     /// its ordinary target-local behavior. The donor is a Cargo profile path,
     /// for example `/work/previous/target/debug`, never a shared live graph.
@@ -78,6 +93,9 @@ impl Lease {
         let Some(cwd) = args.invocation_env().cwd().map(Path::to_owned) else {
             return isolated;
         };
+        if self.leaves_checkout {
+            return isolated;
+        }
         let Some(crate_name) = args.crate_name.as_deref() else {
             return isolated;
         };
@@ -146,6 +164,11 @@ impl Lease {
         } else {
             current_bootstrap.as_deref()
         };
+        // The same text in every checkout, so a donor's state stays usable.
+        normalized.extend(self.machine_remaps.iter().cloned());
+        if let Some(values) = &mut keyed {
+            values.extend(self.machine_remaps.iter().cloned());
+        }
         if inject_bootstrap {
             // Bootstrap permits cwd remapping, not unstable source features.
             normalized.push("-Zallow-features=".into());
@@ -1860,6 +1883,47 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_unit_that_reads_outside_its_checkout_is_not_portable() {
+        let _lock = crate::test_support::process_state_test_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let _cache =
+            crate::config::tests::set_env_for_test("KACHE_CACHE_DIR", Some(root.as_os_str()));
+        let compiler = root.join("rustc-mock");
+        kache_fs::testutil::write_executable(
+            &compiler,
+            "#!/bin/sh\nprintf 'rustc test compiler\\n'\n",
+        );
+        let (mut args, _) = fixture(&root.join("checkout"));
+        args.rustc = compiler;
+        let unit = AdaptiveUnit::eligible(&args, b"guard").unwrap();
+        let mut lease = unit.try_immediate().unwrap();
+        lease.kind = LeaseKind::Seed;
+        let isolated = lease.compiler_args(&args);
+        let rule = "--remap-path-prefix=/home/u/.cargo=/kache/.cargo".to_string();
+
+        lease.map_paths(vec![rule.clone()], true);
+        assert_eq!(
+            lease.worktree_compiler_args(&args, None, true, u64::MAX),
+            isolated
+        );
+        assert!(!lease.worktree_portable());
+
+        lease.map_paths(vec![rule.clone()], false);
+        assert!(
+            lease
+                .worktree_compiler_args(&args, None, true, u64::MAX)
+                .contains(&rule)
+        );
+        let key = lease.worktree_seed_key.clone().unwrap();
+        // State made under other rules is not a donor.
+        lease.map_paths(Vec::new(), false);
+        lease.worktree_compiler_args(&args, None, true, u64::MAX);
+        assert_ne!(lease.worktree_seed_key, Some(key));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_lease_names_the_checkout_it_imported_state_from() {
         let _lock = crate::test_support::process_state_test_lock();
         let temp = tempfile::tempdir().unwrap();
@@ -1955,28 +2019,6 @@ mod tests {
                 .join("crate/s-123-finished/dep-graph.bin"),
         );
         assert_eq!(imported.unwrap().len(), 32 << 20);
-    }
-
-    #[test]
-    fn automatic_seed_requires_rustc_198_or_later() {
-        for version in [
-            "rustc 1.98.0",
-            "rustc 1.98.0-beta.2",
-            "rustc 1.99.0-nightly",
-            "rustc 2.0.0",
-        ] {
-            assert!(compiler_supports_automatic_seed(version), "{version}");
-        }
-        for version in [
-            "rustc 1.97.1",
-            "rustc 1.97.0-nightly",
-            "rustc unknown",
-            "rustc",
-            "clang 19.0.0",
-            "rustc 1.unknown.0",
-        ] {
-            assert!(!compiler_supports_automatic_seed(version), "{version}");
-        }
     }
 
     #[test]

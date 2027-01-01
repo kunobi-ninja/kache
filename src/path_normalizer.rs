@@ -123,6 +123,10 @@ use unicode_normalization::UnicodeNormalization;
 /// [`PathNormalizer::with_profile_dir`].
 const PROFILE_SENTINEL: &str = "<PROFILE>";
 
+/// Key sentinel for the system's temporary folder; see
+/// [`PathNormalizer::without_temp_rule`].
+const TEMP_SENTINEL: &str = "<TMPDIR>";
+
 /// One canonicalized prefix plus the two things it maps to: a stable
 /// `key_sentinel` for cache-key inputs, and a resolvable `flag_target`
 /// for the DWARF/PDB path rustc bakes into artifacts.
@@ -145,6 +149,27 @@ struct Rule {
     /// from `key_sentinel` so debug-info resolvability and cache-key portability
     /// evolve independently (kunobi-ninja/kache#480, #485).
     flag_target: String,
+}
+
+impl Rule {
+    /// Whether every checkout on this machine has this rule.
+    fn is_machine_wide(&self) -> bool {
+        configured_base_dir_index(&self.key_sentinel).is_some()
+            || matches!(
+                self.key_sentinel.as_str(),
+                "<RUST_SRC>"
+                    | "<CARGO_HOME>"
+                    | "<RUSTUP_HOME>"
+                    | "<HOME>"
+                    | "<APPDATA>"
+                    | "<LOCALAPPDATA>"
+                    | "<PROGRAMFILES>"
+            )
+    }
+
+    fn flag(&self) -> String {
+        format!("--remap-path-prefix={}={}", self.prefix, self.flag_target)
+    }
 }
 
 /// A user-configured source root that can be represented losslessly in source
@@ -334,7 +359,7 @@ impl PathNormalizer {
         // segment on macOS like `/var/folders/1z/.../T`). Build
         // artifacts from build.rs scripts often pass through tempdirs
         // for intermediate output.
-        push_rule_spellings(&mut rules, resolve(env.temp_dir()), "<TMPDIR>");
+        push_rule_spellings(&mut rules, resolve(env.temp_dir()), TEMP_SENTINEL);
 
         // De-dupe: if (e.g.) CARGO_HOME == workspace_root, the second
         // entry would never fire. Keep order stable so the first-listed
@@ -858,6 +883,11 @@ impl PathNormalizer {
     /// `$CARGO_HOME`) still maps to `/proc/self/cwd`. Same idea puts `<RUST_SRC>`
     /// above `<RUSTUP_HOME>` so std sources become `/rustc/<hash>/...`.
     pub fn remap_args(&self) -> Vec<String> {
+        self.flag_rules().into_iter().map(Rule::flag).collect()
+    }
+
+    /// The rules in the order [`Self::remap_args`] emits them.
+    fn flag_rules(&self) -> Vec<&Rule> {
         // Stable-sort by ascending rank so the highest-precedence container is
         // emitted LAST and wins under rustc's last-match-wins. Stable keeps the
         // relative order of same-rank rules (e.g. a sentinel's Windows shape
@@ -872,9 +902,59 @@ impl PathNormalizer {
         // once `/proc/self/cwd` resolves to the member's real cwd.
         ordered.sort_by_key(|r| (flag_emit_rank(&r.key_sentinel), r.prefix.len()));
         ordered
+    }
+
+    /// The rule rustc maps `path` with: the last one emitted that matches.
+    fn flag_rule_for(&self, path: &Path) -> Option<&Rule> {
+        self.flag_rules()
             .into_iter()
-            .map(|r| format!("--remap-path-prefix={}={}", r.prefix, r.flag_target))
+            .rev()
+            .find(|rule| path.starts_with(&rule.prefix))
+    }
+
+    /// Whether the temporary folder's rule is the one that maps any of `paths`.
+    pub(crate) fn temp_rule_maps<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
+        paths.into_iter().any(|path| {
+            self.flag_rule_for(path)
+                .is_some_and(|rule| rule.key_sentinel == TEMP_SENTINEL)
+        })
+    }
+
+    /// The `--remap-path-prefix` arguments that are spelled the same in every
+    /// checkout on this machine: the toolchain's, the registry's, the user's
+    /// and the configured roots'. A compile that shares incremental state
+    /// between checkouts may take these and no others. A root inside `cwd`
+    /// belongs to the checkout and is mapped with it.
+    pub(crate) fn machine_remap_args(&self, cwd: &Path) -> Vec<String> {
+        self.flag_rules()
+            .into_iter()
+            .filter(|rule| rule.is_machine_wide() && !Path::new(&rule.prefix).starts_with(cwd))
+            .map(Rule::flag)
             .collect()
+    }
+
+    /// Whether any of `paths` lies outside `cwd` and is mapped by a rule
+    /// [`Self::machine_remap_args`] leaves out.
+    pub(crate) fn checkout_rule_maps<'a>(
+        &self,
+        cwd: &Path,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
+        paths
+            .into_iter()
+            .filter(|path| !path.starts_with(cwd))
+            .any(|path| {
+                self.flag_rule_for(path)
+                    .is_some_and(|rule| !rule.is_machine_wide())
+            })
+    }
+
+    /// These rules without the temporary folder's. rustc discards incremental
+    /// state when the text of any remap option changes, and many tools give
+    /// every build a temporary folder of its own.
+    pub(crate) fn without_temp_rule(mut self) -> Self {
+        self.rules.retain(|rule| rule.key_sentinel != TEMP_SENTINEL);
+        self
     }
 
     /// Remap targets with the real roots that put this invocation's paths
@@ -2373,6 +2453,84 @@ mod tests {
         assert_eq!(flag_target_for("<WORKSPACE>"), workspace_flag_target());
         // Unlisted sentinel falls back to an absolute /kache/<name> token.
         assert_eq!(flag_target_for("<FUTURE_THING>"), "/kache/future_thing");
+    }
+
+    #[test]
+    fn the_temp_rule_is_dropped_only_where_it_maps_nothing() {
+        let root = |name: &str| std::path::absolute(name).unwrap();
+        let (temp, cwd) = (root("temp"), root("temp/checkout"));
+        let rules = |temp: &Path, cwd: &Path| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                std::iter::empty::<(&str, &str)>(),
+                Some(cwd.to_path_buf()),
+                None,
+                temp.to_path_buf(),
+            );
+            PathNormalizer::from_invocation(None, &env)
+        };
+        let nested = rules(&temp, &cwd);
+        assert!(nested.temp_rule_maps([temp.join("generated.rs").as_path()]));
+        // The checkout's own rule maps what lies in it, wherever it is.
+        assert!(!nested.temp_rule_maps([cwd.as_path(), &cwd.join("src/lib.rs")]));
+        assert!(!nested.temp_rule_maps([root("temporary/a.rs").as_path()]));
+
+        // Without the rule the flags do not depend on the folder.
+        let flags = |name: &str| {
+            rules(&root(name), &root("checkout"))
+                .without_temp_rule()
+                .remap_args()
+        };
+        assert_eq!(flags("temp-a"), flags("temp-b"));
+        assert!(
+            !flags("temp-a")
+                .iter()
+                .any(|flag| flag.ends_with("=/kache/tmp"))
+        );
+    }
+
+    #[test]
+    fn checkouts_share_the_machine_rules_and_no_others() {
+        let root = |name: &str| std::path::absolute(name).unwrap();
+        let rules = |checkout: &str, cargo_home: &str| {
+            let env = crate::invocation::InvocationEnv::from_parts(
+                [
+                    ("CARGO_HOME", root(cargo_home)),
+                    ("RUSTUP_HOME", root("home/.rustup")),
+                    ("KACHE_BASE_DIR", root(checkout)),
+                ],
+                Some(root(checkout)),
+                Some(root("home")),
+                root(&format!("{checkout}-temp")),
+            );
+            PathNormalizer::from_invocation(None, &env)
+                .with_target_dir(Some(&root(&format!("{checkout}-build"))))
+                .with_profile_dir(Some(&root(&format!("{checkout}-build/debug"))))
+        };
+        let (a, b) = (rules("a", "home/.cargo"), rules("b", "home/.cargo"));
+        let shared = a.machine_remap_args(&root("a"));
+        assert_eq!(shared, b.machine_remap_args(&root("b")));
+        for target in ["/kache/.cargo", "/kache/rustup", "/kache/home"] {
+            assert!(
+                shared
+                    .iter()
+                    .any(|flag| flag.ends_with(&format!("={target}"))),
+                "{target}"
+            );
+        }
+        // A registry inside the checkout is the checkout's own.
+        let own = rules("a", "a/.cargo").machine_remap_args(&root("a"));
+        assert!(
+            !own.iter().any(|flag| flag.ends_with("=/kache/.cargo")),
+            "{own:?}"
+        );
+
+        let maps = |path: &str| a.checkout_rule_maps(&root("a"), [root(path).as_path()]);
+        assert!(maps("a-build/debug/build/x-1/out/generated.rs"));
+        assert!(maps("a-build/other.rs"));
+        assert!(maps("a-temp/generated.rs"));
+        assert!(!maps("a/target/debug/build/x-1/out/generated.rs"));
+        assert!(!maps("home/.cargo/registry/src/x-1/src/lib.rs"));
+        assert!(!maps("elsewhere/shared.rs"), "no lane maps it");
     }
 
     #[test]

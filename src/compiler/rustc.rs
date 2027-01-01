@@ -64,9 +64,14 @@ pub fn crate_type_produces_metadata(crate_type: &str) -> bool {
     !matches!(crate_type, "bin" | "cdylib" | "staticlib")
 }
 
+#[derive(Clone)]
 pub struct RustcCompiler {
     base_dirs: Vec<String>,
     incremental_bootstrap: bool,
+    /// See [`Self::with_temp_rule`].
+    temp_rule: bool,
+    /// See [`Self::with_stored_output`].
+    stored_output: bool,
     invocation_env: crate::invocation::InvocationEnv,
 }
 
@@ -85,6 +90,8 @@ impl RustcCompiler {
         Self {
             base_dirs: Vec::new(),
             incremental_bootstrap: false,
+            temp_rule: true,
+            stored_output: false,
             invocation_env: env.clone(),
         }
     }
@@ -97,6 +104,66 @@ impl RustcCompiler {
     pub(crate) fn with_incremental_bootstrap(mut self, enabled: bool) -> Self {
         self.incremental_bootstrap = enabled;
         self
+    }
+
+    /// Whether the store takes what an incremental compile produces. Its links
+    /// then get the flags every cached output has.
+    pub(crate) fn with_stored_output(mut self, stored: bool) -> Self {
+        self.stored_output = stored;
+        self
+    }
+
+    /// The lane an incremental compile links on: `private`, unless its output
+    /// goes to the store.
+    fn incremental_lane(&self, private: LinkLane) -> LinkLane {
+        if self.stored_output {
+            LinkLane::Cache
+        } else {
+            private
+        }
+    }
+
+    /// Whether a compile maps the system's temporary folder. An incremental one
+    /// leaves the rule out unless a [source](Self::source_paths) lies there, so
+    /// that its state survives another folder.
+    pub(crate) fn with_temp_rule(mut self, enabled: bool) -> Self {
+        self.temp_rule = enabled;
+        self
+    }
+
+    pub(crate) fn has_temp_rule(&self) -> bool {
+        self.temp_rule
+    }
+
+    /// Where the sources of the unit's last compile lie, from the dep-info it
+    /// left. `None` without that file.
+    pub(crate) fn source_paths(
+        &self,
+        parsed: &RustcArgs,
+    ) -> Option<crate::incremental_policy::SourcePaths> {
+        let env = &self.invocation_env;
+        let sources = compiled_sources(parsed, env)?;
+        let sources = || sources.iter().map(PathBuf::as_path);
+        let rules = self.path_normalizer(parsed);
+        Some(crate::incremental_policy::SourcePaths {
+            in_temp: rules.temp_rule_maps(sources()),
+            // Without Kache's remap no lane maps anything.
+            leaves_checkout: !parsed.skip_path_remap()
+                && env
+                    .cwd()
+                    .is_some_and(|cwd| rules.checkout_rule_maps(cwd, sources())),
+        })
+    }
+
+    /// The remap options a compile that maps only its checkout takes besides:
+    /// those that are the same in every checkout on this machine.
+    pub(crate) fn machine_remaps(&self, parsed: &RustcArgs) -> Vec<String> {
+        match self.invocation_env.cwd() {
+            Some(cwd) if !parsed.skip_path_remap() => {
+                self.path_normalizer(parsed).machine_remap_args(cwd)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Does this argv invoke rustc (or clippy-driver, which wraps it)?
@@ -197,7 +264,7 @@ impl RustcCompiler {
     /// Execute rustc with Kache-owned isolated incremental state while keeping
     /// every other normal compile behavior (path remapping, opcounts,
     /// heartbeat monitoring, diagnostics, and output discovery).
-    /// The output is never stored, so a test or binary links as [`LinkLane::Adaptive`] describes.
+    /// An output the store does not take links as [`LinkLane::Adaptive`] describes.
     pub(crate) fn execute_preserving_incremental(
         &self,
         parsed: &RustcArgs,
@@ -210,7 +277,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             None,
-            LinkLane::Adaptive,
+            self.incremental_lane(LinkLane::Adaptive),
             Some(&mut crate::invocation::io::stderr()),
             None,
         )
@@ -231,7 +298,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             None,
-            LinkLane::Adaptive,
+            self.incremental_lane(LinkLane::Adaptive),
             Some(&mut crate::invocation::io::stderr()),
             Some(on_dep_info),
         )
@@ -262,7 +329,7 @@ impl RustcCompiler {
                 bootstrap: self.incremental_bootstrap,
             },
             Some(true),
-            LinkLane::Passthrough,
+            self.incremental_lane(LinkLane::Passthrough),
             Some(&mut stderr),
             on_dep_info,
         )
@@ -319,7 +386,10 @@ impl RustcCompiler {
         metadata_sink: Option<&mut dyn std::io::Write>,
         on_dep_info: Option<&mut dyn FnMut() -> bool>,
     ) -> Result<CompileResult> {
-        let path_normalizer = self.path_normalizer(parsed);
+        let mut path_normalizer = self.path_normalizer(parsed);
+        if !self.temp_rule {
+            path_normalizer = path_normalizer.without_temp_rule();
+        }
         let skip_remap = skip_remap_override.unwrap_or_else(|| parsed.skip_path_remap());
         let injected: Vec<String> = [
             macos_oso_prefix_flag(parsed, all_args, lane),
@@ -378,7 +448,13 @@ impl RustcCompiler {
             if metadata_sink.is_some() && parsed.hermetic_macro_free && result.exit_code == 0 {
                 crate::build_script::macro_deps::record(parsed);
             }
-            if !skip_remap
+            // A portable compile brings some of Kache's rules in its arguments.
+            let remapped = !skip_remap
+                || !parsed.skip_path_remap()
+                    && all_args
+                        .iter()
+                        .any(|arg| arg.starts_with("--remap-path-prefix="));
+            if remapped
                 && let Cow::Owned(stderr) = restore_diagnostic_paths(
                     result.pending_stderr(),
                     || path_normalizer.diagnostic_roots(),
@@ -460,21 +536,29 @@ fn is_remapped(real: &std::path::Path, cwd: &std::path::Path, prefix: &std::path
         .is_ok_and(|file| !prefix.join(file).exists())
 }
 
+/// The files the unit's last compile read, from the dep-info it left.
+fn compiled_sources(
+    parsed: &RustcArgs,
+    env: &crate::invocation::InvocationEnv,
+) -> Option<Vec<PathBuf>> {
+    let dep_info = std::fs::read_to_string(env.resolve(&parsed.dep_info_path()?)?).ok()?;
+    let sources = crate::cache_key::parse_dep_info(&dep_info);
+    Some(
+        sources
+            .iter()
+            .filter_map(|path| env.resolve(path))
+            .collect(),
+    )
+}
+
 /// The compiled crate's own source files, from the dep-info rustc wrote.
 fn own_sources(
     parsed: &RustcArgs,
     env: &crate::invocation::InvocationEnv,
 ) -> std::collections::HashSet<PathBuf> {
-    let Some(dep_info) = parsed
-        .dep_info_path()
-        .and_then(|path| env.resolve(&path))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-    else {
-        return Default::default();
-    };
-    crate::cache_key::parse_dep_info(&dep_info)
+    compiled_sources(parsed, env)
+        .unwrap_or_default()
         .into_iter()
-        .filter_map(|path| env.resolve(&path))
         .filter_map(|path| path.canonicalize().ok())
         .collect()
 }
@@ -701,7 +785,7 @@ enum LinkLane {
     Passthrough,
     /// An output Kache may store gets the checkout-independent `-oso_prefix` and proc-macro install name.
     Cache,
-    /// An adaptive incremental output is never stored, so no store-time `.dSYM` stands in for its objects.
+    /// A private adaptive incremental output has no store entry, so no store-time `.dSYM` stands in for its objects.
     /// A test or binary therefore keeps the absolute `N_OSO` paths an unwrapped rustc writes,
     /// which debuggers and backtraces resolve from any working directory.
     /// Every other output keeps the cache lane's flags.
@@ -878,6 +962,45 @@ mod tests {
 
     fn s(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn dep_info_tells_whether_a_source_lies_in_the_temporary_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cwd, temp) = (dir.path().join("checkout"), dir.path().join("temp"));
+        std::fs::create_dir_all(cwd.join("out")).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+        let env = crate::invocation::InvocationEnv::from_parts(
+            std::iter::empty::<(&str, &str)>(),
+            Some(cwd.clone()),
+            None,
+            temp.clone(),
+        );
+        let compiler = RustcCompiler::new_for(&env);
+        let argv = [
+            "rustc",
+            "src/lib.rs",
+            "--crate-name=foo",
+            "--emit=dep-info,metadata",
+            "--out-dir",
+            "out",
+        ];
+        let parsed = RustcArgs::parse_for(&s(&argv), &env).unwrap();
+        let in_temp = |sources: &str| {
+            std::fs::write(
+                cwd.join("out/foo.d"),
+                format!("out/libfoo.rmeta: {sources}\n"),
+            )
+            .unwrap();
+            compiler.source_paths(&parsed).unwrap().in_temp
+        };
+        assert_eq!(compiler.source_paths(&parsed), None, "no dep-info yet");
+        assert!(!in_temp("src/lib.rs"));
+        let generated = temp.join("generated.rs");
+        assert!(in_temp(&format!(
+            "src/lib.rs {}",
+            generated.to_str().unwrap().replace(' ', "\\ ")
+        )));
     }
 
     /// Shown after a compile and after a hit alike, with or without Kache's
@@ -1303,6 +1426,54 @@ fi
         ];
         argv.extend_from_slice(extra);
         RustcCompiler::new().parse(&s(&argv)).unwrap()
+    }
+
+    #[test]
+    fn a_stored_incremental_output_links_like_a_cached_one() {
+        let profile = std::path::absolute("/checkout/target/debug").unwrap();
+        let profile = profile.to_str().unwrap();
+        let out_dir = format!("{profile}/deps");
+        let parse = |extra: &[&str]| {
+            let mut argv = vec![
+                "rustc",
+                "--crate-name=x",
+                "--out-dir",
+                &out_dir,
+                "--emit=link",
+                "src/lib.rs",
+            ];
+            argv.extend_from_slice(extra);
+            RustcCompiler::new().parse(&s(&argv)).unwrap()
+        };
+        let flags = |parsed: &RustcArgs, lane| {
+            [
+                macos_oso_prefix_flag_inner(parsed, &parsed.all_args, lane),
+                macos_install_name_flag_inner(parsed, &parsed.all_args, lane),
+            ]
+        };
+        let compiler = |stored| RustcCompiler::new().with_stored_output(stored);
+        for (extra, renamed) in [
+            (&["--crate-type=bin"][..], false),
+            (&["--crate-type=lib", "--test"], false),
+            (&["--crate-type=proc-macro"], true),
+            (&["--crate-type=dylib"], false),
+        ] {
+            let parsed = parse(extra);
+            let cached = flags(&parsed, LinkLane::Cache);
+            // The target directory of this checkout must not stay in the output.
+            assert_eq!(
+                cached[0],
+                Some(format!("-Clink-arg=-Wl,-oso_prefix,{profile}/")),
+                "{extra:?}"
+            );
+            assert_eq!(cached[1].is_some(), renamed, "{extra:?}");
+            for private in [LinkLane::Adaptive, LinkLane::Passthrough] {
+                let lane = compiler(true).incremental_lane(private);
+                assert_eq!(flags(&parsed, lane), cached, "{extra:?}");
+                let lane = compiler(false).incremental_lane(private);
+                assert_eq!(flags(&parsed, lane), flags(&parsed, private), "{extra:?}");
+            }
+        }
     }
 
     #[test]

@@ -270,20 +270,15 @@ fn default_policy_finds_a_donor_after_an_unchanged_cache_restore() {
     }
     let original = graph_contents(&donor.join("target/debug/incremental.kache-auto"));
     for (repo, enabled) in [(&receiver, true), (&opted_out, false)] {
-        edited_project(repo, 0);
-        let output = automatic_build(repo, &cache, enabled, false, false);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        edited_project(repo, 3);
-        let output = automatic_build(repo, &cache, enabled, false, false);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for answer in [0, 3] {
+            edited_project(repo, answer);
+            let output = automatic_build(repo, &cache, enabled, false, false);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         let binary = std::process::Command::new(repo.join("target/debug/worktree-probe"))
             .output()
             .unwrap();
@@ -306,20 +301,14 @@ fn default_policy_finds_a_donor_after_an_unchanged_cache_restore() {
                 && event["result"] == "local_hit"),
         "unchanged receiver must restore"
     );
-    assert!(
-        events
-            .iter()
-            .any(|event| event["root"] == receiver.to_str().unwrap()
-                && event["passthrough_reason"] == "automatic worktree seed"),
-        "edited receiver must import"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| event["root"] == opted_out.to_str().unwrap()
-                && event["passthrough_reason"] == "automatic worktree seed"),
-        "opt-out must not import"
-    );
+    let imports = |repo: &Path| {
+        events.iter().any(|event| {
+            event["root"] == repo.to_str().unwrap()
+                && event["incremental_seed_attempt"] == "imported"
+        })
+    };
+    assert!(imports(&receiver), "edited receiver must import");
+    assert!(!imports(&opted_out), "opt-out must not import");
 }
 
 /// `cargo clippy` runs `clippy-driver rustc …`, so its units seed like any
@@ -678,7 +667,10 @@ fn deferred_library_seed_retries_bootstrap_before_any_artifact_lookup() {
         .rev()
         .find(|event| event["crate_name"] == "worktree_probe")
         .unwrap();
-    assert_eq!(seed["passthrough_reason"], "adaptive seed", "{seed:#}");
+    assert_eq!(
+        seed["result"], "miss",
+        "the seed's compile is stored: {seed:#}"
+    );
     assert_eq!(
         seed["dep_info_runs"], 1,
         "only the discarded bootstrap discovery counts as dep-info work: {seed:#}"
@@ -793,7 +785,10 @@ os.execv(real, [real, *args])
         .rev()
         .find(|event| event["crate_name"] == "worktree_probe")
         .unwrap();
-    assert_eq!(event["passthrough_reason"], "adaptive seed", "{event:#}");
+    assert_eq!(
+        event["result"], "miss",
+        "the seed's compile is stored: {event:#}"
+    );
     assert_eq!(event["dep_info_runs"], 0, "{event:#}");
     assert_eq!(
         event["compiler_runs"], 2,

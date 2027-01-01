@@ -1946,10 +1946,14 @@ fn fold_dependency_inputs(
 
 impl Run {
     fn identity(&self) -> String {
-        image::scope_to_target(
-            image::identity(&self.binary_hash, self.config.build_script_image.as_deref()),
-            self.environment.target.as_deref(),
-        )
+        let image = self.config.build_script_image.as_deref();
+        let identity = image::identity(&self.binary_hash, image);
+        match image {
+            Some(_) => image::scope_to_target(identity, self.environment.target.as_deref()),
+            // Without an image nothing is imported, and a new slot would run
+            // every recorded script once more.
+            None => identity,
+        }
     }
 
     /// Where this package's own prediction goes when it names the checkout

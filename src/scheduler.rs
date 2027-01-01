@@ -3952,6 +3952,17 @@ mod tests {
             with("-Copt-level=3"),
             "the last option wins, as in rustc"
         );
+        assert!(key(&lib).ends_with(" host opt=- lto=- cgu=- debuginfo=-"));
+        let all = [
+            "-Copt-level=3",
+            "-Clto",
+            "-Ccodegen-units=1",
+            "-Cdebuginfo=2",
+        ];
+        assert!(
+            key(&[&lib[..], &all].concat()).ends_with(" host opt=3 lto=on cgu=1 debuginfo=2"),
+            "each option is read under its own name"
+        );
     }
 
     #[test]

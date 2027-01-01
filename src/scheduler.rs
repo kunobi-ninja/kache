@@ -510,15 +510,12 @@ impl MissGuard {
         let _ = write_unit_weight(dir, weight_key, rss);
     }
 
-    /// [`Self::record_compile_rss`], unless the unit has a larger sample.
+    /// [`Self::record_compile_rss`], keeping the unit's sample when it is larger.
     pub(crate) fn raise_compile_rss(&self, weight_key: &str) {
-        let recorded = self
-            .weights_dir
-            .as_ref()
-            .and_then(|dir| read_weight(dir, weight_key));
-        if peak_child_rss_bytes() > recorded {
-            self.record_compile_rss(weight_key);
-        }
+        let (Some(dir), Some(rss)) = (self.weights_dir.as_ref(), peak_child_rss_bytes()) else {
+            return;
+        };
+        let _ = write_unit_weight(dir, weight_key, larger_weight(dir, weight_key, rss));
     }
 }
 
@@ -745,10 +742,8 @@ impl Scheduler {
     /// the largest peak its crate has recorded, else the unmeasured weight.
     fn weight_for(&self, weight_key: &str, is_link: bool) -> u32 {
         let dir = self.weights_dir();
-        let measured = read_weight(&dir, weight_key).or_else(|| {
-            let (crate_name, _) = weight_key.split_once(UNIT_SEPARATOR)?;
-            read_weight(&dir, crate_name)
-        });
+        let measured = read_weight(&dir, weight_key)
+            .or_else(|| read_weight(&dir, &crate_peak_key(weight_key)?));
         match measured {
             Some(rss) => weight_from_rss(rss, self.pool_size),
             None if is_link => UNMEASURED_LINK_WEIGHT.min(self.pool_size),
@@ -2114,11 +2109,23 @@ fn write_weight(weights_dir: &Path, crate_name: &str, rss: u64) -> Result<bool> 
 /// peak of any unit, so a heavy unit's first compile is not weighed by
 /// whichever light one ran last.
 fn write_unit_weight(weights_dir: &Path, weight_key: &str, rss: u64) -> Result<bool> {
-    if let Some((crate_name, _)) = weight_key.split_once(UNIT_SEPARATOR) {
-        let peak = read_weight(weights_dir, crate_name).map_or(rss, |peak| peak.max(rss));
-        write_weight(weights_dir, crate_name, peak)?;
+    if let Some(crate_key) = crate_peak_key(weight_key) {
+        let peak = larger_weight(weights_dir, &crate_key, rss);
+        write_weight(weights_dir, &crate_key, peak)?;
     }
     write_weight(weights_dir, weight_key, rss)
+}
+
+/// Where the largest peak of a unit's crate is kept. A C compile records under
+/// the bare package name, so the separator keeps the two apart.
+fn crate_peak_key(weight_key: &str) -> Option<String> {
+    let (crate_name, _) = weight_key.split_once(UNIT_SEPARATOR)?;
+    Some(format!("{crate_name}{UNIT_SEPARATOR}"))
+}
+
+/// `rss`, or the sample recorded under `key` when that is larger.
+fn larger_weight(weights_dir: &Path, key: &str, rss: u64) -> u64 {
+    read_weight(weights_dir, key).map_or(rss, |recorded| recorded.max(rss))
 }
 
 /// Interpret `getrusage` output as peak child RSS in bytes.
@@ -3880,6 +3887,7 @@ mod tests {
             weight_key("app", &crate::args::RustcArgs::parse(&argv).unwrap())
         };
         let lib = ["rustc", "--crate-type", "lib", "--emit=link", "src/lib.rs"];
+        let with = |option: &str| key(&[&lib[..], &[option]].concat());
         let keys = [
             key(&lib),
             key(&["rustc", "--crate-type", "bin", "--emit=link", "src/main.rs"]),
@@ -3915,6 +3923,11 @@ mod tests {
                 "-Clto=fat",
                 "src/lib.rs",
             ]),
+            with("-Copt-level=3"),
+            with("-Copt-level=1"),
+            with("-Clto=fat"),
+            with("-Ccodegen-units=1"),
+            with("-Cdebuginfo=2"),
             key(&[
                 "rustc",
                 "--crate-type",
@@ -3933,6 +3946,12 @@ mod tests {
             assert_eq!(unit.split_once(UNIT_SEPARATOR).unwrap().0, "app");
         }
         assert_eq!(key(&lib), keys[0], "the same unit keeps its sample");
+        assert_eq!(with("-Copt_level=3"), with("-Copt-level=3"));
+        assert_eq!(
+            key(&[&lib[..], &["-Copt-level=1", "-Copt-level=3"]].concat()),
+            with("-Copt-level=3"),
+            "the last option wins, as in rustc"
+        );
     }
 
     #[test]
@@ -3950,8 +3969,13 @@ mod tests {
 
         assert_eq!(scheduler.weight_for("app\nbuild", false), 3);
         assert_eq!(scheduler.weight_for("app\nclippy", false), 3);
-        assert_eq!(scheduler.weight_for("app", false), 3);
         assert_eq!(scheduler.weight_for("other\nbuild", false), 1);
+
+        // A C compile of the same package records under the bare name.
+        assert_eq!(scheduler.weight_for("app", false), 1);
+        write_weight(&scheduler.weights_dir(), "app", 1024 * MIB).unwrap();
+        assert_eq!(scheduler.weight_for("app", false), 2);
+        assert_eq!(scheduler.weight_for("app\nclippy", false), 3);
 
         write_unit_weight(&scheduler.weights_dir(), "app\nrelease", 2560 * MIB).unwrap();
         write_unit_weight(&scheduler.weights_dir(), "app\nbuild", 1024 * MIB).unwrap();

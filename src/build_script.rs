@@ -1946,7 +1946,11 @@ fn fold_dependency_inputs(
 
 impl Run {
     fn identity(&self) -> String {
-        image::identity(&self.binary_hash, self.config.build_script_image.as_deref())
+        let target = self.environment.target.as_deref().unwrap_or_default();
+        image::target_identity(
+            &image::identity(&self.binary_hash, self.config.build_script_image.as_deref()),
+            &target.to_string_lossy(),
+        )
     }
 
     /// Where this package's own prediction goes when it names the checkout

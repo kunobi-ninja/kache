@@ -33,6 +33,7 @@ prefetch_max_keys = 301
 prefetch_max_bytes = "2GiB"
 prefetch_deadline_secs = 61
 min_store_compile_ms = 701
+max_store_mb_per_compile_second = 11
 gc_max_age_hours = 73
 daemon_idle_timeout_secs = 601
 s3_pool_idle_secs = 31

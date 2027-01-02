@@ -111,7 +111,7 @@ The second local check prevents duplicate work when another process fills the sa
 | `miss` | Yes | The key and at least one output blob were new |
 | `dup` | Yes | The key was new but all output blobs already existed |
 | `error` | Yes | The compiler failed; nothing was stored |
-| `skipped` | Yes | The compile ran but its result was not stored, for example because a requested output was missing, the compile was faster than `cache.min_store_compile_ms`, or another process held the key's lock |
+| `skipped` | Yes | The compile ran but its result was not stored, for example because a requested output was missing, the compile did not meet `cache.min_store_compile_ms` or `cache.max_store_mb_per_compile_second`, or another process held the key's lock |
 | `passthrough` | Not implied | Kache did not cache the invocation: policy declined it, a compiler query ran, another wrapper handled it, or key/store/restore work failed |
 
 An entry that prefetch imported before the compile asked for it logs `local_hit`. Build timelines mark such units with the prefetch delivery and its timing.

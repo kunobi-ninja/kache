@@ -158,6 +158,7 @@ fn build_command(project: &Path, cache_dir: &Path, target_dir: &Path, package: &
         "KACHE_FALLBACK",
         "KACHE_INCREMENTAL_CRATES",
         "KACHE_MIN_STORE_COMPILE_MS",
+        "KACHE_MAX_STORE_MB_PER_COMPILE_SECOND",
         "KACHE_MODIFIED_INPUT_GUARD",
         "KACHE_PRESERVE_INCREMENTAL",
         "KACHE_READONLY_STORE",

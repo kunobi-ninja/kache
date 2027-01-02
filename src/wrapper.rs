@@ -898,15 +898,35 @@ fn event_result_for_store_admission(
     }
 }
 
-/// Apply the local admission threshold without suppressing remote publication.
+/// Minimum output-set size in bytes (10 MB, decimal) subject to
+/// `max_store_mb_per_compile_second`. Outputs at or below this floor are not
+/// rejected by the size-to-compile-time rule.
+const STORE_ADMISSION_COST_FLOOR_BYTES: u64 = 10_000_000;
+
+/// Apply the local admission thresholds without suppressing remote publication.
 /// A publish-capable path with a writable remote needs the local canonical
 /// entry as its upload source. Callers without remote publication must pass
-/// `false` so a configured threshold remains effective.
-fn store_admits_compile(config: &Config, compile_time_ms: u64, publishes_to_remote: bool) -> bool {
+/// `false` so configured thresholds remain effective.
+fn store_admits_compile(
+    config: &Config,
+    compile_time_ms: u64,
+    output_bytes: u64,
+    publishes_to_remote: bool,
+) -> bool {
     let writable_remote = config.remote.is_some() && !config.remote_readonly;
-    (publishes_to_remote && writable_remote)
-        || config.min_store_compile_ms == 0
-        || compile_time_ms >= config.min_store_compile_ms
+    if publishes_to_remote && writable_remote {
+        return true;
+    }
+    let meets_min_compile_ms =
+        config.min_store_compile_ms == 0 || compile_time_ms >= config.min_store_compile_ms;
+    let meets_cost_ratio = config.max_store_mb_per_compile_second == 0
+        || compile_time_ms == 0
+        || output_bytes <= STORE_ADMISSION_COST_FLOOR_BYTES
+        || u128::from(output_bytes)
+            <= u128::from(config.max_store_mb_per_compile_second)
+                .saturating_mul(u128::from(compile_time_ms))
+                .saturating_mul(1_000);
+    meets_min_compile_ms && meets_cost_ratio
 }
 
 /// GCC/Clang objects (and clang-cl without CodeView debug) use the rustc
@@ -1727,16 +1747,19 @@ pub(crate) fn run_nvcc_for(
         inputs_changed,
         false,
     );
+    let size = result.artifacts.total_size();
     // nvcc entries are portable by construction (prefix-mapped objects,
     // pinned epoch, rewritten dep-info), so every stored entry may
     // publish to a writable remote.
-    let admitted = store_admits_compile(config, compile_time_ms, true);
+    let admitted = store_admits_compile(config, compile_time_ms, size, true);
     let store_decision = cc_store_decision(store_candidate, admitted);
     if store_decision.admission_skipped {
         tracing::debug!(
             crate_name = %crate_name,
             compile_time_ms,
+            output_bytes = size,
             min_store_compile_ms = config.min_store_compile_ms,
+            max_store_mb_per_compile_second = config.max_store_mb_per_compile_second,
             "admission: compile too cheap to store"
         );
     }
@@ -1792,7 +1815,6 @@ pub(crate) fn run_nvcc_for(
     let store_ms = store_start.elapsed().as_millis() as u64;
 
     let elapsed = start.elapsed().as_millis() as u64;
-    let size = result.artifacts.total_size();
     let event_result = event_result_for_store_admission(store_candidate, admitted, store_put);
     log_event(
         config,
@@ -2742,13 +2764,16 @@ fn run_cc_with_store(
         compiler.commit_preprocess_memo(&file_hasher);
     }
     let publishes_to_remote = cc_publishes_to_remote(parsed);
-    let admitted = store_admits_compile(config, compile_time_ms, publishes_to_remote);
+    let size = result.artifacts.total_size();
+    let admitted = store_admits_compile(config, compile_time_ms, size, publishes_to_remote);
     let store_decision = cc_store_decision(store_candidate, admitted);
     if store_decision.admission_skipped {
         tracing::debug!(
             crate_name = %crate_name,
             compile_time_ms,
+            output_bytes = size,
             min_store_compile_ms = config.min_store_compile_ms,
+            max_store_mb_per_compile_second = config.max_store_mb_per_compile_second,
             "admission: compile too cheap to store"
         );
     }
@@ -2794,7 +2819,7 @@ fn run_cc_with_store(
                         publishes_to_remote,
                         event_root,
                         start,
-                        size: result.artifacts.total_size(),
+                        size,
                         key_ms,
                         lookup_ms,
                         lookup_rejection: &lookup_rejection,
@@ -2883,7 +2908,6 @@ fn run_cc_with_store(
     let store_ms = store_start.elapsed().as_millis() as u64;
 
     let elapsed = start.elapsed().as_millis() as u64;
-    let size = result.artifacts.total_size();
     let event_result = event_result_for_store_admission(store_candidate, admitted, store_put);
     log_event(
         config,
@@ -5346,11 +5370,14 @@ fn run_parsed_rustc(
     // Put-side admission control: the compile already ran and its outputs are
     // in place; a configured threshold may decline local retention. A writable
     // remote always reaches the store-and-upload path below.
-    if !store_admits_compile(config, compile_time_ms, true) {
+    let output_bytes = result.artifacts.total_size();
+    if !store_admits_compile(config, compile_time_ms, output_bytes, true) {
         tracing::debug!(
             crate_name = %crate_name,
             compile_time_ms,
+            output_bytes,
             min_store_compile_ms = config.min_store_compile_ms,
+            max_store_mb_per_compile_second = config.max_store_mb_per_compile_second,
             "admission: compile too cheap to store"
         );
         return compiled.finish_skipped(

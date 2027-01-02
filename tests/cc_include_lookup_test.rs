@@ -193,6 +193,15 @@ fn named(name: &str) -> String {
     format!("const char who[] = \"WHO={name};\";\n")
 }
 
+/// [`named`] for C++ too, where a constant stays in its unit otherwise.
+#[cfg(unix)]
+fn external(name: &str) -> String {
+    format!(
+        "#ifdef __cplusplus\nextern \"C\"\n#endif\nextern const char who[];\n{}",
+        named(name)
+    )
+}
+
 fn header_in(object: &Path) -> String {
     let bytes = std::fs::read(object).unwrap();
     let text = String::from_utf8_lossy(&bytes);
@@ -1324,6 +1333,174 @@ fn checkouts_share_the_memo_of_a_computed_include_in_every_layout() {
         }
     }
     assert!(lost.is_empty(), "{lost:#?}");
+}
+
+/// Clang taking its system headers from a sysroot outside the checkouts. No
+/// flag says which directories of it are searched, and no prefix map covers it:
+/// Apple's Clang gets one, so that does not do.
+#[cfg(unix)]
+fn clang_with_a_sysroot(checkout: &Checkout) -> Option<Vec<String>> {
+    let output = Command::new("clang").arg("--version").output().ok()?;
+    if !String::from_utf8_lossy(&output.stdout).contains("clang version")
+        || output.stdout.starts_with(b"Apple")
+    {
+        return None;
+    }
+    let sysroot = checkout.root.join("sysroot");
+    let gcc = sysroot.join("usr/lib/gcc/x86_64-linux-gnu/10/crtbegin.o");
+    write(&gcc, "");
+    for dir in ["c++/10", "x86_64-linux-gnu"] {
+        std::fs::create_dir_all(sysroot.join("usr/include").join(dir)).unwrap();
+    }
+    Some(vec![
+        "clang".to_owned(),
+        "--target=x86_64-unknown-linux-gnu".to_owned(),
+        format!("--sysroot={}", sysroot.display()),
+    ])
+}
+
+/// Firefox's layout: exported headers are links into the checkout's own
+/// sources, a wrapper includes the next header of its name, and a system header
+/// comes from a shared sysroot, by a macro or beside one that no branch takes.
+#[cfg(unix)]
+#[test]
+fn checkouts_share_the_memo_of_a_computed_include_with_a_shared_sysroot() {
+    let taken = "#define HEAP_H <bits/heap.h>\n#include HEAP_H\n";
+    let not_taken = "#include <bits/heap.h>\n#ifdef PLATFORM_H\n#include PLATFORM_H\n#endif\n";
+    let units = [
+        ("no macro include", "#include <bits/heap.h>\n", "Unified.c"),
+        ("taken", taken, "Unified.c"),
+        ("not taken", not_taken, "Unified.c"),
+        // Clang spells the directory of this header with `..`.
+        ("C++ library", taken, "Unified.cpp"),
+    ];
+    let mut wrong = Vec::new();
+    for (name, exported, unit) in units {
+        // What the second checkout has in front of the sysroot, if anything.
+        for hidden_by in [None, Some("obj/dist/include/bits/heap.h")] {
+            let mut checkout = Checkout::new(&[]);
+            let Some(compiler) = clang_with_a_sysroot(&checkout) else {
+                eprintln!("skipping: no Clang but Apple's");
+                return;
+            };
+            checkout.compiler = compiler;
+            let sysroot = checkout.root.join("sysroot/usr/include");
+            let found = match unit {
+                "Unified.cpp" => "c++/10/bits/heap.h",
+                _ => "bits/heap.h",
+            };
+            write(&sysroot.join(found), &external("old"));
+            for root in ["one", "two"] {
+                let root = checkout.path(root);
+                std::fs::create_dir_all(root.join(".git")).unwrap();
+                write(&root.join("memory/heap.h"), exported);
+                write(&root.join("dom/Node.cpp"), "#include \"mozilla/heap.h\"\n");
+                write(&root.join("obj/dom").join(unit), "#include \"Node.cpp\"\n");
+                write(
+                    &root.join("obj/dist/system_wrappers/bits/heap.h"),
+                    "#pragma GCC system_header\n#include_next <bits/heap.h>\n",
+                );
+                let links = root.join("obj/dist/include/mozilla");
+                std::fs::create_dir_all(&links).unwrap();
+                std::os::unix::fs::symlink(root.join("memory/heap.h"), links.join("heap.h"))
+                    .unwrap();
+            }
+            if let Some(path) = hidden_by {
+                write(&checkout.path("two").join(path), &external("new"));
+            }
+            let mut build = |root: &str| {
+                let root = checkout.path(root);
+                checkout.env = vec![("KACHE_BASE_DIR".into(), root.to_str().unwrap().into())];
+                let flags = ["obj/dist/system_wrappers", "dom", "obj/dist/include"]
+                    .map(|dir| format!("-I{}/{dir}", root.display()));
+                let mut args = flags.iter().map(String::as_str).collect::<Vec<_>>();
+                args.extend(["-c", unit]);
+                let build = checkout.build_in(&root.join("obj/dom"), &args);
+                (build.header, build.result, build.preprocessor_runs)
+            };
+            let builds = ["one", "two", "one"].map(&mut build);
+            // One memo cannot name both headers, so the first checkout asks the
+            // preprocessor again after the second one read its own.
+            let (second, last) = match hidden_by {
+                None => (("old", "local_hit", 0), 0),
+                Some(_) => (("new", "miss", 1), 1),
+            };
+            let expected = [("old", "miss", 0), second, ("old", "local_hit", last)]
+                .map(|(header, result, runs)| (header.to_owned(), result.to_owned(), runs));
+            if builds != expected {
+                wrong.push(format!("{name}, hidden by {hidden_by:?}: {builds:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A header that comes to hide one of the sysroot is noticed, wherever it
+/// appears and whether or not a macro names the include.
+#[cfg(unix)]
+#[test]
+fn a_header_hiding_one_of_the_sysroot_is_compiled() {
+    let mut stale = Vec::new();
+    for unit in [
+        "#include <bits/heap.h>\n",
+        "#define HEAP_H <bits/heap.h>\n#include HEAP_H\n",
+    ] {
+        for appears in ["w/a/bits", "sysroot/usr/include/x86_64-linux-gnu/bits"] {
+            let mut checkout = Checkout::new(&[("unit.c", unit), ("a/a.h", "")]);
+            let Some(compiler) = clang_with_a_sysroot(&checkout) else {
+                eprintln!("skipping: no Clang but Apple's");
+                return;
+            };
+            checkout.compiler = compiler;
+            let header = checkout.root.join("sysroot/usr/include/bits/heap.h");
+            write(&header, &named("old"));
+            stale.extend(served_stale(
+                appears,
+                &checkout,
+                &["-Ia", "-c", "unit.c"],
+                |c| {
+                    write(&c.root.join(appears).join("heap.h"), &named("new"));
+                },
+            ));
+        }
+    }
+    assert!(stale.is_empty(), "{stale:#?}");
+}
+
+/// Each checkout links to its own SDK, and they differ in a header that comes
+/// before the one the first checkout read.
+#[cfg(unix)]
+#[test]
+fn a_linked_sysroot_is_searched_in_its_own_checkout() {
+    for unit in [
+        "#include <bits/heap.h>\n",
+        "#define HEAP_H <bits/heap.h>\n#include HEAP_H\n",
+    ] {
+        let mut checkout = Checkout::new(&[]);
+        let Some(compiler) = clang_with_a_sysroot(&checkout) else {
+            eprintln!("skipping: no Clang but Apple's");
+            return;
+        };
+        checkout.compiler = compiler[..2].to_vec();
+        for root in ["one", "two"] {
+            let sdk = checkout.root.join("sdks").join(root);
+            write(&sdk.join("usr/include/bits/heap.h"), &named("old"));
+            let first = sdk.join("usr/include/x86_64-linux-gnu/bits");
+            std::fs::create_dir_all(&first).unwrap();
+            if root == "two" {
+                write(&first.join("heap.h"), &named("new"));
+            }
+            let root = checkout.path(root);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            write(&root.join("src/unit.c"), unit);
+            write(&root.join("a/a.h"), "");
+            std::os::unix::fs::symlink(sdk, root.join("sdk")).unwrap();
+        }
+        let args = ["--sysroot=sdk", "-Ia", "-c", "src/unit.c"];
+        let headers = ["one", "two", "one", "two"]
+            .map(|root| checkout.build_in(&checkout.path(root), &args).header);
+        assert_eq!(headers, ["old", "new", "old", "new"], "{unit}");
+    }
 }
 
 /// A `cc` that names every `y.h` in the dependencies through `alias`, a link

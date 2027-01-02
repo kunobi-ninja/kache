@@ -1467,6 +1467,66 @@ fn a_header_hiding_one_of_the_sysroot_is_compiled() {
     assert!(stale.is_empty(), "{stale:#?}");
 }
 
+/// A header that only an availability check names, in a directory only the
+/// driver does. No include asks for it, and no file the memo lists changes.
+#[cfg(unix)]
+#[test]
+fn a_header_checked_for_in_the_sysroot_is_noticed_when_it_appears() {
+    let plain = "#include <bits/heap.h>\n";
+    let computed = "#define HEAP_H <bits/heap.h>\n#include HEAP_H\n";
+    let mut wrong = Vec::new();
+    for probe in ["__has_include", "__has_include_next"] {
+        for include in [plain, computed] {
+            // The checkout that builds first once the header is there.
+            for next in ["one", "two"] {
+                let mut checkout = Checkout::new(&[]);
+                let Some(compiler) = clang_with_a_sysroot(&checkout) else {
+                    eprintln!("skipping: no Clang but Apple's");
+                    return;
+                };
+                checkout.compiler = compiler;
+                let system = checkout.root.join("sysroot/usr/include");
+                write(&system.join("bits/heap.h"), "");
+                for root in ["one", "two"] {
+                    let root = checkout.path(root);
+                    std::fs::create_dir_all(root.join(".git")).unwrap();
+                    write(&root.join("src/unit.c"), "#include <w.h>\n");
+                    let header = format!(
+                        "{include}#if {probe}(<optional.h>)\n{}#else\n{}#endif\n",
+                        named("new"),
+                        named("old")
+                    );
+                    write(&root.join("a/w.h"), &header);
+                }
+                let args = ["-Ia", "-c", "src/unit.c"];
+                let build = |root: &str| {
+                    let build = checkout.build_in(&checkout.path(root), &args);
+                    (build.header, build.result, build.preprocessor_runs)
+                };
+                let optional = system.join("x86_64-linux-gnu/optional.h");
+                let first = build("one");
+                write(&optional, "");
+                let other = if next == "one" { "two" } else { "one" };
+                let after = [next, other].map(build);
+                std::fs::remove_file(&optional).unwrap();
+                let builds = [first, after[0].clone(), after[1].clone(), build("one")];
+                // The second checkout shares what the first one found out.
+                let expected = [
+                    ("old", "miss", 0),
+                    ("new", "miss", 1),
+                    ("new", "local_hit", 0),
+                    ("old", "local_hit", 1),
+                ]
+                .map(|(header, result, runs)| (header.to_owned(), result.to_owned(), runs));
+                if builds != expected {
+                    wrong.push(format!("{probe}, {include:?}, then {next}: {builds:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Each checkout links to its own SDK, and they differ in a header that comes
 /// before the one the first checkout read.
 #[cfg(unix)]

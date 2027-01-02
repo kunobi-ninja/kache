@@ -10645,8 +10645,7 @@ impl CcCompiler {
         let native_msvc = parsed.family == ToolFamily::Msvc;
         // Set for a compile that names a toolchain root.
         let mut driver_answer = None;
-        // Where the compiler looks after everything the command line names.
-        // Only the include proof asks; the key does not need these paths.
+        // The include directories its recorded dry run names, for any other.
         let mut builtin_dirs = Vec::new();
         let mut content = None;
         let (version_line, resolved_tokens, probed_paths) = if native_msvc {
@@ -10720,12 +10719,14 @@ impl CcCompiler {
         {
             anyhow::bail!("cc: toolchain changed during compilation");
         }
-        // The SDK's path is not in the key, so a `__has_include` it answers
-        // has to be, even when nothing under it was read.
+        // Where the compiler looks by itself. None of these paths is in the
+        // key, so what a `__has_include` finds there has to be, even when
+        // nothing under them was read.
         let driver_dirs: Vec<PathBuf> = driver_answer
             .iter()
             .flat_map(|answer| answer.include_dirs.iter().map(PathBuf::from))
             .chain(probed_paths.sdk_include_dirs())
+            .chain(builtin_dirs)
             .collect();
         if !native_msvc && resolved_tokens.is_none() && cc_flags_need_resolved_invocation(parsed) {
             anyhow::bail!("cc: resolved invocation unavailable for probe-captured flags");
@@ -10754,9 +10755,8 @@ impl CcCompiler {
 
         let key_parsed = order.as_ref().map_or(parsed, |order| &order.canonical);
         let include_stack = lookups::searches_include_stack(parsed, resolved_tokens.as_deref());
-        let search_dirs = [driver_dirs.as_slice(), &builtin_dirs].concat();
         let include_search = || {
-            lookups::IncludeSearch::new(parsed, key_parsed, &search_dirs, include_stack)
+            lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack)
                 .map(|search| search.with_prefix_maps(&prefix_maps))
                 .map(|search| search.with_compiler(parsed, &version_line))
         };

@@ -10645,6 +10645,9 @@ impl CcCompiler {
         let native_msvc = parsed.family == ToolFamily::Msvc;
         // Set for a compile that names a toolchain root.
         let mut driver_answer = None;
+        // Where the compiler looks after everything the command line names.
+        // Only the include proof asks; the key does not need these paths.
+        let mut builtin_dirs = Vec::new();
         let mut content = None;
         let (version_line, resolved_tokens, probed_paths) = if native_msvc {
             let identity = msvc::identity(parsed, ctx.file_hasher)?;
@@ -10697,6 +10700,7 @@ impl CcCompiler {
                 driver_answer = Some(answer);
                 (resolved.version_line, Some(tokens), probed_paths)
             } else {
+                builtin_dirs.extend(resolved.driver_include_dirs.iter().map(PathBuf::from));
                 content = Some(cc_toolchain_content(
                     parsed,
                     &resolved.tools,
@@ -10750,8 +10754,9 @@ impl CcCompiler {
 
         let key_parsed = order.as_ref().map_or(parsed, |order| &order.canonical);
         let include_stack = lookups::searches_include_stack(parsed, resolved_tokens.as_deref());
+        let search_dirs = [driver_dirs.as_slice(), &builtin_dirs].concat();
         let include_search = || {
-            lookups::IncludeSearch::new(parsed, key_parsed, &driver_dirs, include_stack)
+            lookups::IncludeSearch::new(parsed, key_parsed, &search_dirs, include_stack)
                 .map(|search| search.with_prefix_maps(&prefix_maps))
                 .map(|search| search.with_compiler(parsed, &version_line))
         };

@@ -58,6 +58,8 @@ pub struct ResolvedInvocation {
     pub tokens: Vec<String>,
     pub isysroot: Option<String>,
     pub resource_dir: Option<String>,
+    /// See [`driver_include_dirs`]. Empty when the line names none for certain.
+    pub include_dirs: Vec<String>,
 }
 
 /// Extract the last non-empty value of a two-token `-flag <value>` pair from
@@ -616,6 +618,7 @@ pub fn resolved_invocation(
             tokens: semantic_tokens(line, windows_aware, per_tu_paths),
             isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
             resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+            include_dirs: driver_include_dirs(line).unwrap_or_default(),
         });
     }
     extract_gnu_cc1_line(stderr).map(|line| {
@@ -625,6 +628,8 @@ pub fn resolved_invocation(
             tokens: gnu_semantic_tokens(line, windows_aware, per_tu_paths),
             isysroot: extract_cc1_flag_value(flag_toks, "-isysroot"),
             resource_dir: extract_cc1_flag_value(flag_toks, "-resource-dir"),
+            // `cc1` gets none: it has them built in.
+            include_dirs: Vec::new(),
         }
     })
 }
@@ -1659,6 +1664,7 @@ COLLECT_GCC=/bin/gcc
         let without = resolved_invocation(GCC_O2, true, &[]).expect("gcc fixture resolves");
         assert_eq!(without.isysroot, None);
         assert_eq!(without.resource_dir, None);
+        assert!(without.include_dirs.is_empty());
     }
 
     #[test]

@@ -1455,6 +1455,7 @@ impl crate::probe::Prober for RustdocProber {
             tools: vec![],
             resolved_isysroot: None,
             resolved_resource_dir: None,
+            driver_include_dirs: vec![],
             host_version_line: None,
         })
     }

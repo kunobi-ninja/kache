@@ -70,7 +70,8 @@ use std::process::Command;
 ///
 /// 7: `resolved_tokens` keeps the paths in `-D` and prefix-map values.
 /// 8: retain the programs named by C-family dry runs.
-pub const PROBE_SCHEMA_VERSION: u32 = 8;
+/// 9: keep the include directories the driver adds.
+pub const PROBE_SCHEMA_VERSION: u32 = 9;
 
 /// The memoized result of probing a compiler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +101,10 @@ pub struct ResolvedConfig {
     /// tokens before path sentinelling.
     #[serde(default)]
     pub resolved_resource_dir: Option<String>,
+    /// The include directories the driver adds, as `cc -###` spells them. See
+    /// [`resolve::driver_include_dirs`].
+    #[serde(default)]
+    pub driver_include_dirs: Vec<String>,
     /// First line of the **host** compiler's `--version` output — the
     /// C++ compiler a driver compiler (today: `nvcc`) delegates code
     /// generation to. A host upgrade changes emitted objects with the
@@ -206,10 +211,16 @@ impl Prober for CcProber {
 
         let tools = tools::commands(&dry_run.stderr, req, env);
         let resolved = dry_run.resolved(req.compiler, req.windows_aware, req.per_tu_paths);
-        let (resolved_tokens, resolved_isysroot, resolved_resource_dir) = match resolved {
-            Some(inv) => (Some(inv.tokens), inv.isysroot, inv.resource_dir),
-            None => (None, None, None),
-        };
+        let (resolved_tokens, resolved_isysroot, resolved_resource_dir, driver_include_dirs) =
+            match resolved {
+                Some(inv) => (
+                    Some(inv.tokens),
+                    inv.isysroot,
+                    inv.resource_dir,
+                    inv.include_dirs,
+                ),
+                None => (None, None, None, Vec::new()),
+            };
 
         Ok(ResolvedConfig {
             schema_version: PROBE_SCHEMA_VERSION,
@@ -220,6 +231,7 @@ impl Prober for CcProber {
             resolved_tokens,
             resolved_isysroot,
             resolved_resource_dir,
+            driver_include_dirs,
             host_version_line: None,
         })
     }
@@ -362,6 +374,7 @@ impl Prober for NvccProber {
             tools: vec![],
             resolved_isysroot: None,
             resolved_resource_dir: None,
+            driver_include_dirs: vec![],
             host_version_line: Some(host_version_line),
         })
     }
@@ -570,6 +583,7 @@ pub(crate) fn probe_compiler_family_for(
                 tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                driver_include_dirs: vec![],
             },
         );
     }
@@ -1015,6 +1029,7 @@ mod tests {
                 tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                driver_include_dirs: vec![],
                 host_version_line: None,
             })
         }
@@ -1930,6 +1945,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                driver_include_dirs: vec![],
                 host_version_line: None,
             },
         );
@@ -1948,6 +1964,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                driver_include_dirs: vec![],
                 host_version_line: None,
             },
         );
@@ -1966,6 +1983,7 @@ printf 'wrapper-cc %s\n' "$selected"
                 tools: vec![],
                 resolved_isysroot: None,
                 resolved_resource_dir: None,
+                driver_include_dirs: vec![],
                 host_version_line: None,
             },
         );
@@ -2462,7 +2480,7 @@ printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name
 
     #[cfg(unix)]
     #[test]
-    fn probe_for_caches_resolved_isysroot_and_resource_dir() {
+    fn probe_for_caches_the_resolved_toolchain_paths() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDir::new().unwrap();
@@ -2476,7 +2494,7 @@ printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name
              printf x >> '{}'\n\
              case \"$1\" in\n\
                --version) echo 'Apple clang version 21.0.0' ;;\n\
-               -###) printf '\"{}\" \"-cc1\" \"-resource-dir\" \"/opt/clang/21\" \"-isysroot\" \"/opt/SDKs/MacOSX.sdk\" \"-O2\" \"a.c\"\\n' >&2 ;;\n\
+               -###) printf '\"{}\" \"-cc1\" \"-resource-dir\" \"/opt/clang/21\" \"-isysroot\" \"/opt/SDKs/MacOSX.sdk\" \"-internal-isystem\" \"/opt/clang/21/include\" \"-O2\" \"a.c\"\\n' >&2 ;;\n\
              esac\n",
             counter.display(),
             clang.display()
@@ -2506,6 +2524,7 @@ printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name
             Some("/opt/SDKs/MacOSX.sdk")
         );
         assert_eq!(cold.resolved_resource_dir.as_deref(), Some("/opt/clang/21"));
+        assert_eq!(cold.driver_include_dirs, ["/opt/clang/21/include"]);
         let runs_after_cold = std::fs::read_to_string(&counter).unwrap().len();
 
         let warm = probe_for(&cache_dir, &CcProber, &request, &env).unwrap();
@@ -2513,7 +2532,7 @@ printf ' "%s" "-cc1" "-O2" "-internal-isystem" "/vs/%s/include" "-main-file-name
         assert_eq!(
             std::fs::read_to_string(&counter).unwrap().len(),
             runs_after_cold,
-            "warm probe must serve resolved_isysroot and resolved_resource_dir from cache"
+            "warm probe must serve the resolved paths from cache"
         );
         std::fs::remove_file(&clang).unwrap();
         let stale = probe_for(&cache_dir, &CcProber, &request, &env).unwrap();

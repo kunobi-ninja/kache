@@ -237,7 +237,8 @@ pub(super) struct IncludeSearch {
 
 impl IncludeSearch {
     /// `canonical` is `parsed` with its `-I` directories in the order the
-    /// memo key uses. `driver_dirs` are directories only the driver names.
+    /// memo key uses. `driver_dirs` are directories only the driver names. A
+    /// header found in one it does not name is taken for one from elsewhere.
     pub(super) fn new(
         parsed: &CcArgs,
         canonical: &CcArgs,

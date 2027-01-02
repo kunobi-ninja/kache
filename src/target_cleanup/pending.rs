@@ -163,6 +163,14 @@ fn recover(entry: fs::DirEntry, preview: bool) -> io::Result<Option<PathBuf>> {
 }
 
 pub(crate) fn finish(cache: &Path, preview: bool) -> Vec<PathBuf> {
+    finish_until(cache, preview, None)
+}
+
+pub(crate) fn finish_until(
+    cache: &Path,
+    preview: bool,
+    deadline: Option<std::time::Instant>,
+) -> Vec<PathBuf> {
     let dir = cache.join(DIRECTORY);
     if matches!(dir.try_exists(), Ok(false)) {
         return Vec::new();
@@ -177,17 +185,20 @@ pub(crate) fn finish(cache: &Path, preview: bool) -> Vec<PathBuf> {
             return Vec::new();
         }
     };
-    entries
-        .filter_map(
-            |entry| match entry.and_then(|entry| recover(entry, preview)) {
-                Ok(path) => path,
-                Err(error) => {
-                    tracing::warn!("cannot finish target removal in {}: {error}", dir.display());
-                    None
-                }
-            },
-        )
-        .collect()
+    let mut finished = Vec::new();
+    for entry in entries {
+        if super::past_deadline(deadline) {
+            break;
+        }
+        match entry.and_then(|entry| recover(entry, preview)) {
+            Ok(Some(path)) => finished.push(path),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!("cannot finish target removal in {}: {error}", dir.display());
+            }
+        }
+    }
+    finished
 }
 
 #[cfg(all(test, unix))]

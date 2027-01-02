@@ -215,10 +215,31 @@ pub(crate) fn spawn_periodic(
 }
 
 /// The shutdown pass: quiet rules only, so a contended index yields at once.
+/// Target cleanup runs with its own shutdown time limit.
 pub(crate) async fn run_at_shutdown(config: Config) {
-    let task = tokio::task::spawn_blocking(move || run(&config, Trigger::Shutdown));
-    if let Err(error) = task.await {
-        tracing::warn!("store maintenance task panicked: {error}");
+    let before = config.clone();
+    let gap_free = match tokio::task::spawn_blocking(move || {
+        let heal = crate::blob_heal::run(&before, Trigger::Shutdown);
+        let compact = crate::index_compact::run(&before, Trigger::Shutdown);
+        let discovered = crate::worktree_discovery::run(&before, Trigger::Shutdown);
+        gap_still_free(heal.as_ref(), compact.as_ref(), discovered, false)
+    })
+    .await
+    {
+        Ok(free) => free,
+        Err(error) => {
+            tracing::warn!("store maintenance task panicked: {error}");
+            return;
+        }
+    };
+    let cleaned = crate::target_cleanup::run_at_shutdown(config.clone()).await;
+    if gap_free && cleaned == Some(false) {
+        let task = tokio::task::spawn_blocking(move || {
+            crate::target_dedup::idle_slice(&config, Trigger::Shutdown);
+        });
+        if let Err(error) = task.await {
+            tracing::warn!("store maintenance task panicked: {error}");
+        }
     }
 }
 

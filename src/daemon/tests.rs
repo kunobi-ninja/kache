@@ -14466,15 +14466,18 @@ const BLOCKING_GET_WATCHDOG: Duration = Duration::from_secs(15);
 
 #[tokio::test]
 async fn blocking_remote_op_is_abandoned_and_stats_stays_inside_the_bound() {
+    assert!(runs_shutdown_maintenance(false));
+    assert!(!runs_shutdown_maintenance(true));
     let shutdown = CONNECTION_HANDLER_DRAIN_TIMEOUT
         + PREFETCH_SHUTDOWN_TIMEOUT
         + UPLOAD_PIPELINE_DRAIN_TIMEOUT
+        + crate::target_cleanup::SHUTDOWN_TIMEOUT
         + RUNTIME_SHUTDOWN_TIMEOUT;
     assert!(
         shutdown < Duration::from_secs(35),
         "restart waits 35s for the run lock, shutdown took {shutdown:?}"
     );
-    assert_eq!(shutdown, Duration::from_secs(12 + 5 + 8 + 1));
+    assert_eq!(shutdown, Duration::from_secs(12 + 5 + 8 + 5 + 1));
     assert_blocked_handler_is_abandoned_at_the_drain();
 
     let skipped = Arc::new(AtomicBool::new(false));

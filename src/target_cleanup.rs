@@ -1,7 +1,8 @@
 //! Target directories the daemon removes without being asked.
 //!
 //! Builds through kache record the target directories they use. On a quiet
-//! machine, at most once an hour, the daemon removes the ones whose
+//! machine, or at daemon shutdown when overdue and no build holds a permit,
+//! at most once an hour, the daemon removes the ones whose
 //! workspace has been deleted (`[cache] auto_clean_orphaned_targets`, on by
 //! default) and, when `[cache] auto_clean_idle_targets_days` is set, the ones
 //! no build has used for that many days. A directory goes only after the
@@ -143,8 +144,19 @@ fn since_run(tracked: &TrackedTargetRoot, idle: i64, now: i64) -> i64 {
     crate::target_runs::idle_since_run(idle, crate::target_runs::last_run(&tracked.path), now)
 }
 
-/// Whether a periodic check at `now` should run: cleanup is on, an hour has
-/// passed since `last`, and the machine is quiet.
+/// Whether any automatic target cleanup rule or free-space recovery is on.
+pub(crate) fn enabled(config: &Config) -> bool {
+    config.auto_clean_orphaned_targets
+        || config.auto_clean_idle_targets_days > 0
+        || config.auto_clean_unused_units_days > 0
+        || config.auto_clean_superseded_executables > 0
+        || config.auto_clean_outdated_units
+        || recovers_free_space(config)
+}
+
+/// Whether a check at `now` should run: cleanup is on, an hour has passed
+/// since `last`, and the machine is quiet. Shutdown waives request age but
+/// still requires no active permits and the hourly record.
 pub(crate) fn due(
     config: &Config,
     trigger: Trigger<'_>,
@@ -152,16 +164,46 @@ pub(crate) fn due(
     last: u64,
     now: u64,
 ) -> bool {
-    let enabled = config.auto_clean_orphaned_targets
-        || config.auto_clean_idle_targets_days > 0
-        || config.auto_clean_unused_units_days > 0
-        || config.auto_clean_superseded_executables > 0
-        || config.auto_clean_outdated_units
-        || recovers_free_space(config);
-    enabled
-        && matches!(trigger, Trigger::Periodic(_))
-        && waited(last, now)
-        && is_quiet(permits, trigger.idle_for())
+    enabled(config) && waited(last, now) && is_quiet(permits, trigger.idle_for())
+}
+
+/// Maximum time daemon shutdown waits for target cleanup before continuing.
+/// Fits inside the 35 s daemon restart wait alongside handler, prefetch,
+/// upload, and runtime shutdown budgets.
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) fn past_deadline(deadline: Option<std::time::Instant>) -> bool {
+    deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline)
+}
+
+/// The shutdown target-cleanup pass for short-lived daemons: runs only when
+/// overdue and no active compile or test lease holds a permit, bounded by
+/// [`SHUTDOWN_TIMEOUT`]. Returns `Some(walked)` when it finished in time, or
+/// `None` when it timed out or panicked.
+pub(crate) async fn run_at_shutdown(config: Config) -> Option<bool> {
+    run_at_shutdown_within(SHUTDOWN_TIMEOUT, move |deadline| {
+        run_until(&config, Trigger::Shutdown, Some(deadline))
+    })
+    .await
+}
+
+async fn run_at_shutdown_within(
+    timeout: Duration,
+    work: impl FnOnce(std::time::Instant) -> bool + Send + 'static,
+) -> Option<bool> {
+    let deadline = std::time::Instant::now() + timeout;
+    let task = tokio::task::spawn_blocking(move || work(deadline));
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(walked)) => Some(walked),
+        Ok(Err(error)) => {
+            tracing::warn!("target cleanup task panicked: {error}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("shutdown target cleanup reached its time limit; continuing shutdown");
+            None
+        }
+    }
 }
 
 /// Whether an hour has passed since a check at `last`, `0` for none. A clock
@@ -175,6 +217,10 @@ fn waited(last: u64, now: u64) -> bool {
 /// `true` when this call walked targets. The dedup slice stays out of that
 /// gap.
 pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
+    run_until(config, trigger, None)
+}
+
+fn run_until(config: &Config, trigger: Trigger<'_>, deadline: Option<std::time::Instant>) -> bool {
     let now = unix_now_secs();
     let permits = crate::scheduler::permits_in_use(&config.cache_dir);
     if !due(config, trigger, permits, last_check(&config.cache_dir), now)
@@ -191,7 +237,7 @@ pub(crate) fn run(config: &Config, trigger: Trigger<'_>) -> bool {
         );
         unrecorded().insert(config.cache_dir.clone(), now);
     }
-    match sweep(config, now) {
+    match sweep_until(config, now, deadline) {
         Ok(swept) => {
             for (path, reason) in swept.removed {
                 tracing::info!(
@@ -252,15 +298,27 @@ pub(crate) fn unit_window(days: u64) -> Option<Duration> {
 /// running build holds is kept for the next check. A row is forgotten only
 /// while it records the directory it was judged by: one a build wrote during
 /// the sweep stays.
+#[cfg(test)]
 pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
+    sweep_until(config, now, None)
+}
+
+fn sweep_until(
+    config: &Config,
+    now: u64,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<Swept> {
     let store = Store::open(config)?;
-    pending::finish(&config.cache_dir, false);
+    pending::finish_until(&config.cache_dir, false, deadline);
     let programs = crate::target_processes::ActivePrograms::default();
     let window = unit_window(config.auto_clean_unused_units_days);
     let at = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(now);
     let now = i64::try_from(now).unwrap_or(i64::MAX);
     let mut swept = Swept::default();
     for tracked in store.tracked_target_roots(0)? {
+        if past_deadline(deadline) {
+            return Ok(swept);
+        }
         // A directory that is gone has nothing left to clean. A build, or Git
         // discovery, records it again if it comes back.
         if std::fs::symlink_metadata(&tracked.path)
@@ -343,15 +401,23 @@ pub(crate) fn sweep(config: &Config, now: u64) -> anyhow::Result<Swept> {
     // Pruning re-arms what it keeps, which would hide how long a target went
     // unused; note that first. Only the free-space floor reads it, and the
     // walk reads every armed target's fingerprints.
+    if past_deadline(deadline) {
+        return Ok(swept);
+    }
     let mut unused = std::collections::HashMap::<PathBuf, Option<SystemTime>>::new();
     if recovers_free_space(config) {
         for tracked in store.tracked_target_roots(0)? {
+            if past_deadline(deadline) {
+                return Ok(swept);
+            }
             let since = crate::unit_prune::unused_since(&config.cache_dir, &tracked.path);
             unused.insert(tracked.path, since);
         }
     }
-    let used = prune_under_pressure(config, &store, at, &mut swept, &programs)?;
-    recover_under_pressure(config, &store, now, &unused, &used, &mut swept, &programs)?;
+    let used = prune_under_pressure(config, &store, at, &mut swept, &programs, deadline)?;
+    recover_under_pressure(
+        config, &store, now, &unused, &used, &mut swept, &programs, deadline,
+    )?;
     crate::target_use::prune_locks(&config.cache_dir);
     Ok(swept)
 }
@@ -557,9 +623,13 @@ fn prune_under_pressure(
     at: SystemTime,
     swept: &mut Swept,
     programs: &crate::target_processes::ActivePrograms,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<std::collections::HashSet<PathBuf>> {
     let mut used = std::collections::HashSet::new();
     for tracked in store.tracked_target_roots(0)? {
+        if past_deadline(deadline) {
+            break;
+        }
         // A discovered target goes whole: pruning would re-arm it and reset
         // the watch that decides whether it may go.
         if tracked.discovered
@@ -722,6 +792,7 @@ fn recover_under_pressure(
     used: &std::collections::HashSet<PathBuf>,
     swept: &mut Swept,
     programs: &crate::target_processes::ActivePrograms,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<()> {
     if !recovers_free_space(config) {
         return Ok(());
@@ -729,6 +800,9 @@ fn recover_under_pressure(
     let floor = config.auto_recover_min_free_bytes;
     let mut candidates = Vec::new();
     for tracked in store.tracked_target_roots(0)? {
+        if past_deadline(deadline) {
+            return Ok(());
+        }
         let since = unused.get(&tracked.path).copied().flatten();
         if used.iter().any(|path| path.starts_with(&tracked.path))
             || !pressure_eligible_with(config, &tracked, now, since)
@@ -758,6 +832,9 @@ fn recover_under_pressure(
     });
     let mut stalled_volumes = std::collections::HashSet::new();
     for candidate in candidates {
+        if past_deadline(deadline) {
+            break;
+        }
         if stalled_volumes.contains(&candidate.identity.device) {
             continue;
         }
@@ -1223,6 +1300,7 @@ mod tests {
                         at + Duration::from_secs(DAY_SECS),
                         &mut swept,
                         &crate::target_processes::ActivePrograms::default(),
+                        None,
                     )
                     .unwrap()
                     .is_empty()
@@ -1466,6 +1544,7 @@ mod tests {
             &Default::default(),
             &mut swept,
             &crate::target_processes::ActivePrograms::default(),
+            None,
         )
         .unwrap();
         assert_eq!(swept, Swept::default());
@@ -1485,6 +1564,7 @@ mod tests {
             &Default::default(),
             &mut swept,
             &crate::target_processes::ActivePrograms::default(),
+            None,
         )
         .unwrap();
         assert_eq!(swept.removed, vec![(target.clone(), Reason::Pressure)]);
@@ -1653,7 +1733,12 @@ mod tests {
         pressure_only.auto_recover_targets = true;
         assert!(due(&pressure_only, periodic, Some(0), 0, now));
         assert!(!due(&off, periodic, Some(0), 0, now));
-        assert!(!due(&on, Trigger::Shutdown, Some(0), 0, now));
+        assert!(due(&on, Trigger::Shutdown, Some(0), 0, now));
+        assert!(due(&on, Trigger::Shutdown, Some(0), now - 3_600, now));
+        assert!(!due(&on, Trigger::Shutdown, Some(0), now - 3_599, now));
+        assert!(!due(&on, Trigger::Shutdown, Some(1), 0, now));
+        assert!(!due(&on, Trigger::Shutdown, None, 0, now));
+        assert!(!due(&off, Trigger::Shutdown, Some(0), 0, now));
         assert!(!due(&on, Trigger::Periodic(&busy), Some(0), 0, now));
         assert!(!due(&on, periodic, Some(1), 0, now));
         assert!(!due(&on, periodic, None, 0, now));
@@ -1662,6 +1747,97 @@ mod tests {
         assert!(!due(&on, periodic, Some(0), now, now));
         // The clock went back behind the record.
         assert!(due(&on, periodic, Some(0), now + 1, now));
+    }
+
+    #[test]
+    fn enabled_reports_each_rule_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut base = config(dir.path(), false, 0);
+        base.auto_clean_unused_units_days = 0;
+        base.auto_clean_superseded_executables = 0;
+        base.auto_clean_outdated_units = false;
+        base.auto_recover_targets = false;
+        base.auto_recover_min_free_bytes = 0;
+        assert!(!enabled(&base));
+
+        let mut c = base.clone();
+        c.auto_clean_orphaned_targets = true;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_idle_targets_days = 1;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_unused_units_days = 1;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_superseded_executables = 1;
+        assert!(enabled(&c));
+
+        let mut c = base.clone();
+        c.auto_clean_outdated_units = true;
+        assert!(enabled(&c));
+
+        let mut c = base;
+        c.auto_recover_targets = true;
+        c.auto_recover_min_free_bytes = 1;
+        assert!(enabled(&c));
+    }
+
+    #[tokio::test]
+    async fn run_at_shutdown_runs_overdue_check_and_records_timestamp() {
+        let cache = tempfile::tempdir().unwrap();
+        let cfg = config(cache.path(), true, 0);
+        let record = cache.path().join(LAST_CHECK_FILE);
+        assert!(!record.exists());
+        let before = unix_now_secs();
+        assert_eq!(run_at_shutdown(cfg).await, Some(true));
+        let recorded: u64 = std::fs::read_to_string(&record)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(recorded >= before);
+    }
+
+    #[test]
+    fn past_deadline_reports_only_elapsed_deadlines() {
+        assert!(!past_deadline(None));
+        assert!(!past_deadline(Some(
+            std::time::Instant::now() + Duration::from_secs(60)
+        )));
+        assert!(past_deadline(Some(
+            std::time::Instant::now() - Duration::from_secs(1)
+        )));
+    }
+
+    #[test]
+    fn sweep_until_stops_at_an_elapsed_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let cfg = config(cache.path(), true, 0);
+        let store = Store::open(&cfg).unwrap();
+        let gone = orphan(&store, root.path(), "gone");
+        let tomorrow = unix_now_secs() + DAY_SECS;
+        let expired = std::time::Instant::now() - Duration::from_secs(1);
+        let swept = sweep_until(&cfg, tomorrow, Some(expired)).unwrap();
+        assert!(swept.removed.is_empty());
+        assert!(gone.exists(), "elapsed deadline must leave the target");
+    }
+
+    #[tokio::test]
+    async fn run_at_shutdown_within_stops_waiting_on_timeout() {
+        let timed_out = run_at_shutdown_within(Duration::from_millis(20), |_| {
+            std::thread::sleep(Duration::from_millis(200));
+            true
+        })
+        .await;
+        assert_eq!(timed_out, None);
+
+        let finished = run_at_shutdown_within(Duration::from_secs(1), |_| false).await;
+        assert_eq!(finished, Some(false));
     }
 
     #[test]
@@ -2135,6 +2311,7 @@ mod tests {
             &[wasm.clone()].into(),
             &mut swept,
             &crate::target_processes::ActivePrograms::default(),
+            None,
         )
         .unwrap();
         assert_eq!(swept, Swept::default());

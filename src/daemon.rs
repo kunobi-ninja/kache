@@ -8066,9 +8066,14 @@ async fn server_main(
 
     // Handlers and uploads are done, so the index is as idle as this daemon
     // will see it. Quiet rules only: a contended index yields at once, and a
-    // large store or live index is skipped, so shutdown stays short.
-    if config.index_auto_compact {
-        crate::maintenance::run_at_shutdown(config.clone()).await;
+    // large store or live index is skipped, so shutdown stays short. Skip on
+    // config reload because this process still holds the old settings.
+    if runs_shutdown_maintenance(config_reloaded) {
+        if config.index_auto_compact {
+            crate::maintenance::run_at_shutdown(config.clone()).await;
+        } else if crate::target_cleanup::enabled(config) {
+            crate::target_cleanup::run_at_shutdown(config.clone()).await;
+        }
     }
 
     control.finish().await;
@@ -8157,6 +8162,13 @@ const PREFETCH_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECTION_HANDLER_DRAIN_TIMEOUT: Duration = Duration::from_secs(12);
 const UPLOAD_PIPELINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether daemon shutdown may run maintenance and target cleanup. Skip
+/// reloads triggered by a config change: this process still holds the old
+/// settings, so turning cleanup off must not trigger one last pass.
+fn runs_shutdown_maintenance(config_reloaded: bool) -> bool {
+    !config_reloaded
+}
 /// After abort, a handler parked on an await joins immediately. One still
 /// inside a call that does not yield is detached so the drain can return.
 const HANDLER_ABORT_JOIN_GRACE: Duration = Duration::from_millis(200);
